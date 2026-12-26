@@ -336,7 +336,30 @@ static void row_properties(void)
     CHECK(drm_mode_getproperty_ioctl(&dev, &gp, &fb_) == -ENOENT, "GETPROPERTY of a CRTC: ENOENT");
 }
 
-/** GETCONNECTOR by the master probes; GETENCODER. */
+/** GETCONNECTOR of the panel, refused memory from its n-th request on for each
+ * n in turn, is ENOMEM and never a panel with no mode. */
+static void connector_refused(void)
+{
+    struct drm_mode_get_connector c;
+    int32_t rc = 0;
+    int n;
+
+    for (n = 0; n < 64; n++) {
+        k_memset(&c, 0, sizeof(c));
+        c.connector_id = hdmi.base.id;
+        fail_after = n;
+        rc = drm_mode_getconnector(&dev, &c, &fa);
+        fail_after = -1;
+        if (rc != -ENOMEM) {
+            break;
+        }
+    }
+    CHECK(n > 3 && rc == 0 && c.count_modes == 1 && c.connection == DRM_CONNECTOR_CONNECTED,
+          "a probe with no memory is ENOMEM, and the next gives the panel's mode");
+}
+
+/** GETCONNECTOR by the master probes, or fails when it finds no memory;
+ * GETENCODER. */
 static void row_connectors(void)
 {
     struct drm_mode_get_connector c;
@@ -363,6 +386,7 @@ static void row_connectors(void)
     CHECK(drm_mode_getconnector(&dev, &c, &fa) == 0 && c.count_modes == 0 &&
               c.connection == DRM_CONNECTOR_DISCONNECTED,
           "VGA is disconnected, with no modes");
+    connector_refused();
     k_memset(&e, 0, sizeof(e));
     e.encoder_id = dac.base.id;
     CHECK(drm_mode_getencoder(&dev, &e, &fa) == 0 && e.encoder_type == DRM_MODE_ENCODER_DAC &&

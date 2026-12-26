@@ -27,7 +27,8 @@
  *
  *   easycamera  the EasyCamera's formats, frames, intervals and controls,
  *               its 26-byte probe, and the setting chosen for its payloads
- *   uvcredir    the emulated camera's YUYV stream: probe and commit,
+ *   uvcredir    the emulated camera's YUYV stream: a start the controller has
+ *               no memory for, which is ENOMEM, probe and commit,
  *               setting 3, eight transfers, frames and sequence, the bad
  *               frame discarded and counted, stream off and on again
  *   errors      short, empty, lost and malformed packets, an overflow, a
@@ -282,7 +283,7 @@ static struct {
     int endpoint[MODEL_QUEUE];
     int count;
     int submits;
-    int refuse; /* the next submissions fail */
+    int refuse; /* what the next submissions fail with, 0 to take them */
 } queue;
 
 /** Queue `iso` or `bulk` on `endpoint`. */
@@ -290,7 +291,7 @@ static int model_queue(int endpoint, const struct usb_iso_transfer *iso,
                        const struct usb_transfer *bulk)
 {
     if (queue.refuse) {
-        return -EIO;
+        return queue.refuse;
     }
     CHECK("no more transfers than the model holds", queue.count < MODEL_QUEUE);
     queue.iso[queue.count] = iso;
@@ -1214,6 +1215,24 @@ static void check_probe_refusal(void)
     cam_model.answer_format = 0;
 }
 
+/** A stream whose transfers the controller takes none of is off again, on
+ * setting 0 with no buffer handed back: ENOMEM when it had no memory for them,
+ * so that STREAMON can run again, and EIO otherwise. */
+static void check_submit_refusal(void)
+{
+    int from = ndone;
+
+    queue.refuse = -ENOMEM;
+    CHECK("a stream the controller has no memory for is ENOMEM", stream_on() == -ENOMEM);
+    CHECK("off again, with its buffers still queued",
+          cam_model.alt[1] == 0 && queue.count == 0 && ndone == from);
+    queue.refuse = -EIO;
+    CHECK("and one it takes nothing of is EIO", stream_on() == -EIO);
+    CHECK("off again too", cam_model.alt[1] == 0 && queue.count == 0 && ndone == from);
+    queue.refuse = 0;
+    cam_model.alt_changes = 0;
+}
+
 /** The emulated camera's YUYV stream, the bad frame, and a restart. */
 static void row_uvcredir(void)
 {
@@ -1244,6 +1263,7 @@ static void row_uvcredir(void)
     cam_model.answer_payload = 3072;
     queue_buffers(4, 614400);
     check_probe_refusal();
+    check_submit_refusal();
     CHECK("the stream starts", stream_on() == 0);
     CHECK("its probe is UVC 1.1's 34 bytes",
           cam_model.probe_len == 34 && cam_model.commit_len == 34);
@@ -1315,7 +1335,7 @@ static void row_uvcredir(void)
 /** Report endpoint failures once per stream, and allow a restart after stop. */
 static void check_stream_failures(void)
 {
-    queue.refuse = 1;
+    queue.refuse = -EIO;
     feed_packet((const uint8_t *)"", 0, USB_XFER_OK);
     feed_complete();
     CHECK("a refused resubmission fails the queue", video.queue_errors == 1);

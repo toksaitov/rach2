@@ -23,7 +23,8 @@
  * the DMT modes up to 1024x768; a CEA extension with a bad checksum, kept;
  * an extension of another kind with a bad checksum, dropped with the base
  * block's count and checksum mended; a header with two bytes swapped,
- * mended; a new blob for each probe; a disconnected sink, which clears
+ * mended; a new blob for each probe; a probe refused memory at each of its
+ * requests, which fails whole; a disconnected sink, which clears
  * the EDID and the modes; and the ELD Linux's drm_edid_to_eld builds: of
  * IGT's HDMI audio EDID byte for byte, of an HDMI block with latencies and
  * AI on a DisplayPort connector with its audio delay, and none without an
@@ -407,6 +408,34 @@ static void row_new_blob(void)
     device_fini();
 }
 
+/** A probe that the heap refuses memory from its n-th request on, for each n in
+ * turn, is -ENOMEM with the modes and the status of the probe before, never a
+ * shorter list; the one with memory has every mode. */
+static void row_refused(void)
+{
+    int n, count = 0;
+
+    device_init(DRM_MODE_CONNECTOR_VIRTUAL);
+    CHECK(probe(lenovo_edid, sizeof(lenovo_edid)) == 1, "refused: a first sink's one mode");
+    for (n = 0; n < 500; n++) {
+        fail_after = n;
+        count = probe(qemu_edid, sizeof(qemu_edid));
+        fail_after = -1;
+        if (count >= 0) {
+            break;
+        }
+        CHECK(count == -ENOMEM && !conn.probed_modes &&
+                  modes_are(lenovo_modes, NELEM(lenovo_modes), NULL) &&
+                  conn.status == DRM_CONNECTOR_CONNECTED,
+              "refused: ENOMEM and the last probe's modes");
+        CHECK(edid_prop() == (conn.edid ? conn.edid->base.id : 0),
+              "refused: the property names the blob the connector has");
+    }
+    CHECK(n > 26 && count == 26 && modes_are(qemu_modes, NELEM(qemu_modes), NULL),
+          "refused: every request in turn, and then every mode");
+    device_fini();
+}
+
 /** A sink unplugged: no EDID, no size and no modes. */
 static void row_disconnected(void)
 {
@@ -517,6 +546,7 @@ int main(void)
     row_bad_other();
     row_header();
     row_new_blob();
+    row_refused();
     row_disconnected();
     row_gtf_full_blank();
     row_eld_igt();

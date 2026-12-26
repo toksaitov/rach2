@@ -27,7 +27,9 @@
  * device that runs commands at a kick, whose one kick
  * carries the copy, the scanout and the flush, even when the queue is full;
  * SETCRTC of a buffer whose write fence has not signalled, which sends nothing
- * to the device until it has; an error answer, which fails the fence with EIO;
+ * to the device until it has; a commit refused memory at each of its requests,
+ * which sends nothing and leaves nothing, and shows its frame or its cursor
+ * when it runs again; an error answer, which fails the fence with EIO;
  * a device that never answers, whose waiter gives up after five seconds and
  * whose late answer the reaper frees; the cursor, set with its hotspot and then
  * moved; a display change, served at the next open, which rereads the EDID and
@@ -2579,6 +2581,94 @@ static void row_fence(void)
     CHECK(drm_mode_rmfb_ioctl(dev, &fb, &file) == 0, "RMFB of the framebuffer let go");
 }
 
+/** A TRANSFER_TO_HOST_2D of the first `side` by `side` pixels of resource
+ * `res`, not yet started. */
+static struct virtio_gpu_cmd *transfer_new(uint32_t res, uint32_t side)
+{
+    return vgpu_transfer_fill(vgpu_cmd_new(vg, vg->ctrlq, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
+                                           sizeof(struct virtio_gpu_transfer_to_host_2d)),
+                              res, 0, rect_of(0, 0, side, side));
+}
+
+/**
+ * A commit that the heap refuses memory from its n-th request on, for each n in
+ * turn, is -ENOMEM with nothing sent to the device, no command left and no room
+ * held, so that its call can run again; and the commit that runs again sends
+ * every command. For SETCRTC of a new framebuffer and for a cursor's first
+ * picture.
+ */
+static void row_refused(void)
+{
+    struct drm_mode_modeinfo modes[64];
+    struct virtio_gpu_object *bo;
+    struct drm_mode_cursor2 c;
+    struct drm_mode_crtc set;
+    uint32_t before, fb, h;
+    int live, n, warned;
+
+    (void)get_modes(modes, 64, NULL);
+    k_memset(&set, 0, sizeof(set));
+    set.crtc_id = vg->outputs[0].crtc.base.id;
+    set.set_connectors_ptr = UPTR(&vg->outputs[0].connector.base.id);
+    set.count_connectors = 1;
+    set.mode = modes[0];
+    set.mode_valid = 1;
+    fb = addfb(shown_handle, 1280, 800);
+    set.fb_id = fb;
+    before = gpu.nlog;
+    live = allocations;
+    warned = warnings;
+    for (n = 0; n < 64; n++) {
+        fail_after = n;
+        if (drm_mode_setcrtc(dev, &set, &file) != -ENOMEM) {
+            break;
+        }
+        CHECK(gpu.nlog == before && allocations == live && vg->commit_reserved == 0,
+              "a refused SETCRTC sends nothing and leaves nothing");
+    }
+    fail_after = -1;
+    CHECK(n > 3 && n < 64, "each request of a SETCRTC is refused in turn");
+    CHECK(gpu.nlog == before + 3 && logged(before, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D) &&
+              logged(before + 1, VIRTIO_GPU_CMD_SET_SCANOUT) &&
+              logged(before + 2, VIRTIO_GPU_CMD_RESOURCE_FLUSH),
+          "and the one with memory sends its copy, scanout and flush");
+    set.fb_id = shown_fb;
+    CHECK(drm_mode_setcrtc(dev, &set, &file) == 0, "SETCRTC back to the buffer shown");
+    CHECK(drm_mode_rmfb_ioctl(dev, &fb, &file) == 0, "RMFB of the framebuffer let go");
+
+    bo = dumb(64, 64, &h);
+    if (!bo) {
+        CHECK(0, "a cursor buffer");
+        return;
+    }
+    k_memset(&c, 0, sizeof(c));
+    c.flags = DRM_MODE_CURSOR_BO;
+    c.crtc_id = vg->outputs[0].crtc.base.id;
+    c.width = c.height = 64;
+    c.handle = h;
+    gpu.cursor_cmd = 0;
+    before = gpu.nlog;
+    for (n = 0; n < 64; n++) {
+        fail_after = n;
+        if (drm_mode_cursor2_ioctl(dev, &c, &file) != -ENOMEM) {
+            break;
+        }
+        CHECK(gpu.nlog == before && gpu.cursor_cmd == 0 && vg->commit_reserved == 0,
+              "a refused cursor sends nothing");
+    }
+    fail_after = -1;
+    CHECK(n > 2 && n < 64, "each request of a cursor is refused in turn");
+    CHECK(gpu.nlog == before + 2 && logged(before, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D) &&
+              gpu.cursor_cmd == VIRTIO_GPU_CMD_UPDATE_CURSOR &&
+              gpu.cursor.resource_id == bo->res_id,
+          "and the one with memory sends its picture and shows it");
+    CHECK(warnings == warned, "no step finds itself without its command");
+    c.handle = 0;
+    CHECK(drm_mode_cursor2_ioctl(dev, &c, &file) == 0, "the cursor is hidden");
+    drm_gem_object_put(&bo->shmem.base);
+    CHECK(fences_in_order(), "the fences stay in order");
+}
+
 /** An error answer: the fence fails with EIO, the reaper logs it, and a
  * waiter gets EIO. */
 static void row_error(void)
@@ -2588,7 +2678,7 @@ static void row_error(void)
 
     gpu.fail_type = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D;
     gpu.answer = ANSWER_REAP;
-    cmd = vgpu_transfer_cmd(vg, shown_bo->res_id, 0, rect_of(0, 0, 4, 4));
+    cmd = transfer_new(shown_bo->res_id, 4);
     vgpu_cmd_send(cmd, NULL, NULL);
     f = dma_fence_get(cmd->fence);
     warnings = 0;
@@ -2597,7 +2687,7 @@ static void row_error(void)
     CHECK(warnings == 1, "the reaper logs the error");
     dma_fence_put(f);
     gpu.answer = ANSWER_KICK;
-    cmd = vgpu_transfer_cmd(vg, shown_bo->res_id, 0, rect_of(0, 0, 4, 4));
+    cmd = transfer_new(shown_bo->res_id, 4);
     CHECK(vgpu_cmd_send_wait(cmd, NULL, 0) == -EIO, "a waiter gets EIO");
     gpu.fail_type = 0;
 }
@@ -2611,7 +2701,7 @@ static void row_timeout(void)
     int64_t start = now_ns;
 
     gpu.answer = ANSWER_NEVER;
-    cmd = vgpu_transfer_cmd(vg, shown_bo->res_id, 0, rect_of(0, 0, 4, 4));
+    cmd = transfer_new(shown_bo->res_id, 4);
     CHECK(vgpu_cmd_send_wait(cmd, NULL, 0) == -ETIMEDOUT, "no answer in five seconds");
     CHECK(now_ns - start >= 5000000000ll && now_ns - start < 5100000000ll,
           "the waiter gave up at five seconds");
@@ -2888,7 +2978,7 @@ static void row_unplug(void)
     model_reset();
     CHECK(bind() == 1, "a bind to unplug");
     gpu.answer = ANSWER_NEVER;
-    cmd = vgpu_transfer_cmd(vg, 0, 0, rect_of(0, 0, 1, 1));
+    cmd = transfer_new(0, 1);
     vgpu_cmd_send(cmd, NULL, NULL);
     f = dma_fence_get(cmd->fence);
     unbind();
@@ -3116,6 +3206,7 @@ int main(int argc, char **argv)
     row_pending();
     row_kick();
     row_fence();
+    row_refused();
     row_error();
     row_timeout();
     row_cursor();

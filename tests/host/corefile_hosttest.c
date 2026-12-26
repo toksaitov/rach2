@@ -38,7 +38,10 @@
  * with the last page written and the call must answer EFBIG; with one byte
  * more, the zero is written at the file's last byte. A file that takes no more
  * must make a record, ten at most in five seconds, and the limit none. On a
- * mount with `sync` one fdatasync must follow the last byte.
+ * mount with `sync` one fdatasync must follow the last byte. A step of the dump
+ * that is refused memory must be asked again once `core_ask_again` has waited,
+ * and the file must then be whole; a wait that ends in vain ends the dump with
+ * ENOMEM. The rest of a short write must follow it.
  *
  * The refault rows write 32 bytes through `file_lock` and
  * `file_write_locked` as on a type that sets `file_locked`, whose file has
@@ -252,6 +255,10 @@ static uint32_t file_len, file_written;
 /* The most bytes the model gives the file, as a full disk or a type's largest
  * size does. */
 static uint32_t file_room = MODEL_LENGTH;
+/* What the next dump is refused memory for: its `path_refused`-th path buffer
+ * from here, 0 for none, and its next creations and writes; and how many waits
+ * of the dump find memory. */
+static int path_refused, creates_refused, writes_refused, core_turns;
 
 /* What the process sharing the table does while the dump waits, and what
  * its calls answered. */
@@ -395,10 +402,21 @@ void kfree(void *p)
     free(p);
 }
 
-/** A path buffer of `VFS_PATH_MAX` bytes from the heap. */
+/** A path buffer of `VFS_PATH_MAX` bytes from the heap, or NULL for the one
+ * the row refuses. */
 char *path_buf_get(void)
 {
+    if (path_refused > 0 && --path_refused == 0) {
+        return NULL;
+    }
     return calloc(1, VFS_PATH_MAX);
+}
+
+/** The wait of a dump that was refused memory: `core_turns` find some. */
+int core_ask_again(uint64_t *since)
+{
+    (void)since;
+    return core_turns > 0 && core_turns-- > 0;
 }
 
 /** The model has no separate proc mount. */
@@ -812,7 +830,8 @@ int vfs_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
     return -EROFS;
 }
 
-/** Make "core", which must be of mode 0600 in the working directory. */
+/** Make "core", which must be of mode 0600 in the working directory, unless the
+ * row refuses it memory. */
 int vfs_create_open(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, int flags,
                     void **node)
 {
@@ -820,6 +839,10 @@ int vfs_create_open(struct vfs_mount *mnt, void *dir, const char *name, uint32_t
     (void)flags;
     check(dir == &cwd_node && __builtin_strcmp(name, "core") == 0 && mode == 0600u,
           "the dump makes core, of mode 0600, in the working directory");
+    if (creates_refused > 0) {
+        creates_refused--;
+        return -ENOMEM;
+    }
     core_made = 1;
     *node = &core_node;
     return 0;
@@ -948,8 +971,8 @@ int32_t vfs_append(struct vfs_mount *mnt, void *handle, const struct kernel_iove
 }
 
 /** Keep the dump's bytes at their place in `file`, and count a write of the
- * process that shares the table without keeping it. Returns `count`, or
- * -EFBIG past the end of `file`. */
+ * process that shares the table without keeping it. Returns `count`, -EFBIG
+ * past the end of `file`, or -ENOMEM for a write the row refuses memory. */
 int32_t vfs_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
                   uint64_t offset)
 {
@@ -958,6 +981,10 @@ int32_t vfs_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t
     if (current_proc == &sharer) {
         sharer_writes++;
         return (int32_t)count;
+    }
+    if (writes_refused > 0) {
+        writes_refused--;
+        return -ENOMEM;
     }
     if (offset + count > file_room) {
         return -EFBIG;
@@ -3029,6 +3056,92 @@ static void core_synced_rows(void)
           "and so is one the limit cut short, which answers EFBIG");
     check(core_ends(VFS_MS_SYNCHRONOUS, -EIO, 0xFFFFFFFFu, -EIO, 1),
           "a sync that fails is the dump's answer");
+    file_sync_refusals = core_turns = 2;
+    check(core_ends(VFS_MS_SYNCHRONOUS, 0, 0xFFFFFFFFu, 0, 3) && core_turns == 0,
+          "one refused memory is asked again once the dump has waited");
+    file_sync_refusals = 1;
+    check(core_ends(VFS_MS_SYNCHRONOUS, 0, 0xFFFFFFFFu, -ENOMEM, 1),
+          "and a wait that ends in vain is ENOMEM");
+    current_proc->call_refused = 0;
+}
+
+/** Whether the file has the dump's header and page at their places and its
+ * whole length. */
+static int core_whole(void)
+{
+    return file_len == MODEL_LENGTH && __builtin_memcmp(file, "\177ELF", 4) == 0 &&
+           file[PAGE_SIZE] == 0x5A && file[2u * PAGE_SIZE - 1u] == 0x5A;
+}
+
+/** A dump refused memory for a path buffer, whichever it is, for the file's
+ * creation or for a write waits and asks for that step again, and the file is
+ * whole. One whose wait ends in vain is ENOMEM, with one record when the file
+ * was there, and leaves no descriptor. */
+static void core_refused_rows(void)
+{
+    int n, asked = 0;
+
+    for (n = 1; n < 16; n++) {
+        row_begin();
+        path_refused = n;
+        core_turns = 1;
+        check(fs_core_file(SIGABRT, 0xFFFFFFFFu) == 0 && core_whole(),
+              "a dump refused a path buffer writes its whole file");
+        row_end();
+        if (path_refused > 0) {
+            break;
+        }
+        check(core_turns == 0, "once it has waited");
+        asked++;
+    }
+    path_refused = 0;
+    check(asked >= 2, "a dump takes a buffer for its name and one for the working directory");
+    row_begin();
+    creates_refused = core_turns = 2;
+    check(fs_core_file(SIGABRT, 0xFFFFFFFFu) == 0 && core_whole() && core_turns == 0,
+          "one whose creation is refused twice waits twice");
+    row_end();
+    row_begin();
+    writes_refused = core_turns = 3;
+    check(fs_core_file(SIGABRT, 0xFFFFFFFFu) == 0 && core_whole() && core_turns == 0,
+          "one whose write is refused three times waits three times");
+    row_end();
+    ticks += 5u * TICK_HZ;
+    records = 0;
+    row_begin();
+    writes_refused = 3;
+    core_turns = 2;
+    check(fs_core_file(SIGABRT, 0xFFFFFFFFu) == -ENOMEM && records == 1 && core_fd() < 0,
+          "a write whose wait ends in vain is ENOMEM and makes one record");
+    row_end();
+    row_begin();
+    creates_refused = 1;
+    check(fs_core_file(SIGABRT, 0xFFFFFFFFu) == -ENOMEM && records == 1 && core_fd() < 0,
+          "and so is a creation, which makes none");
+    row_end();
+}
+
+/** The rest of a short write follows it at its place, and a write that takes
+ * nothing is ENOSPC. */
+static void core_short_rows(void)
+{
+    row_begin();
+    type_caps[0] = 10;
+    type_caps[1] = PAGE_SIZE;
+    type_caps[2] = 1000;
+    caps_left = 3;
+    check(fs_core_file(SIGABRT, 0xFFFFFFFFu) == 0 && core_whole() &&
+              file_written == MODEL_BYTES + 1u,
+          "a dump whose writes are cut short writes the rest");
+    row_end();
+    row_begin();
+    type_caps[0] = MODEL_HEADER;
+    type_caps[1] = 100;
+    type_caps[2] = 0;
+    caps_left = 3;
+    check(fs_core_file(SIGABRT, 0xFFFFFFFFu) == -ENOSPC && file_len == PAGE_SIZE + 100u,
+          "a write that takes nothing ends the dump with ENOSPC");
+    row_end();
 }
 
 /** Another process's append of 16 bytes of 'B' at the file's end. */
@@ -3400,6 +3513,8 @@ int main(int argc, char **argv)
     sharer_finds_no_descriptor();
     trailing_zero_limit();
     core_cut_rows();
+    core_refused_rows();
+    core_short_rows();
     core_synced_rows();
     refault_rows();
     append_vector_row();
@@ -3407,8 +3522,8 @@ int main(int argc, char **argv)
     node_synced();
     if (!failures) {
         printf("corefile-hosttest: result: pass: the core file's descriptor, its trailing "
-               "zero under the limit, its sync on a mount with sync, a write's refault under the "
-               "file's write lock, the "
+               "zero under the limit, its waits for memory, its short writes, its sync on a mount "
+               "with sync, a write's refault under the file's write lock, the "
                "sync that ends a write, and a disk node's fsync\n");
     }
     return failures != 0;

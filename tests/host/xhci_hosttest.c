@@ -2129,17 +2129,19 @@ static uintptr_t high_map(uintptr_t va)
 /**
  * Check that a controller without AC64, its rings from the DMA pool, moves
  * the pieces of a transfer that lie past 4 GiB through pages of the pool,
- * submitted and
- * completed as any transfer is: an OUT of 8 KiB from mid-page reaches the
- * medium from the buffer's bytes, and an IN lands in the buffer. The model
- * finds the pool's pages by the addresses the blocks carry, and the
- * buffer's own pages are none it can reach.
+ * submitted and completed as any transfer is: an OUT of 8 KiB from mid-page
+ * reaches the medium from the buffer's bytes, and an IN lands in the buffer.
+ * The model finds the pool's pages by the addresses the blocks carry, and the
+ * buffer's own pages are none it can reach. A transfer for which the pool has
+ * no page is ENOMEM, with none of its pages kept.
  */
 static void dma32_transfer_rows(void)
 {
     struct usb_transfer transfer;
     struct usb_completion completion;
+    void *taken[POOL_PAGES];
     uint32_t i;
+    unsigned n = 0, out;
     int same;
 
     xhci_dma32 = 1;
@@ -2174,6 +2176,16 @@ static void dma32_transfer_rows(void)
     }
     transfer.direction = USB_DIR_IN;
     transfer.generation = 0x501;
+    out = pool_out;
+    while (n < POOL_PAGES && (taken[n] = alloc_kernel_frame()) != 0) {
+        n++;
+    }
+    CHECK("a transfer the empty pool has no page for is ENOMEM",
+          xhci_submit(hc, 1, 3, &transfer) == -ENOMEM);
+    while (n > 0) {
+        free_kernel_frame(taken[--n]);
+    }
+    CHECK("and keeps none", pool_out == out);
     CHECK("an IN transfer of 8 KiB past 4 GiB is queued", xhci_submit(hc, 1, 3, &transfer) == 0);
     xhci_events(hc);
     CHECK("it is reported whole", xhci_poll(hc, &completion) == 1 &&

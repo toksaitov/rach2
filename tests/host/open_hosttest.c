@@ -1332,6 +1332,13 @@ size_t frame_free_count(void)
     return 2;
 }
 
+/** No dump of these rows waits for memory. */
+int core_ask_again(uint64_t *since)
+{
+    (void)since;
+    return 0;
+}
+
 /** The high mark, below those frames. */
 size_t mem_wmark_high(void)
 {

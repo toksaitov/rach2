@@ -34,6 +34,12 @@
  * begins, so that a region of 2.5 GiB with two pages takes few writes, and the
  * dump gives way after each.
  *
+ * A step refused memory, the notes, the regions' array, the page of the copy or
+ * the read of a page, is asked again after a wait that begins with no lock held
+ * and no mark on the thread, and the file is the one a dump with memory writes;
+ * a wait that ends in vain ends the dump with ENOMEM. A page that cannot be
+ * read, for which no wait helps, is a hole.
+ *
  * A process of 65533 inaccessible regions has 65534 program headers, which
  * the header's 16-bit field holds; one of 65534 or 65535 regions has
  * PN_XNUM there and its count in the sh_info of the one section header, at
@@ -85,10 +91,34 @@ static uintptr_t sparse;
         }                                                \
     } while (0)
 
-/** The kernel's allocator, from the C library, zeroed. */
+/* What a row refuses: the heap's `heap_refused`-th request from here, 0 for
+ * none, and the next `reads_refused` reads of a page, each of which marks the
+ * call; how many waits find memory, and how many reads after a refusal began
+ * with the marks still set. */
+static int heap_refused, reads_refused, turns, marked_reads;
+/* The reads of the page at `bad_page` fail without a mark, 0 for none. */
+static uintptr_t bad_page;
+
+/** The kernel's allocator, from the C library, zeroed; NULL for the request the
+ * row refuses. */
 void *kmalloc(size_t size)
 {
+    if (heap_refused > 0 && --heap_refused == 0) {
+        self.call_refused = CALL_REFUSED;
+        return NULL;
+    }
     return calloc(1, size);
+}
+
+/** The dump's wait for memory: `turns` find some. It begins with the marks of
+ * the refusal off and no lock of the regions held. */
+int mem_core_wait(uint64_t *since)
+{
+    (void)since;
+    CHECK(!self.call_refused && !self.heap_refused && !self.frame_refused,
+          "a wait begins with the marks off");
+    CHECK(!mmap_held(&space, 0), "and without the regions' lock");
+    return turns > 0 && turns-- > 0;
 }
 
 /** No child of the model's process has ended. */
@@ -200,11 +230,22 @@ int paging_user_backed(page_dir_t *dir, uintptr_t addr)
     return 0;
 }
 
-/** A page's bytes are the low byte of its page number. */
+/** A page's bytes are the low byte of its page number. A read the row refuses
+ * is -ENOMEM and marks the call, and that of `bad_page` only fails. */
 int paging_access(struct mm *mm, uintptr_t addr, void *buf, uint32_t len, int write)
 {
     (void)mm;
     (void)write;
+    marked_reads += self.call_refused != 0 || self.frame_refused != 0;
+    if (addr == bad_page && bad_page) {
+        return -EIO;
+    }
+    if (reads_refused > 0) {
+        reads_refused--;
+        self.call_refused = CALL_PAGE;
+        self.frame_refused = 1;
+        return -ENOMEM;
+    }
     k_memset(buf, (int)((addr >> 12) & 0xFFu), len);
     return 0;
 }
@@ -415,6 +456,58 @@ static void marked_left_out(void)
           "and the pages behind a marked region take its place");
 }
 
+/** Whether the file is the one `regions_set(4)` gives with memory. */
+static int file_whole(void)
+{
+    return file_len == 20480u && get16(44) == 5 && file[4096] == 0x48 && file[8192] == 0x4A &&
+           file[12288] == 0x4C && file[16384] == 0;
+}
+
+/** A dump refused memory once, at each request of the heap in turn and at the
+ * read of a page, waits and writes the whole file; a wait that ends in vain is
+ * ENOMEM, and never a hole where the process has a page. */
+static void refused_waits(void)
+{
+    uint32_t size;
+    uint8_t *notes;
+    int n;
+
+    for (n = 1; n < 16; n++) {
+        regions_set(4);
+        heap_refused = n;
+        turns = 1;
+        CHECK(dump(0) == 0 && file_whole(), "a dump the heap refuses once is whole");
+        if (heap_refused > 0) {
+            break;
+        }
+        CHECK(turns == 0, "once it has waited");
+    }
+    CHECK(n == 5, "the array of the regions and a page for each of three have been refused");
+    heap_refused = 1;
+    turns = 0;
+    CHECK(dump(0) == -ENOMEM && file_len == 0, "one whose wait ends in vain is ENOMEM");
+    heap_refused = turns = 1;
+    notes = core_notes(SIGABRT, &size);
+    CHECK(notes && turns == 0, "the notes wait for their room");
+    kfree(notes);
+    heap_refused = 1;
+    CHECK(!core_notes(SIGABRT, &size), "and are NULL when the wait ends in vain");
+    reads_refused = turns = 3;
+    marked_reads = 0;
+    CHECK(dump(0) == 0 && file_whole() && turns == 0, "a page refused three times is written");
+    CHECK(marked_reads == 0, "and each read of it begins with the marks off");
+    reads_refused = 3;
+    turns = 2;
+    CHECK(dump(0) == -ENOMEM && file_len == 4096, "one the wait finds no memory for ends the file");
+    reads_refused = 0;
+    bad_page = 0x08048000u;
+    turns = 1;
+    CHECK(dump(0) == 0 && file_len == 20480u && file[4096] == 0 && file[8192] == 0x4A && turns == 1,
+          "a page that cannot be read is a hole, and nothing waits");
+    bad_page = 0;
+    turns = 0;
+}
+
 /* What `put_sparse` has seen: the bytes so far, the largest hole, the
  * places of the last pages written, and how many. */
 static uint64_t sparse_len, sparse_at[8];
@@ -578,6 +671,7 @@ int main(void)
     regions_taken_once();
     file_pages_read();
     marked_left_out();
+    refused_waits();
     sparse_region_steps();
     threads_park_first();
     thread_parks();
@@ -590,8 +684,7 @@ int main(void)
         return 1;
     }
     printf("coredump-test: pass: the regions taken once, the pages of a mapped file, "
-           "a marked region left out, the steps over a sparse region, the wait for the threads to "
-           "park, a thread's parking and "
-           "the extended numbering\n");
+           "a marked region left out, the waits for memory, the steps over a sparse region, the "
+           "wait for the threads to park, a thread's parking and the extended numbering\n");
     return 0;
 }
