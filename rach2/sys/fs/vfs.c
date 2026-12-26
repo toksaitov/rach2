@@ -5977,7 +5977,7 @@ int vfs_fdatasync(struct vfs_mount *mnt, void *handle, uint32_t *seen)
     return sync_handle(mnt, handle, ops->fdatasync ? ops->fdatasync : ops->fsync, seen);
 }
 
-int vfs_write_data(struct vfs_mount *mnt, void *handle)
+int vfs_write_data(struct vfs_mount *mnt, void *handle, uint64_t from, uint64_t end)
 {
     const struct vfs_ops *ops = mnt->type->ops;
     int (*op)(struct vfs_mount *mnt, void *handle);
@@ -5985,11 +5985,21 @@ int vfs_write_data(struct vfs_mount *mnt, void *handle)
     if (vfs_mount_gone(mnt)) {
         return -EIO;
     }
+    if (ops->write_range) {
+        return ops->write_range(mount_base(mnt), handle, from, end);
+    }
     op = ops->write_data ? ops->write_data : ops->fdatasync ? ops->fdatasync : ops->fsync;
     if (op) {
         return op(mount_base(mnt), handle);
     }
     return mnt->dev ? bcache_sync_unflushed(mnt->dev) : 0;
+}
+
+int vfs_data_error(struct vfs_mount *mnt, void *handle)
+{
+    const struct vfs_ops *ops = mnt->type->ops;
+
+    return ops->data_error ? ops->data_error(mount_base(mnt), handle) : 0;
 }
 
 void vfs_mount_flags_set(struct vfs_mount *m, uint32_t mask, uint32_t flags)
@@ -9407,6 +9417,8 @@ static const struct vfs_ops devfs_vops = {
     0, /* seek_extent */
     0, /* write_data */
     0, /* known_ino */
+    0, /* write_range */
+    0, /* data_error */
 };
 
 static const struct vfs_ops procfs_vops = {
@@ -9481,6 +9493,8 @@ static const struct vfs_ops procfs_vops = {
     0, /* seek_extent */
     0, /* write_data */
     0, /* known_ino */
+    0, /* write_range */
+    0, /* data_error */
 };
 
 static const struct vfs_ops sysfs_vops = {
@@ -9555,6 +9569,8 @@ static const struct vfs_ops sysfs_vops = {
     0, /* seek_extent */
     0, /* write_data */
     0, /* known_ino */
+    0, /* write_range */
+    0, /* data_error */
 };
 
 /** The constructor of a synthetic mount: its root is a node of the directory

@@ -878,6 +878,8 @@ const struct vfs_ops debugfs_vops = {
     0, /* seek_extent */
     0, /* write_data */
     0, /* known_ino */
+    0, /* write_range */
+    0, /* data_error */
 };
 
 struct dfs_options {

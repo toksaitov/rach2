@@ -282,6 +282,10 @@ at every close, before a change of size,
 or
 .Xr fallocate 2 ,
 at
+.Xr sync_file_range 2 ,
+which sends those of its range and no
+.Dv FUSE_FSYNC ,
+at
 .Xr syncfs 2
 and the unmount, when the dirty pages of all mounts pass 1/64 of memory,
 and when reclaim finds memory short.

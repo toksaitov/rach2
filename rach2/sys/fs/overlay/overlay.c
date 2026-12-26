@@ -486,7 +486,7 @@ static int ovl_write_data(struct vfs_mount *mnt, void *handle)
     const struct open_file *real = &((struct ovl_file *)handle)->real;
 
     (void)mnt;
-    return vfs_write_data(real->vmnt, real->fhandle);
+    return vfs_write_data(real->vmnt, real->fhandle, 0, ~(uint64_t)0);
 }
 
 /** Sync the backing file system that holds all changes to the overlay. */

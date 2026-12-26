@@ -81,18 +81,24 @@ int fuse_wb_untold(const struct fuse_node *n)
     return n->wb_fails != 0 && !n->wb_told;
 }
 
-int fuse_wb_sync(struct fuse_file *f)
+int fuse_wb_tell(struct fuse_file *f)
 {
     struct fuse_node *n = f->node;
-    int rc = fuse_writeback(n, f, 1);
 
     n->wb_error = 0;
-    if (f->wb_seen != n->wb_fails) {
-        f->wb_seen = n->wb_fails;
-        n->wb_told = 1;
-        rc = rc ? rc : n->wb_last;
+    if (f->wb_seen == n->wb_fails) {
+        return 0;
     }
-    return rc;
+    f->wb_seen = n->wb_fails;
+    n->wb_told = 1;
+    return n->wb_last;
+}
+
+int fuse_wb_sync(struct fuse_file *f)
+{
+    int rc = fuse_writeback(f->node, f, 1), told = fuse_wb_tell(f);
+
+    return rc ? rc : told;
 }
 
 /** The handle a write-back of `n` goes through: `f` when it may write, or
@@ -168,22 +174,22 @@ static uint32_t wb_pages_most(const struct fuse_conn *fc)
     return bytes >= FUSE_PAGE ? bytes / FUSE_PAGE : 1u;
 }
 
-/** Write back the pages of `n` dirty when the call begins, with the node's
- * lock held: each run of dirty pages goes in one WRITE, cut at the size the
- * kernel keeps. A run the heap has no room for goes a page at a time, which
- * needs none (`FUSE_SPARE_DATA`), so a page stays dirty only until its
- * WRITE is queued or the connection has ended. A page writers dirty
+/** Write back the pages `first` to `last` of `n` dirty when the call begins,
+ * with the node's lock held: each run of dirty pages goes in one WRITE, cut at
+ * the size the kernel keeps. A run the heap has no room for goes a page at a
+ * time, which needs none (`FUSE_SPARE_DATA`), so a page stays dirty only until
+ * its WRITE is queued or the connection has ended. A page writers dirty
  * meanwhile goes only in the run of one marked, so that writers who keep
  * on cannot hold the call. 0, or the first failure. */
-static int wb_pages(struct fuse_node *n, struct fuse_file *f)
+static int wb_pages(struct fuse_node *n, struct fuse_file *f, uint32_t first, uint32_t last)
 {
     uint32_t most = wb_pages_most(n->fs->conn);
     struct wb_run run;
     int rc, error = 0;
 
     run.node = n;
-    (void)fuse_cache_mark(n);
-    while ((run.pages = fuse_cache_run(n, most, &run.first)) != 0) {
+    (void)fuse_cache_mark(n, first, last);
+    while ((run.pages = fuse_cache_run(n, most, last, &run.first)) != 0) {
         uint64_t pos = (uint64_t)run.first * FUSE_PAGE, size = n->attr.size;
         struct fuse_file *w = wb_writer(n, f);
 
@@ -235,7 +241,7 @@ int fuse_writeback(struct fuse_node *n, struct fuse_file *f, int times)
         return 0;
     }
     fuse_wb_lock(n);
-    rc = wb_pages(n, f);
+    rc = wb_pages(n, f, 0, FUSE_LAST_PAGE);
     if (times) {
         late = wb_times(n, f);
         if (late != 0) {
@@ -244,6 +250,19 @@ int fuse_writeback(struct fuse_node *n, struct fuse_file *f, int times)
     }
     fuse_wb_unlock(n);
     return rc ? rc : late;
+}
+
+int fuse_writeback_range(struct fuse_node *n, struct fuse_file *f, uint32_t first, uint32_t last)
+{
+    int rc;
+
+    if (!n->dirty_count && !n->wb_busy) {
+        return 0;
+    }
+    fuse_wb_lock(n);
+    rc = wb_pages(n, f, first, last);
+    fuse_wb_unlock(n);
+    return rc;
 }
 
 int fuse_writeback_all(struct fuse_fs *fs)
@@ -388,7 +407,7 @@ int32_t fuse_wb_write(struct fuse_file *f, const void *buf, uint32_t count, uint
             part = count - done;
         }
         want = part;
-        if (at / FUSE_PAGE > 0xffffffffull) {
+        if (at / FUSE_PAGE > FUSE_LAST_PAGE) {
             rc = fuse_write_through(f, (const char *)buf + done, count - done, at);
             done += rc > 0 ? (uint32_t)rc : 0u;
             break;
@@ -442,7 +461,7 @@ void fuse_wb_release(struct fuse_file *f)
         return;
     }
     fuse_wb_lock(n);
-    (void)wb_pages(n, f);
+    (void)wb_pages(n, f, 0, FUSE_LAST_PAGE);
     (void)wb_times(n, f); /* a failure here is one the close's flush reported */
     for (at = &n->writers; *at && *at != f; at = &(*at)->next_writer) {
     }

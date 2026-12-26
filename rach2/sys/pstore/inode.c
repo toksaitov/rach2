@@ -604,6 +604,8 @@ static const struct vfs_ops pstore_vops = {
     0, /* seek_extent */
     0, /* write_data */
     0, /* known_ino */
+    0, /* write_range */
+    0, /* data_error */
 };
 
 /** Give the root and each file the times of the first mount. Each file is made

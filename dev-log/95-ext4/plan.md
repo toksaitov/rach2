@@ -584,9 +584,8 @@ The boot menu:
 * The rest of an entry of a person's own, whose start a loss of power took, can start its kernel at every start with no menu shown. Nothing tells it from commands that were written so. `bootctl status` and each command that writes the disk name it, and it stays until `bootctl config` puts a menu in. The entry of a trial root's block that lost its first line alone stays too, and is named once. This milestone's `bootctl` leaves no such rest. The installed system has it.
 * A menu slot that has no room for a new block gets some by taking out the comments that stand where older blocks were, and an entry that a person has put behind one moves up then. A loss of power in that one write can leave the slot without it. The menu in front of the comment stays.
 
-Memory and FUSE:
+Memory:
 
-* `sync_file_range` on a FUSE mount has the program that serves it sync the file (`FUSE_FSYNC`), where Linux sends that program the bytes alone. The installed system has it.
 * On i686 the kernel's heap has 256 MiB of addresses whatever the memory, where Linux's i386 kernel has up to 896 MiB for the same. When they are used up, a process is ended with memory free, the one whose end gives the most of them back, as Linux ends one when that memory is used up, and a request that the kernel makes for itself or under a lock is refused. Another place for the heap needs another layout of i686's addresses. The installed system is x86-64 and has the whole fault that is in the table below.
 * The rule that ends a program once swap is nearly full, at 90% of its slots, takes the free count under a watermark in the same second as the sign that memory is short, where `systemd-oomd`, whose limit it follows, asks for 90% of the memory used as well. The installed system has it.
 

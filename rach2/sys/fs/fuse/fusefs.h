@@ -25,6 +25,8 @@
 /* The size of the pages a regular file is kept in. */
 #define FUSE_PAGE      4096u
 #define FUSE_PAGE_MASK (FUSE_PAGE - 1u)
+/* The last page an index names (`FUSE_PAGES_NAMED`). */
+#define FUSE_LAST_PAGE 0xffffffffu
 
 /* The buckets of a mount's table of nodes by identity and of its cache of
  * names, and the most names the cache keeps, the least recently used going
@@ -367,6 +369,11 @@ int fuse_flush(struct vfs_mount *mnt, void *handle, const void *owner);
 int fuse_fsync(struct vfs_mount *mnt, void *handle);
 int fuse_fdatasync(struct vfs_mount *mnt, void *handle);
 
+/** Send the daemon the dirty pages that have bytes of [from, end) of the file
+ * open as `handle`, with no FSYNC, or have a passthrough file's backing file
+ * write its data: 0, or the first failure. May sleep. */
+int fuse_write_range(struct vfs_mount *mnt, void *handle, uint64_t from, uint64_t end);
+
 /** Check whether the daemon's handle can be mapped in the requested mode. */
 int fuse_map(struct vfs_mount *mnt, void *handle, int shared, uint32_t prot);
 
@@ -519,11 +526,12 @@ int fuse_cache_dirty(struct fuse_node *n, uint32_t index, uint32_t at, const voi
                      uint32_t len, const void *base);
 
 /**
- * A write-back of `n` under its lock: `fuse_cache_mark` marks the pages
- * dirty now, which the write-back sends before it ends, and returns their
- * count. `fuse_cache_run` gives the run of dirty pages that follow each
- * other from the lowest marked one up, at most `most` of them: the count,
- * with the first one's index in `*first`, or 0 when none is marked.
+ * A write-back of the pages `first` to `last` of `n` under its lock:
+ * `fuse_cache_mark` marks those dirty now, which the write-back sends before it
+ * ends, and returns their count. `fuse_cache_run` gives the run of dirty pages
+ * that follow each other from the lowest marked one up, at most `most` of them
+ * and none past `last`: the count, with the first one's index in `*first`, or 0
+ * when none is marked.
  * `fuse_cache_take` then copies the first `len` bytes of the `pages` pages
  * from `first` into `buf` and marks the pages clean and unmarked, or does
  * that alone for `buf` NULL; a page that holds bytes of the file past those
@@ -531,8 +539,8 @@ int fuse_cache_dirty(struct fuse_node *n, uint32_t index, uint32_t at, const voi
  * A page it copied stays in the cache until `fuse_cache_sent` says that the
  * daemon has answered. None of them sleeps.
  */
-uint32_t fuse_cache_mark(struct fuse_node *n);
-uint32_t fuse_cache_run(const struct fuse_node *n, uint32_t most, uint32_t *first);
+uint32_t fuse_cache_mark(struct fuse_node *n, uint32_t first, uint32_t last);
+uint32_t fuse_cache_run(const struct fuse_node *n, uint32_t most, uint32_t last, uint32_t *first);
 void fuse_cache_take(struct fuse_node *n, uint32_t first, uint32_t pages, char *buf, uint32_t len);
 void fuse_cache_sent(struct fuse_node *n, uint32_t first, uint32_t pages);
 
@@ -610,6 +618,11 @@ int32_t fuse_backing_write(struct fuse_file *f, const struct kernel_iovec *iov, 
  * hears once. May sleep. */
 int fuse_backing_sync(struct fuse_file *f, int data_only);
 
+/** Give the disk the bytes [from, end) of the backing file of the passthrough
+ * file `f`, or more of it, with the pages its mappings hold and no flush, as
+ * `vfs_write_data`: 0, or an error. May sleep. */
+int fuse_backing_write_data(struct fuse_file *f, uint64_t from, uint64_t end);
+
 /** The depth of file systems stacked under the mount `mnt`, as Linux keeps
  * a superblock's `s_stack_depth`: a FUSE mount with passthrough counts its
  * connection's, an overlay one more than its deepest layer, any other 0. */
@@ -648,6 +661,10 @@ int32_t fuse_wb_write(struct fuse_file *f, const void *buf, uint32_t count, uint
  */
 int fuse_writeback(struct fuse_node *n, struct fuse_file *f, int times);
 
+/** `fuse_writeback` of the pages `first` to `last` of `n` alone, without the
+ * times. */
+int fuse_writeback_range(struct fuse_node *n, struct fuse_file *f, uint32_t first, uint32_t last);
+
 /** `fuse_writeback` with its times of every node of `fs`, each visited once
  * from those held when the call begins, that has dirty pages, times not
  * yet sent, or a write-back or truncation under way, which it waits for, so
@@ -673,6 +690,10 @@ int fuse_wb_settle(struct fuse_file *f);
  * Linux's `file_check_and_advance_wb_err`. Close then has none to tell. May
  * sleep. */
 int fuse_wb_sync(struct fuse_file *f);
+
+/** The last failure of a write-back of the file open as `f` that no fsync
+ * through `f` has told, told now as `fuse_wb_sync` tells it, or 0. */
+int fuse_wb_tell(struct fuse_file *f);
 
 /** Whether a write-back of `n` has failed since an fsync last told of one. */
 int fuse_wb_untold(const struct fuse_node *n);

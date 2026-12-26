@@ -3002,6 +3002,8 @@ static const struct vfs_ops tmpfs_ops = {
     tmpfs_seek_extent,
     0, /* write_data */
     0, /* known_ino */
+    0, /* write_range */
+    0, /* data_error */
 };
 
 const struct vfs_type vfs_tmpfs_type = {"tmpfs", tmpfs_mount,    &tmpfs_ops,   1, 0, 1,
