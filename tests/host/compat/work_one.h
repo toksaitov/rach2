@@ -5,7 +5,8 @@
 /** Whether a work waits in the shared queue. */
 int work_one_waits(void);
 
-/** Run the work that waits in the shared queue, if one does. */
+/** Run each work that waits in the shared queue, in the order queued, once: one
+ * that it queues again waits for the next call. */
 void work_one_run(void);
 
 #endif

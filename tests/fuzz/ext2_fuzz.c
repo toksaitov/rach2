@@ -17,6 +17,7 @@
  * fuzz-deps: tests/host/compat/disks_one.c tests/host/compat/work_none.c
  * fuzz-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
  * fuzz-deps: rach2/sys/fs/ext2_tx.c rach2/sys/fs/ext2_orphan.c
+ * fuzz-deps: rach2/sys/fs/ext2_refused.c
  * fuzz-deps: rach2/sys/fs/crc32c.c
  * fuzz-deps: rach2/sys/fs/jbd2_tx.c rach2/sys/fs/jbd2_revoke.c
  * fuzz-deps: tests/host/compat/jbd2_commit_none.c

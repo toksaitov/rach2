@@ -22,6 +22,7 @@
  * host-deps: tests/host/compat/disks_one.c tests/host/compat/work_one.c
  * host-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
  * host-deps: rach2/sys/fs/ext2_orphan.c rach2/sys/fs/crc32c.c
+ * host-deps: rach2/sys/fs/ext2_refused.c
  * host-deps: rach2/sys/fs/ext4_extents.c rach2/sys/fs/ext4_htree.c
  * host-deps: rach2/sys/fs/ext4_hash.c rach2/sys/fs/ext4_csum.c
  * host-deps: rach2/sys/fs/ext2.c rach2/sys/fs/bcache.c rach2/sys/fs/fatcommon.c
@@ -70,6 +71,7 @@
 #include "../../rach2/sys/mm/usercopy.h"
 #include "../../rach2/sys/proc/tgroup.h"
 #include "command_host.h"
+#include "work_one.h"
 #include "ext2_journal_model.h"
 #include "fixdir_host.h"
 
@@ -528,7 +530,9 @@ struct model_tx {
     int nfiles;
     uint64_t file[TX_FILES];
 };
+static int on_ext4; /* the volumes to make have extents */
 static struct model_tx running, closed;
+static struct model_tx kept; /* the blocks whose log lacks names the cache has */
 static struct jbd2 journal;
 static struct jbd2_tx running_tx, closed_tx;
 
@@ -598,8 +602,9 @@ static void commit_close(void)
 
 /** End the commit: the data of the files named, the flush, the log, and the
  * blocks in their places, which stay the cache's when the next transaction has
- * them already; the blocks freed in it may be taken again. An aborted journal
- * gets nothing. */
+ * them already, or when the log has them without the names of refused data
+ * (`ext2_refused_image`); the blocks freed in it may be taken again. An aborted
+ * journal gets nothing. */
 static void commit_finish(void)
 {
     uint32_t i, at, bs = em->block_size;
@@ -616,13 +621,17 @@ static void commit_finish(void)
     }
     for (i = 0; i < closed.n; i++) {
         uint64_t off = closed.blk[i] * bs;
+        int differs = !journal.error && ext2_refused_image(em, closed.blk[i], closed.bytes[i]) > 0;
 
         if (!journal.error) {
             memcpy(disk + off, closed.bytes[i], bs);
             memcpy(medium + off, closed.bytes[i], bs);
         }
         free(closed.bytes[i]);
-        if (tx_find(&running, closed.blk[i]) == running.n) {
+        if (differs && tx_find(&running, closed.blk[i]) == running.n) {
+            kept.blk[kept.n++] = closed.blk[i];
+            journal.nkept = kept.n;
+        } else if (tx_find(&running, closed.blk[i]) == running.n) {
             struct bbuf *b = block_get(closed.blk[i], &at);
 
             bcache_journal_drop(b, at, bs);
@@ -652,8 +661,10 @@ static void commit_judged(void)
         work();
     }
     commit_finish();
-    nothing_old(medium, "a stop after a commit");
-    nothing_old(disk, "a stop after a commit, all writes there");
+    if (on_ext4 || bcache_refused(&dev, 0) == 0) { /* a pointer is logged as it is */
+        nothing_old(medium, "a stop after a commit");
+        nothing_old(disk, "a stop after a commit, all writes there");
+    }
     if (watched >= 0) {
         (void)file_begun(medium, &files[watched]);
     }
@@ -900,6 +911,22 @@ int jbd2_open(const struct jbd2_setup *setup, struct jbd2 **out)
     return -EIO;
 }
 
+/** A block that the log has otherwise than the cache, once each. */
+int jbd2_kept(struct jbd2 *j, uint64_t *blk)
+{
+    uint32_t i;
+
+    for (i = 0; i < kept.n && tx_find(&running, kept.blk[i]) < running.n; i++) {
+    }
+    if (i == kept.n) {
+        return 0;
+    }
+    *blk = kept.blk[i];
+    kept.blk[i] = kept.blk[--kept.n];
+    j->nkept = kept.n;
+    return 1;
+}
+
 /** Not reached, as `jbd2_open`. */
 int jbd2_close(struct jbd2 *j)
 {
@@ -1047,8 +1074,6 @@ int filemap_write_file(const struct vfs_mount *m, uint64_t ino)
 }
 
 /* ---- volumes ---- */
-
-static int on_ext4; /* the volumes to make have extents */
 
 /** Read the file `path` whole into new memory, its length into `*bytes`. */
 static uint8_t *image_read(const char *path, uint64_t *bytes)
@@ -1284,6 +1309,7 @@ static void volume_mount(const uint8_t *made, const char *name)
     bcache_sync(&dev);
     memset(&journal, 0, sizeof(journal));
     memset(&running_tx, 0, sizeof(running_tx));
+    kept.n = 0;
     running_tx.tid = 100;
     journal.done_tid = 99;
     journal.running = &running_tx;
@@ -2043,10 +2069,40 @@ static void range_kept(struct file *f, const char *what)
     sound(medium, what);
 }
 
+extern int around_ino_err; /* of ext2_around_host.c, with the next */
+extern uint64_t around_ino_err_of;
+
+/** The disk has refused the bytes of `f` from `from` on, and takes writes
+ * again: the file has its error and nothing else has one, no block of its own
+ * that lacks its bytes is there as written, and the bytes go when they are
+ * written once more. */
+static void bytes_lost(struct file *f, uint32_t from, const char *what)
+{
+    uint32_t bs = em->block_size, at, len = f->size - from;
+
+    check(around_ino_err == -EIO && around_ino_err_of == f->ino, "%s: error %d of file %u", what,
+          around_ino_err, (unsigned)around_ino_err_of);
+    around_ino_err = 0;
+    check(em->mode == EXT2_MODE_RW && !ext2_failed(em) && journal.error == 0,
+          "%s: the mount has failed", what);
+    work_one_run();
+    check(bcache_refused(&dev, 0) == 0 && !work_one_waits(), "%s: bytes are refused still", what);
+    for (at = (from + bs - 1) / bs; at < (f->size + bs - 1) / bs; at++) {
+        check(!v_data(medium, f->ino, at), "%s: block %u is there", what, at);
+    }
+    memset(f->now + from, 0, len);
+    check(file_begun(medium, f) == f->size, "%s: the size", what);
+    sound(medium, what);
+    user_fill(len);
+    check(file_write(f, from, len) == (int)len, "%s: the bytes again", what);
+    check(OPS->fsync(&mnt, f->open) == 0 && around_ino_err == 0 && file_equal(medium, f),
+          "%s: their fsync", what);
+    sound(medium, what);
+}
+
 /** What sync_file_range(2) writes goes to the disk with no flush and no
- * commit, and is in the next commit whole, whosever that is. A write that the
- * disk refuses is told and stops the mount, as at an fsync, whose next one
- * tells it too. */
+ * commit, and is in the next commit whole, whosever that is. What the disk
+ * refuses of it is the file's loss alone. */
 static void range_rows(void)
 {
     static const int blocks[] = {4096, 1024};
@@ -2069,12 +2125,11 @@ static void range_rows(void)
 
         file_append(f, 50000);
         unwritten = 1;
-        check(OPS->write_data(&mnt, f->open) == -EIO, "a write that the disk refuses");
+        check(OPS->write_data(&mnt, f->open) == 0, "a write that the disk refuses");
+        check(OPS->fsync(&mnt, f->open) == 0, "the fsync after a refused write");
         unwritten = 0;
-        check(OPS->fsync(&mnt, f->open) == -EIO, "the fsync after a refused write");
-        check(file_begun(medium, f) == f->size - 50000, "a refused write gave the file its size");
-        sound(medium, "after the refusal");
-        volume_stopped();
+        bytes_lost(f, f->size - 50000, "a refused range");
+        volume_unmount();
         free(made);
     }
 }
@@ -2735,9 +2790,6 @@ static void room_rows(void)
     }
 }
 
-extern int around_ino_err; /* of ext2_around_host.c, with the next */
-extern uint64_t around_ino_err_of;
-
 static void rest_extents(struct file *f);
 
 /** Mount the volume `made` with file 0 being written, in more extents than its
@@ -2806,8 +2858,9 @@ static void lost_journal(void)
     journal.error = -EIO;
 }
 
-/** What a failure leaves: data the disk refuses, a journal that stops between
- * the data and the marks, and no memory for the note. */
+/** What a failure leaves: data the disk refuses, in the flusher's turn, in an
+ * fsync or before a sync of the volume, which is the file's loss; a journal
+ * that stops between the data and the marks; and no memory for the note. */
 static void lost_rows(void)
 {
     uint8_t *made = volume_make(4096, 24);
@@ -2821,20 +2874,15 @@ static void lost_rows(void)
         unwritten = 1;
         if (k != 1) {
             turn();
-            unwritten = 0;
-            commit_late(f, 0, "a turn whose writes failed");
+            commit_judged();
+            sound(medium, "a turn whose writes failed");
         }
-        check(k != 2 || OPS->sync(&mnt) == -EIO, "sync after a refused turn");
-        rc = OPS->fsync(&mnt, f->open);
-        unwritten = 0;
-        check(rc == -EIO, "data that the disk refused: %d", rc);
-        rc = OPS->fsync(&mnt, f->open);
-        check(rc == -EIO, "the same with the next fsync: %d", rc);
-        commit_judged();
-        check(file_begun(medium, f) == 0, "a refused fsync gave the file its size");
-        sound(medium, "after the refusal");
+        rc = k == 2 ? OPS->sync(&mnt) : OPS->fsync(&mnt, f->open);
+        check(rc == 0, "a sync of data that the disk refused: %d", rc);
         check(file_reads(f), "the data is no longer in memory");
-        volume_stopped();
+        unwritten = 0;
+        bytes_lost(f, 0, k ? "a refused fsync" : "a refused turn");
+        volume_unmount();
     }
 
     lost_trees(made);

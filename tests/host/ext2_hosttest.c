@@ -21,9 +21,10 @@
  * host-deps: rach2/sys/fs/ext2_names.c rach2/sys/fs/ext2_order.c
  * host-deps: rach2/sys/fs/ext2_path.c rach2/sys/fs/ext2_super.c
  * host-deps: rach2/sys/fs/ext2_journal.c rach2/sys/fs/jbd2_recover.c
- * host-deps: tests/host/compat/disks_one.c tests/host/compat/work_none.c
+ * host-deps: tests/host/compat/disks_one.c tests/host/compat/work_one.c
  * host-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
  * host-deps: rach2/sys/fs/ext2_tx.c rach2/sys/fs/ext2_orphan.c
+ * host-deps: rach2/sys/fs/ext2_refused.c
  * host-deps: rach2/sys/fs/crc32c.c
  * host-deps: rach2/sys/fs/jbd2_tx.c rach2/sys/fs/jbd2_revoke.c
  * host-deps: tests/host/compat/jbd2_commit_none.c
@@ -436,12 +437,16 @@ void vfs_wb_err_set(struct vfs_mount *m, int rc)
     wb_err_last = rc;
 }
 
-/** Nothing: only a file with fresh blocks has it called, on ext4. */
+/* The last file whose own error was set, and the error. */
+static uint64_t ino_err_of;
+static int ino_err_last;
+
+/** Keep the error of a file whose data the disk refused. */
 void vfs_ino_err_set(struct vfs_mount *m, uint64_t ino, int rc)
 {
     (void)m;
-    (void)ino;
-    (void)rc;
+    ino_err_of = ino;
+    ino_err_last = rc;
 }
 
 /* The times the driver told the VFS of a file the medium may lack
@@ -5018,6 +5023,7 @@ static void overlap_punch_row(void)
 #include "ext2_batch_lifecycle.h"
 #include "ext2_node_rows.h"
 #include "ext2_lock_rows.h"
+#include "work_one.h"
 #include "ext2_fsync_rows.h"
 #include "ext2_order_rows.h"
 #include "ext2_pair_rows.h"

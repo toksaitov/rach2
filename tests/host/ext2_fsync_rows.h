@@ -244,16 +244,21 @@ static const char *const fsync_lost_findings[] = {
     "Unattached zero-length inode #", "Inode # ref count is",
 };
 
+#define LOST_NAMES 2 /* of `counts` */
+
 /**
  * Whether the e2fsck run that wrote fsck.out and findings.txt, which
  * exited `status`, found at most what a table block written in part leaves:
  * bits set that nothing names, never one clear under a name (a `+` among
  * the differences), the free and directory counts, inodes no name reaches,
- * and, with `counts`, a link count above the names, never below them.
- * Prints the first other finding.
+ * and, with `counts`, a link count above the names, never below them, or,
+ * for `counts` LOST_NAMES, a count of blocks above those a file names, since
+ * the ones whose data the disk refused are left out. Prints the first other
+ * finding.
  */
 static int fsync_lost_only(int status, int counts)
 {
+    unsigned n = sizeof(fsync_lost_findings) / sizeof(fsync_lost_findings[0]);
     void *f;
     char *line;
     int ok = status == 0 || status == 4, read = 0;
@@ -264,10 +269,10 @@ static int fsync_lost_only(int status, int counts)
     }
     f = fopen(fix_path("findings.txt"), "r");
     while (f && (line = ext2_fixture_readline(f)) != 0) {
-        unsigned k, n = sizeof(fsync_lost_findings) / sizeof(fsync_lost_findings[0]);
-        int any = 0;
+        int any = counts == LOST_NAMES && matches_pattern(line, "Inode #, i_blocks is");
+        unsigned k;
 
-        for (k = 0; k < n - (counts ? 0u : 1u); k++) {
+        for (k = 0; k < n - (counts == 1 ? 0u : 1u); k++) {
             any = any || matches_pattern(line, fsync_lost_findings[k]);
         }
         if (!any) {
@@ -646,8 +651,8 @@ static void beside_second(void)
 }
 
 /** Whether e2fsck finds a copy of the medium, as it stands, to hold at most
- * blocks and inodes nothing names (`fsync_lost_only`), with a link count
- * above the names when `counts` allows it. */
+ * blocks and inodes nothing names (`fsync_lost_only`), with the counts that
+ * `counts` allows. */
 static int fsync_medium_safe(int counts)
 {
     int status, ok;
@@ -849,14 +854,14 @@ static void failed_pause(void)
 /**
  * One block that fails, with every other write going through. A file grew by
  * twenty blocks in a table block it shares with a neighbour, and the highest
- * of them fails. Either the file's fsync fails while the neighbour's fsync
- * writes the table block in part, with the file's inode as the medium has
- * it (`bcache_sync_slot`), and succeeds, or a sync of the device fails with
- * nobody waiting. The calls of the file and the device end in -EIO, and so
- * does a retry of the device or of the neighbour while the block still
- * fails, the failure having made the mount read-only, and the medium names
- * none of the file's new blocks. Once the block heals, a sync writes the
- * table block after it and the stop reads back whole.
+ * of them fails. Either the file's fsync meets that while the neighbour's
+ * fsync writes the table block in part, with the file's inode as the medium
+ * has it (`bcache_sync_slot`), and succeeds, or a sync of the device does with
+ * nobody waiting. The file has the error, which is not the call's, the mount
+ * goes on, and the medium names no block that lacks its data, neither then nor
+ * after a sync that finds the block failing still. Once the block heals and
+ * the bytes are written again, a sync writes the table block after them and
+ * the stop reads back whole.
  */
 static void fsync_failed_row(int device)
 {
@@ -888,6 +893,8 @@ static void fsync_failed_row(int device)
     }
     check(fail_block > (int64_t)table, "its blocks lie past the table block");
     wlog_reset();
+    ino_err_last = 0;
+    ino_err_of = 0;
     failed_handle = ha;
     failed_rc = failed_fired = 0;
     if (device) {
@@ -901,11 +908,16 @@ static void fsync_failed_row(int device)
         check(failed_fired && failed_rc == 0,
               "the neighbour's fsync writes its inode without the file's blocks");
     }
-    check(a_rc == -EIO, "the call fails");
-    check(fsync_medium_safe(0), "and the medium names none of the file's new blocks");
-    check(OPS->sync(&mnt) == -EIO && OPS->fsync(&mnt, ha) == -EIO && fsync_medium_safe(0),
-          "and a retry of the device, with the block still failing, names none either");
+    check(a_rc == 0 && ino_err_last == -EIO && ino_err_of == fsync_ino(b),
+          "the call goes on and the file has the error");
+    check(fsync_medium_safe(LOST_NAMES), "and the medium names no block without its data");
+    check(OPS->sync(&mnt) == 0 && OPS->fsync(&mnt, ha) == 0 && fsync_medium_safe(LOST_NAMES),
+          "and a sync of the device, with the block still failing, names none either");
     fail_block = -1;
+    work_one_run();
+    check(bcache_refused(&dev, 0) == 0 && OPS->sync(&mnt) == 0 && fsync_medium_safe(0),
+          "and once the bytes are given up the volume is whole");
+    check(write_at(b, next, sizeof(next), 0) == 0, "the bytes are written again");
     wlog_reset();
     check(OPS->sync(&mnt) == 0, "a sync after the block heals succeeds");
     check(fsync_written(table) && first_write_of(table) == wlog_n - 1,

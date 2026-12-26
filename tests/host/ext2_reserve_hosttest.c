@@ -17,7 +17,7 @@
  * host-deps: rach2/sys/fs/crc32c.c rach2/sys/fs/jbd2_recover.c
  * host-deps: tests/host/compat/disks_one.c tests/host/compat/work_none.c
  * host-deps: tests/host/compat/spin_none.c tests/host/compat/spinlock_host.c
- * host-deps: tests/host/compat/atomic_host.c
+ * host-deps: tests/host/compat/atomic_host.c tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/fsize_none.c tests/host/compat/ids_root.c
  * host-deps: tests/host/compat/walkseq_host.c tests/host/compat/buffer_kernel.c
  * host-deps: tests/host/compat/dcache_none.c tests/host/compat/rcu_none.c
@@ -61,6 +61,7 @@ static void row_barrier(void);
 #include "fs/ext2_sync.c"
 #include "fs/ext2_tx.c"
 #include "fs/ext2_orphan.c"
+#include "fs/ext2_refused.c"
 #include "fs/ext4_csum.c"
 #include "fs/ext4_extents.c"
 #include "fs/ext4_hash.c"
@@ -636,6 +637,71 @@ int bcache_set_block(block_device_t *dev, uint32_t bytes)
 uint32_t bcache_dirty_count(void)
 {
     return 0;
+}
+
+/** Nothing: the model's disk refuses no data, so nobody asks whose it is. */
+void bcache_data(struct bbuf *b, uint32_t at, uint32_t len, uint32_t inode, int fresh)
+{
+    (void)b;
+    (void)at;
+    (void)len;
+    (void)inode;
+    (void)fresh;
+}
+
+/** Nothing asked for: 0. */
+int bcache_refusals(block_device_t *dev, int (*refusal)(void *arg),
+                    int (*names)(void *arg, uint64_t blk, int level, uint8_t *data), void *arg)
+{
+    (void)dev;
+    (void)refusal;
+    (void)names;
+    (void)arg;
+    return 0;
+}
+
+/** No data is refused: 0. */
+uint32_t bcache_refused(const block_device_t *dev, uint64_t *upto)
+{
+    (void)dev;
+    if (upto) {
+        *upto = 0;
+    }
+    return 0;
+}
+
+/** Not reached, as the next: no data is refused. */
+uint32_t bcache_refused_untold(block_device_t *dev)
+{
+    (void)dev;
+    __builtin_trap();
+}
+
+uint32_t bcache_refused_file(block_device_t *dev, uint32_t after)
+{
+    (void)dev;
+    (void)after;
+    __builtin_trap();
+}
+
+/** Nothing is missing: 0. */
+int bcache_missing(block_device_t *dev, uint32_t inode, int refused, uint64_t *lba, uint64_t *count)
+{
+    (void)dev;
+    (void)inode;
+    (void)refused;
+    (void)lba;
+    (void)count;
+    return 0;
+}
+
+/** Not reached: no data is refused. */
+void bcache_refused_end(block_device_t *dev, uint32_t inode, uint64_t upto)
+{
+    (void)dev;
+    (void)inode;
+    (void)upto;
+    __builtin_trap();
 }
 
 /** As `bcache_dirty_count`. */

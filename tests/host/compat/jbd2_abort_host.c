@@ -23,3 +23,11 @@ int jbd2_close(struct jbd2 *j)
     (void)j;
     __builtin_trap();
 }
+
+/** No block differs in the log, which there is none of: 0. */
+int jbd2_kept(struct jbd2 *j, uint64_t *blk)
+{
+    (void)j;
+    (void)blk;
+    return 0;
+}

@@ -24,6 +24,13 @@ int work_queue(struct workq *queue, struct work *work)
     __builtin_trap();
 }
 
+/** Not reached, as `work_queue`. */
+int work_delay(struct workq *queue, struct work *work, int64_t ns)
+{
+    (void)ns;
+    return work_queue(queue, work);
+}
+
 /** No work waits: 0. */
 int work_cancel_wait(struct work *work)
 {

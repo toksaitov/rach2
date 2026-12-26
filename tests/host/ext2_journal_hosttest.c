@@ -21,6 +21,7 @@
  * host-deps: rach2/sys/fs/ext2_path.c rach2/sys/fs/ext2_super.c
  * host-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
  * host-deps: rach2/sys/fs/ext2_orphan.c rach2/sys/fs/ext2_journal.c
+ * host-deps: rach2/sys/fs/ext2_refused.c
  * host-deps: rach2/sys/fs/ext2_tx.c rach2/sys/fs/crc32c.c
  * host-deps: rach2/sys/fs/jbd2_tx.c rach2/sys/fs/jbd2_revoke.c
  * host-deps: rach2/sys/fs/jbd2_commit.c rach2/sys/fs/jbd2_checkpoint.c
@@ -67,8 +68,10 @@
  * held, late, near, moved, taken, first, memory, abort, ends, half, unread,
  * error, error-again, damage, panic, options, and of volumes with the features
  * of ext4 four, four-list, four-small, each, tail, busy and sums, and far on
- * sparse ones of nearly 16 TiB and of more. The test includes no hosted header,
- * as ext2_hosttest.c does not.
+ * sparse ones of nearly 16 TiB and of more; and of bytes of a file that the
+ * disk refuses (ext2_lost_rows.h) lost-over, lost-new, lost-close, lost-pieces,
+ * lost-full and lost-other. The test includes no hosted header, as
+ * ext2_hosttest.c does not.
  */
 #include "../../rach2/sys/block/disk.h"
 #include "../../rach2/sys/fs/ext2.h"
@@ -241,6 +244,17 @@ static long fail_at = -1;   /* the number of the one that fails, or -1 */
 static int failed;          /* that one came */
 static int power_off;       /* the writes from now on are lost, and nobody is told */
 static uint64_t unread[2];  /* the sectors whose reads fail, or 0 */
+/* The file, or -1, whose bytes from the first to the second the disk refuses,
+ * how often yet or -1 for ever, how often it has, and the file whose bytes the
+ * first of those sectors had, from 1. */
+static int refuse_file = -1, refuse_times, refusals, refused_over;
+static uint32_t refuse_from, refuse_to;
+/* What else it refuses, once: a write of the journal, a write that has neither
+ * that nor bytes of a file, or a flush. */
+#define REFUSE_LOG   1
+#define REFUSE_META  2
+#define REFUSE_FLUSH 3
+static int refuse_kind;
 static void (*in_commit)(void); /* the row's work inside a commit, at its first write to the log */
 
 static struct vfs_mount mnt;
@@ -253,6 +267,36 @@ static int fails_now(void)
 
     failed |= now;
     return now;
+}
+
+/** Whether the disk refuses the write of `buf`, which has bytes of the file and
+ * the stretch that the row names: a sector outside the journal that begins with
+ * a word of `bytes_of` there. */
+static int refuses(uint64_t lba, uint32_t count, const uint8_t *buf)
+{
+    uint32_t i;
+
+    for (i = 0; ((refuse_file >= 0 && refuse_times != 0) || refuse_kind) && i < count; i++) {
+        const uint8_t *p = buf + i * 512;
+        uint32_t at = ((uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)(p[2] & 0x7F) << 16) * 4;
+        int log = in_journal && in_journal[lba + i];
+
+        if (refuse_kind == (log ? REFUSE_LOG : p[3] == 0 || at % 512 != 0 ? REFUSE_META : -1)) {
+            refuse_kind = 0;
+            refusals++;
+            return 1;
+        }
+        if (p[3] != refuse_file + 1 || at % 512 != 0 || at < refuse_from || at >= refuse_to ||
+            log || refuse_times == 0) {
+            continue;
+        }
+        if (refusals++ == 0) {
+            refused_over = disk[(lba + i) * 512 + 3];
+        }
+        refuse_times -= refuse_times > 0;
+        return 1;
+    }
+    return 0;
 }
 
 /** Note a write, or a flush with a NULL `bytes`. */
@@ -289,11 +333,13 @@ static int disk_read(block_device_t *d, uint64_t lba, uint32_t count, void *buf)
 }
 
 /** Stop at a write of `lba` sent once the mount has failed, but to the journal,
- * or in a panic to the superblock. */
+ * or in a panic to the superblock. A mount with no journal writes what it has
+ * to at the next sync. */
 static void disk_sent(uint64_t lba, uint32_t count)
 {
     (void)count;
-    check(!mnt.write_error || (in_journal && in_journal[lba]) || (panic_waited && lba <= 2),
+    check(!mnt.write_error || (em && !em->journal) || (in_journal && in_journal[lba]) ||
+              (panic_waited && lba <= 2),
           "a write at sector %lu after the mount failed", (unsigned long)lba);
 }
 
@@ -315,7 +361,7 @@ static int disk_write(block_device_t *d, uint64_t lba, uint32_t count, const voi
     if (!blockmax_answering) {
         disk_sent(lba, count);
     }
-    if (fails_now()) {
+    if (fails_now() || refuses(lba, count, buf)) {
         return -EIO;
     }
     if (power_off) {
@@ -332,7 +378,11 @@ static void disk_flush(void)
 {
     check(blockmax_out == 0, "a flush begins with a write of the cache out");
     blockmax_flush_hook = disk_flush;
-    blockmax_flush_rc = fails_now() ? -EIO : 0;
+    blockmax_flush_rc = fails_now() || refuse_kind == REFUSE_FLUSH ? -EIO : 0;
+    if (refuse_kind == REFUSE_FLUSH) {
+        refuse_kind = 0;
+        refusals++;
+    }
     if (blockmax_flush_rc == 0) {
         note(0, 0, 0);
     }
@@ -702,11 +752,16 @@ static int volume_unmount(void)
 
 #define FILES 10
 
-/* What is known of a file: whether it may be there and must, and the least and
- * the most bytes it has then. */
+/* What is known of a file: whether it may be there and must, the least and the
+ * most bytes it has then, those of which time (`bytes_gen`), and how exactly.
+ * One not known exactly may end with its last block, as e2fsck has it when the
+ * blocks reached the disk before the size, and has its bytes of either time
+ * from `sure_from` to `sure`. */
+#define LAX_OWN 1 /* each word is the file's of either time, or 0 */
+#define LAX_ANY 2 /* another file's too, which `foreign_seen` counts */
 struct known {
-    uint8_t may, must;
-    uint32_t least, most;
+    uint8_t may, must, lax;
+    uint32_t least, most, gen, sure_from, sure;
 };
 static struct known known[FILES + 1]; /* the last a filler, which no one judges */
 
@@ -736,6 +791,13 @@ struct file {
 
 static uint8_t bytes[1 << 20], back[1 << 20];
 
+/* The bit of each word that tells a file's second bytes from its first, for
+ * `bytes_gen`. */
+#define GEN 0x800000u
+static uint32_t bytes_gen;
+
+static int foreign_seen; /* the looks at a file that found another's bytes */
+
 /** Fill `bytes` with what file `number` has at `at`: words that no other file
  * and no other place has. */
 static void bytes_of(int number, uint32_t at, uint32_t len)
@@ -743,7 +805,7 @@ static void bytes_of(int number, uint32_t at, uint32_t len)
     uint32_t i;
 
     for (i = 0; i < len; i += 4) {
-        wr32(bytes + i, (uint32_t)(number + 1) << 24 | (at + i) / 4);
+        wr32(bytes + i, (uint32_t)(number + 1) << 24 | bytes_gen | (at + i) / 4);
     }
 }
 
@@ -854,6 +916,30 @@ static int all_sync(const int *sizes)
     return rc;
 }
 
+/** Whether the `size` bytes in `back` are what `want` allows a file whose own
+ * are in `bytes`. */
+static int bytes_allowed(const struct known *want, uint32_t size)
+{
+    uint32_t i, foreign = 0;
+
+    if (!want->lax) {
+        return memcmp(back, bytes, size) == 0;
+    }
+    for (i = 0; i + 4 <= size; i += 4) {
+        uint32_t word = rd32(back + i);
+        int own = (word & ~GEN) == (rd32(bytes + i) & ~GEN);
+
+        if (!own && i >= want->sure_from && i < want->sure) {
+            return 0;
+        }
+        if (!own && word != 0) {
+            foreign++;
+        }
+    }
+    foreign_seen += foreign != 0;
+    return foreign == 0 || want->lax == LAX_ANY;
+}
+
 /** Whether each file of the mounted volume is one that `want` allows: it is
  * there or not, long enough, and has its own bytes. */
 static void files_judge(const struct known *want, const char *what)
@@ -863,7 +949,7 @@ static void files_judge(const struct known *want, const char *what)
     for (i = 0; i < FILES; i++) {
         struct vfs_stat st;
         void *node, *open;
-        uint32_t size;
+        uint32_t size, most;
         int32_t got;
         int rc = OPS->lookup(&mnt, mnt.root, name_of(i), &node);
 
@@ -875,12 +961,16 @@ static void files_judge(const struct known *want, const char *what)
         memset(&st, 0, sizeof(st));
         rc = OPS->getattr(&mnt, node, &st);
         size = (uint32_t)st.size;
-        check(rc == 0 && size >= want[i].least && size <= want[i].most,
-              "%s: file %d has %u bytes, not %u to %u", what, i, size, want[i].least, want[i].most);
+        most = want[i].lax ? (want[i].most + em->block_size - 1) & ~(em->block_size - 1)
+                           : want[i].most;
+        check(rc == 0 && size >= want[i].least && size <= most,
+              "%s: file %d has %u bytes, not %u to %u", what, i, size, want[i].least, most);
         if (OPS->open(&mnt, node, 0, &open) == 0) {
             got = size <= sizeof(back) ? OPS->read(&mnt, open, back, size, 0) : -1;
+            bytes_gen = want[i].gen;
             bytes_of(i, 0, size <= sizeof(back) ? size : 0);
-            check(got == (int32_t)size && memcmp(back, bytes, size) == 0,
+            bytes_gen = 0;
+            check(got == (int32_t)size && bytes_allowed(&want[i], size),
                   "%s: file %d has another's bytes", what, i);
             OPS->release(&mnt, open);
         }
@@ -894,20 +984,33 @@ static long cuts, replays;
 
 /** Whether the line at `line` of e2fsck's is about the superblock's own free
  * counts, which a mount writes at its end alone and sums up at its start, as
- * Linux's does. */
+ * Linux's does; or offers to shorten a tree that has nothing wrong. */
 static int count_line(const char *line)
 {
+    const char *shorter = strstr(line, ") could be shorter."), *end = strstr(line, "\n");
+
     return strncmp(line, "Free blocks count wrong (", 25) == 0 ||
-           strncmp(line, "Free inodes count wrong (", 25) == 0;
+           strncmp(line, "Free inodes count wrong (", 25) == 0 ||
+           (strncmp(line, "Inode ", 6) == 0 && shorter && (!end || shorter < end));
 }
+
+/* A tree of the row may leave out blocks that its file has in the bitmap and in
+ * its count, for want of room in a full node (`ext4_extent_hide`). */
+static int leaves_out;
 
 /** Whether the line is about what a removed file leaves whose place on the
  * orphans' list was given up: its inode, marks in the bitmaps too many, none
  * too few, the counts of its group, which go with the bitmaps, and its place in
- * the orphan file. */
+ * the orphan file; or with `leaves_out` a file's count of blocks too high. */
 static int orphan_line(const char *line)
 {
     const char *end = strstr(line, "\n"), *plus = strstr(line, "+");
+    unsigned ino, is, should;
+
+    if (leaves_out &&
+        sscanf(line, "Inode %u, i_blocks is %u, should be %u.", &ino, &is, &should) == 3) {
+        return is > should;
+    }
 
     if (strncmp(line, "Deleted inode ", 14) == 0 ||
         strncmp(line, "Feature orphan_present is set but ", 34) == 0 ||
@@ -971,15 +1074,15 @@ static int v_error(uint8_t *v)
 static void cut_judge(uint8_t *v, const struct known *want, const char *what)
 {
     const char *said, *fault;
-    int rc, needs = v_needs(v), lost = v_error(v),
+    int rc, needs = v_needs(v), lost = v_error(v), more = lost || leaves_out,
             orphans = rd32(v + SB + 232) != 0 || (rd32(v + SB + 100) & 0x10000) != 0;
 
     cuts++;
     replays += needs;
     check(rd16(v + SB + 58) & 1, "%s: the valid bit is clear", what);
     said = fsck(v, needs || orphans ? "-fy" : "-fn", &rc);
-    fault = fault_in(said, lost);
-    check(!fault && (needs || !strstr(said, "recover")) && (needs || orphans || rc == 0),
+    fault = fault_in(said, more);
+    check(!fault && (needs || !strstr(said, "recover")) && (needs || orphans || more || rc == 0),
           "%s: %s: e2fsck says %d: %.250s", what, needs ? "to replay" : "no mark", rc,
           fault ? fault : said);
     disk_load(v);
@@ -992,14 +1095,52 @@ static void cut_judge(uint8_t *v, const struct known *want, const char *what)
         check(!lost || (v_error(disk) && rd32(v_journal(disk) + 32) == 0),
               "%s: the error did not go from the journal into the state", what);
         said = fsck(disk, "-fn", &rc);
-        fault = fault_in(said, lost);
-        check(lost ? !fault : rc == 0, "%s: after a mount e2fsck says %d: %.250s", what, rc,
+        fault = fault_in(said, more);
+        check(more ? !fault : rc == 0, "%s: after a mount e2fsck says %d: %.250s", what, rc,
               fault ? fault : said);
     }
 }
 
+/** Judge `v` as `cut_judge` does a volume with no journal: nobody finds another
+ * file's bytes, neither a mount to read of the volume as it is, nor one to
+ * write, whose own check goes before, nor one after e2fsck, which repairs it
+ * with nothing left to do. */
+static void plain_judge(uint8_t *v, const struct known *want, const char *what)
+{
+    const char *said;
+    uint8_t *mended;
+    int rc, k;
+
+    cuts++;
+    for (k = 0; k < 2; k++) {
+        disk_load(v);
+        rc = volume_mount(&vfs_ext2_type, k ? 0 : VFS_MS_RDONLY, "");
+        check(rc == 0 && (!k || em->mode == EXT2_MODE_RW), "%s: a mount to %s: %d: %.250s", what,
+              k ? "write" : "read", rc, records);
+        if (rc == 0) {
+            files_judge(want, what);
+            (void)volume_unmount();
+        }
+    }
+    said = fsck(v, "-fy", &rc);
+    check(rc >= 0 && rc < 4, "%s: e2fsck says %d: %.250s", what, rc, said);
+    mended = image_read(fix_path("judged.img"), &disk_bytes);
+    disk_load(mended);
+    free(mended);
+    rc = volume_mount(&vfs_ext2_type, 0, "");
+    check(rc == 0 && em->mode == EXT2_MODE_RW, "%s: the mount: %d: %.250s", what, rc, records);
+    if (rc == 0) {
+        files_judge(want, what);
+        check(volume_unmount() == 0, "%s: the unmount: %.200s", what, records);
+    }
+}
+
+/* Who judges the stops of `past_judge`. */
+static void (*judge_stop)(uint8_t *v, const struct known *want, const char *what) = cut_judge;
+
 /** Judge a loss of power at each event of the row, which began with the volume
- * `from`. */
+ * `from`. A volume with no journal has its order by the writes alone, so its
+ * disk keeps those it has answered. */
 static void past_judge(const uint8_t *from)
 {
     uint8_t *flushed = memory(disk_bytes), *cut = memory(disk_bytes);
@@ -1019,12 +1160,12 @@ static void past_judge(const uint8_t *from)
         if (e && e->bytes) {
             memcpy(cut, flushed, disk_bytes);
             for (k = since; k < i; k++) {
-                if (k == i - 1 || roll(2)) {
+                if (k == i - 1 || judge_stop == plain_judge || roll(2)) {
                     memcpy(cut + past[k].lba * 512, past[k].bytes,
                            (unsigned long)past[k].count * 512);
                 }
             }
-            cut_judge(cut, promises[at].known, what);
+            judge_stop(cut, promises[at].known, what);
             continue;
         }
         for (k = since; k < i; k++) {
@@ -1034,7 +1175,7 @@ static void past_judge(const uint8_t *from)
             }
         }
         if (since < i - 1 || i == 0) {
-            cut_judge(flushed, promises[at].known, what);
+            judge_stop(flushed, promises[at].known, what);
         }
         since = i;
     }
@@ -3041,24 +3182,24 @@ static void ends_rows(void)
     ends_failed(&shapes[2]);
 }
 
-static struct file beside_fails; /* the file whose bytes cannot be written */
-
-/** The write-back of another file's bytes, which the disk refuses once. */
+/** The write-back of what the last commit changed, of which the disk refuses
+ * the first write. */
 static void beside_write(void)
 {
     asked = 0;
     fail_at = 0;
     failed = 0;
-    (void)bcache_sync_owned(&dev, ((struct ext2_node *)beside_fails.node)->ino);
+    (void)bcache_sync(&dev);
     fail_at = -1;
 }
 
 /**
- * Bytes of a file that waited in the cache fail to be written while another
- * file loses its name, between the removal of the entry and the change of the
- * inode. The mount refuses the rest of the call's changes, so what its handle
- * has made is half of an unlink, and the next commit must leave it out: the
- * volume is as the last commit left it, with the file.
+ * A block of the volume's own that waited in the cache for the write to its
+ * place fails to be written while a file loses its name, between the removal of
+ * the entry and the change of the inode. The mount refuses the rest of the
+ * call's changes, so what its handle has made is half of an unlink, and the
+ * next commit must leave it out: the volume is as the last commit left it, with
+ * the file.
  */
 static void half_rows(void)
 {
@@ -3067,7 +3208,7 @@ static void half_rows(void)
 
     for (i = 0; i < SHAPES; i++) {
         uint8_t *made = volume_make(&shapes[i]);
-        struct file f;
+        struct file f, other;
 
         memset(known, 0, sizeof(known));
         row_begin(made, "half");
@@ -3076,18 +3217,17 @@ static void half_rows(void)
         went(file_create(&f, 0), "a create");
         went(file_write(&f, 0, 3000), "a write");
         file_close(&f);
-        went(file_create(&beside_fails, 1), "a create");
-        went(file_write(&beside_fails, 0, 9000), "a write");
+        went(file_create(&other, 1), "a create");
+        went(file_write(&other, 0, 9000), "a write");
         went(all_sync(sizes), "a sync");
-        went(file_write(&beside_fails, 0, 9000), "a write in place");
         step = "a write fails in an unlink";
         tolerant = 1;
         rtc_hook = beside_write;
         (void)file_remove(0);
-        check(!rtc_hook && failed && !(mnt.flags & VFS_MS_RDONLY), "void: no write failed");
+        check(!rtc_hook && failed && mnt.write_error, "void: no write failed");
         known[0].must = 1; /* nothing after the last sync is on the disk */
         check(jbd2_sync(em->journal) != 0, "half of an unlink is committed: %.300s", records);
-        file_close(&beside_fails);
+        file_close(&other);
         (void)volume_unmount();
         dev.flags &= ~(uint32_t)BLOCK_WRITE_FAILED;
         step = "after it";
@@ -4054,6 +4194,9 @@ static void options_rows(void)
     free(stopped);
 }
 
+static int lost_stops; /* the looks of a group at a stop that found old bytes */
+#include "ext2_lost_rows.h"
+
 /** Run the groups, or with --NAME-only the one of that name. */
 int main(int argc, char **argv)
 {
@@ -4091,7 +4234,13 @@ int main(int argc, char **argv)
                   {"--large-only", large_rows},
                   {"--owner-only", owner_rows},
                   {"--sums-only", sums_rows},
-                  {"--far-only", far_rows}};
+                  {"--far-only", far_rows},
+                  {"--lost-over-only", lost_over_rows},
+                  {"--lost-new-only", lost_new_rows},
+                  {"--lost-close-only", lost_close_rows},
+                  {"--lost-pieces-only", lost_pieces_rows},
+                  {"--lost-full-only", lost_full_rows},
+                  {"--lost-other-only", lost_other_rows}};
     unsigned i, ran = 0;
 
     host_command_server();

@@ -43,6 +43,7 @@
  * fuzz-deps: rach2/sys/fs/ext2_journal.c rach2/sys/fs/ext2_tx.c
  * fuzz-deps: rach2/sys/fs/ext2_sync.c rach2/sys/fs/ext2_xattr_ops.c
  * fuzz-deps: rach2/sys/fs/ext2_orphan.c rach2/sys/fs/crc32c.c
+ * fuzz-deps: rach2/sys/fs/ext2_refused.c
  * fuzz-deps: rach2/sys/fs/jbd2_recover.c rach2/sys/fs/jbd2_tx.c
  * fuzz-deps: rach2/sys/fs/jbd2_revoke.c rach2/sys/fs/jbd2_commit.c
  * fuzz-deps: rach2/sys/fs/jbd2_checkpoint.c
