@@ -275,7 +275,8 @@ static volatile unsigned int direct_active;
 /* The rule of a sustained stall (`stall_note`): the tick of its last reading,
  * the working set read back and the pages sent to swap by then, and whether a
  * tick since found memory short and the free count under the min watermark; the
- * last tick that found memory short, and the last readings that found the
+ * last second with a tick that found memory short, by the reading at its end,
+ * and whether the last one had one; the last readings that found the
  * working set read back, found a second under the min watermark with nothing
  * sent to swap, and found a second in which a user page had no frame; the count
  * of the rule's restarts, from 1, by which a unit's hold is known to have ended
@@ -284,7 +285,7 @@ static volatile unsigned int direct_active;
  * due. Under `rules_lock`, but for `stall_bare`, which `mem_frames_ran_out`
  * sets in any context, and the first look at `stall_due`. */
 static uint64_t stall_read_at, stall_last, stall_out;
-static int stall_short, stall_scant;
+static int stall_short, stall_scant, stall_lately;
 static volatile int stall_bare;
 static uint64_t stall_short_at, stall_back_at, stall_scant_at, stall_bare_at;
 static uint32_t stall_round = 1;
@@ -1985,6 +1986,7 @@ static int stall_progress(uint64_t now, uint64_t sent, uint64_t back, uint64_t b
  * all, sent, and a user page with no frame; then start the next second's. */
 static void stall_mark(uint64_t now, uint64_t read, uint64_t out)
 {
+    stall_lately = stall_short;
     if (stall_short) {
         stall_short_at = now;
     }
@@ -2309,8 +2311,11 @@ struct stall_found {
 
 /** Whether a victim is due (`stall_note`), with what its rule read in `*d`.
  * With the free count at the high watermark or above once the processors'
- * lists are given back, the shortage the rule read is over, and none is due;
- * the rule stays held, or swap's armed, for the next reading to judge. */
+ * lists are given back, and memory short at no look of the second the rule
+ * read last nor since, the shortage is over, and none is due; the rule stays
+ * held, or swap's armed, for the next reading to judge. The free count alone
+ * does not say so: kswapd, which asks here, has often just brought it to the
+ * mark for programs that take it all again. */
 static int stall_take(struct stall_found *d)
 {
     uint32_t flags;
@@ -2320,7 +2325,7 @@ static int stall_take(struct stall_found *d)
         (void)paging_lists_drain();
     }
     flags = spin_lock_irqsave(&rules_lock);
-    if (stall_due && frame_free_count() >= wmark_high) {
+    if (stall_due && frame_free_count() >= wmark_high && !stall_lately && !stall_short) {
         stall_due = 0;
         if (due_reason == OOM_SWAP) {
             swap_armed = 1;
