@@ -43,7 +43,8 @@ void fuse_conn_get(struct fuse_conn *fc);
 void fuse_conn_put(struct fuse_conn *fc);
 
 /** Start the asynchronous INIT exchange. A connection can be started once.
- * Return 0 if queued, or a negative errno. */
+ * Return 0 if queued, or a negative errno: after -ENOMEM the connection is as
+ * new, so that the mount can wait for reclaim and start it again. */
 int fuse_conn_start(struct fuse_conn *fc);
 
 /** End requests with ENOTCONN and wake blocked readers and clients. */
