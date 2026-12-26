@@ -2168,9 +2168,10 @@ $(IMAGES_DIR)/cgroup2-reclaim.disk: $(MKMBR)
 # over the bytes of an old file, judged the same way, with files written in part
 # that another user reads meanwhile, who must see no byte of another file, six
 # files saved by renames of which the last alone is synced, every operation once
-# more while memory is short, a volume with a journal in a file of another one,
-# while memory is short too, and again with a cache smaller than a quarter of
-# either journal and the outer volume full, and a disk that fails one request,
+# more while memory is short, the stores through shared mappings of ext2cut, a
+# volume with a journal in a file of another one, while memory is short too, and
+# again with a cache smaller than a quarter of either journal and the outer
+# volume full, and a disk that fails one request,
 # of a writer, whom it must be told and whose synced files Linux must find
 # behind the failure, and of each of the mounts of a volume that was cut; and on
 # ext4 files that are written at the flusher's turns and closed, that get a name

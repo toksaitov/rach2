@@ -183,8 +183,12 @@ LOADS = {
     "stranger": ("cut.load=stranger", {}),
     # Those of ops.c with memory short.
     "ops-pressure": (OPS + " cut.spare=1024 cut.taken=1000 cut.flusher", {"memory": 96}),
+    # That of maps.c, stores through shared mappings, with memory short.
+    "mapped": ("cut.load=mapped cut.rounds=4 cut.steps=20 cut.leave=512 cut.high=512 cut.taken=100",
+               {"memory": 96, "cpus": 4}),
 }
-OURS = ("upon", "tight", "ops-pressure", "writing", "growing", "naming", "runs", "stranger")
+OURS = ("upon", "tight", "ops-pressure", "mapped", "writing", "growing", "naming", "runs",
+        "stranger")
 # Those of them that need a file with an extent tree.
 TREES = ("writing", "growing", "naming", "runs")
 # The bytes of a block that the end of a case's name asks for, where they are

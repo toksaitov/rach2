@@ -30,7 +30,10 @@ class Check:
                      "nodelalloc,dioread_lock" not in run.words)
         # Rach2 reserves the blocks of a file with pointers by a writing of
         # zeros; on a disk of old bytes a block of zeros is a written one.
-        self.zeroed = not self.linux and "cut.fs=ext3" in run.words and "old=1" in run.words
+        # A page of a shared mapping goes out with the zeros of its hole when
+        # the write-back comes between the fault of a store and the store.
+        self.zeroed = not self.linux and "cut.fs=ext3" in run.words and "old=1" in run.words or \
+            "cut.load=mapped" in run.words
 
     def reader(self, img):
         """A reader of the replayed volume `img`."""
