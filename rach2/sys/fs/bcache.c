@@ -2434,13 +2434,15 @@ static int data_alone(block_device_t *dev, uint32_t *row)
 
 /** The disk has refused `sectors` of `b`, all of them files' data, which stood
  * so at the mark `version`: no write takes them again, unless `b` was marked
- * since. `wb_lock` is held, and `b`. */
+ * since. The file system is told last, since a work that it started at the
+ * failure may have looked before. `wb_lock` is held, and `b`. */
 static void data_refused(struct bbuf *b, uint32_t sectors, uint64_t version)
 {
     uint32_t flags = cache_lock();
     block_device_t *dev = b->dev;
+    int set = dev && !b->discard && b->touched == version && b->dirty;
 
-    if (dev && !b->discard && b->touched == version && b->dirty) {
+    if (set) {
         sectors &= valid_sectors(b);
         b->refusal = ++dev->refusals;
         refused_set(b, b->refused | sectors, b->missing | (sectors & b->unhad));
@@ -2454,6 +2456,9 @@ static void data_refused(struct bbuf *b, uint32_t sectors, uint64_t version)
         }
     }
     cache_unlock(flags);
+    if (set) {
+        (void)dev->refusal(dev->refusal_arg);
+    }
 }
 
 /** A run with a file's data in it has failed: `b` of it goes again alone, or,

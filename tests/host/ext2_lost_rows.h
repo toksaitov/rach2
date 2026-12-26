@@ -35,7 +35,10 @@ extern uint64_t around_ino_err_of;
 #define LOST_SENDS 4
 
 /* Each way's name, the bytes on the disk before it, with holes in them or none,
- * and the bytes that are refused, of LOST_BYTES. */
+ * and the bytes that are refused, of LOST_BYTES. The write-back with nobody
+ * waiting has the first LOST_ONE of these refused alone: one buffer of the
+ * cache, so that no other refusal starts the work again. */
+#define LOST_ONE 4096
 static const struct lost_way {
     const char *name;
     uint32_t old, from, to;
@@ -114,12 +117,22 @@ static void lost_refuse(int number, uint32_t from, uint32_t to, int times)
     refused_over = 0;
 }
 
-/** Send what the cache has of file `f` to the disk in the way `send`. A file
- * given to a volume with no journal has its error from there at once. */
+/** Whether a work runs before the caller goes on: at the disk's refusal, while
+ * the cache has not set the data aside yet, so that the work finds none. */
+static int lost_early(void)
+{
+    return bcache_refused(&dev, 0) == 0;
+}
+
+/** Send what the cache has of file `f` to the disk in the way `send`, each
+ * second time with a work that comes too early (`lost_early`). A file given to
+ * a volume with no journal has its error from there at once. */
 static void lost_send(struct file *f, int send)
 {
+    static int turns[LOST_SENDS];
     int rc;
 
+    work_one_early = turns[send]++ & 1 ? lost_early : 0;
     if (send == LOST_FSYNC) {
         rc = OPS->fsync(&mnt, f->open);
     } else if (send == LOST_SYNC) {
@@ -133,6 +146,7 @@ static void lost_send(struct file *f, int send)
         rc = rc == 0 ? bcache_writeback(&dev, ~(uint64_t)0) : rc;
         work_one_run();
     }
+    work_one_early = 0;
     went(rc, "what sends it");
 }
 
@@ -248,7 +262,8 @@ static void lost_row(const struct shape *s, const uint8_t *made, int way, int se
     recording = 1;
     lost_expect(0, journal && !lost_tree(s) && way != LOST_OVER ? LAX_ANY : LAX_OWN, 0,
                 known[0].least, LOST_BYTES);
-    lost_refuse(0, lost_ways[way].from, lost_ways[way].to, -1);
+    lost_refuse(0, lost_ways[way].from,
+                send == LOST_BACK ? lost_ways[way].from + LOST_ONE : lost_ways[way].to, -1);
     lost_write(&f, way, 1);
     if (way == LOST_FULL) {
         lost_other(); /* before, it would have had the blocks behind the old ones */

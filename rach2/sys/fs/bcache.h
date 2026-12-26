@@ -900,7 +900,9 @@ void bcache_data(struct bbuf *b, uint32_t at, uint32_t len, uint32_t file, int f
 /**
  * Have a request of `dev` that fails with files' data be that data's loss
  * alone. `refusal` is called with `arg` at each such failure and answers
- * whether to go on so, or 0 to have it be the volume's failure. `names`, for a
+ * whether to go on so, or 0 to have it be the volume's failure; it is called
+ * once more, its answer unused, when the data of a buffer is refused for good,
+ * so that what it starts finds that data. `names`, for a
  * device without a journal, takes out of `data`, the bytes of block `blk` of
  * the cache and of pointer level `level`, 0 for a block written last, the names
  * of blocks whose data is missing (`bcache_missing`, for 64 blocks at most): 1

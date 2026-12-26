@@ -300,6 +300,12 @@ void wq_wake_all_deferred(wait_queue_t *wq, uint64_t *cpus)
     (void)cpus;
 }
 
+/** The same, of a waker that holds no spinlock. */
+void wq_wake_all(wait_queue_t *wq)
+{
+    (void)wq;
+}
+
 /** The kick of the woken processors, which there are none of. */
 void sched_kick_cpus(uint64_t cpus)
 {
@@ -412,6 +418,12 @@ void *kalloc_pages_try(uint32_t count, uintptr_t *phys)
         *phys = 0;
     }
     return calloc(count, PAGE_SIZE);
+}
+
+/** The page of `bcache_refusals`, which no row asks for. */
+void *kalloc_pages(uint32_t count, uintptr_t *phys)
+{
+    return kalloc_pages_try(count, phys);
 }
 
 /** Free pages from `kalloc_pages_try` or `kalloc_cache_page`. */

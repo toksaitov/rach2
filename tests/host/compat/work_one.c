@@ -19,6 +19,8 @@ struct workq *const work_shared = &shared;
 static struct work *waits[WAITS];
 static int nwaits;
 
+int (*work_one_early)(void);
+
 /** Processes may sleep: 1. */
 int sched_is_enabled(void)
 {
@@ -77,6 +79,11 @@ int work_queue(struct workq *queue, struct work *work)
     work->queue = queue;
     if (queue == &shared) {
         waited = waits_drop(work);
+        if (work_one_early && work_one_early()) {
+            work->queue = 0;
+            work->fn(work);
+            return !waited;
+        }
         if (nwaits == WAITS) {
             k_panic("too many works at once");
         }
