@@ -75,10 +75,20 @@ void spin_unlock_irqrestore(struct spinlock *lock, uint32_t flags)
     __atomic_store_n(&lock->locked, 0u, __ATOMIC_RELEASE);
 }
 
-/** The kernel heap's zeroed allocation, from the C library. */
+/* The records the heap may still give, or -1 for no limit, and the mark that a
+ * refusal leaves on the call, 0 for none. */
+static int heap_left = -1;
+static uint32_t heap_mark;
+
+/** The kernel heap's zeroed allocation, from the C library, or a refusal. */
 void *kzalloc(size_t n)
 {
     lock_free_here();
+    if (heap_left == 0) {
+        current_proc->call_refused = heap_mark;
+        return NULL;
+    }
+    heap_left -= heap_left > 0;
     return calloc(1, n);
 }
 
@@ -253,6 +263,36 @@ static void descriptions(void)
     CHECK(lock_flock(&file, &a, 3) == -EINVAL);
     lock_ofd_gone(&b);
     CHECK(count_locks() == 0 && !lock_any());
+}
+
+/**
+ * A lock for which the heap has no room leaves the locks as they were. A
+ * refusal that marked the call is ENOMEM, with ENOLCK kept above its kind for
+ * the dispatcher, which runs the call again; one that did not is ENOLCK.
+ */
+static void no_room(void)
+{
+    struct open_file a;
+
+    be(1);
+    CHECK(as(1, NULL, LOCK_SET, F_WRLCK, 0, 9, NULL) == 0 && lock_flock(&file, &a, LOCK_SH) == 0);
+    for (heap_mark = CALL_REFUSED; heap_mark <= CALL_NO_FRAME; heap_mark++) {
+        heap_left = 1;
+        CHECK(as(1, NULL, LOCK_SET, F_UNLCK, 5, 5, NULL) == -ENOMEM);
+        CHECK(process.call_refused == (heap_mark | ENOLCK << CALL_ERRNO_SHIFT));
+        CHECK(lock_flock(&file, &a, LOCK_EX) == -ENOMEM);
+        CHECK(process.call_refused == (heap_mark | ENOLCK << CALL_ERRNO_SHIFT));
+        CHECK(count_locks() == 2);
+    }
+    heap_mark = 0;
+    heap_left = 1;
+    CHECK(as(1, NULL, LOCK_SET, F_UNLCK, 5, 5, NULL) == -ENOLCK);
+    CHECK(lock_flock(&file, &a, LOCK_EX) == -ENOLCK);
+    heap_left = -1;
+    CHECK(lock_flock(&file, &a, LOCK_EX) == 0 && count_locks() == 2);
+    lock_ofd_gone(&a);
+    lock_close(&file);
+    CHECK(count_locks() == 0);
 }
 
 static int32_t cycle_result;
@@ -509,6 +549,7 @@ int main(void)
 {
     records();
     descriptions();
+    no_room();
     wait_cycle();
     shared_wait();
     shared_table();
