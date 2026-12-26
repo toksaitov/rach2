@@ -17,7 +17,9 @@
  * therefore comes before the wait's first look at the socket, between that
  * and its last look, and after the thread sleeps. A row that waits counts
  * the rounds that slept, by the thread's voluntary switches, and fails when
- * none or all did, since then the delays never crossed the wait.
+ * none or all did, since then the delays never crossed the wait. On one
+ * processor the sender runs only once the waiter sleeps or a tick takes the
+ * waiter off, so there every round may sleep.
  *
  * The rows:
  *
@@ -662,7 +664,7 @@ static void play(int row, long times)
         }
     } else {
         printf("tcpready: %s: result: %ld steps, %ld slept\n", row_names[row], steps, slept);
-        if (slept == 0 || slept == steps) {
+        if (slept == 0 || (slept == steps && sysconf(_SC_NPROCESSORS_ONLN) > 1)) {
             fail(&pairs[0], "the delays did not cross the wait");
         }
     }
