@@ -309,6 +309,20 @@ static void vfs_tree_unlock(void)
     if (--tree_held)
         abort();
 }
+/* No place of a mount waits for memory after a rename. */
+static int vfs_places_owed;
+
+/** A failure: no mount has a place to be told (`vfs_places_owed`). */
+static struct vfs_mount *place_owed_take(void)
+{
+    abort();
+}
+/** A failure, as `place_owed_take`. */
+static void vfs_places_follow(struct vfs_mount *base)
+{
+    (void)base;
+    abort();
+}
 /** Every type here has pages of files. */
 static int type_in_memory(const struct vfs_type *t)
 {

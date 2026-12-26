@@ -361,17 +361,18 @@ void kfree(void *p)
     CHECK(p == &pair, "free refers to the terminal pair");
 }
 
-/** A failure: no row allocates a descriptor. */
 /** The path of a terminal opened by its master, which no row reads. */
-void fd_opened_set(struct open_file *ofd, const struct open_file *below, const char *name,
-                   uint32_t len)
+int fd_opened_set(struct open_file *ofd, const struct open_file *below, const char *name,
+                  uint32_t len)
 {
     (void)ofd;
     (void)below;
     (void)name;
     (void)len;
+    return 0;
 }
 
+/** A failure: no row allocates a descriptor. */
 int fd_alloc(fd_table_t *table)
 {
     (void)table;

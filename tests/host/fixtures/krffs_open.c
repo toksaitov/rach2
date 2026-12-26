@@ -1450,9 +1450,10 @@ static int open_special(struct vfs_ref *ref, int fd, int flags, struct vfs_name 
 }
 
 /** No fixture path goes through /proc or /dev. */
-static void path_expand_links(char *path)
+static int32_t path_expand_links(char *path)
 {
     (void)path;
+    return 0;
 }
 
 /** Reject an unexpected synthetic read-only check; no row opens /proc. */
@@ -1518,15 +1519,15 @@ void vfs_wb_err_sample(struct vfs_mount *mnt, uint32_t *file, uint32_t *fs)
 }
 
 /** Reject recording a synthetic path; every row uses mounted KRFFS. */
-static void synth_path_record(int fd, const struct vpath *vp, int flags, int permanent,
-                              const char *name)
+static int32_t synth_path_record(int32_t fd, const struct vpath *vp, int flags, int permanent,
+                                 const char *name)
 {
-    (void)fd;
     (void)vp;
     (void)flags;
     (void)permanent;
     (void)name;
     check(0, "unexpected synthetic path record");
+    return fd;
 }
 
 /** No mount of the fixture is an overlay, whose open may copy a file up. */
