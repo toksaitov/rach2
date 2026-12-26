@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -12,6 +13,7 @@
 #include <sys/reboot.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -316,6 +318,166 @@ static void exercise(int abort_control)
     require(umount2(PLACE, MNT_DETACH) == 0, "detach dead filesystem");
 }
 
+static volatile sig_atomic_t signals;
+
+/** Count a signal. */
+static void on_signal(int number)
+{
+    (void)number;
+    signals++;
+}
+
+/** Fork a client that calls statfs, which sends one request on either
+ * architecture, and return it once it sleeps in the wait `name`. It takes
+ * SIGUSR1 by a handler and exits with the errno of its call, 0 for one that
+ * succeeded, or with 255 when it had not one signal by then; SIGTERM kills
+ * it. */
+static pid_t asker(const char *name)
+{
+    struct sigaction act = {0};
+    struct statfs st;
+    int error, status;
+    pid_t pid = fork();
+
+    require(pid >= 0, "fork a client");
+    if (pid == 0) {
+        act.sa_handler = on_signal;
+        require(sigaction(SIGUSR1, &act, NULL) == 0, "take a signal");
+        error = statfs(PLACE, &st) == 0 ? 0 : errno;
+        _exit(signals == 1 ? error : 255);
+    }
+    while (!sleeps_in(pid, name)) {
+        require(waitpid(pid, &status, WNOHANG) == 0, name);
+    }
+    return pid;
+}
+
+/** Send SIGUSR1 to the client `pid`, which sleeps in the wait `name`, and check
+ * that it goes on waiting there, now in the state D, which SIGKILL alone
+ * ends. */
+static void signal_waiter(pid_t pid, const char *name)
+{
+    char path[32], line[256], *state;
+    int fd, status;
+    ssize_t n;
+
+    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+    require(kill(pid, SIGUSR1) == 0, "signal a client that waits");
+    do {
+        fd = open(path, O_RDONLY);
+        n = fd < 0 ? -1 : read(fd, line, sizeof(line) - 1);
+        require(n > 0 && close(fd) == 0, "the state of a client");
+        line[n] = '\0';
+        state = strrchr(line, ')');
+        require(state != NULL, "the state of a client after its name");
+        require(waitpid(pid, &status, WNOHANG) == 0, "a signal with a handler ends no wait");
+    } while (state[2] != 'D' || !sleeps_in(pid, name));
+}
+
+/** Read the next request of `fd`, which must be `opcode`, with its body's first
+ * eight bytes in `*body` when that is not NULL. */
+static struct fuse_in next(int fd, uint32_t opcode, uint64_t *body)
+{
+    static union {
+        struct fuse_in in;
+        char wire[FUSE_MESSAGE_MAX];
+    } request;
+    ssize_t n = read(fd, request.wire, sizeof(request));
+
+    require(n >= (ssize_t)sizeof(request.in) && request.in.opcode == opcode,
+            "the next request of a signalled client");
+    if (body) {
+        require(n == (ssize_t)(sizeof(request.in) + sizeof(*body)), "a body of eight bytes");
+        memcpy(body, request.wire + sizeof(request.in), sizeof(*body));
+    }
+    return request.in;
+}
+
+/** Take a client's STATFS and then its INTERRUPT, which names it, and answer
+ * with `error`, or with the figures for 0. */
+static void answer_signalled(int fd, int error)
+{
+    struct fuse_in in = next(fd, FUSE_STATFS, NULL);
+    struct fuse_statfs_out out = {0};
+    struct fuse_out refusal;
+    uint64_t named;
+
+    next(fd, FUSE_INTERRUPT, &named);
+    require(named == in.unique, "INTERRUPT names the request the daemon has");
+    if (error) {
+        refusal.len = sizeof(refusal);
+        refusal.error = -error;
+        refusal.unique = in.unique;
+        require(write(fd, &refusal, sizeof(refusal)) == sizeof(refusal), "answer EINTR");
+        return;
+    }
+    out.bsize = 4096;
+    out.namelen = 255;
+    respond(fd, &in, &out, sizeof(out));
+}
+
+/** Check that the client `pid` exits with `code`. */
+static void ended(pid_t pid, int code, const char *name)
+{
+    int status;
+
+    require(waitpid(pid, &status, 0) == pid, "reap a signalled client");
+    errno = WIFEXITED(status) ? WEXITSTATUS(status) : 0;
+    require(WIFEXITED(status) && WEXITSTATUS(status) == code, name);
+}
+
+/** With this process the daemon, which reads nothing until its clients wait,
+ * signal one that waits for INIT, one for room in a queue of one request, and
+ * one for an answer: each goes on, the daemon gets the INTERRUPT after the
+ * request, and its answer is the call's, EINTR too. A signal that kills takes
+ * the request back. */
+static void signals_exercise(void)
+{
+    struct fuse_init_out version = {0};
+    struct fuse_in in;
+    struct pollfd p;
+    char options[80];
+    int status, fd = open("/dev/fuse", O_RDWR);
+    pid_t first, second;
+
+    require(fd >= 0, "device for the signalled clients");
+    snprintf(options, sizeof(options), "fd=%d,rootmode=40000,user_id=0,group_id=0", fd);
+    require(mount("signals", PLACE, "fuse", 0, options) == 0, "the signalled clients' mount");
+    first = asker("fuse_wait_init");
+    signal_waiter(first, "fuse_wait_init");
+    in = next(fd, FUSE_INIT, NULL);
+    version.major = FUSE_MAJOR;
+    version.minor = 19;
+    version.max_background = 1;
+    version.congestion_threshold = 1;
+    version.max_write = 4096;
+    respond(fd, &in, &version, 24);
+    while (!sleeps_in(first, "request_wait_answer")) {
+        require(waitpid(first, &status, WNOHANG) == 0, "a signal before INIT ends no call");
+    }
+    second = asker("fuse_wait_room");
+    signal_waiter(second, "fuse_wait_room");
+    answer_signalled(fd, 0);
+    ended(first, 0, "a call signalled before its request was read succeeds");
+    answer_signalled(fd, EINTR);
+    ended(second, EINTR, "the daemon's EINTR is the call's");
+
+    first = asker("request_wait_answer");
+    signal_waiter(first, "request_wait_answer");
+    answer_signalled(fd, 0);
+    ended(first, 0, "a call signalled while it waits for its answer succeeds");
+
+    first = asker("request_wait_answer");
+    require(kill(first, SIGTERM) == 0 && waitpid(first, &status, 0) == first &&
+                WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM,
+            "a signal that kills ends the wait");
+    p.fd = fd;
+    p.events = POLLIN;
+    require(poll(&p, 1, 0) == 0, "the killed client's request is taken back");
+    require(close(fd) == 0 && umount2(PLACE, MNT_DETACH) == 0, "end the signalled clients' mount");
+    dprintf(1, "fuse: signals to clients that wait passed\n");
+}
+
 /** Boot the test as init and power off when both teardown paths and both
  * policies of an ordinary user's mount pass. */
 int main(void)
@@ -328,6 +490,7 @@ int main(void)
             "mount proc");
     exercise(0);
     exercise(1);
+    signals_exercise();
     blk_exercise();
     blk_outlast();
     user_exercise(1);

@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 26, 2026
 .Dt FUSE 4
 .Os
 .Sh NAME
@@ -94,6 +94,22 @@ An invalid reply header returns
 .Er EINVAL .
 A reply with a stale identity returns
 .Er ENOENT .
+.Pp
+A signal that a client handles does not end its call.
+The kernel sends
+.Dv FUSE_INTERRUPT
+with the identity of the request once the daemon has the request, and the
+call goes on until the daemon answers the request, with
+.Er EINTR
+if it gave the work up.
+A daemon may leave
+.Dv FUSE_INTERRUPT
+unanswered.
+Only
+.Dv SIGKILL ,
+or a signal whose default action ends the process, ends the wait; a request
+that the daemon has not read is then taken back.
+.Pp
 A message with identity 0 and a positive error is a notification:
 .Dv FUSE_NOTIFY_INVAL_INODE
 expires a node's attributes and, from an offset of 0 or more, drops its

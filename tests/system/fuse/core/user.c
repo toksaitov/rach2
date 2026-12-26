@@ -1075,8 +1075,7 @@ static void serve_blk(int fd, int told, int hold)
     }
 }
 
-/** Whether process `pid` sleeps in the wait `name`, by /proc/PID/wchan. */
-static int sleeps_in(pid_t pid, const char *name)
+int sleeps_in(pid_t pid, const char *name)
 {
     char path[64], wchan[64];
     ssize_t n;

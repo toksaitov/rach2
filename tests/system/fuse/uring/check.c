@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/reboot.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -37,6 +38,7 @@
 #define TRIALS         128u
 #define SIGNAL_OFFSET  (2u * PAYLOAD)
 #define ABORT_OFFSET   (3u * PAYLOAD)
+#define HELD_OFFSET    (SIGNAL_OFFSET + PAGE)
 
 struct ring_header {
     char header[128];
@@ -349,9 +351,9 @@ static int serve(struct daemon *d, const struct request *r, int ring)
         if (r->qid >= 0) {
             d->cpus |= 1u << r->qid;
         }
-        if (io.offset == SIGNAL_OFFSET || io.offset == ABORT_OFFSET) {
+        if (io.offset == SIGNAL_OFFSET || io.offset == ABORT_OFFSET || io.offset == HELD_OFFSET) {
             require(r->in.opcode == FUSE_READ && io.size == 1, "identify lifetime request");
-            return io.offset == SIGNAL_OFFSET ? 1 : 2;
+            return io.offset == SIGNAL_OFFSET ? 1 : io.offset == ABORT_OFFSET ? 2 : 3;
         }
         require(io.offset == 0 && (io.size == PAGE || io.size == PAYLOAD), "direct I/O size");
         d->sizes[io.size == PAYLOAD][r->in.opcode == FUSE_WRITE]++;
@@ -363,6 +365,9 @@ static int serve(struct daemon *d, const struct request *r, int ring)
         } else {
             reply(d, r, d->file, io.size, 0);
         }
+        return 0;
+    case FUSE_FLUSH:
+        reply(d, r, NULL, 0, 0);
         return 0;
     case FUSE_FORGET:
     case FUSE_BATCH_FORGET:
@@ -423,6 +428,54 @@ static void workload(int file, int ring, unsigned cpu, unsigned size)
             2 * TRIALS * size);
 }
 
+/** Whether process `pid` sleeps for its request's answer in the state D, which
+ * SIGKILL alone ends, or with `killable` 0 in any state. */
+static int waits(pid_t pid, int killable)
+{
+    char path[32], line[256], *state;
+    int fd;
+    ssize_t n;
+
+    snprintf(path, sizeof(path), "/proc/%d/wchan", (int)pid);
+    fd = open(path, O_RDONLY);
+    n = fd < 0 ? -1 : read(fd, line, sizeof(line) - 1);
+    require(n >= 0 && close(fd) == 0, "the wait of a client");
+    line[n] = '\0';
+    if (strcmp(line, "request_wait_answer") != 0) {
+        return 0;
+    }
+    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+    fd = open(path, O_RDONLY);
+    n = fd < 0 ? -1 : read(fd, line, sizeof(line) - 1);
+    require(n > 0 && close(fd) == 0, "the state of a client");
+    line[n] = '\0';
+    state = strrchr(line, ')');
+    return state && (!killable || state[2] == 'D');
+}
+
+/** Look up an absent name behind a read of another process that the daemon
+ * holds, which has the one entry of this CPU's queue. The daemon signals this
+ * process meanwhile, and the look-up still ends with the daemon's answer. */
+static void look_up_behind(int file)
+{
+    int status;
+    char byte;
+    pid_t holder = fork();
+
+    require(holder >= 0, "fork the client whose read is held");
+    if (!holder) {
+        require(prctl(PR_SET_PDEATHSIG, SIGKILL) == 0, "end the held read with its parent");
+        _exit(pread(file, &byte, 1, HELD_OFFSET) == 1 ? 0 : 1);
+    }
+    while (!waits(holder, 0)) {
+        require(waitpid(holder, &status, WNOHANG) == 0, "the held read waits");
+    }
+    signaled = 0;
+    require(access(PLACE "/absent", F_OK) == -1 && errno == ENOENT && signaled == SIGUSR1,
+            "a look-up signalled before the daemon had it gets its answer");
+    require(waitpid(holder, &status, 0) == holder && status == 0, "the held read succeeds");
+}
+
 /** Use the mount, take an interrupt, and check both sides of teardown. */
 static void client(int gate, int ring)
 {
@@ -435,6 +488,7 @@ static void client(int gate, int ring)
     workload(file, ring, 1, PAYLOAD);
     require(pread(file, &byte, 1, SIGNAL_OFFSET) == -1 && errno == EINTR && signaled == SIGUSR1,
             "signal interrupts delivered read");
+    look_up_behind(file);
     require(pread(file, &byte, 1, ABORT_OFFSET) == -1 && errno == ECONNABORTED,
             "teardown wakes an in-flight read");
     require(read(gate, &byte, 1) == 0, "wait for device close");
@@ -458,6 +512,40 @@ static void close_ring(struct daemon *d)
                     munmap(d->entries[i].payload - 7, PAYLOAD + PAGE) == 0,
                 "unmap released buffers");
     }
+}
+
+/** With the held read `held`, signal the client `pid` once its look-up waits
+ * behind that one, answer the held read, and find both the look-up and its
+ * INTERRUPT there, in either order, since the ring and the device have none
+ * between them, and beside the FLUSH of the held read's process. */
+static void signal_behind(struct daemon *d, const struct request *held, pid_t pid, int life)
+{
+    struct request r, behind = {0};
+    uint64_t target = 0;
+    int status;
+
+    while (!waits(pid, 0)) {
+        require(waitpid(pid, &status, WNOHANG) == 0, "a look-up waits behind the held read");
+    }
+    require(kill(pid, SIGUSR1) == 0, "signal the client whose look-up waits");
+    while (!waits(pid, 1)) {
+        require(waitpid(pid, &status, WNOHANG) == 0, "the signalled client waits on");
+    }
+    reply(d, held, "h", 1, 0);
+    while (!target || !behind.in.unique) {
+        r = take(d, life);
+        if (r.in.opcode == FUSE_INTERRUPT) {
+            require(r.qid < 0 && r.payload == sizeof(target), "a late interrupt's path");
+            memcpy(&target, r.arg, sizeof(target));
+        } else if (r.in.opcode == FUSE_LOOKUP) {
+            require(r.qid == held->qid, "the look-up behind the held read takes its entry");
+            behind = r;
+        } else {
+            serve(d, &r, held->qid >= 0);
+        }
+    }
+    require(target == behind.in.unique, "a late interrupt names the look-up");
+    reply(d, &behind, NULL, 0, ENOENT);
 }
 
 /** Run one lifetime with a single daemon and measure its I/O. */
@@ -515,6 +603,8 @@ static void exercise(int ring)
             memcpy(&target, interrupt.arg, sizeof(target));
             require(target == r.in.unique, "interrupt names the outstanding request");
             reply(d, &r, NULL, 0, EINTR);
+        } else if (op == 3) {
+            signal_behind(d, &r, pid, life[0]);
         }
     } while (op != 2);
     after = usage();

@@ -544,8 +544,8 @@ static void on_alarm(int signo)
 }
 
 /** Signals during write-backs: a timer's tick a millisecond, with a daemon
- * that leaves each request queued for five, takes no page away. fsync's own
- * request may end with EINTR, as on Linux, with the pages written. Then
+ * that leaves each request queued for five, takes no page away, and fsync's own
+ * request gets its answer, since the daemon takes no notice of INTERRUPT. Then
  * syncfs reports the failures of the rows before, which no syncfs has, and
  * writes a dirty page back. */
 static void check_signals(void)
@@ -567,7 +567,7 @@ static void check_signals(void)
         alarms = 0;
         require(setitimer(ITIMER_REAL, &tick, NULL) == 0, "start the timer");
         rc = fsync(fd);
-        require(rc == 0 || errno == EINTR, "fsync under the timer");
+        require(rc == 0, "fsync under the timer");
         require(setitimer(ITIMER_REAL, &none, NULL) == 0, "stop the timer");
         require(alarms > 0 && !memcmp((const void *)sh->wb, page, sizeof(page)),
                 "a signal takes no dirty page away");
