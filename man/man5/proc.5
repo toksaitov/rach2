@@ -1753,7 +1753,8 @@ Linux keeps it;
 20, the per cent of the buffer cache's limit, the most memory dirty data
 can hold, and of the slots of the page cache of a KRFFS root on a disk,
 past which the flusher writes back and past which a writer writes back
-itself, each from 0 to 100;
+itself, each from 0 to 100; when memory is short and reclaim finds nothing
+but dirty buffers the flusher writes them all, whatever the share;
 .Pa vm/dirty_background_bytes
 and
 .Pa vm/dirty_bytes ,

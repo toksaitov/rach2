@@ -42,6 +42,8 @@ static wait_queue_t flusher_wait;
 static volatile unsigned int flusher_gen; /* moved by every kick */
 static volatile int flusher_busy;         /* in a turn, which needs no wake */
 static volatile int mapped_wanted;        /* reclaim met a dirty mapped page */
+static volatile int buffers_wanted;       /* reclaim met only dirty buffers */
+static volatile uint32_t buffers_tick;    /* the last turn that wrote them for it */
 static process_t *flusher;
 
 /** The expiry period in ticks. */
@@ -189,6 +191,11 @@ static void flusher_main(void)
             mapped_wanted = 0;
             mapped_pass();
         }
+        if (buffers_wanted) {
+            buffers_tick = (uint32_t)now;
+            buffers_wanted = 0;
+            vfs_writeback_all(0, bcache_marks());
+        }
         if (interval != 0 && now - last_turn >= interval) {
             last_turn = now;
             if (now - last_pages >= period) {
@@ -264,6 +271,21 @@ void writeback_kick_mapped(void)
     flusher_kick();
 }
 
+/* The least time between two turns that `buffers_want` starts: the buffers of
+ * a device whose write failed stay dirty, and each batch meets them again. */
+#define BUFFERS_GAP (TICK_HZ / 10u)
+
+/** Have the flusher's next turn write every dirty buffer, for batches of
+ * reclaim that met nothing else (`bcache_set_flusher`), whatever their age and
+ * the background threshold. Any context, under no lock of the cache's. */
+static void buffers_want(void)
+{
+    if (!buffers_wanted && (uint32_t)tick_count() - buffers_tick >= BUFFERS_GAP) {
+        buffers_wanted = 1;
+        flusher_kick();
+    }
+}
+
 /** A kernel thread named `name` that begins at `entry`, ready; NULL when
  * no record or stack can be had. */
 static process_t *kthread_start(const char *name, void (*entry)(void))
@@ -299,6 +321,6 @@ void writeback_init(void)
         klog(KLOG_ERR, "writeback", "flusher: refused: no record or stack for it");
         return;
     }
-    bcache_set_flusher(flusher_kick);
+    bcache_set_flusher(flusher_kick, buffers_want);
     pc_set_flusher(flusher_kick);
 }

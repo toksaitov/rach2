@@ -1025,7 +1025,10 @@ uint32_t bcache_shrink(uint32_t want, int can_write, uint32_t *written);
  * `can_write` it writes dirty ones back only once it, or the batches since the
  * last that freed a clean one, have looked at them all. Adds the buffers it
  * looked at to `*scanned`, and sets `*same` to whether it looked at every one,
- * so that a second batch at once would only look at the same.
+ * so that a second batch at once would only look at the same. Once the batches
+ * have met 32 dirty buffers one after another, the flusher is asked to write
+ * every dirty one (`bcache_set_flusher`), as Linux's reclaim wakes its flushers
+ * when all it took off a list was dirty (shrink_inactive_list, mm/vmscan.c).
  */
 uint32_t bcache_scan(uint32_t want, uint32_t scan, int can_write, uint32_t *written,
                      uint32_t *scanned, int *same);
@@ -1073,9 +1076,11 @@ extern unsigned long vm_dirty_bytes;
 
 /** Name the call that wakes the flusher when a dirty mark makes the first
  * dirty buffer of a clean cache or leaves the dirty buffers at or past the
- * background threshold; NULL names none. The call runs under the cache's
- * write lock and must not sleep. */
-void bcache_set_flusher(void (*kick)(void));
+ * background threshold, and as `want` the one that has it write every dirty
+ * buffer, when reclaim's batches have met nothing else (`bcache_scan`); NULL
+ * names none. The first runs under the cache's write lock, the second under
+ * no lock of the cache's, and neither may sleep. */
+void bcache_set_flusher(void (*kick)(void), void (*want)(void));
 
 /** Name the check the cache makes before it reads a block from its device,
  * in the thread that waits for the read: a nonzero answer takes the read as

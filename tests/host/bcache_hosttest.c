@@ -2884,6 +2884,57 @@ static void batch_rows(void)
     bcache_set_limit(BCACHE_BUFFERS);
 }
 
+static int wants; /* the calls that asked the flusher for every dirty buffer */
+
+/** Count a call that asks the flusher for every dirty buffer. */
+static void count_want(void)
+{
+    wants++;
+}
+
+/**
+ * The rows of reclaim's word to the flusher: 32 dirty buffers met one after
+ * another ask it once to write them all, whichever batches met them, and a
+ * clean one between them starts the run again. A walk with no limit, which may
+ * write them itself, asks for nothing.
+ */
+static void stuck_rows(void)
+{
+    uint32_t written, scanned;
+    unsigned i;
+    int same;
+
+    bcache_set_limit(128);
+    bcache_set_flusher(NULL, count_want);
+    batch_fill(40, 0);
+    wants = 0;
+    (void)batch(4, 31, 0, &written, &scanned, &same);
+    check(wants == 0, "31 dirty buffers ask the flusher for nothing");
+    (void)batch(4, 1, 0, &written, &scanned, &same);
+    check(wants == 1, "the next one, in a batch of its own, asks for all");
+    (void)batch(4, 31, 0, &written, &scanned, &same);
+    check(wants == 1, "and 31 more for nothing again");
+
+    batch_fill(20, 1);
+    for (i = 0; i < 20; i++) {
+        dirty_for(&wide, 300 + i, 0, 0);
+    }
+    (void)batch(1, 8, 0, &written, &scanned, &same);
+    wants = 0;
+    (void)batch(2, 40, 0, &written, &scanned, &same);
+    check(wants == 0, "a clean buffer between two runs of dirty ones ends the first");
+
+    batch_fill(40, 0);
+    (void)batch(1, 1, 0, &written, &scanned, &same);
+    wants = 0;
+    (void)bcache_shrink(4, 0, &written);
+    check(wants == 0, "a walk with no limit asks for nothing");
+    bcache_set_flusher(NULL, NULL);
+    bcache_sync(&wide);
+    bcache_invalidate(&wide);
+    bcache_set_limit(BCACHE_BUFFERS);
+}
+
 /** The rows of a file's own writeback, of the blocks written last and what
  * they name, of pointer blocks, of the reserve, of a reclaim after a failed
  * write, of a sort's service point, and of the orders met and the images
@@ -2906,6 +2957,7 @@ static void writeback_rows(void)
     pointer_wait_rows();
     reserve_rows();
     batch_rows();
+    stuck_rows();
     heap_full_rows();
     barred_rows();
     run_flush_rows();

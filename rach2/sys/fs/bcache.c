@@ -156,6 +156,11 @@ static struct bbuf *lru_tail;
  * Under `cache_spin`. */
 static struct bbuf *scan_from;
 static uint32_t scan_dry;
+/* The dirty buffers the batches met one after another, up to the SCAN_STUCK
+ * at which the flusher is asked to write them all (`bcache_scan`): as many as
+ * Linux's reclaim takes off a list at a time (SWAP_CLUSTER_MAX). */
+#define SCAN_STUCK 32u
+static uint32_t scan_stuck;
 static struct bbuf *empties;      /* the buffers keyed to nothing */
 static uint32_t nempties;         /* how many */
 static struct dirty_list dirties; /* the dirty buffers but the firsts */
@@ -189,8 +194,10 @@ static uint32_t fit_gos;
 static uint32_t limit_set; /* a limit given by `bcache_set_limit`, or 0 */
 /* Who wakes the flusher at the first dirty buffer of a clean cache and once
  * the dirty buffers pass the background threshold (`bcache_set_flusher`),
- * or NULL. */
+ * and who has it write every dirty buffer, for reclaim (`bcache_scan`), or
+ * NULL. */
 static void (*flusher_kick)(void);
+static void (*flusher_want)(void);
 /* The check before a read from a device (`bcache_set_read_check`), or
  * NULL. */
 static int (*read_check)(void);
@@ -319,9 +326,10 @@ uint32_t bcache_dirty_count(void)
     return ndirty;
 }
 
-void bcache_set_flusher(void (*kick)(void))
+void bcache_set_flusher(void (*kick)(void), void (*want)(void))
 {
     flusher_kick = kick;
+    flusher_want = want;
 }
 
 void bcache_set_read_check(int (*check)(void))
@@ -7904,6 +7912,7 @@ static uint32_t scan_clean(uint32_t want, uint32_t scan, uint32_t *got, uint32_t
             scan_from = next;
             next = next ? next : lru_head;
             scan_dry++;
+            scan_stuck = b->dirty ? scan_stuck + 1u : 0;
         }
         stat_visits++;
         (*seen)++;
@@ -7969,13 +7978,18 @@ static uint32_t scan_dirty(uint32_t want, uint32_t scan, int budget, uint32_t *w
  * the buffers still wanted. A batch that used up its `scan` leaves the writing
  * pass out, unless the batches have looked at every buffer since the last one
  * they could free (`scan_dry`): then only a write gives one back, and the pass
- * may look at `scan` more. */
+ * may look at `scan` more. That pass is kswapd's and writes the few buffers it
+ * wants. A cache whose clean buffers a shortage has taken holds only dirty
+ * ones, under the background threshold and not old enough for the flusher, and
+ * gave back a hundred a second, while the programs lost their pages at once and
+ * read them again. So a run of SCAN_STUCK dirty buffers, whichever batches met
+ * them, asks the flusher for all. */
 uint32_t bcache_scan(uint32_t want, uint32_t scan, int can_write, uint32_t *written,
                      uint32_t *scanned, int *same)
 {
     struct bbuf *reap = 0;
     uint32_t got = 0, flags, seen = 0, left;
-    int budget = (int)nbufs * 2, dry;
+    int budget = (int)nbufs * 2, dry, stuck;
     uint64_t visits;
 
     flags = cache_lock();
@@ -7983,8 +7997,15 @@ uint32_t bcache_scan(uint32_t want, uint32_t scan, int can_write, uint32_t *writ
     flags = scan_clean(want, scan, &got, &seen, &reap, flags);
     dry = scan_dry >= nbufs - nempties;
     *same = seen >= nbufs;
+    stuck = scan_stuck >= SCAN_STUCK;
+    if (stuck) {
+        scan_stuck = 0;
+    }
     cache_unlock(flags);
     buffers_reap(&reap);
+    if (stuck && flusher_want) {
+        flusher_want();
+    }
     *scanned += seen;
     left = seen < scan ? scan - seen : dry ? scan : 0;
     if (!can_write || got >= want || left == 0) {
