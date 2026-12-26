@@ -6310,8 +6310,9 @@ int bcache_change(struct bbuf *b)
  * gives up. On a device with a journal only what is marked goes, since a
  * neighbour of it may be a block of the log, which is written past the cache:
  * the buffer has its old bytes. -EBUSY for one of which a journal keeps all
- * that has changed, and -EIO for one with data the disk refused. */
-static int write_held(struct bbuf *b, uint32_t flags)
+ * that has changed, and with `whole` -EIO for one with data the disk
+ * refused. */
+static int write_held(struct bbuf *b, uint32_t flags, int whole)
 {
     uint32_t spin;
     int rc;
@@ -6331,7 +6332,7 @@ static int write_held(struct bbuf *b, uint32_t flags)
         cache_unlock(spin);
     }
     rc = b->dirty ? write_buffer_flags(b, flags) : b->kept ? -EBUSY : 0;
-    rc = rc == 0 && b->refused ? -EIO : rc;
+    rc = rc == 0 && whole && b->refused ? -EIO : rc;
     wb_give();
     return rc;
 }
@@ -6340,12 +6341,17 @@ static int write_held(struct bbuf *b, uint32_t flags)
  * writing across the mount's change to read-only. */
 int bcache_write(struct bbuf *b)
 {
-    return write_held(b, 0);
+    return write_held(b, 0, 1);
+}
+
+int bcache_write_beside(struct bbuf *b)
+{
+    return write_held(b, 0, 0);
 }
 
 int bcache_write_unflushed(struct bbuf *b)
 {
-    return write_held(b, BLOCK_REQ_NOFLUSH);
+    return write_held(b, BLOCK_REQ_NOFLUSH, 1);
 }
 
 /** How many of the `n` numbers at `blk`, in rising order, follow the first

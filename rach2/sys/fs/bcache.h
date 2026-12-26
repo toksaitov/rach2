@@ -68,9 +68,10 @@
 #define BCACHE_BLOCK_SECTORS (1u << BCACHE_BLOCK_PLACES)
 #define BCACHE_BLOCK_BYTES   (BCACHE_BLOCK_SECTORS * BLOCK_SECTOR_SIZE)
 #define BCACHE_HOLD_MAX      4
-/* The least part of a buffer that is one file's (`bcache_data`): the smallest
- * block of a volume, in sectors. */
-#define BCACHE_FILE_SECTORS  2u
+/* The least part of a buffer that is one file's (`bcache_data`), in sectors: a
+ * cluster of FAT32 can be one, and so can what KRFFS has between two
+ * headers. */
+#define BCACHE_FILE_SECTORS  1u
 /* A dirty buffer's place in its device's writeback: a `first` buffer reaches
  * the device before any `after` buffer of the device marked after it,
  * whichever path writes; 0 is no place. The marks clear with the write. */
@@ -548,6 +549,11 @@ int bcache_change(struct bbuf *b);
  *         device failed stops at its next metadata write.
  */
 int bcache_write(struct bbuf *b);
+
+/** `bcache_write` for a caller whose own change is no file's data: data of
+ * files beside it in the block that the disk refuses (`bcache_refusals`) is
+ * those files' loss and not this write's failure. */
+int bcache_write_beside(struct bbuf *b);
 
 /**
  * `bcache_write` without the disk's flush: the buffer is clean when the
