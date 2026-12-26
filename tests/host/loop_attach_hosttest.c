@@ -83,6 +83,10 @@ static int failures, depth, opened, refs, active, busy, resolves;
 static int open_error, sync_error, switch_mount, missing, mapped, map_in_sync;
 /* The failed write-backs of the file, and those a sync has reported. */
 static uint32_t file_errors, file_reported;
+/* Whether the disk under the file refuses each write of it, which then fails
+   and is an error of the file; and whether the file is on a type whose writes
+   wait for the disk. */
+static int write_refused, write_waits;
 /* The file's inode number, past 32 bits as a FUSE daemon may give one. */
 #define FILE_INO (((uint64_t)7 << 32) | 5u)
 static char payload[4096], replacement[512], output[512];
@@ -299,6 +303,14 @@ int vfs_ino_err_check(struct vfs_mount *mnt, uint64_t ino, uint32_t *seen)
     return rc;
 }
 
+/** The errors of the file `node` under the number it has now, which is the one
+ * it was attached with. */
+int vfs_node_err_check(struct vfs_mount *mnt, void *node, uint64_t ino, uint32_t *seen)
+{
+    check(node != NULL, "the errors asked for are a file's that is held");
+    return vfs_ino_err_check(mnt, ino, seen);
+}
+
 /** Close the published description. The last put of a removed file asks its
  * disk for blocks, and one that sleeps its caller takes only a thread in a
  * call, which a work's is while it is marked so. */
@@ -342,7 +354,18 @@ int32_t vfs_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t
     struct file_record *f = handle;
 
     (void)mnt;
+    if (write_refused) {
+        file_errors++;
+        return -EIO;
+    }
     return krffs_write_at(krffs_root_region(), &f->at, buf, count, (uint32_t)offset);
+}
+
+/** Whether a write of the file waits for its disk. */
+int vfs_write_waits(const struct vfs_mount *mnt)
+{
+    (void)mnt;
+    return write_waits;
 }
 
 /** Sync the backing file and return `sync_error`; with `map_in_sync` the
@@ -559,6 +582,7 @@ static void reset(void)
     open_error = sync_error = switch_mount = missing = mapped = map_in_sync = 0;
     file_errors = file_reported = 0;
     mount_syncs = data_syncs = 0;
+    write_refused = write_waits = 0;
     waiting = in_read = in_sync = in_farewell = NULL;
     works_pass();
 }
@@ -773,6 +797,36 @@ static void flush_row(void)
     check(loop && loop->flush(loop, NULL) == 0, "flush: the flush after it succeeds");
     check(loops[0].in_flight == 0 && loop_detach(0) == 0 && !depth && !opened && !refs && !active,
           "flush: the attachment detaches whole");
+}
+
+/** A write that the disk under the file refuses fails, where the file's type
+ * waits for its disk, and the flush after it has nothing more to say; a
+ * write-back lost behind it still fails one. On a type that does not wait, the
+ * flush says it too, since the error may be of a write answered before. */
+static void refused_write_row(void)
+{
+    static uint8_t sector[BLOCK_SECTOR_SIZE];
+    block_device_t *loop;
+
+    reset();
+    check(loop_attach(0, "/image", 1) == 0, "refused write: the image attaches");
+    loop = loop_attached_at(0);
+    write_refused = write_waits = 1;
+    check(loop && loop->write(loop, 0, 1, sector) == -EIO, "refused write: the write fails");
+    write_refused = 0;
+    check(loop && loop->flush(loop, NULL) == 0, "refused write: the flush after it does not");
+    file_errors++;
+    check(loop && loop->flush(loop, NULL) == -EIO && loop->flush(loop, NULL) == 0,
+          "refused write: a write-back lost later fails one flush");
+    write_refused = 1;
+    write_waits = 0;
+    check(loop && loop->write(loop, 0, 1, sector) == -EIO,
+          "refused write: so does one that waits not");
+    write_refused = 0;
+    check(loop && loop->flush(loop, NULL) == -EIO && loop->flush(loop, NULL) == 0,
+          "refused write: whose error a flush tells once");
+    check(loop_detach(0) == 0 && !depth && !opened && !refs && !active,
+          "refused write: the attachment detaches whole");
 }
 
 /** A write to a device over a file on a mount with `sync` is answered once the
@@ -1097,6 +1151,7 @@ int main(void)
     moved_row();
     error_rows();
     flush_row();
+    refused_write_row();
     sync_mount_row();
     failed_file_row();
     held_gone_row();
