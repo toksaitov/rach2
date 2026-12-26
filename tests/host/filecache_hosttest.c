@@ -982,7 +982,8 @@ static void row_ahead(void)
 }
 
 /** Below the high watermark a page for a read's window takes the place of the
- * oldest in the cache, and one for a mapping's is still a new one. */
+ * oldest in the cache, and below the min one it gets none; a page for a
+ * mapping's is still a new one. */
 static void row_fault_frames(void)
 {
     static struct open_file ofd;
@@ -1008,6 +1009,19 @@ static void row_fault_frames(void)
     check(p && pages == had - 1u, "and a read's gets the oldest");
     if (p) {
         fc_free(p);
+    }
+    while (frame_free_count() >= mem_wmark_min()) {
+        held[n++] = alloc_user_frame();
+    }
+    had = pages;
+    check(fc_new(0) == NULL && pages == had, "below the min watermark a read's gets none");
+    p = fc_new(1);
+    check(p && pages == had, "and a mapping's a new one still");
+    if (p) {
+        fc_free(p);
+    }
+    while (frame_free_count() + 1u < mem_wmark_high()) {
+        free_frame(held[--n]);
     }
     spin_unlock_irqrestore(&fc_lock, flags);
     had = pages;
