@@ -1073,8 +1073,7 @@ int fuse_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
  * room of the node and of the handle comes before the request (`entry_call`). 0
  * with the node held in `*node`, or a negative errno, ENOSYS when the daemon
  * has no such request. */
-static int create_open(struct vfs_mount *mnt, struct fuse_node *d, const char *name, uint32_t mode,
-                       int flags, void **node)
+static int create_open(struct fuse_node *d, const char *name, uint32_t mode, int flags, void **node)
 {
     struct fuse_args args = {0};
     struct fuse_create_in in;
@@ -1167,7 +1166,7 @@ int fuse_create_open(struct vfs_mount *mnt, void *dir, const char *name, uint32_
         return rc;
     }
     if (!*none && fuse_conn_minor(fs->conn) >= (name ? 12u : 37u)) {
-        rc = create_open(mnt, d, name, mode, flags, node);
+        rc = create_open(d, name, mode, flags, node);
         if (rc != -ENOSYS) {
             return rc;
         }
