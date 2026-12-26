@@ -108,6 +108,8 @@ another area, exceeding
 .Dv RLIMIT_AS ,
 refused by the overcommit policy, below, or requiring a VMA that cannot be
 allocated leaves the break unchanged.
+The last is so only after a wait of four seconds at most for what the
+kernel can take back from its caches.
 The break itself need not be page-aligned.
 .Pp
 Musl's public

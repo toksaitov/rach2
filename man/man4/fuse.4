@@ -1,4 +1,4 @@
-.Dd December 26, 2026
+.Dd December 27, 2026
 .Dt FUSE 4
 .Os
 .Sh NAME
@@ -110,6 +110,8 @@ with the identity of the request once the daemon has the request, and the
 call goes on until the daemon answers the request, with
 .Er EINTR
 if it gave the work up.
+The message has its room from the start of the call, so neither a want of
+memory nor a full queue keeps it from the daemon.
 A daemon may leave
 .Dv FUSE_INTERRUPT
 unanswered.

@@ -1,4 +1,4 @@
-.Dd December 8, 2026
+.Dd December 27, 2026
 .Dt VIDEO4LINUX 4
 .Os
 .Sh NAME
@@ -72,6 +72,10 @@ image rounded up to a page.
 The file that makes them owns the queue until it frees them or closes;
 another file's queue calls fail with
 .Er EBUSY .
+A call that finds no memory for them all waits for what the kernel can take
+back from its caches, for four seconds at most, and then makes as many as
+there is memory for and says how many in
+.Ar count .
 .It Dv VIDIOC_QUERYBUF , VIDIOC_QBUF , VIDIOC_DQBUF
 Describe, queue and dequeue a buffer.
 A dequeued buffer has
@@ -182,7 +186,11 @@ Queueing and dequeueing fail until
 .It Bq Er ENODEV
 The device has gone.
 .It Bq Er ENOMEM
-The kernel cannot allocate a buffer.
+No memory was free for a buffer, or for the transfers of a stream that
+.Dv VIDIOC_STREAMON
+starts, after a wait of four seconds at most for what the kernel can take
+back from its caches.
+The stream is off, and its buffers are still queued.
 .It Bq Er EFAULT
 An argument cannot be read or written.
 .It Bq Er ENOTTY

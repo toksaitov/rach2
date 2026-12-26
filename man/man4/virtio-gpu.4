@@ -1,4 +1,4 @@
-.Dd November 12, 2026
+.Dd December 27, 2026
 .Dt VIRTIO-GPU 4
 .Os
 .Sh NAME
@@ -127,14 +127,19 @@ with
 fails with
 .Er EINVAL .
 .Pp
-A display commit reserves room for its commands before changing plane or
-CRTC state.
+A display commit reserves room for its commands, and makes them, before
+changing plane or CRTC state.
 If it is still waiting for room after five seconds, the commit fails with
 .Er ETIMEDOUT .
 A pending
 .Dv SIGKILL
 ends the wait with
 .Er EINTR .
+One that finds no memory for its commands fails with
+.Er ENOMEM ,
+as
+.Xr drm-kms 7
+says.
 .Pp
 A commit that shows a buffer copies the damaged part of a dumb buffer to
 the host's resource with

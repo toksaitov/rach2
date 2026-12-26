@@ -238,6 +238,11 @@ is 28 for a full disk and 27 for a file at its largest size, at most ten such
 lines in five seconds.
 A file the soft limit stops makes no line.
 .Pp
+A file for which no memory is free at the moment waits, at each step, for
+what the kernel can take back from its caches, for four seconds at most.
+If there is still none the file is not made, or stops there, and the wait
+status has no core bit.
+.Pp
 A file
 .Pa core
 that a loop device stands on is neither removed nor written, and a dump

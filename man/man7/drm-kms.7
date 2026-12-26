@@ -1,4 +1,4 @@
-.Dd November 16, 2026
+.Dd December 27, 2026
 .Dt DRM-KMS 7
 .Os
 .Sh NAME
@@ -70,6 +70,9 @@ checked against the driver's limits, and sorted preferred first, then by
 size, refresh and clock.
 A connected monitor without a usable EDID has the DMT modes up to
 1024x768 at 60 Hz, and a DisplayPort one 640x480 preferred.
+A probe that finds no memory fails with
+.Er ENOMEM
+and leaves the modes of the one before; it never gives a part of them.
 .It Dv DRM_IOCTL_MODE_OBJ_GETPROPERTIES
 An object's property IDs and values.
 .It Dv DRM_IOCTL_MODE_GETPROPERTY
@@ -433,7 +436,10 @@ that the object does not have, a framebuffer of another file, or a blob
 names that does not exist.
 .It Er ENOMEM
 No room for another event in the file's 4096 bytes, or a lease's list of
-more than 4 MiB.
+more than 4 MiB; or no memory was free for the call, a probe or a commit
+among them, after a wait of four seconds at most for what the kernel can
+take back from its caches.
+A commit that fails so has changed nothing.
 .It Er ENOSPC
 A plane's source outside its framebuffer; an ID a lease names twice, or a
 plane a CRTC of it brings.
