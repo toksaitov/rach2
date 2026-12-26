@@ -570,9 +570,8 @@ No finding stays open. What was known before the review is in [its brief](review
 
 Files and volumes:
 
-* A rename of a name to itself, or to another name of the same file, is told to `inotify` as a move, where Linux tells nothing. The installed system has it.
+* After a rename, what a program does through a descriptor that it opened before is told to the `inotify` watch of the directory that the file was in, under its old name, where Linux tells the directory that the file is in now. The file's own watch is told on both. The installed system has it.
 * On ext4, a directory whose blocks lie in more than four pieces, and whose move to another directory fails, can be left with a `..` that leads there, when the block that lists its pieces cannot be read any more. It has its old name, and the volume asks for `e2fsck`, which mends it. The installed system has no ext4.
-* On FAT32 and exFAT `inotify` knows an open file by the number that it had when it was opened. What a program does to it after a rename or a removal is told to who watches the file that has that number now, if there is one. The installed system has it.
 
 Disks:
 
@@ -743,6 +742,9 @@ Files and disks:
 | A long write at 16 TiB or past it could fail on a FUSE mount that keeps writes in memory | It goes to the program in pieces that it can take | `57eb875688` |
 | After a read across 16 TiB of a file on a FUSE mount, bytes from there could be read as the file's first ones, and a write beside them could put them into the file | Nothing from past 16 TiB is kept in memory | `4e296a96cc` |
 | A file on a FUSE mount that was renamed to its own name could be removed, when the program that serves the mount renames by a copy and a removal | The name is looked up, and the program hears nothing of the rename | `dcf175fb37` |
+| A program that watched a file or its directory was told of a move when the file was renamed to its own name, or to another name of the same file | It is told nothing, since nothing changes | `382f05102b` |
+| On FAT32 and exFAT a program that watched a file was told, after a rename or a removal of it, of what was done to the next file with its place in the directory, and no more of its own | The watch follows its file | `9e16c02d12` |
+| On FAT32 and exFAT a watch that was added in the moment its file was renamed could be told of nothing | It is put on the file wherever that is then | `9e16c02d12` |
 
 Memory:
 
