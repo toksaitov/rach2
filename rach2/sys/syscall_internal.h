@@ -329,19 +329,13 @@ int copy_path_exec_at(char *pathbuf, uint32_t size, int dirfd, const char __user
 /**
  * The path `text`, shorter than VFS_PATH_MAX, which the kernel read from a
  * file, in a path page as `copy_path_cwd` makes execve's: the interpreter a
- * script names, joined to the working directory when it is relative, which the
- * page keeps as the walk's start. 0 with the page in `*out`, which the caller
- * gives back with `path_buf_put`, or a negative errno with nothing taken.
+ * script or an ELF image's PT_INTERP names, joined to the working directory
+ * when it is relative, which the page keeps as the walk's start. `*end` says
+ * how it named a directory by its end, which the walk answers for. 0 with the
+ * page in `*out`, which the caller gives back with `path_buf_put`, or a
+ * negative errno with nothing taken.
  */
 int path_from_text(const char *text, char **out, int *end);
-
-/**
- * Make the absolute path `path`, which the kernel read from a file, canonical
- * in place, as `copy_path_cwd` makes execve's, with `*end` saying how it named
- * a directory by its end and a last "." put back: an ELF image's PT_INTERP,
- * whose one walk answers for the end as the program's does. Returns the length.
- */
-int canonicalize_named(char *path, int *end);
 
 /**
  * `vfs_resolve` of `name` with the flags `walk`, for a call whose path named a

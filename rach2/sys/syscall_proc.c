@@ -912,7 +912,7 @@ struct exec_state {
     int path_end;              /* how `path` named a directory by its end */
     char path[VFS_PATH_MAX];
     /* `path` in a path page that keeps the directory a relative path starts
-     * at (`path_buf_set_dir`), for the walk of the program or of a script's
+     * at (`path_buf_set_dir`), for the walk of the program or of an
      * interpreter; NULL once walked. */
     char *walk;
     /* The base name of the first `#!` script, which names the new image's
@@ -2173,6 +2173,21 @@ static int exec_load(struct exec_state *s, uintptr_t bias, elf_image_t *img)
     return rc;
 }
 
+/** Whether the file `s` has open ends within an ELF header of the program's
+ * class. */
+static int exec_file_short(struct exec_state *s)
+{
+    Elf_Ehdr eh;
+    int size = (int)sizeof(eh);
+
+#if ELF_IA32
+    if (s->layout.cls == ELFCLASS32) {
+        size = (int)sizeof(Elf32_Ehdr);
+    }
+#endif
+    return exec_file_read(&s->prog, &eh, (uint32_t)size, 0) < size;
+}
+
 /**
  * Load the interpreter the program's PT_INTERP names into the new address
  * space, as Linux's `load_elf_interp` loads it: a position-independent one,
@@ -2182,15 +2197,17 @@ static int exec_load(struct exec_state *s, uintptr_t bias, elf_image_t *img)
  * AT_BASE, is the distance it was moved by. The interpreter's file takes the
  * program's place in `s->prog`.
  *
- * The path is held to the rule execve's own is (`canonicalize_named`), in
- * the one walk of the open: one that names a directory by its end must
- * reach one, so a file so named is -ENOTDIR and a directory the open's
- * -EACCES, as Linux's open of the interpreter answers. 0, -ENOENT, -ENOTDIR,
- * -EACCES, -ELIBBAD for a file that is not an interpreter this kernel loads
- * or one of another class than the program's, an i386 interpreter of an
- * x86-64 program or the reverse, -ENOMEM for one that would cover the
- * program or for memory its load could not have, -EIO or a mount's error
- * for a read that failed.
+ * The path is held to the rule execve's own is (`path_from_text`), in the one
+ * walk of the open: a relative one starts at the working directory, and one
+ * that names a directory by its end must reach one, so a file so named is
+ * -ENOTDIR and a directory the open's -EACCES, as Linux's open of the
+ * interpreter answers. The address space keeps the path as walked. 0, -ENOENT,
+ * -ENOTDIR, -EACCES, -ELIBBAD for a file that is not an interpreter this kernel
+ * loads or one of another class than the program's, an i386 interpreter of an
+ * x86-64 program or the reverse, -ENOMEM for one that would cover the program
+ * or for memory its load could not have, -EIO for a file shorter than an ELF
+ * header, as Linux's `elf_read` has it, or for a read that failed, or a mount's
+ * error for one.
  */
 static int32_t exec_interp(struct exec_state *s, uintptr_t *base)
 {
@@ -2198,12 +2215,15 @@ static int32_t exec_interp(struct exec_state *s, uintptr_t *base)
     int end;
     int32_t rc;
 
-    rc = canonicalize_named(s->layout.interp, &end);
-    if (rc < 0) {
+    rc = path_from_text(s->layout.interp, &s->walk, &end);
+    if (rc != 0) {
         return rc;
     }
     exec_file_close(&s->prog);
-    rc = exec_open(&s->prog, s->layout.interp, end, EXEC_WALK, NULL, s->mm);
+    rc = exec_open(&s->prog, s->walk, end, EXEC_WALK, NULL, s->mm);
+    mm_set_interp(s->mm, s->walk);
+    path_buf_put(s->walk);
+    s->walk = NULL;
     if (rc != 0) {
         return rc;
     }
@@ -2212,7 +2232,7 @@ static int32_t exec_interp(struct exec_state *s, uintptr_t *base)
     }
     rc = elf_read_layout(exec_file_read, &s->prog, 0, &s->ilayout);
     if (rc != 0) {
-        return exec_load_err(&s->prog, rc, -ELIBBAD);
+        return exec_load_err(&s->prog, rc, exec_file_short(s) ? -EIO : -ELIBBAD);
     }
     exec_told(s->mm, IN_ACCESS); /* the header, then the program headers */
     exec_told(s->mm, IN_ACCESS);
@@ -2374,9 +2394,6 @@ static int32_t exec_build(struct exec_state *s)
     s->mm->start_brk = s->mm->vm.heap_start;
     s->mm->start_stack = s->args.sp;
     k_memcpy(s->mm->auxv, s->args.auxv, sizeof(s->mm->auxv));
-    if (s->layout.interp[0] != '\0') {
-        mm_set_interp(s->mm, s->layout.interp);
-    }
     return 0;
 }
 

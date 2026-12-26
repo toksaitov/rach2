@@ -417,9 +417,9 @@ static int same_text(const char *a, const char *b)
  * load at a base moves its segment, entry and program headers by the base.
  * Without a base it lies below the user window and is refused before a page
  * is taken, as are an unaligned base, a base for an ET_EXEC image, and an
- * interpreter path that is relative or has no NUL. Read as an interpreter
- * is read, without its PT_INTERP, the same image with either path has its
- * layout and names no interpreter.
+ * interpreter path that has no NUL or, with -EACCES, is empty; a relative one
+ * is named as it is. Read as an interpreter is read, without its PT_INTERP, the
+ * same image with either path has its layout and names no interpreter.
  */
 static void dynamic_images(void)
 {
@@ -460,8 +460,10 @@ static void dynamic_images(void)
     CHECK(elf_read_layout(test_read, 0, 0, &lay) == 0 && lay.interp[0] == '\0' &&
           lay.type == ET_DYN && lay.hi == 0x2000u);
     set_interp(0, 0x100u, "ld.so");
-    CHECK(elf_read_layout(test_read, 0, 1, &lay) == -ENOEXEC);
+    CHECK(elf_read_layout(test_read, 0, 1, &lay) == 0 && same_text(lay.interp, "ld.so"));
     CHECK(elf_read_layout(test_read, 0, 0, &lay) == 0 && lay.interp[0] == '\0');
+    img_buf[0x100] = '\0';
+    CHECK(elf_read_layout(test_read, 0, 1, &lay) == -EACCES);
 
     base_image(1);
     set_load(0, 0x100u, 0x08048000u, 0x100u, 0x100u, 5u);

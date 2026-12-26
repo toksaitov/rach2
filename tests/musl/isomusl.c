@@ -27,7 +27,9 @@
  * runs it from the working directory, and is ENOENT in a directory where that
  * path leads nowhere; five scripts, each the interpreter of the one before,
  * run the program with every path in order, named by the first script; six, or
- * a script that names itself, are ELOOP.
+ * a script that names itself, are ELOOP. An ELF program whose PT_INTERP is a
+ * relative path has it from the working directory too, and one whose
+ * interpreter is shorter than an ELF header is EIO.
  *
  * Namespaces and isolation: unshare(CLONE_NEWCGROUP) gives a new
  * /proc/self/ns/cgroup and setns returns to the first; a clone with the flag
@@ -74,6 +76,7 @@
 
 #include "../probe_args.h"
 #include "../probe_report.h"
+#include "interpelf.h"
 
 /* _LINUX_CAPABILITY_VERSION_3, whose data is two words: bits 0-31, 32-40. */
 #define VERSION_3 0x20080522u
@@ -125,6 +128,7 @@
 #define CUT_SCRIPT   "/tmp/isomusl.cut"
 #define SELF_SCRIPT  "/tmp/isomusl.self"
 #define CWD_SCRIPT   "/tmp/isomusl.cwd"
+#define CWD_ELF      "/tmp/isomusl.elf"
 #define SCRIPT_STEM  "/tmp/isomusl.s"
 #define SCRIPTS      6
 #define LONG_ARG     "long arg  kept"
@@ -169,6 +173,8 @@ enum {
     SHEBANG_CWD,
     SHEBANG_NESTED,
     SHEBANG_LOOP,
+    INTERP_CWD,
+    INTERP_SHORT,
     CGROUPNS_UNSHARE,
     CGROUPNS_CLONE,
     CGROUPNS_USER,
@@ -204,6 +210,8 @@ static const struct {
     {"shebang-cwd", "a #! line did not take a relative interpreter from the working directory"},
     {"shebang-nested", "five nested scripts did not run the program with every path"},
     {"shebang-loop", "six nested scripts or a script naming itself were not ELOOP"},
+    {"interp-cwd", "an ELF program did not take a relative PT_INTERP from the working directory"},
+    {"interp-short", "an ELF program whose interpreter ends within its header was not EIO"},
     {"cgroupns-unshare", "unshare and setns of a cgroup namespace did not move the link"},
     {"cgroupns-clone", "a clone with CLONE_NEWCGROUP did not give the child its own namespace"},
     {"cgroupns-user", "user 1000 took a cgroup namespace alone or not with a user namespace"},
@@ -234,6 +242,7 @@ static void cleanup(void)
     unlink(CUT_SCRIPT);
     unlink(SELF_SCRIPT);
     unlink(CWD_SCRIPT);
+    unlink(CWD_ELF);
     for (i = 1; i <= SCRIPTS; i++) {
         snprintf(path, sizeof(path), "%s%d", SCRIPT_STEM, i);
         unlink(path);
@@ -508,6 +517,15 @@ static int image_cwd(void)
     return probe_words() == 3 && word_is(2, CWD_SCRIPT) && word_is(3, "x");
 }
 
+/** The interpreter of the ELF program CWD_ELF, which the process is. */
+static int image_interp(void)
+{
+    char exe[64];
+
+    return probe_words() == 1 && link_of("/proc/self/exe", exe, sizeof(exe)) > 0 &&
+           strcmp(exe, CWD_ELF) == 0;
+}
+
 /** The program at the end of scripts 2 to SCRIPTS: their paths, last
  * first, then the argument the exec gave, and comm the first script's
  * name. */
@@ -563,6 +581,8 @@ static int judge_image(const char *role)
         ok = image_long();
     } else if (strcmp(role, "cwd") == 0) {
         ok = image_cwd();
+    } else if (strcmp(role, "interp") == 0) {
+        ok = image_interp();
     } else if (strcmp(role, "chain") == 0) {
         ok = image_chain();
     } else {
@@ -1020,6 +1040,55 @@ static int row_shebang_loop(void)
     return in_child(shebang_loop);
 }
 
+/** The first child of the interp-cwd row: exec the ELF program in the root. */
+static int interp_cwd(void)
+{
+    if (chdir("/") == 0) {
+        exec_role(CWD_ELF, "interp", NULL, NULL);
+    }
+    return 0;
+}
+
+/** The second child: in /tmp the interpreter's path leads nowhere. */
+static int interp_elsewhere(void)
+{
+    if (chdir("/tmp") != 0) {
+        return 0;
+    }
+    exec_role(CWD_ELF, "interp", NULL, NULL);
+    return errno == ENOENT;
+}
+
+/** The interp-cwd row: an ELF program whose PT_INTERP is this program's path
+ * without the first slash. */
+static int row_interp_cwd(void)
+{
+    int ok =
+        write_elf(CWD_ELF, self + 1) == 0 && in_child(interp_cwd) && in_child(interp_elsewhere);
+
+    unlink(CWD_ELF);
+    return ok;
+}
+
+/** The child of the interp-short row: the exec is EIO. */
+static int interp_short(void)
+{
+    exec_role(CWD_ELF, "interp", NULL, NULL);
+    return errno == EIO;
+}
+
+/** The interp-short row: an ELF program whose interpreter is a script of a few
+ * bytes. */
+static int row_interp_short(void)
+{
+    int ok = write_file(CWD_SCRIPT, "#!/\n", 0755) == 0 && write_elf(CWD_ELF, CWD_SCRIPT) == 0 &&
+             in_child(interp_short);
+
+    unlink(CWD_SCRIPT);
+    unlink(CWD_ELF);
+    return ok;
+}
+
 /* ---- the cgroup namespace ---- */
 
 /** The child of the cgroupns-unshare row: unshare a cgroup namespace and
@@ -1264,13 +1333,14 @@ static int row_personality_exec(void)
 
 /* The rows, in the order of the checks. */
 static int (*const rows[CHECKS])(void) = {
-    row_keepcaps,        row_keepcaps_exec,  row_securebits_lock, row_noroot_exec,
-    row_no_setuid_fixup, row_bounding_exec,  row_per_operation,   row_ambient_service,
-    row_privilege_drop,  row_groups_many,    row_groups_limit,    row_groups_access,
-    row_groups_fork,     row_groups_user,    row_shebang_long,    row_shebang_cut,
-    row_shebang_cwd,     row_shebang_nested, row_shebang_loop,    row_cgroupns_unshare,
-    row_cgroupns_clone,  row_cgroupns_user,  row_uid_fork,        row_fd_proc,
-    row_fd_exec,         row_terminal,       row_seccomp_exec,    row_personality_exec,
+    row_keepcaps,        row_keepcaps_exec,    row_securebits_lock, row_noroot_exec,
+    row_no_setuid_fixup, row_bounding_exec,    row_per_operation,   row_ambient_service,
+    row_privilege_drop,  row_groups_many,      row_groups_limit,    row_groups_access,
+    row_groups_fork,     row_groups_user,      row_shebang_long,    row_shebang_cut,
+    row_shebang_cwd,     row_shebang_nested,   row_shebang_loop,    row_interp_cwd,
+    row_interp_short,    row_cgroupns_unshare, row_cgroupns_clone,  row_cgroupns_user,
+    row_uid_fork,        row_fd_proc,          row_fd_exec,         row_terminal,
+    row_seccomp_exec,    row_personality_exec,
 };
 
 /** Run the isolation checks, or judge the exec child's image when the

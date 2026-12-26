@@ -3417,7 +3417,10 @@ int path_from_text(const char *text, char **out, int *end)
     return path_from_text_dir(AT_FDCWD, text, out, end);
 }
 
-int canonicalize_named(char *path, int *end)
+/** Make the absolute path `path` canonical in place, as `copy_path_at` makes
+ * one, with `*end` saying how it named a directory by its end and a last "."
+ * put back. Returns the length. */
+static int canonicalize_named(char *path, int *end)
 {
     int len;
 

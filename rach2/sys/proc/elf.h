@@ -300,8 +300,9 @@ typedef struct {
 /** Read an image's layout, and with `interp` the interpreter its PT_INTERP
  * names; without it a PT_INTERP is not read, as for an interpreter, whose
  * own one is ignored. 0, -ENOEXEC for an image this kernel does not load, an
- * interpreter path that is not an absolute path within the limit or a file
- * that ends before its headers, or -EIO when a read fails. */
+ * interpreter path without its NUL within the limit or a file that ends before
+ * its headers, -EACCES for an empty interpreter path, or -EIO when a read
+ * fails. */
 int elf_read_layout(elf_read_fn readfn, void *ctx, int interp, elf_layout_t *out);
 
 /** The address at run time of the program header table at file offset

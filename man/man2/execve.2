@@ -30,7 +30,8 @@ which it places at
 .Ad 0x08000000 .
 A program with a
 .Dv PT_INTERP
-segment names its interpreter, the dynamic linker, by absolute path.
+segment names its interpreter, the dynamic linker, by its path, a relative
+one from the working directory of the caller, as on Linux.
 The kernel loads the interpreter too, a position-independent one just
 below
 .Ad 0xB0000000 ,
@@ -691,7 +692,9 @@ limit as described above, a string exceeds 131072 bytes, or the strings a
 script adds do not fit.
 .It Bq Er EACCES
 Search or execute permission was denied, the program or interpreter is
-a directory or on a noexec mount, its path resolves into a synthetic
+a directory or on a noexec mount, a
+.Dv PT_INTERP
+path is empty, the path resolves into a synthetic
 mount other than to a link of
 .Pa /proc/ Ns Ar pid Ns Pa /fd
 whose descriptor is open on a file, or another user's descriptor was
@@ -725,7 +728,10 @@ was given a flag other than
 and
 .Dv AT_EMPTY_PATH .
 .It Bq Er EIO
-Reading the program or file system metadata failed, or the device was removed.
+Reading the program or file system metadata failed, the device was removed,
+or the interpreter a
+.Dv PT_INTERP
+names is shorter than an ELF header.
 .It Bq Er ELIBBAD
 The interpreter a
 .Dv PT_INTERP
@@ -754,10 +760,8 @@ path does not exist.
 .It Bq Er ENOEXEC
 The executable header is invalid and no valid interpreter line is present,
 the interpreter path is empty or runs past the first 256 bytes, the last
-script's interpreter is not a valid ELF executable, a
-.Dv PT_INTERP
-path is relative, or a segment is malformed or lies outside the addresses a
-user image may take: from
+script's interpreter is not a valid ELF executable, or a segment is
+malformed or lies outside the addresses a user image may take: from
 .Ad 0x04000000
 to
 .Ad 0xBFFFF000
