@@ -490,13 +490,15 @@ uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want);
 
 /**
  * `mem_reclaim_in` for a group at its memory.max, which loses a process when
- * this returns 0: it goes on until something came back or every page of each
+ * this returns 0: it goes on until `want` came back or every page of each
  * source was looked at twice, as Linux's try_charge_memcg reclaims from a
- * group's whole lists again and again before mem_cgroup_oom, and while pages of
- * files stay only because a file's lock is held or they are still to be written
- * (`mem_reclaim_busy`), for a second at the most. A SIGKILL ends it.
+ * group's whole lists again and again before mem_cgroup_oom, and, with nothing
+ * back, while pages of files stay only because a file's lock is held or they
+ * are still to be written (`mem_reclaim_busy`), for a second at the most. A
+ * SIGKILL ends it. `*spent` is set when fewer than `want` came back and no such
+ * page is left: the group then has nothing more to give.
  */
-uint32_t mem_reclaim_in_whole(const struct mem_target *t, uint32_t want);
+uint32_t mem_reclaim_in_whole(const struct mem_target *t, uint32_t want, int *spent);
 
 /**
  * At the return to user mode of a process whose charges went past

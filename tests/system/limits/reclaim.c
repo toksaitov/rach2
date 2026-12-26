@@ -1,8 +1,8 @@
 /*
  * Prove memory.high's throttle and reclaim, the reclaim of a mapped file's
- * pages at memory.high and memory.max, and memory.low's protection, as Linux's
- * cgroup v2 gives them, in a disposable RAM boot with swap off or on a
- * partition, and power off.
+ * pages at memory.high and memory.max, the end of a runaway read from the disk,
+ * and memory.low's protection, as Linux's cgroup v2 gives them, in a disposable
+ * RAM boot with swap off or on a partition, and power off.
  */
 
 #define _GNU_SOURCE
@@ -605,6 +605,85 @@ static void check_window(const char *name, const char *key, long slack)
     remove_group("/window");
 }
 
+/** Run this program again from the data partition as the runaway. */
+static void run_runaway(int in, int out, long unused)
+{
+    (void)in;
+    (void)out;
+    (void)unused;
+    execl(DATA "/runaway", "runaway", "runaway", (char *)NULL);
+    _exit(91);
+}
+
+/* Pages of the program that the runaway reads between two pages it takes, as a
+ * larger one runs all over its text, and the count of those it took, in a page
+ * that it so has a private copy of. */
+static const volatile unsigned char own[32][PAGE] = {{1}};
+static volatile long runaway_took = 1;
+
+/** Take memory without end. */
+static void runaway(void)
+{
+    size_t i;
+
+    for (;;) {
+        (void)touch(PAGE);
+        for (i = 0; i < sizeof(own) / sizeof(own[0]); i++) {
+            runaway_took += own[i][0] + 1;
+        }
+    }
+}
+
+/** Copy this program to the data partition, and mount that anew, so that who
+ * runs the copy reads its pages from the disk and is charged for them. */
+static void copy_program(void)
+{
+    static char block[65536];
+    int from = open("/proc/self/exe", O_RDONLY);
+    int to = open(DATA "/runaway", O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    ssize_t n;
+
+    check(from >= 0 && to >= 0, "open the program and its copy");
+    while ((n = read(from, block, sizeof(block))) > 0) {
+        check(write(to, block, (size_t)n) == n, "copy the program");
+    }
+    check(n == 0 && fsync(to) == 0, "copy all of the program");
+    close(from);
+    close(to);
+    check(umount(DATA) == 0 && mount(FILES_DEV, DATA, "ext2", 0, NULL) == 0,
+          "mount the data partition again");
+}
+
+/**
+ * A program that takes memory without end is ended at its group's memory.max,
+ * also when the last pages of files in the group are its own: those come back
+ * from the disk each time that reclaim takes them, so that reclaim never fails.
+ * What reclaim gives back must go to the page that was refused, so the limit
+ * refuses no more often than it has pages.
+ */
+static void check_runaway(void)
+{
+    char limit[32];
+    struct kid k;
+    long long refused;
+    int status;
+
+    copy_program();
+    snprintf(limit, sizeof(limit), "%dM\n", HIGH_MIB);
+    group("/runaway");
+    set("/runaway", "memory.max", limit);
+    k = spawn("/runaway", run_runaway, 0);
+    check(waitpid(k.pid, &status, 0) == k.pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
+          "a runaway read from the disk is ended at its group's limit");
+    close(k.to);
+    close(k.from);
+    check(events("/runaway", "\noom_kill ") == 1, "memory.events counts its end");
+    refused = events("/runaway", "\nmax ");
+    dprintf(1, "reclaim: the limit refused the runaway %lld times\n", refused);
+    check(refused <= HIGH_MIB * MIB / PAGE, "each refusal but the last led to a page");
+    remove_group("/runaway");
+}
+
 /** Take and lock another MiB or page in the load `k`. */
 static void step(const struct kid *k, char cmd)
 {
@@ -703,9 +782,14 @@ static void swap_on(void)
 
 /** Prove memory.high and memory.low, report to the console and power off.
  * Exits with failure when a check or the power-off fails. */
-int main(void)
+int main(int argc, char **argv)
 {
-    int fd = open("/dev/console", O_RDWR);
+    int fd;
+
+    if (argc == 2 && strcmp(argv[1], "runaway") == 0) {
+        runaway();
+    }
+    fd = open("/dev/console", O_RDWR);
 
     if (fd >= 0) {
         dup2(fd, 1);
@@ -731,6 +815,7 @@ int main(void)
     check_high();
     check_window("memory.high", "\nhigh ", HIGH_SLACK);
     check_window("memory.max", "\nmax ", 0);
+    check_runaway();
     dprintf(1, "reclaim: high passed\n");
     check_low();
 

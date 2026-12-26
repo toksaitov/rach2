@@ -1476,10 +1476,21 @@ struct disk_window {
     uint32_t have; /* bit i: page `start + i` is resident, and needs no read */
 };
 
+/** Whether a fault of the disk file of `m` reads the pages round its own too:
+ * not once the file has missed often, nor while a fault that a group's
+ * memory.max refused has yet to come through (`lone_faults`). Reclaim made room
+ * for 32 pages then, the instruction's own often among those it took, and the
+ * pages round them would fill it before the refused fault, or its private copy,
+ * got a frame, each time anew. */
+static int disk_reads_round(const struct filemap *m)
+{
+    return m->ds->misses < DISK_LOTS_MISSED && current_proc->lone_faults == 0;
+}
+
 /**
  * Set `*w` to the pages of the disk file of `m` to read for a fault that
  * found page `pgoff` absent: the read-around window, cut at the file's end,
- * or the page alone once the file has missed often. 0, with nothing set,
+ * or the page alone (`disk_reads_round`). 0, with nothing set,
  * for a file whose pages do not come from the cache's frames: one a shared
  * mapping through a writable descriptor has mapped (`stores`), and one the
  * cache does not keep. The caller holds the file's lock, under which
@@ -1496,7 +1507,7 @@ static int disk_window(const struct filemap *m, uint32_t pgoff, struct disk_wind
     w->start = pgoff;
     w->count = 1;
     w->have = 0;
-    if (m->ds->misses < DISK_LOTS_MISSED) {
+    if (disk_reads_round(m)) {
         while (w->start != 0 && pgoff - w->start < DISK_AROUND / 2u &&
                !shmem_resident(m->sh, w->start - 1u)) {
             w->start--;
@@ -1770,17 +1781,17 @@ static int disk_run_ended(void *arg)
 
 /** Set `*r` to the pages a fault of page `pgoff` of the disk file of `m` reads
  * as one run: those round it that are neither in memory nor being read, from at
- * most half of DISK_AROUND before it, and the page alone once the file has
- * missed often. A stream has its last pages in memory, and so the whole run
- * ahead of it, as Linux's do_async_mmap_readahead reads on by whole windows.
- * The caller holds the file's lock, under which `disk_page_find` has just read
- * the file's size. */
+ * most half of DISK_AROUND before it, or the page alone (`disk_reads_round`). A
+ * stream has its last pages in memory, and so the whole run ahead of it, as
+ * Linux's do_async_mmap_readahead reads on by whole windows. The caller holds
+ * the file's lock, under which `disk_page_find` has just read the file's
+ * size. */
 static void disk_run_pages(const struct filemap *m, uint32_t pgoff, struct disk_read *r)
 {
     uint64_t pages = (m->sh->size + PAGE_SIZE - 1) / PAGE_SIZE;
     uint32_t start = pgoff, end = pgoff + 1u;
 
-    if (m->ds->misses < DISK_LOTS_MISSED) {
+    if (disk_reads_round(m)) {
         while (start != 0 && pgoff - start < DISK_AROUND / 2u &&
                !shmem_resident(m->sh, start - 1u) && !disk_read_of(m->ds, start - 1u)) {
             start--;

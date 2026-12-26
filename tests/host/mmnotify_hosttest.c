@@ -869,13 +869,14 @@ static int any_group(int group, const void *arg)
 
 /** A reclaim for a memory group at its limit, over `walk`: it takes the pages
  * behind a run of locked ones, also when its walk begins behind them and so
- * ends once with nothing; it waits for a file's lock, a second at most; and
- * with no page to take it ends with no wait. The frames it gives back leave the
- * `*n` of `taken`. */
+ * ends once with nothing; it waits for a file's lock, a second at most; with no
+ * page to take it ends with no wait; and it says when the group had fewer than
+ * it wanted. The frames it gives back leave the `*n` of `taken`. */
 static void group_rows(uintptr_t *taken, uint32_t *n)
 {
     static struct filemap_hand hand;
     struct mem_target t;
+    int spent;
 
     k_memset(&t, 0, sizeof(t));
     t.in = any_group;
@@ -886,17 +887,23 @@ static void group_rows(uintptr_t *taken, uint32_t *n)
     walk.clean = 8;
     walk.frames = taken + *n - 8;
     walk.at = LOCKED + 8u;
-    check(mem_reclaim_in_whole(&t, 4) == 4 && walk.clean == 4 && walk.turns == 0,
+    check(mem_reclaim_in_whole(&t, 4, &spent) == 4 && walk.clean == 4 && walk.turns == 0 && !spent,
           "a group's reclaim goes on past the first end of its walk to the pages it wants");
     walk.held = 1;
     walk.unlock_after = 5;
-    check(mem_reclaim_in_whole(&t, 4) == 4 && walk.clean == 0 && walk.turns == 5,
+    check(mem_reclaim_in_whole(&t, 4, &spent) == 4 && walk.clean == 0 && walk.turns == 5 && !spent,
           "and waits for the lock of a file");
     *n -= 8;
-    check(mem_reclaim_in_whole(&t, 4) == 0 && walk.turns == 5, "with no page it ends at once");
+    check(mem_reclaim_in_whole(&t, 4, &spent) == 0 && walk.turns == 5 && spent,
+          "with no page it ends at once");
+    walk.clean = 3;
+    walk.frames = taken + *n - 3;
+    check(mem_reclaim_in_whole(&t, 4, &spent) == 3 && walk.turns == 5 && spent,
+          "a group with fewer pages than it wants has nothing more to give");
+    *n -= 3;
     walk.held = 1;
     walk.unlock_after = 0;
-    check(mem_reclaim_in_whole(&t, 4) == 0 && walk.turns == 5u + TICK_HZ,
+    check(mem_reclaim_in_whole(&t, 4, &spent) == 0 && walk.turns == 5u + TICK_HZ && !spent,
           "and while a lock stays held after a second");
     walk.held = 0;
 }

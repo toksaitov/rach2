@@ -4082,6 +4082,10 @@ static void note_fault(const isr_params_t *params, uintptr_t fault_address)
  * that refused the access, or -1, and, when it returns 0, `*mapped` to
  * whether a region other than a guard holds the address, both for the
  * signal. Returns 1 when the page is backed and allows the access.
+ *
+ * A refused fault runs its instruction again after reclaim, whose own page may
+ * have been among those that went: `refused_page` and `lone_faults` keep the
+ * room for it, where Linux charges again within the fault (try_charge_memcg).
  */
 static int fault_resolve(isr_params_t *params, uintptr_t addr, int write, int *key, int *mapped)
 {
@@ -4090,6 +4094,7 @@ static int fault_resolve(isr_params_t *params, uintptr_t addr, int write, int *k
     uint32_t was_in_call = current_proc->in_syscall;
     int raised = FRAME_IRQ_ON(params) && !kirq_enabled();
     const vma_t *vma;
+    uintptr_t page = addr & ~(uintptr_t)(PAGE_SIZE - 1);
     int resolved;
 
     current_proc->access_mm = NULL; /* a fault takes no lock killably */
@@ -4114,6 +4119,12 @@ static int fault_resolve(isr_params_t *params, uintptr_t addr, int write, int *k
     mm_reap();
     if (raised) {
         arch_irq_disable();
+    }
+    if (!resolved && current_proc->frame_refused) {
+        current_proc->refused_page = page;
+    } else if (current_proc->lone_faults != 0) {
+        current_proc->lone_faults =
+            page == current_proc->refused_page ? 0 : current_proc->lone_faults - 1u;
     }
     current_proc->in_syscall = was_in_call;
     current_proc->access_mm = access;

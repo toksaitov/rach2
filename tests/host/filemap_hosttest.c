@@ -2022,6 +2022,10 @@ static void fault_wait_rows(struct vm_file *f, struct dshare *ds)
     check(fault_once(f, fault_reads, &phys) == 1 && fault_start == 1 && fault_pages == 1,
           "a file that has missed often is read a page at a time");
     ds->misses = 0;
+    cpu_table[0].current->lone_faults = 1;
+    check(fault_once(f, fault_reads, &phys) == 1 && fault_start == 1 && fault_pages == 1,
+          "and so is any while a fault that a group's limit refused waits for its frame");
+    cpu_table[0].current->lone_faults = 0;
 }
 
 /** The faults that the cache's read does not serve, or may not: the page is
@@ -2591,6 +2595,11 @@ static void run_window_rows(void)
     check(run_once(RUN_PAGE, NULL, &phys) == 1 && run_was(RUN_PAGE, RUN_PAGE + 1u) &&
               run_has(RUN_PAGE, RUN_PAGE + 1u, MANY_PAGES, phys),
           "a file that has missed often is read a page at a time");
+    run_file(MANY_PAGES, 0, 0);
+    cpu_table[0].current->lone_faults = 1;
+    check(run_once(RUN_PAGE, NULL, &phys) == 1 && run_was(RUN_PAGE, RUN_PAGE + 1u),
+          "and so is any while a fault that a group's limit refused waits for its frame");
+    cpu_table[0].current->lone_faults = 0;
     run_file(MANY_PAGES, 0, RUN_PAGE);
     model_free = MODEL_HIGH;
     check(run_once(RUN_PAGE, NULL, &phys) == 1 && cache_faults == 1 && runs == 1,

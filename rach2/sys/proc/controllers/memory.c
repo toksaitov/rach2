@@ -620,12 +620,14 @@ static int group_oom(struct memcg *over, uint64_t pages)
  * that `pages` more would put over its limit, whichever group below it they are
  * charged to, until they fit each (`mem_reclaim_in_whole`), as Linux's
  * try_charge_memcg reclaims before it ends a victim and memory_max_write before
- * the write returns; for a refused fault, `direct`, until some came back, after
- * which the fault tries its charge again. Its anonymous pages stay: a page in
- * swap is charged to no group, so a runaway that a limit should end would fill
- * swap first. Returns the record still over its limit once nothing came back,
- * or NULL. The caller holds the group of `m`, which keeps the groups above it
- * and their records.
+ * the write returns; for a refused fault, `direct`, once, after which the fault
+ * tries its charge again. Its anonymous pages stay: a page in swap is charged
+ * to no group, so a runaway that a limit should end would fill swap first.
+ * Returns the record still over its limit once nothing came back, or, for a
+ * fault, once the group had fewer than FAULT_PAGES to give: the last of a
+ * runaway's files are the pages of its own program, which it would read again
+ * without end. NULL otherwise. The caller holds the group of `m`, which keeps
+ * the groups above it and their records.
  */
 static struct memcg *reclaim_until(struct memcg *m, uint64_t pages, int direct)
 {
@@ -633,6 +635,7 @@ static struct memcg *reclaim_until(struct memcg *m, uint64_t pages, int direct)
     struct memcg *over;
     uint64_t short_by;
     uint32_t flags, want;
+    int spent;
 
     t.in = in_group;
     t.files = 1;
@@ -648,7 +651,8 @@ static struct memcg *reclaim_until(struct memcg *m, uint64_t pages, int direct)
         }
         t.hand = &over->hand;
         want = short_by < RECLAIM_MOST ? (uint32_t)short_by + RECLAIM_BATCH : RECLAIM_MOST;
-        if (mem_reclaim_in_whole(&t, direct ? FAULT_PAGES : want) == 0) {
+        if (mem_reclaim_in_whole(&t, direct ? FAULT_PAGES : want, &spent) == 0 ||
+            (direct && spent)) {
             return over;
         }
         if (direct || signal_pending()) {
@@ -659,9 +663,9 @@ static struct memcg *reclaim_until(struct memcg *m, uint64_t pages, int direct)
 
 /** `oom` of mem_charge_ops: a fault refused for a group's limit takes pages of
  * files back from the group and tries again, and ends a victim inside it only
- * when there are none; one with no victim to end waits and tries again, as
- * Linux's does. The caller's group is held meanwhile, since another thread may
- * move the caller out of it. */
+ * when there are fewer than FAULT_PAGES; one with no victim to end waits and
+ * tries again, as Linux's does. The caller's group is held meanwhile, since
+ * another thread may move the caller out of it. */
 static int mc_oom(void)
 {
     struct cgroup *group;
@@ -677,7 +681,7 @@ static int mc_oom(void)
         over = reclaim_until(m, 1, 1);
         rc = over ? MEM_LIMIT_WAIT : MEM_LIMIT_ROOM;
         if (over && !signal_kill_pending()) {
-            (void)group_oom(over, 1);
+            (void)group_oom(over, FAULT_PAGES);
         }
         events_flush();
     }

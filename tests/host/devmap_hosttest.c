@@ -662,10 +662,12 @@ void terminate_current_process(int32_t signo)
 static int oom_faults;
 static size_t wmark_min;
 
-/** Count a fault that found itself without a frame. */
+/** Count a fault that found itself without a frame, and answer it as a group at
+ * its limit that gave pages back. */
 void mem_oom_fault(void)
 {
     oom_faults++;
+    current_proc->lone_faults = 32;
 }
 
 /** 0: memory is never short, so no pre-fault waits for a frame. */
@@ -1095,6 +1097,30 @@ static int share_error_row(int error, int write, int signo, int ooms)
            (signo == 0 || (sent_info.code == BUS_ADRERR && sent_info.addr == fault_cr2));
 }
 
+/** After reclaim made room for a refused fault of the page at VA_FILE, the
+ * faults of other pages count toward the end of the lone reads, and the page's
+ * own ends them once it comes through. The next page has no region. */
+static void lone_fault_rows(void)
+{
+    isr_params_t params;
+
+    k_memset(&params, 0, sizeof(params));
+    params.vector = 14;
+    params.error_code = 0x4;
+    check(share_error_row(-ENOMEM, 0, 0, 1) && current_proc->refused_page == VA_FILE &&
+              current_proc->lone_faults == 32,
+          "a refused fault keeps its page");
+    fault_cr2 = VA_FILE + PAGE_SIZE;
+    _page_fault_handler(&params);
+    check(current_proc->lone_faults == 31, "a fault of another page is one of the lone ones");
+    check(share_error_row(-ENOMEM, 0, 0, 1) && current_proc->lone_faults == 32,
+          "a page refused again has them all again");
+    fault_cr2 = VA_FILE;
+    _page_fault_handler(&params);
+    check((pte_of(&dir_a, VA_FILE) & PTE_P) && current_proc->lone_faults == 0,
+          "and none is left once it has come through");
+}
+
 /**
  * A file's share that fails: a page the file system could not read and one
  * past the file's end raise SIGBUS, in a private and in a shared region and
@@ -1125,6 +1151,7 @@ static void share_error_rows(void)
         check(share_error_row(-EIO, 0, 0, 1), "an I/O error with memory short: reclaim, no signal");
         check(share_error_row(-ENXIO, 0, SIGBUS, 0), "past the end with memory short: SIGBUS");
         wmark_min = 0;
+        lone_fault_rows();
         check(resolve_held(&mm_a, VA_FILE, 0, ~(uintptr_t)0) == 1 &&
                   (pte_of(&dir_a, VA_FILE) & PTE_P),
               "the page faults in once its share succeeds");

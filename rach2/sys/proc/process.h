@@ -595,6 +595,12 @@ struct process {
     /* The frame allocator refused this thread a user page since its last
      * page fault began: the fault is one of memory, not of the address. */
     uint32_t frame_refused;
+    /* The page of the last fault of the thread's that was refused a frame. */
+    uintptr_t refused_page;
+    /* The faults to come that read their page of a file alone
+     * (`disk_reads_round`): LONE_FAULTS once a group at its memory.max has
+     * given pages back for a refused fault, 0 when that one came through. */
+    uint32_t lone_faults;
     /* Nonzero while a fault of the thread's own access to user memory in the
      * kernel is not to be resolved and ends the access, as under Linux's
      * pagefault_disable (`get_user_u32_nofault`, BUFFER_NOFAULT). */

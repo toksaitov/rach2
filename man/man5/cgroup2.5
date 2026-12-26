@@ -177,8 +177,8 @@ The bytes charged to the cgroup and its descendants, and the most since
 the cgroup was made.
 .It Pa memory.max
 The charge past which a page fault in the cgroup takes back pages of files
-charged inside it, mapped or not, and, when there are none to take, ends a
-process in it, chosen as the global choice chooses, or
+charged inside it, mapped or not, and, when there are fewer than 32 to take,
+ends a process in it, chosen as the global choice chooses, or
 .Li max .
 A number takes a
 .Li K ,

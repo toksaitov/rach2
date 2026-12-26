@@ -131,6 +131,11 @@ static struct spinlock oom_spaces_lock = SPINLOCK_INIT_NAMED("oom_spaces");
  * group loses a process: a second, as the machine's own (OOM_STALL_TICKS). */
 #define GROUP_BUSY_TICKS TICK_HZ
 
+/* The faults that read their page of a file alone after a group at its
+ * memory.max gave pages back for a refused one, until that one comes through:
+ * as many as those pages. */
+#define LONE_FAULTS 32u
+
 /* The ticks in a row that a turn of kswapd rests for such pages, a tenth of a
  * second, Linux's VMSCAN_THROTTLE_WRITEBACK. */
 #define KSWAPD_BUSY_RESTS (TICK_HZ / 10u)
@@ -1524,11 +1529,12 @@ static uint32_t group_scan(const struct mem_target *t, int source, uint32_t want
 /**
  * Take back up to `want` frames of the group `t`, looking at no more than `d`
  * says, a batch of each source at a time. Once some came back it ends after as
- * many rounds as those take and GROUP_PASSES more: its caller sees whether they
- * are enough, and the rest of a depth of whole lists would only look for more.
- * Returns the frames freed.
+ * many rounds as those take and GROUP_PASSES more, since its caller sees
+ * whether they are enough, unless `whole` asks for all of `want` or the end of
+ * the depth. Returns the frames freed.
  */
-static uint32_t group_reclaim(const struct mem_target *t, uint32_t want, struct group_depth *d)
+static uint32_t group_reclaim(const struct mem_target *t, uint32_t want, struct group_depth *d,
+                              int whole)
 {
     uint32_t got = 0, ask, freed, flags, rounds = 0;
     uint32_t most = want / RECLAIM_BATCH + GROUP_PASSES;
@@ -1538,7 +1544,7 @@ static uint32_t group_reclaim(const struct mem_target *t, uint32_t want, struct 
     psi_memstall_limit_enter(&pflags);
     current_proc->reclaiming++;
     current_proc->reclaim_for = t;
-    while (got < want && (got == 0 || rounds < most) &&
+    while (got < want && (whole || got == 0 || rounds < most) &&
            (d->left[GROUP_CACHE] | d->left[GROUP_UNMAPPED] | d->left[GROUP_LISTS]) != 0) {
         ask = want - got < RECLAIM_BATCH ? want - got : RECLAIM_BATCH;
         for (i = 0, freed = 0; i < GROUP_SOURCES && freed < ask; i++) {
@@ -1571,19 +1577,20 @@ uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
         d.left[i] = GROUP_PASSES * KSWAPD_SCAN;
     }
     d.ends = 0;
-    return group_reclaim(t, want, &d);
+    return group_reclaim(t, want, &d, 0);
 }
 
 /** Two looks at each page, since one that an entry reached is judged again
  * before it goes: the lists' twice over, as a scan of them for a group shares
  * its looks between the active list and the inactive one. */
-uint32_t mem_reclaim_in_whole(const struct mem_target *t, uint32_t want)
+uint32_t mem_reclaim_in_whole(const struct mem_target *t, uint32_t want, int *spent)
 {
     uint64_t since = tick_count();
     struct lru_counts c;
     struct group_depth d;
     uint32_t got, busy;
 
+    *spent = 0;
     if (!current_proc || want == 0) {
         return 0;
     }
@@ -1600,8 +1607,9 @@ uint32_t mem_reclaim_in_whole(const struct mem_target *t, uint32_t want)
                 4u * (uint32_t)(c.pages[LRU_INACTIVE_ANON] + c.pages[LRU_ACTIVE_ANON]);
         }
         d.ends = 0;
-        got = group_reclaim(t, want, &d);
-        if (got != 0 || low_state()->busy == busy || tick_count() - since >= GROUP_BUSY_TICKS ||
+        got = group_reclaim(t, want, &d, 1);
+        *spent = got < want && low_state()->busy == busy;
+        if (got != 0 || *spent || tick_count() - since >= GROUP_BUSY_TICKS ||
             signal_kill_pending()) {
             return got;
         }
@@ -3585,7 +3593,11 @@ static int refused_reclaim(void)
             balance_kill(OOM_EXHAUSTED);
         }
     }
-    return limit == MEM_LIMIT_ROOM;
+    if (limit != MEM_LIMIT_ROOM) {
+        return 0;
+    }
+    current_proc->lone_faults = LONE_FAULTS;
+    return 1;
 }
 
 void mem_oom_fault(void)
