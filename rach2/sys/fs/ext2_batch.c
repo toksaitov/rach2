@@ -223,8 +223,8 @@ static struct ext2_image *meta_find(struct ext2_mount *em, uint32_t block, int s
         im = &wb->meta[i];
         if (im->block == block) {
             if (im->stage != stage) {
-                klog(KLOG_WARN, "ext2", "block %d is named at two levels of the files' maps",
-                     (int)block);
+                klog(KLOG_WARN, "ext2", "block %llu is named at two levels of the files' maps",
+                     (uint64_t)block);
                 ext2_mark_error(em);
                 *rc = -EIO;
                 return 0;
