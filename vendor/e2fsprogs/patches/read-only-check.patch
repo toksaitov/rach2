@@ -1,0 +1,144 @@
+e2fsck -n: what it found and left, and tables that it may not move.
+
+The passes begin with the volume marked valid, and an answer of "no" takes
+the mark away, by which the end says that errors are left. The mark was made
+after the look at the resize inode, so that `e2fsck -fn` asked whether to
+make a wrong one again, answered "no" itself and ended with status 0. The
+mark is made before that look now, and after the superblock's checks, which
+take it away to ask for a full check.
+
+A group whose descriptor names no block for its bitmaps or its inodes gets
+new ones at the end of pass 1, and the check starts over. With -n nothing of
+that reaches the disk, so the check met the same group and started over
+without end. It goes on with -n now, and ends where it would read the
+bitmaps, with "illegal bitmap block(s)" and status 12.
+
+--- a/e2fsck/pass1.c
++++ b/e2fsck/pass1.c
+@@ -2112,7 +2112,7 @@
+ 		ctx->ea_block_quota_inodes = 0;
+ 	}
+ 
+-	if (ctx->invalid_bitmaps)
++	if (ctx->invalid_bitmaps && !(ctx->options & E2F_OPT_READONLY))
+ 		handle_fs_bad_blocks(ctx);
+ 
+ 	/* We don't need the block_ea_map any more */
+--- a/e2fsck/unix.c
++++ b/e2fsck/unix.c
+@@ -2014,6 +2014,11 @@
+ 	if (ctx->flags & E2F_FLAG_SIGNAL_MASK)
+ 		fatal_error(ctx, 0);
+ 	check_if_skip(ctx);
++
++	/*
++	 * Mark the system as valid, 'til proven otherwise
++	 */
++	ext2fs_mark_valid(fs);
+ 	check_resize_inode(ctx);
+ 	if (bad_blocks_file)
+ 		read_bad_blocks_file(ctx, bad_blocks_file, replace_bad_blocks);
+@@ -2022,11 +2027,6 @@
+ 	if (ctx->flags & E2F_FLAG_SIGNAL_MASK)
+ 		fatal_error(ctx, 0);
+ 
+-	/*
+-	 * Mark the system as valid, 'til proven otherwise
+-	 */
+-	ext2fs_mark_valid(fs);
+-
+ 	retval = ext2fs_read_bb_inode(fs, &fs->badblocks);
+ 	if (retval) {
+ 		log_out(ctx, _("%s: %s while reading bad blocks inode\n"),
+--- a/tests/f_resize_inode_no/expect
++++ b/tests/f_resize_inode_no/expect
+@@ -0,0 +1,41 @@
++e2fsck -fn
++Resize inode not valid.  Recreate? no
++
++Pass 1: Checking inodes, blocks, and sizes
++Pass 2: Checking directory structure
++Pass 3: Checking directory connectivity
++Pass 4: Checking reference counts
++Pass 5: Checking group summary information
++
++test_filesys: ********** WARNING: Filesystem still has errors **********
++
++test_filesys: 11/256 files (0.0% non-contiguous), 474/32768 blocks
++Exit status is 4
++e2fsck -fy
++Resize inode not valid.  Recreate? yes
++
++Pass 1: Checking inodes, blocks, and sizes
++Pass 2: Checking directory structure
++Pass 3: Checking directory connectivity
++Pass 4: Checking reference counts
++Pass 5: Checking group summary information
++Free blocks count wrong for group #0 (8030, counted=8031).
++Fix? yes
++
++Free blocks count wrong (32293, counted=32294).
++Fix? yes
++
++
++test_filesys: ***** FILE SYSTEM WAS MODIFIED *****
++test_filesys: 11/256 files (0.0% non-contiguous), 474/32768 blocks
++Exit status is 1
++e2fsck -fn
++Pass 1: Checking inodes, blocks, and sizes
++Pass 2: Checking directory structure
++Pass 3: Checking directory connectivity
++Pass 4: Checking reference counts
++Pass 5: Checking group summary information
++test_filesys: 11/256 files (0.0% non-contiguous), 474/32768 blocks
++Exit status is 0
++e2fsck -fn, lost descriptors
++0
+--- a/tests/f_resize_inode_no/name
++++ b/tests/f_resize_inode_no/name
+@@ -0,0 +1 @@
++e2fsck -n leaves a resize inode and lost descriptors, and says so
+--- a/tests/f_resize_inode_no/script
++++ b/tests/f_resize_inode_no/script
+@@ -0,0 +1,41 @@
++if ! test -x $DEBUGFS_EXE; then
++	echo "$test_name: $test_description: skipped (no debugfs)"
++	return 0
++fi
++
++OUT=$test_name.log
++EXP=$test_dir/expect
++
++# The resize inode without its blocks, as a resize2fs that was stopped while
++# it made the inode again leaves it.
++rm -f $TMPFILE
++dd if=/dev/zero of=$TMPFILE bs=1k count=0 seek=32768 > /dev/null 2>&1
++$MKE2FS -Fq -t ext2 -b 1024 -N 256 $TMPFILE 32768 > /dev/null 2>&1
++dind=`$DEBUGFS -R "stat <7>" $TMPFILE 2> /dev/null | \
++	sed -n 's/.*(DIND):\([0-9]*\).*/\1/p'`
++$DEBUGFS -w -R "sif <7> blocks 2" $TMPFILE > /dev/null 2>&1
++dd if=/dev/zero of=$TMPFILE bs=1k seek=$dind count=1 conv=notrunc > /dev/null 2>&1
++for opt in -fn -fy -fn; do
++	echo "e2fsck $opt"
++	$FSCK $opt -N test_filesys $TMPFILE 2>&1
++	echo "Exit status is $?"
++done > $OUT.new
++
++# A superblock that does not open, and descriptors of zeros behind the first
++# backup.  A check that may not write goes over them once.
++dd if=/dev/zero of=$TMPFILE bs=1 seek=1080 count=2 conv=notrunc > /dev/null 2>&1
++dd if=/dev/zero of=$TMPFILE bs=1 seek=8390720 count=64 conv=notrunc > /dev/null 2>&1
++echo "e2fsck -fn, lost descriptors" >> $OUT.new
++$FSCK -fn -N test_filesys $TMPFILE 2>&1 | head -1000 | \
++	grep -c "^Restarting" >> $OUT.new
++
++sed -f $cmd_dir/filter.sed $OUT.new > $OUT
++rm -f $TMPFILE $OUT.new
++if cmp -s $OUT $EXP; then
++	echo "$test_name: $test_description: ok"
++	touch $test_name.ok
++else
++	echo "$test_name: $test_description: failed"
++	diff $DIFF_OPTS $EXP $OUT > $test_name.failed
++fi
++unset OUT EXP opt dind

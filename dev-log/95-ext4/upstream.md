@@ -218,9 +218,20 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Found: 2026-12-26 on the testing PC, milestone 95, task #7153: a grow in recovery was stopped while `resize2fs` wrote the resize inode anew. `fix_resize_inode` sets the inode's count to one block and zeroes its double indirect block before it makes the inode again (`resize/resize2fs.c:2818` and `2834`). Rach2's check at the mount reported the blocks that inode no longer named, and `e2fsck -fn` ended with 0. The descriptor's checksum was met the same day in task #7208, where a driver made to leave out the checksum of `uninit_bg` passed a host test that read the status alone.
 * Reproduction: `mke2fs -q -t ext2 -b 1024 v.img 16M`; `debugfs -R 'stat <7>' v.img` names the block after `(DIND)`; `debugfs -w -R 'sif <7> blocks 2' v.img`; `dd if=/dev/zero of=v.img bs=1024 seek=BLOCK count=1 conv=notrunc`; `e2fsck -fn v.img; echo $?` prints the question and 0, and `e2fsck -fp v.img; echo $?` prints 4. For a descriptor: `mke2fs -q -t ext4 -b 4096 -O ^metadata_csum,^metadata_csum_seed,^orphan_file,^64bit,uninit_bg w.img 32M`; `printf '\0\0' | dd of=w.img bs=1 seek=4126 conv=notrunc`; `e2fsck -fn w.img; echo $?` prints the question and 0.
 * Evidence: the steps above on Ubuntu with 1.47.2 on 2026-12-26; in a Rach2 guest with 1.47.4, the volume of a grow stopped by `TEST_IO_BLOCK=5 TEST_IO_WRITE_ABORT=1 growroot`, whose record no commit keeps; the row `resize_unnamed_row` of `tests/host/ext2_hosttest.c`.
-* Rach2: nothing in e2fsprogs. `run` of `tests/system/ext2cut/check.py` and `sound` of `tests/host/compat/ext2_volume_host.c` look for the words on the descriptors beside the status. The mount's check counts such blocks by themselves and marks the volume for e2fsck since `e43615f5b1`. `growroot` run again on such a volume stops at its `e2fsck -f -p` and does not grow it.
-* Status: unreported.
-* Next: read `unix.c` on the branch master, which was not done; then report it to linux-ext4 with the steps.
+* Rach2: `vendor/e2fsprogs/patches/read-only-check.patch` marks the volume valid before the look at the resize inode, with the test `f_resize_inode_no` in upstream's form. For the descriptors `run` of `tests/system/ext2cut/check.py` and `sound` of `tests/host/compat/ext2_volume_host.c` look for the words beside the status. The mount's check counts such blocks by themselves and marks the volume for e2fsck since `e43615f5b1`, and `growroot` run again on such a volume mends it and grows it.
+* Status: unreported. `unix.c` on the branch master, read on 2026-12-26, has the same order.
+* Next: report it to linux-ext4 with the steps and the patch.
+
+## e2fsck -n starts over without end on a group whose descriptor names no bitmap
+
+* Project: e2fsprogs 1.47.4, `e2fsprogs-1.47.4.tar.gz` with SHA-256 `da274408...3b96`, which `vendor/e2fsprogs` pins.
+* Fails: `e2fsck -fn` of a volume whose superblock does not open and whose first backup has descriptors of zeros behind it prints pass 1 and "Restarting e2fsck from the beginning..." again and again and never ends. A descriptor that names no block for a bitmap or for the inodes sets `invalid_bitmaps`; at the end of pass 1 `handle_fs_bad_blocks` (`e2fsck/pass1.c:2116`) gives the group new blocks and asks for a new start. With `-n` nothing of that is written, so the next start reads the same descriptors.
+* Found: 2026-12-26 on the testing PC, milestone 95, task #7193, among the states of a grow that was cut once in `resize2fs` and once more in the `e2fsck -fy` that mends it.
+* Reproduction: `mke2fs -q -t ext2 -b 1024 -N 256 v.img 32M`; `dd if=/dev/zero of=v.img bs=1 seek=1080 count=2 conv=notrunc` takes the magic number; `dd if=/dev/zero of=v.img bs=1 seek=8390720 count=64 conv=notrunc` takes the first descriptors behind the backup in block 8193; `timeout 10 e2fsck -fn v.img | grep -c ^Restarting`.
+* Evidence: the test `f_resize_inode_no` of the patch below, whose last line is 0 with the patch and the number of starts in 1,000 lines without it.
+* Rach2: `vendor/e2fsprogs/patches/read-only-check.patch` leaves out the new blocks and the new start when nothing may be written. The check then ends where it would read the bitmaps, with status 12.
+* Status: unreported. `pass1.c` on the branch master, read on 2026-12-26, has the same lines.
+* Next: report it to linux-ext4 with the steps and the patch.
 
 ## KVM under Hyper-V stands at a software interrupt it delivers again
 
