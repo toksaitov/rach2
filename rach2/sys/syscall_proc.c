@@ -8674,7 +8674,9 @@ static int mlock_allowed(void)
  * The change of `sys_brk` to the break `req` of the regions `vm`, under
  * the regions' lock held to write: the break the call returns, with
  * `*populate` set when [*old_top, *new_top) is to be brought in once the
- * lock is let go.
+ * lock is let go. The old break has changed nothing; when it is for want of
+ * memory the call is marked (`call_refused`), since no other refusal here
+ * asks for any.
  */
 static long brk_change(vm_space_t *vm, uintptr_t req, uintptr_t *old_top_out,
                        uintptr_t *new_top_out, int *populate)
@@ -8730,13 +8732,16 @@ static long brk_change(vm_space_t *vm, uintptr_t req, uintptr_t *old_top_out,
  * RLIMIT_AS, or if there is no room for a region. brk(0) is below the heap's
  * start, so it reads the break. This is the contract musl's allocator relies
  * on when it issues SYS_brk (it compares the return to its request; musl's
- * public brk() never issues the call). The heap is the demand-paged range
- * [heap_start, page_up(brk)), which mprotect may have cut into regions of
- * different protection: growing adds a read-write region at the top, which
- * merges with a read-write top piece, and shrinking removes the range above
- * the new top and frees its pages. Under mlockall(MCL_FUTURE) the growth is
- * locked and counts against RLIMIT_MEMLOCK, past which the break stays, and
- * its pages are brought in unless MCL_ONFAULT was given, as on Linux.
+ * public brk() never issues the call). The call gives no error, so one that
+ * was refused memory for the region waits for it here, with the lock let go,
+ * and tries again (`refusal_wait`), as Linux's allocator reclaims before it
+ * fails. The heap is the demand-paged range [heap_start, page_up(brk)), which
+ * mprotect may have cut into regions of different protection: growing adds a
+ * read-write region at the top, which merges with a read-write top piece, and
+ * shrinking removes the range above the new top and frees its pages. Under
+ * mlockall(MCL_FUTURE) the growth is locked and counts against RLIMIT_MEMLOCK,
+ * past which the break stays, and its pages are brought in unless MCL_ONFAULT
+ * was given, as on Linux.
  */
 long sys_brk(isr_params_t *params)
 {
@@ -8745,14 +8750,18 @@ long sys_brk(isr_params_t *params)
     long rc;
     int populate = 0;
     uintptr_t old_top, new_top;
+    uint64_t since = 0;
 
     if (!current_proc || !current_proc->mm) {
         return -ESRCH;
     }
-    regions_balance();
-    mm = regions_begin();
-    rc = brk_change(&mm->vm, req, &old_top, &new_top, &populate);
-    regions_end(mm);
+    do {
+        regions_balance();
+        mm = regions_begin();
+        refusals_forget();
+        rc = brk_change(&mm->vm, req, &old_top, &new_top, &populate);
+        regions_end(mm);
+    } while (rc != (long)req && refusal_wait(&since));
     if (populate) {
         (void)vm_populate(old_top, new_top, NULL);
     }
