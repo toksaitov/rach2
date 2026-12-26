@@ -37,7 +37,9 @@
  * mark, direct reclaim asks the shrinkers, the last registered first, for what
  * the caches did not give, one batch of 32 frames at most, and lets none
  * sleep; above it no one is asked. The unmapped pages of mapped files are
- * asked for their part of a batch while swap takes the rest, and a turn of
+ * asked for their part of a batch while swap takes the rest, a few buffers for
+ * theirs without swap until a round of direct reclaim finds no frame, and a
+ * turn of
  * kswapd that gets nothing goes on until their walk has come round: past a run
  * of locked pages to the clean ones behind it, with a share that comes to
  * nothing too, and no longer when a file's lock is held. Two faults of one
@@ -88,17 +90,20 @@
 /* ---- the caches reclaim asks first: they give nothing ---- */
 
 static int irq_on, in_call;
+/* The buffers of the buffer cache, and the most frames it was asked for at
+ * once. */
+static uint32_t cached_buffers, buffers_asked;
 
-/** Nothing, and nothing looked at. */
+/** Nothing, from buffers that may give a frame at the next pass. */
 uint32_t bcache_scan(uint32_t want, uint32_t scan, int can_write, uint32_t *written,
                      uint32_t *scanned, int *same)
 {
-    (void)want;
     (void)scan;
     (void)can_write;
     (void)written;
     (void)scanned;
-    *same = 1;
+    buffers_asked = want > buffers_asked ? want : buffers_asked;
+    *same = 0;
     return 0;
 }
 
@@ -116,10 +121,10 @@ uint64_t bcache_changes(void)
     return 0;
 }
 
-/** No buffer held. */
+/** `cached_buffers` buffers. */
 uint32_t bcache_resident(void)
 {
-    return 0;
+    return cached_buffers;
 }
 
 /** No buffer to spare. */
@@ -274,21 +279,19 @@ uint32_t lru_shrink(uint32_t want, uint32_t file, uint32_t scan, int give_way, u
     return 0;
 }
 
-/** Without swap the anonymous lists cannot be reclaimed and reclaim asks the
- * caches in their order. */
+/** Without swap the anonymous lists cannot be reclaimed. */
 int lru_anon_reclaimable(void)
 {
     return swap_on;
 }
 
-/** `file_share` of the batch to the file side; not reached while
- * `lru_anon_reclaimable` says no. */
+/** `file_share` of the batch to the file side, all of it without swap. */
 uint32_t lru_file_share(size_t caches, int equal, size_t *lists)
 {
     (void)caches;
     (void)equal;
     *lists = listed_files;
-    return file_share;
+    return swap_on ? file_share : LRU_SHARE_ONE;
 }
 
 /** No working set to read back. */
@@ -880,6 +883,51 @@ static void kswapd_rows(void)
     }
 }
 
+/** Without swap a few buffers beside many pages of mapped files are asked for
+ * their part of a batch while the pages give frames and in every batch of
+ * kswapd's, so that the buffers that say where a file lies stay in memory while
+ * its pages turn over, and for all of it once a round of direct reclaim has
+ * found no frame. */
+static void buffer_rows(void)
+{
+    static uintptr_t taken[FRAMES];
+    static process_t thread;
+    uint32_t n = drain(taken, FRAMES), i, got;
+
+    cached_buffers = 64;
+    proc_a_cred.euid = 1000;
+    irq_on = in_call = 1;
+    held_files = 8192;
+    walk.frames = taken + n - 64u;
+    walk.clean = 64;
+    buffers_asked = 0;
+    mem_balance();
+    n -= 64u - walk.clean;
+    check(walk.clean < 64u && buffers_asked <= 1u,
+          "without swap a few buffers are not asked for a batch that mapped files' pages give");
+    n += drain(taken + n, FRAMES - n);
+    walk.clean = 0;
+    buffers_asked = 0;
+    mem_balance();
+    check(buffers_asked > 1u, "and are asked for all of it when a direct round found no frame");
+    proc_a_cred.euid = 0;
+    in_call = 0;
+    kswapd_proc = &thread;
+    mem_start();
+    buffers_asked = 0;
+    got = kswapd_turn(LOCKED, 0, taken, n, 1);
+    check(got == 0 && walk.passes != 0 && buffers_asked <= 1u,
+          "but not by kswapd, whose batches give nothing while a file's lock is held");
+    kswapd_proc = NULL;
+    mem_start();
+    irq_on = 0;
+    cached_buffers = 0;
+    k_memset(&walk, 0, sizeof(walk));
+    for (i = 0; i < n; i++) {
+        free_frame(taken[i]);
+    }
+}
+
 /** Direct reclaim, below the min mark, asks the shrinkers, the last
  * registered first, for what the caches did not give, one batch of 32
  * frames at most and short of the high mark, and lets none sleep, since
@@ -1433,6 +1481,7 @@ int main(int argc, char **argv)
     unmapped_rows();
     file_frames_rows();
     kswapd_rows();
+    buffer_rows();
     lock_rows();
     whole_rows();
     walk_rows();

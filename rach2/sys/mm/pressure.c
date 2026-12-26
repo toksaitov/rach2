@@ -1136,54 +1136,55 @@ static void names_ask(void)
 /**
  * Ask the caches, the unmapped pages of mapped files after them, and then each
  * registered shrinker until `want` frames came back, the page lists last;
- * returns how many came back. While the anonymous lists can be reclaimed
- * (`lru_anon_reclaimable`), each of the first four is asked for its part of the
- * file side's share (`lru_file_share`, with `a->equal`), by its size, and the
- * page lists for their file lists' part and the rest of `want` of their
+ * returns how many came back. Each of the first four is asked for its part of
+ * the file side's share (`lru_file_share`, with `a->equal`), by its size, and
+ * the page lists for their file lists' part and the rest of `want` of their
  * anonymous lists, so that every source of the file side turns over at one
  * rate, as Linux's page cache and its buffers age on the same file lists. Were
  * the unmapped pages asked for all of `want`, a file that a program reads
  * through a moving window would go while cold anonymous pages stood; after a
  * batch that gave nothing they are asked for one frame at the least, since
- * kswapd's turn waits for their walk to come round. Otherwise the four are
- * asked in their order for all of `want`, then the page lists' file lists,
- * since nothing is weighed against them. The name cache is asked first in a
- * round that may write, kswapd's (`names_ask`).
+ * kswapd's turn waits for their walk to come round.
+ *
+ * While the anonymous lists cannot be reclaimed (`lru_anon_reclaimable`), the
+ * share is all of `want`, and the page lists are asked for whatever the four
+ * did not give. Were the buffer cache asked for all of `want` first, the few
+ * buffers that say where a mapped file lies would go at each batch, and each
+ * read of that file would wait for them under the file's lock, which keeps
+ * reclaim from its pages: the batches would then give nothing and take those
+ * buffers again. Only a round of direct reclaim that found no frame asks the
+ * four in their order for all of `want`, since a program may be ended after it;
+ * kswapd goes on past its rounds that give nothing (`reclaim_to`). The name
+ * cache is asked first in a round that may write, kswapd's (`names_ask`).
  */
 static uint32_t sources_round(uint32_t want, struct reclaim_ask *a)
 {
     struct mem_shrinker *s;
     size_t size[CACHE_SOURCES], caches = 0, lists;
-    uint32_t got = 0, share, owed[CACHE_SOURCES], part, file = want, flags;
+    uint32_t got = 0, share, owed[CACHE_SOURCES], part, file, flags;
     int i;
 
     if (a->can_write) {
         names_ask();
     }
-    if (!lru_anon_reclaimable()) {
-        for (i = 0; i < CACHE_SOURCES && got < want; i++) {
-            got += source_ask(&cache_sources[i], want - got, 0, a);
+    for (i = 0; i < CACHE_SOURCES; i++) {
+        size[i] = cache_pages(i);
+        caches += size[i];
+    }
+    share = lru_file_share(caches, a->equal, &lists);
+    flags = spin_lock_irqsave(&counts_lock);
+    for (i = 0; i < CACHE_SOURCES; i++) {
+        owed[i] = file_part(want, share, size[i], caches + lists, &file_carry[i]);
+    }
+    file = file_part(want, share, lists, caches + lists, &file_carry[CACHE_SOURCES]);
+    spin_unlock_irqrestore(&counts_lock, flags);
+    for (i = 0; i < CACHE_SOURCES; i++) {
+        part = owed[i] < want - got ? owed[i] : want - got;
+        if (i == UNMAPPED_SOURCE && part == 0 && a->equal && got < want) {
+            part = 1;
         }
-    } else {
-        for (i = 0; i < CACHE_SOURCES; i++) {
-            size[i] = cache_pages(i);
-            caches += size[i];
-        }
-        share = lru_file_share(caches, a->equal, &lists);
-        flags = spin_lock_irqsave(&counts_lock);
-        for (i = 0; i < CACHE_SOURCES; i++) {
-            owed[i] = file_part(want, share, size[i], caches + lists, &file_carry[i]);
-        }
-        file = file_part(want, share, lists, caches + lists, &file_carry[CACHE_SOURCES]);
-        spin_unlock_irqrestore(&counts_lock, flags);
-        for (i = 0; i < CACHE_SOURCES; i++) {
-            part = owed[i] < want - got ? owed[i] : want - got;
-            if (i == UNMAPPED_SOURCE && part == 0 && a->equal && got < want) {
-                part = 1;
-            }
-            if (part != 0) {
-                got += source_ask(&cache_sources[i], part, 0, a);
-            }
+        if (part != 0) {
+            got += source_ask(&cache_sources[i], part, 0, a);
         }
     }
     for (s = shrinker_first(); s; s = shrinker_next(s)) {
@@ -1192,6 +1193,11 @@ static uint32_t sources_round(uint32_t want, struct reclaim_ask *a)
             break;
         }
         got += source_ask(s, want - got, file, a);
+    }
+    if (got == 0 && !a->can_write && !lru_anon_reclaimable()) {
+        for (i = 0; i < CACHE_SOURCES && got < want; i++) {
+            got += source_ask(&cache_sources[i], want - got, 0, a);
+        }
     }
     return got;
 }
