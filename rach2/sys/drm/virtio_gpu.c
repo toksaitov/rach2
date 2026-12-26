@@ -1594,8 +1594,8 @@ int32_t vgpu_dma_frames_wait(struct virtio_gpu_device *vg, uint32_t pages, uint6
  * fail, as Linux allocates its commands with __GFP_NOFAIL: while the DMA
  * pool has no page it waits for the pages started commands hold
  * (`vgpu_dma_wait`) and asks again. NULL when the wait gives up or
- * VGPU_WAIT_NS pass. A commit's steps, whose room is reserved, use
- * vgpu_cmd_new.
+ * VGPU_WAIT_NS pass. A commit's steps take commands made so before the swap
+ * (`commit_cmd`).
  */
 struct virtio_gpu_cmd *vgpu_cmd_new_wait(struct virtio_gpu_device *vg, struct virtqueue *vq,
                                          uint32_t type, uint32_t req_len)
@@ -1993,16 +1993,44 @@ static void vgpu_read_displays(struct virtio_gpu_device *vg)
     }
 }
 
+/**
+ * A command of `type` and `req_len` bytes on queue `vq` for a step of the
+ * commit `state`, not yet started: one of those `vgpu_commit_prepare` made,
+ * with no fence on the cursor queue, as vgpu_cmd_new gives none there. NULL
+ * only for the commit of a device that is unplugged, which prepares none, when
+ * a new one finds no memory. Process context.
+ */
+static struct virtio_gpu_cmd *commit_cmd(struct drm_atomic_state *state, struct virtqueue *vq,
+                                         uint32_t type, uint32_t req_len)
+{
+    struct virtio_gpu_device *vg = to_vg(state->dev);
+    struct virtio_gpu_cmd *cmd = (struct virtio_gpu_cmd *)state->commit_cmds;
+
+    if (!cmd) {
+        return vgpu_cmd_new(vg, vq, type, req_len);
+    }
+    state->commit_cmds = cmd->next;
+    cmd->next = NULL;
+    cmd->vq = vq;
+    cmd_req(cmd, struct virtio_gpu_ctrl_hdr)->type = type;
+    cmd->sg[0].len = req_len;
+    if (vq != vg->ctrlq) {
+        vgpu_cmd_unfence(cmd);
+    }
+    return cmd;
+}
+
 /** SET_SCANOUT: scanout `scanout` shows rectangle `r` of resource `res`, or
  * nothing for 0. Unfenced and not waited for, as Linux's
  * virtio_gpu_cmd_set_scanout. Without `notify` it is queued for the notify
- * of the flush that follows it (vgpu_cmd_queue). A commit's step: may
- * sleep. */
-static void vgpu_set_scanout(struct virtio_gpu_device *vg, uint32_t scanout, uint32_t res,
+ * of the flush that follows it (vgpu_cmd_queue). A step of the commit
+ * `state`: may sleep. */
+static void vgpu_set_scanout(struct drm_atomic_state *state, uint32_t scanout, uint32_t res,
                              struct virtio_gpu_rect r, int notify)
 {
-    struct virtio_gpu_cmd *cmd = vgpu_cmd_new(vg, vg->ctrlq, VIRTIO_GPU_CMD_SET_SCANOUT,
-                                              sizeof(struct virtio_gpu_set_scanout));
+    struct virtio_gpu_cmd *cmd =
+        commit_cmd(state, to_vg(state->dev)->ctrlq, VIRTIO_GPU_CMD_SET_SCANOUT,
+                   sizeof(struct virtio_gpu_set_scanout));
     struct virtio_gpu_set_scanout *req;
 
     if (!cmd) {
@@ -2026,14 +2054,15 @@ static void vgpu_set_scanout(struct virtio_gpu_device *vg, uint32_t scanout, uin
  * `scanout` shows rectangle `r` of the blob `bo` read as the framebuffer
  * `fb`, XRGB8888 alone, which the device calls B8G8R8X8. Unfenced and not
  * waited for, as Linux's, and queued for the flush that follows it
- * (vgpu_cmd_queue). A commit's step: may sleep.
+ * (vgpu_cmd_queue). A step of the commit `state`: may sleep.
  */
-static void vgpu_set_scanout_blob(struct virtio_gpu_device *vg, uint32_t scanout,
+static void vgpu_set_scanout_blob(struct drm_atomic_state *state, uint32_t scanout,
                                   struct virtio_gpu_object *bo, const struct drm_framebuffer *fb,
                                   struct virtio_gpu_rect r)
 {
-    struct virtio_gpu_cmd *cmd = vgpu_cmd_new(vg, vg->ctrlq, VIRTIO_GPU_CMD_SET_SCANOUT_BLOB,
-                                              sizeof(struct virtio_gpu_set_scanout_blob));
+    struct virtio_gpu_cmd *cmd =
+        commit_cmd(state, to_vg(state->dev)->ctrlq, VIRTIO_GPU_CMD_SET_SCANOUT_BLOB,
+                   sizeof(struct virtio_gpu_set_scanout_blob));
     struct virtio_gpu_set_scanout_blob *req;
     int i;
 
@@ -2056,14 +2085,12 @@ static void vgpu_set_scanout_blob(struct virtio_gpu_device *vg, uint32_t scanout
     vgpu_cmd_queue(cmd);
 }
 
-/** A TRANSFER_TO_HOST_2D of rectangle `r` of resource `res`, whose first
- * pixel lies `offset` bytes into its backing, not yet started; NULL with no
- * memory. */
-static struct virtio_gpu_cmd *vgpu_transfer_cmd(struct virtio_gpu_device *vg, uint32_t res,
-                                                uint64_t offset, struct virtio_gpu_rect r)
+/** Make `cmd`, new, a TRANSFER_TO_HOST_2D of rectangle `r` of resource `res`,
+ * whose first pixel lies `offset` bytes into its backing. Returns `cmd`, not
+ * yet started, and NULL for NULL, a command there was no memory for. */
+static struct virtio_gpu_cmd *vgpu_transfer_fill(struct virtio_gpu_cmd *cmd, uint32_t res,
+                                                 uint64_t offset, struct virtio_gpu_rect r)
 {
-    struct virtio_gpu_cmd *cmd = vgpu_cmd_new(vg, vg->ctrlq, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
-                                              sizeof(struct virtio_gpu_transfer_to_host_2d));
     struct virtio_gpu_transfer_to_host_2d *req;
 
     if (cmd) {
@@ -2077,6 +2104,17 @@ static struct virtio_gpu_cmd *vgpu_transfer_cmd(struct virtio_gpu_device *vg, ui
     return cmd;
 }
 
+/** The TRANSFER_TO_HOST_2D of `vgpu_transfer_fill` for a step of the commit
+ * `state` (`commit_cmd`). */
+static struct virtio_gpu_cmd *commit_transfer(struct drm_atomic_state *state, uint32_t res,
+                                              uint64_t offset, struct virtio_gpu_rect r)
+{
+    return vgpu_transfer_fill(commit_cmd(state, to_vg(state->dev)->ctrlq,
+                                         VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
+                                         sizeof(struct virtio_gpu_transfer_to_host_2d)),
+                              res, offset, r);
+}
+
 /**
  * RESOURCE_FLUSH of rectangle `r` of resource `res` to the scanouts that
  * show it, unfenced and not waited for, as Linux's
@@ -2086,12 +2124,14 @@ static struct virtio_gpu_cmd *vgpu_transfer_cmd(struct virtio_gpu_device *vg, ui
  * commit that waited for a fenced flush would hold back its event until
  * QEMU's next poll of virgl's fences (vgpu_cmd_unfence) on every frame.
  * Its notify carries the commands the plane update queued before it, and is
- * made even when the flush has no memory. A commit's step: may sleep.
+ * made even when the flush has no memory. A step of the commit `state`: may
+ * sleep.
  */
-static void vgpu_flush(struct virtio_gpu_device *vg, uint32_t res, struct virtio_gpu_rect r)
+static void vgpu_flush(struct drm_atomic_state *state, uint32_t res, struct virtio_gpu_rect r)
 {
-    struct virtio_gpu_cmd *cmd = vgpu_cmd_new(vg, vg->ctrlq, VIRTIO_GPU_CMD_RESOURCE_FLUSH,
-                                              sizeof(struct virtio_gpu_resource_flush));
+    struct virtio_gpu_device *vg = to_vg(state->dev);
+    struct virtio_gpu_cmd *cmd = commit_cmd(state, vg->ctrlq, VIRTIO_GPU_CMD_RESOURCE_FLUSH,
+                                            sizeof(struct virtio_gpu_resource_flush));
     struct virtio_gpu_resource_flush *req;
 
     if (!cmd) {
@@ -3125,21 +3165,79 @@ static int damage_merged(const struct drm_plane_state *old, const struct drm_pla
     return r->x1 < r->x2 && r->y1 < r->y2;
 }
 
+/** Release the reserve after programming, when the queued commands count
+ * their own pages, and free the commands no step took. The commit lock is
+ * held. */
+static void vgpu_commit_cleanup(struct drm_atomic_state *state)
+{
+    struct virtio_gpu_device *vg = to_vg(state->dev);
+    struct virtio_gpu_cmd *cmd;
+    uint32_t flags;
+
+    while ((cmd = (struct virtio_gpu_cmd *)state->commit_cmds) != NULL) {
+        state->commit_cmds = cmd->next;
+        vgpu_cmd_free(cmd);
+    }
+    if (state->commit_pages) {
+        flags = spin_lock_irqsave(&vg->lock);
+        vg->commit_reserved -= state->commit_pages;
+        spin_unlock_irqrestore(&vg->lock, flags);
+        state->commit_pages = 0;
+        wake_all();
+    }
+}
+
+/** Make `count` commands for the steps of the commit `state`, which name their
+ * types and queues as they take them (`commit_cmd`): 0, or -ENOMEM with those
+ * made left to `vgpu_commit_cleanup`. */
+static int32_t commit_cmds_make(struct drm_atomic_state *state, uint32_t count)
+{
+    struct virtio_gpu_device *vg = to_vg(state->dev);
+    struct virtio_gpu_cmd *cmd;
+
+    while (count-- > 0) {
+        cmd = vgpu_cmd_new_wait(vg, vg->ctrlq, VIRTIO_GPU_CMD_RESOURCE_FLUSH,
+                                sizeof(struct virtio_gpu_resource_flush));
+        if (!cmd) {
+            return vg->dead ? -ENODEV : -ENOMEM;
+        }
+        cmd->next = (struct virtio_gpu_cmd *)state->commit_cmds;
+        state->commit_cmds = cmd;
+    }
+    return 0;
+}
+
+/** The commands the update of a plane from `old` to `ps` may send, of the
+ * pages reserved for it: one to copy a dumb buffer to the host, but for a
+ * cursor that shows the one it did, and then the cursor's own, or the primary
+ * plane's SET_SCANOUT and flush. */
+static uint32_t plane_cmds(const struct drm_plane_state *old, const struct drm_plane_state *ps)
+{
+    const struct virtio_gpu_object *bo = ps->fb ? vgpu_bo(ps->fb->obj[0]) : NULL;
+    int cursor = ps->plane->type == DRM_PLANE_TYPE_CURSOR;
+
+    return (bo && bo->dumb && (!cursor || ps->fb != old->fb) ? 1u : 0u) + (cursor ? 1u : 2u);
+}
+
 /**
  * Reserve one page for each possible display command before swapping the
  * state: up to three for a primary plane, two for a cursor and one for a
- * CRTC disable. The look for room and the reserve are one step under the
- * device's lock. As Linux waits for room in its queues, wait for answers here,
- * for up to VGPU_WAIT_NS or until SIGKILL. The commit can then fail before
- * its plane state or events are published. Unplug's shutdown needs no
- * reserve, since the device will reset and return the pages. Returns 0,
- * -EINTR, -ETIMEDOUT, -ENODEV or -EBUSY if the caller cannot wait.
+ * CRTC disable; and make the commands (`commit_cmds_make`), so that a commit
+ * that finds no memory for them fails before the swap, and its call waits for
+ * reclaim and commits again (`syscall_refused_again`), as Linux's allocator
+ * waits for each, where a step without its command would leave the frame or
+ * the cursor off the screen. The look for room and the reserve are one step
+ * under the device's lock. As Linux waits for room in its queues, wait for
+ * answers here, for up to VGPU_WAIT_NS or until SIGKILL. The commit can then
+ * fail before its plane state or events are published. Unplug's shutdown needs
+ * no reserve, since the device will reset and return the pages. Returns 0,
+ * -EINTR, -ETIMEDOUT, -ENODEV, -ENOMEM or -EBUSY if the caller cannot wait.
  */
 static int32_t vgpu_commit_prepare(struct drm_atomic_state *state)
 {
     struct virtio_gpu_device *vg = to_vg(state->dev);
     struct vgpu_room_wait w;
-    uint32_t pages = 0;
+    uint32_t pages = 0, cmds = 0;
     int64_t until = dma_fence_now() + VGPU_WAIT_NS;
     int32_t rc;
     int i;
@@ -3152,6 +3250,7 @@ static int32_t vgpu_commit_prepare(struct drm_atomic_state *state)
 
         if (ps && (ps->crtc || state->planes_old[i]->crtc)) {
             pages += ps->plane->type == DRM_PLANE_TYPE_CURSOR ? 2 : 3;
+            cmds += plane_cmds(state->planes_old[i], ps);
         }
     }
     for (i = 0; i < DRM_MAX_CRTCS; i++) {
@@ -3159,6 +3258,7 @@ static int32_t vgpu_commit_prepare(struct drm_atomic_state *state)
 
         if (cs && drm_atomic_crtc_needs_modeset(cs) && state->crtcs_old[i]->active) {
             pages++;
+            cmds++;
         }
     }
     if (!pages) {
@@ -3182,23 +3282,11 @@ static int32_t vgpu_commit_prepare(struct drm_atomic_state *state)
         }
     }
     state->commit_pages = pages;
-    return 0;
-}
-
-/** Release the reserve after programming, when the queued commands count
- * their own pages. The commit lock is held. */
-static void vgpu_commit_cleanup(struct drm_atomic_state *state)
-{
-    struct virtio_gpu_device *vg = to_vg(state->dev);
-    uint32_t flags;
-
-    if (state->commit_pages) {
-        flags = spin_lock_irqsave(&vg->lock);
-        vg->commit_reserved -= state->commit_pages;
-        spin_unlock_irqrestore(&vg->lock, flags);
-        state->commit_pages = 0;
-        wake_all();
+    rc = commit_cmds_make(state, cmds);
+    if (rc != 0) {
+        vgpu_commit_cleanup(state);
     }
+    return rc;
 }
 
 /**
@@ -3206,12 +3294,11 @@ static void vgpu_commit_cleanup(struct drm_atomic_state *state)
  * no framebuffer or the CRTC off, the scanout shows nothing; otherwise the
  * damaged rectangle of a dumb buffer goes to the host, the scanout is set
  * again, with SET_SCANOUT_BLOB for a blob, when the framebuffer, the source
- * or the mode changed, and the
- * rectangle is flushed to the screen, unwaited (vgpu_flush). A framebuffer
- * whose object's deferred backing failed after the check (`obj_failed`),
- * while a nonblocking commit waited for its fences, shows nothing too, and
- * goes in no command. The commit reserved room for these commands in
- * `vgpu_commit_prepare`. May sleep.
+ * or the mode changed, and the rectangle is flushed to the screen, unwaited
+ * (vgpu_flush). A framebuffer whose object's deferred backing failed after the
+ * check (`obj_failed`), while a nonblocking commit waited for its fences,
+ * shows nothing too, and goes in no command. The commit reserved room for
+ * these commands and made them in `vgpu_commit_prepare`. May sleep.
  */
 static void primary_update(struct drm_plane *plane, struct drm_atomic_state *state)
 {
@@ -3220,7 +3307,6 @@ static void primary_update(struct drm_plane *plane, struct drm_atomic_state *sta
     struct virtio_gpu_output *o = crtc_output(ps->crtc ? ps->crtc : old->crtc);
     struct drm_crtc_state *cs;
     struct virtio_gpu_object *bo;
-    struct virtio_gpu_device *vg;
     struct virtio_gpu_cmd *cmd;
     struct drm_framebuffer *fb = ps->fb;
     struct drm_rect r;
@@ -3229,10 +3315,9 @@ static void primary_update(struct drm_plane *plane, struct drm_atomic_state *sta
     if (!o) {
         return;
     }
-    vg = o->vg;
     bo = fb ? vgpu_bo(fb->obj[0]) : NULL;
     if (!fb || !o->crtc.state->active || (bo && obj_failed(bo))) {
-        vgpu_set_scanout(vg, o->index, 0, rect_of(0, 0, ps->src_w >> 16, ps->src_h >> 16), 1);
+        vgpu_set_scanout(state, o->index, 0, rect_of(0, 0, ps->src_w >> 16, ps->src_h >> 16), 1);
         return;
     }
     if (!damage_merged(old, ps, &r)) {
@@ -3240,9 +3325,9 @@ static void primary_update(struct drm_plane *plane, struct drm_atomic_state *sta
     }
     res = bo ? bo->res_id : 0;
     if (bo && bo->dumb) {
-        cmd = vgpu_transfer_cmd(vg, res,
-                                (uint64_t)r.x1 * fb->info->cpp[0] + (uint64_t)r.y1 * fb->pitches[0],
-                                rect_of_drm(&r));
+        cmd = commit_transfer(state, res,
+                              (uint64_t)r.x1 * fb->info->cpp[0] + (uint64_t)r.y1 * fb->pitches[0],
+                              rect_of_drm(&r));
         if (cmd) {
             vgpu_cmd_queue(cmd);
         }
@@ -3255,12 +3340,12 @@ static void primary_update(struct drm_plane *plane, struct drm_atomic_state *sta
             rect_of(ps->src_x >> 16, ps->src_y >> 16, ps->src_w >> 16, ps->src_h >> 16);
 
         if (bo && bo->blob_mem) {
-            vgpu_set_scanout_blob(vg, o->index, bo, fb, src);
+            vgpu_set_scanout_blob(state, o->index, bo, fb, src);
         } else {
-            vgpu_set_scanout(vg, o->index, res, src, 0);
+            vgpu_set_scanout(state, o->index, res, src, 0);
         }
     }
-    vgpu_flush(vg, res, rect_of_drm(&r));
+    vgpu_flush(state, res, rect_of_drm(&r));
 }
 
 /**
@@ -3270,7 +3355,8 @@ static void primary_update(struct drm_plane *plane, struct drm_atomic_state *sta
  * Both go on the cursor queue. A framebuffer whose object's deferred
  * backing failed after the check (`obj_failed`) goes as none, with
  * UPDATE_CURSOR at each update, which hides the cursor. The commit
- * reserved room for these commands in `vgpu_commit_prepare`. May sleep.
+ * reserved room for these commands and made them in `vgpu_commit_prepare`.
+ * May sleep.
  */
 static void cursor_update(struct drm_plane *plane, struct drm_atomic_state *state)
 {
@@ -3279,28 +3365,26 @@ static void cursor_update(struct drm_plane *plane, struct drm_atomic_state *stat
     struct virtio_gpu_output *o = crtc_output(ps->crtc ? ps->crtc : old->crtc);
     struct virtio_gpu_object *bo = ps->fb ? vgpu_bo(ps->fb->obj[0]) : NULL;
     struct virtio_gpu_update_cursor *req;
-    struct virtio_gpu_device *vg;
     struct virtio_gpu_cmd *cmd;
     int update;
 
     if (!o) {
         return;
     }
-    vg = o->vg;
     update = ps->fb != old->fb;
     if (bo && obj_failed(bo)) {
         bo = NULL;
         update = 1;
     }
     if (bo && bo->dumb && update) {
-        cmd = vgpu_transfer_cmd(vg, bo->res_id, 0, rect_of(0, 0, ps->crtc_w, ps->crtc_h));
+        cmd = commit_transfer(state, bo->res_id, 0, rect_of(0, 0, ps->crtc_w, ps->crtc_h));
         if (cmd) {
             (void)vgpu_cmd_send_wait(cmd, NULL, 0);
         }
     }
-    cmd = vgpu_cmd_new(vg, vg->cursorq,
-                       update ? VIRTIO_GPU_CMD_UPDATE_CURSOR : VIRTIO_GPU_CMD_MOVE_CURSOR,
-                       sizeof(struct virtio_gpu_update_cursor));
+    cmd = commit_cmd(state, o->vg->cursorq,
+                     update ? VIRTIO_GPU_CMD_UPDATE_CURSOR : VIRTIO_GPU_CMD_MOVE_CURSOR,
+                     sizeof(struct virtio_gpu_update_cursor));
     if (!cmd) {
         klog(KLOG_WARN, "virtio_gpu", "scanout %u: no memory for the cursor", o->index);
         return;
@@ -3322,8 +3406,7 @@ static void crtc_disable(struct drm_crtc *crtc, struct drm_atomic_state *state)
 {
     struct virtio_gpu_output *o = crtc_output(crtc);
 
-    (void)state;
-    vgpu_set_scanout(o->vg, o->index, 0, rect_of(0, 0, 0, 0), 1);
+    vgpu_set_scanout(state, o->index, 0, rect_of(0, 0, 0, 0), 1);
 }
 
 static const struct drm_plane_funcs primary_funcs = {vgpu_plane_check, primary_update, NULL};
@@ -3830,8 +3913,10 @@ static int32_t vgpu_transfer_to_host_ioctl(struct drm_device *dev, void *data,
         drm_gem_object_put(obj);
         return -EINVAL;
     }
-    cmd = vgpu_transfer_cmd(to_vg(dev), bo->res_id, args->offset,
-                            rect_of(args->box.x, args->box.y, args->box.w, args->box.h));
+    cmd = vgpu_transfer_fill(
+        vgpu_cmd_new(to_vg(dev), to_vg(dev)->ctrlq, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
+                     sizeof(struct virtio_gpu_transfer_to_host_2d)),
+        bo->res_id, args->offset, rect_of(args->box.x, args->box.y, args->box.w, args->box.h));
     if (!cmd) {
         rc = -ENOMEM;
     } else {

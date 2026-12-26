@@ -2104,6 +2104,7 @@ static void commit_queue(struct commit_work *w, struct drm_atomic_state *state)
     w->queue = sets_mode(state) ? modeset_queue : flip_queue;
     w->state = *state;
     state->commit_pages = 0;
+    state->commit_cmds = NULL;
     k_memset(state->planes_old, 0, sizeof(state->planes_old));
     k_memset(state->planes_new, 0, sizeof(state->planes_new));
     k_memset(state->crtcs_old, 0, sizeof(state->crtcs_old));
