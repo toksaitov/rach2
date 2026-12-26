@@ -10,7 +10,8 @@
  * happens, and a read returns the queue as `struct inotify_event` records. A
  * watch of a directory also reports what happens to the names in it: a file
  * made, removed or moved, and the data events of a file opened by a name that
- * is in it now, under that name as it is now.
+ * is in it now, under that name as it is now, but for the reads and writes of a
+ * device or a FIFO, of which its own watches alone hear.
  *
  * The file systems do not know of it. The calls that change a file tell it:
  * the namespace operations of `vfs.c` with the mount, the directory's inode

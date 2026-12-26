@@ -158,24 +158,24 @@ where root may change them, as
 .Xr proc 5
 says.
 .Pp
-Where Linux differs: a device node, in
-.Pa /dev
-or made by
-.Xr mknod 2 ,
-and a FIFO report no
-.Dv IN_ACCESS
+The reads and writes of a device node or a FIFO are reported to its own
+watches, and not to its directory's.
+A program that
+.Xr execve 2
+runs is opened and read by the call, and closed when the last process that
+runs it ends.
+.Pp
+Where Linux differs: a node of
+.Pa /proc
 or
-.Dv IN_MODIFY ;
+.Pa /sys
+reports nothing;
 on the KRFFS boot root, in an
 .Li mqueue
 file system and in cgroup2 a file is gone for its watches when its last link
-is removed, where Linux waits for its last close;
-a
-.Xr truncate 2
-of a path and a change of a file's attributes through a symbolic link are
-reported to the file's own watches, and not to its directory's; and so is
-what is done through a descriptor of a directory that was opened while its
-file system had no watch and is removed since.
+is removed, where Linux waits for its last close; and what is done through a
+descriptor of a directory that was opened while its file system had no watch
+and is removed since is reported to the directory's own watches alone.
 .Sh RETURN VALUES
 .Fn inotify_init ,
 .Fn inotify_init1
