@@ -1,6 +1,7 @@
 /* PRIME sharing, cache identity and lifetimes over the real GEM and dma-buf
- * code, the cache's set by handle id and its hash's growth, an export during
- * the last put of an earlier dma-buf, and vgem's fences on a buffer another
+ * code, the cache's set by handle id and its hash's growth, an import and an
+ * export whose handle another thread closes meanwhile, an export during the
+ * last put of an earlier dma-buf, and vgem's fences on a buffer another
  * device imports, with their calls' locks; frames, descriptor tables, device
  * regions and the commit worker are host models.
  * host-deps: rach2/sys/tick.c
@@ -952,6 +953,114 @@ static void cache_growth(void)
     CHECK(!exporter.objects && locks_free(), "the exports go with their handles");
 }
 
+extern void (*host_spin_hook)(struct spinlock *lock); /* called before each take of a lock */
+
+/* The other thread of the two rows below: before the take number `close_at`
+ * of the lock of `close_file`'s handles it closes the handle `close_id`, and
+ * with `close_next` gives its number to that object. `close_done` says that
+ * the handle was there. */
+static struct drm_file *close_file;
+static struct drm_gem_object *close_next;
+static uint32_t close_id;
+static int close_at, close_done;
+
+/** Run the other thread at its turn. */
+static void close_beside(struct spinlock *lock)
+{
+    uint32_t id = 0;
+
+    if (lock != &close_file->objects.lock || --close_at != 0) {
+        return;
+    }
+    host_spin_hook = NULL;
+    close_done = drm_gem_handle_delete(close_file, close_id) == 0;
+    if (close_done && close_next) {
+        CHECK(!drm_gem_handle_create(close_file, close_next, &id) && id == close_id,
+              "the number closed goes to the next handle");
+    }
+}
+
+/** Have the other thread close `id` of `file` at the take `at`, and give its
+ * number to `next` unless that is NULL. */
+static void close_turn(struct drm_file *file, uint32_t id, struct drm_gem_object *next, int at)
+{
+    close_file = file;
+    close_id = id;
+    close_next = next;
+    close_at = at;
+    close_done = 0;
+    host_spin_hook = close_beside;
+}
+
+/** An import beside a thread that closes its handle, whose number it knows
+ * from an earlier import, before each take of the table's lock in turn, and
+ * one that gives the number to another object too: every import succeeds, and
+ * the other object keeps its handle. The first import on the file makes the
+ * hash of dma-bufs too. */
+static void import_beside_close(void)
+{
+    struct drm_prime_handle args = {0, 0, -1};
+    uint32_t source, other;
+    struct drm_gem_object *obj = new_object(&source), *next = new_object(&other);
+    int at, take, rc, all = 1, kept = 1, fd = export_fd(&a, source, DRM_RDWR);
+
+    args.fd = fd;
+    for (take = 0; take < 2; take++) {
+        for (at = 1; at <= 12; at++) {
+            close_turn(&b, 1, take ? next : NULL, at);
+            rc = drm_prime_fd_to_handle_ioctl(&exporter, &args, &b);
+            host_spin_hook = NULL;
+            all &= rc == 0 && locks_free();
+            kept &= !close_done || !take || drm_handle_find(&b.objects, 1) == next;
+            kept &= close_done || drm_handle_find(&b.objects, 1) == obj;
+            drm_gem_release(&b);
+        }
+    }
+    CHECK(all, "an import succeeds when another thread closes its new handle");
+    CHECK(kept, "an import closes no handle that another thread was given");
+    fd_free(&table, fd);
+    drm_gem_release(&a);
+    CHECK(!exporter.objects && locks_free(), "the imports closed beside leave nothing");
+}
+
+/** An export beside such a thread: once it has found the handle's object, the
+ * export succeeds with that object's dma-buf, and the object that got the
+ * number is not taken for it. */
+static void export_beside_close(void)
+{
+    struct drm_prime_handle args = {0, DRM_RDWR, -1};
+    uint32_t handle, other;
+    struct drm_gem_object *obj, *next = new_object(&other);
+    struct dma_buf *buf;
+    int at, take, rc, all = 1, right = 1;
+
+    for (take = 0; take < 2; take++) {
+        for (at = 1; at <= 8; at++) {
+            obj = new_object(&handle);
+            drm_gem_object_get(obj);
+            args.handle = handle;
+            close_turn(&a, handle, take ? next : NULL, at);
+            rc = drm_prime_handle_to_fd_ioctl(&exporter, &args, &a);
+            host_spin_hook = NULL;
+            /* A close before the first take comes before the lookup. */
+            all &= rc == (at > 1 || take ? 0 : -ENOENT) && locks_free();
+            if (rc == 0) {
+                buf = slots[args.fd].priv;
+                right &= buf->priv == (at > 1 ? obj : next);
+                right &=
+                    drm_handle_prime_find(&a.objects, buf) == (!close_done || at == 1 ? handle : 0);
+                fd_free(&table, args.fd);
+            }
+            drm_gem_handle_delete(&a, handle);
+            drm_gem_object_put(obj);
+        }
+    }
+    CHECK(all, "an export succeeds when another thread closes its handle");
+    CHECK(right, "such an export gives the object it found, and caches it on no other's handle");
+    drm_gem_release(&a);
+    CHECK(!exporter.objects && locks_free(), "the exports closed beside leave nothing");
+}
+
 /* The handle `b` has to the object of the two rows below, and the
  * descriptor of the export made through it. */
 static uint32_t beside_handle;
@@ -1190,6 +1299,8 @@ int main(void)
     one_import();
     cache_by_id();
     cache_growth();
+    import_beside_close();
+    export_beside_close();
     export_beside_release();
     export_after_release();
     unmappable();

@@ -245,17 +245,16 @@ static struct drm_handle **prime_rehash(struct drm_handles *t, struct drm_handle
     return old;
 }
 
-int32_t drm_handle_set_prime(struct drm_handles *t, uint32_t id, const void *object,
-                             struct dma_buf *buf)
+/** Give `t` the buckets one more cache wants, allocated with its lock let
+ * go: 0, or -ENOMEM when it has none and gets none, since a table whose
+ * growth finds no memory keeps those it has. After a 0 the table has buckets
+ * until its end, so `prime_link` cannot fail. */
+static int32_t prime_room(struct drm_handles *t)
 {
-    struct drm_handle **b = NULL, **old = NULL, **link, *h;
-    uint32_t n = 0, want, flags;
-    int32_t rc;
+    struct drm_handle **b = NULL, **old = NULL;
+    uint32_t n = 0, want, flags = spin_lock_irqsave(&t->lock);
+    int32_t rc = 0;
 
-    /* Buckets are allocated with the lock let go; a table whose growth
-     * finds no memory keeps the buckets it has, and only the first set
-     * fails for it. */
-    flags = spin_lock_irqsave(&t->lock);
     for (;;) {
         want = prime_buckets_wanted(t);
         if (want == t->prime_buckets) {
@@ -272,25 +271,46 @@ int32_t drm_handle_set_prime(struct drm_handles *t, uint32_t id, const void *obj
         b = (struct drm_handle **)kzalloc(n * sizeof(*b));
         flags = spin_lock_irqsave(&t->lock);
         if (!b) {
-            if (!t->prime) {
-                spin_unlock_irqrestore(&t->lock, flags);
-                return -ENOMEM;
-            }
+            rc = t->prime ? 0 : -ENOMEM;
             break;
         }
-    }
-    h = handle_at(t, id);
-    rc = !h || !h->object || h->object != object ? -ENOENT : h->prime ? -EEXIST : 0;
-    if (rc == 0) {
-        link = &t->prime[prime_bucket(buf, t->prime_buckets)];
-        h->prime = buf;
-        h->prime_next = *link;
-        *link = h;
-        t->prime_count++;
     }
     spin_unlock_irqrestore(&t->lock, flags);
     kfree(b);
     kfree(old);
+    return rc;
+}
+
+/** Make `buf` the PRIME cache of `h`, a handle of `t` without one, with the
+ * caller's reference. `prime_room` has given `t` buckets, and `t->lock` is
+ * held. */
+static void prime_link(struct drm_handles *t, struct drm_handle *h, struct dma_buf *buf)
+{
+    struct drm_handle **link = &t->prime[prime_bucket(buf, t->prime_buckets)];
+
+    h->prime = buf;
+    h->prime_next = *link;
+    *link = h;
+    t->prime_count++;
+}
+
+int32_t drm_handle_set_prime(struct drm_handles *t, uint32_t id, const void *object,
+                             struct dma_buf *buf)
+{
+    struct drm_handle *h;
+    uint32_t flags;
+    int32_t rc = prime_room(t);
+
+    if (rc != 0) {
+        return rc;
+    }
+    flags = spin_lock_irqsave(&t->lock);
+    h = handle_at(t, id);
+    rc = !h || !h->object || h->object != object ? -ENOENT : h->prime ? -EEXIST : 0;
+    if (rc == 0) {
+        prime_link(t, h, buf);
+    }
+    spin_unlock_irqrestore(&t->lock, flags);
     return rc;
 }
 
@@ -556,15 +576,22 @@ static void handle_put(struct drm_gem_object *obj, struct drm_handle *h)
  * As Linux's drm_gem_handle_create_tail (drm_gem.c:406-460): the object's
  * handle count rises first, so that a racing close of another handle
  * leaves its flink name; the id is reserved while the `open` hook runs,
- * and published after it.
+ * and published after it. A `buf` that is not NULL becomes the handle's PRIME
+ * cache in the step that publishes it, since any thread may close the handle
+ * from then on.
  */
-int32_t drm_gem_handle_create(struct drm_file *file, struct drm_gem_object *obj, uint32_t *handle)
+static int32_t handle_create(struct drm_file *file, struct drm_gem_object *obj, struct dma_buf *buf,
+                             uint32_t *handle)
 {
     struct drm_device *dev = obj->dev;
-    struct drm_handle *h = handle_new(NULL);
+    struct drm_handle *h;
     uint32_t flags;
-    int32_t rc;
+    int32_t rc = buf ? prime_room(&file->objects) : 0;
 
+    if (rc != 0) {
+        return rc;
+    }
+    h = handle_new(NULL);
     if (!h) {
         return -ENOMEM;
     }
@@ -589,8 +616,22 @@ int32_t drm_gem_handle_create(struct drm_file *file, struct drm_gem_object *obj,
     }
     flags = spin_lock_irqsave(&file->objects.lock);
     h->object = obj;
+    if (buf) {
+        prime_link(&file->objects, h, dma_buf_ref(buf));
+    }
     spin_unlock_irqrestore(&file->objects.lock, flags);
     return 0;
+}
+
+int32_t drm_gem_handle_create(struct drm_file *file, struct drm_gem_object *obj, uint32_t *handle)
+{
+    return handle_create(file, obj, NULL, handle);
+}
+
+int32_t drm_gem_handle_create_prime(struct drm_file *file, struct drm_gem_object *obj,
+                                    struct dma_buf *buf, uint32_t *handle)
+{
+    return handle_create(file, obj, buf, handle);
 }
 
 /** As Linux's objects_lookup (drm_gem.c:710-731): the reference is taken

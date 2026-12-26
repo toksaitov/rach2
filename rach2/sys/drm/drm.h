@@ -628,6 +628,13 @@ void drm_gem_object_park(struct drm_device *dev, struct drm_gem_object *obj);
  * with a reference of its own, and run the object's `open` hook: 0, or
  * -ENOMEM, or the hook's -errno, which leaves no handle. */
 int32_t drm_gem_handle_create(struct drm_file *file, struct drm_gem_object *obj, uint32_t *handle);
+/** `drm_gem_handle_create` for an object made from the dma-buf `buf`, which
+ * becomes the new handle's PRIME cache, with a reference of its own, in the
+ * step that makes the handle visible: a close in another thread takes both,
+ * and the call succeeds though its handle may be closed by its return, as
+ * Linux's drm_gem_prime_fd_to_handle does. The file's `prime_lock` is held. */
+int32_t drm_gem_handle_create_prime(struct drm_file *file, struct drm_gem_object *obj,
+                                    struct dma_buf *buf, uint32_t *handle);
 /** The object of `file`'s `handle`, with a reference taken, or NULL. */
 struct drm_gem_object *drm_gem_object_lookup(struct drm_file *file, uint32_t handle);
 /** Drop `file`'s `handle`: 0, or -EINVAL for no such handle. */
