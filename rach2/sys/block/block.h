@@ -171,6 +171,13 @@ struct block_device {
      * USB stick any write, and no flush has reached the disk since. Set and
      * cleared by its driver. */
     volatile int unflushed;
+    /* How often the disk was found to have started again by itself, its power
+     * lost and back, with writes in its cache that no flush had put on the
+     * medium: they are gone, though it answered them. Counted by its driver.
+     * `restarts_told` is the count that whoever writes through this device, a
+     * disk or a view of one, was last told of (`block_restart_told`). */
+    volatile uint32_t restarts;
+    uint32_t restarts_told;
     /* The device stopped answering: every slot of the request pool it held
      * went through its deadline periods unanswered. Its waiters were
      * released with `EIO` and a new request is refused with `EIO`, until a
@@ -308,6 +315,16 @@ static __inline__ int block_flush_skips(const block_device_t *device)
  * may lose `BLOCK_FAULT_SAFE` when it goes over to its interrupts.
  */
 uint32_t block_flags(block_device_t *device);
+
+/**
+ * Tell whoever writes through `device`, a disk or a partition view of one, of
+ * the disk's restarts (`restarts`): `-EIO` when there was one since this was
+ * last asked of `device`, and 0 otherwise. The driver's own error reaches one
+ * caller, and the disk may have two file systems on it: each view's next flush
+ * fails once by this, as each file open in Linux is told once of a write-back
+ * that failed (lib/errseq.c).
+ */
+int block_restart_told(block_device_t *device);
 
 /**
  * How many devices are under `device`, following its backing chain.

@@ -313,6 +313,8 @@ static int bm_fails; /* the running DMA ends with the bus master's error */
    show that sector's DRQ. */
 static int unsettled, too_soon;
 static int drive_at_flush; /* the drive register's value at the last flush */
+/* The drive loses its power in the next flush and starts again by itself. */
+static int restarts_in_flush;
 /* What runs once while the owner sleeps, as the other process, and the
    sleeps. */
 static void (*on_sleep)(void);
@@ -352,17 +354,38 @@ static uint8_t model_status(void)
     }
 }
 
+/** The registers a start or a reset leaves: the code of a diagnostic that
+ *  passed, and a disk's signature. */
+static void model_signature(void)
+{
+    cur[1] = cur[2] = cur[3] = 1;
+    cur[4] = cur[5] = 0;
+}
+
+/** The drive loses its power and starts again by itself: idle, with no error,
+ *  an empty cache and the registers of a start. */
+static void model_restart(void)
+{
+    k_memcpy(disk, durable, sizeof(disk));
+    phase = IDLE;
+    error_pending = 0;
+    reads_in_phase = 0;
+    model_signature();
+}
+
 /**
  * Move a busy phase on, as the drive completes its work.
  *
  * A PIO read goes to its data phase, or to idle with ERR when `pio_fails`,
  * which it clears, a PIO write to its next sector or to
  * idle, and a flush or a DMA to idle. A flush copies the volatile image to
- * the durable media unless `flush_fails`; only a flush does. A DMA moves its
+ * the durable media unless `flush_fails`, or loses it when
+ * `restarts_in_flush`, which it clears; only a flush does. A DMA moves its
  * sectors between the image and the channel's bounce buffer unless
  * `dma_fails`, and ends the bus master's transfer with its interrupt; with
  * its engine stopped it moves nothing and stays. A failed flush or DMA leaves
- * ERR pending. A software reset ends in idle.
+ * ERR pending. A software reset ends in idle, with the registers of a start
+ * and the cache kept.
  */
 static void model_advance(void)
 {
@@ -379,7 +402,10 @@ static void model_advance(void)
         gone = leaves == 2 && phase == IDLE;
         break;
     case FLUSH_BUSY:
-        if (flush_fails) {
+        if (restarts_in_flush) {
+            restarts_in_flush = 0;
+            model_restart();
+        } else if (flush_fails) {
             error_pending = 1;
         } else {
             k_memcpy(durable, disk, sizeof(durable));
@@ -388,6 +414,7 @@ static void model_advance(void)
         break;
     case RESET_BUSY:
         phase = IDLE;
+        model_signature();
         break;
     case DMA_RUN:
         if (!bm_active) {
@@ -486,6 +513,7 @@ static void model_command(uint8_t command)
     }
     commands++;
     error_pending = 0;
+    cur[1] = 0;
     gone = leaves == 1;
     if (command == 0xE7 || command == 0xEA) {
         drive_at_flush = cur[6];
@@ -846,6 +874,12 @@ static void model_reset(int answer)
     flush_fails = 0;
     error_pending = 0;
     leaves = gone = 0;
+    restarts_in_flush = 0;
+    k_memset(cur, 0, sizeof(cur));
+    drives[0].cached = drives[1].cached = 0;
+    drives[0].dev.restarts = drives[0].dev.restarts_told = 0;
+    channels[0].marked = 0;
+    channels[0].selected = NULL;
     drive_at_flush = -1;
     scheduler_on = 1;
     wait_ticks = 0;
@@ -1553,14 +1587,14 @@ static void gone_rows(struct ata_drive *d)
  * bus master, whose engine still runs, never comes. */
 static void drive_restarts_while_asleep(void)
 {
-    phase = IDLE;
+    model_restart();
     thirty_seconds_while_asleep();
 }
 
 /** The same, and a page fault reads a sector before the owner looks. */
 static void drive_restarts_and_is_read(void)
 {
-    phase = IDLE;
+    model_restart();
     polled_read_while_owner_sleeps();
     thirty_seconds_while_asleep();
 }
@@ -1702,6 +1736,118 @@ static void ended_rows(struct ata_drive *d)
     model_reset(2);
 }
 
+/** The drive ends the owner's DMA, and then starts again by itself. */
+static void drive_restarts_after_dma(void)
+{
+    model_advance();
+    model_restart();
+}
+
+/** The drive starts again in the owner's flush, and a page fault reads a sector
+ * before the owner looks. */
+static void drive_restarts_in_flush_and_is_read(void)
+{
+    model_advance();
+    polled_read_while_owner_sleeps();
+}
+
+/** Check that a drive that started again by itself in a flush, or between a
+ * write and its flush, with an empty cache and no error in its status, fails
+ * the write or the flush whose sectors it lost, and no later one. */
+static void restart_rows(struct ata_drive *d)
+{
+    static uint8_t sectors[4 * SECTOR];
+    int rc;
+
+    k_memset(sectors, 0xD2, sizeof(sectors));
+    model_reset(2);
+    restarts_in_flush = 1;
+    rc = ata_write(&d->dev, 100, 4, sectors);
+    CHECK(rc == -EIO && sector_is(durable[100], 100) && d->dev.restarts == 1,
+          "a write whose drive started again in the flush fails");
+    rc = ata_write(&d->dev, 100, 4, sectors);
+    CHECK(rc == 0 && bytes_equal(durable[100], sectors, sizeof(sectors)) && d->dev.restarts == 1,
+          "and the next one is on the medium");
+
+    model_reset(2);
+    rc = ata_write_cached(&d->dev, 100, 4, sectors);
+    restarts_in_flush = 1;
+    CHECK(rc == 0 && ata_flush_now(&d->dev) == -EIO, "and so does a flush after a cached write");
+    CHECK(ata_flush_now(&d->dev) == 0, "and the next flush is done");
+
+    model_reset(2);
+    scheduler_on = 0;
+    channels[0].owner = 1;
+    restarts_in_flush = 1;
+    rc = ata_write(&d->dev, 100, 4, sectors);
+    channels[0].owner = 0;
+    CHECK(rc == -EIO && sector_is(durable[100], 100) && d->dev.restarts == 1,
+          "and so does a write without the channel");
+
+    model_reset(2);
+    rc = ata_write_cached(&d->dev, 100, 4, sectors);
+    restarts_in_flush = 1;
+    on_sleep = drive_restarts_in_flush_and_is_read;
+    CHECK(rc == 0 && ata_flush_now(&d->dev) == -EIO && polled_rc == 0 && sector_is(polled_buf, 200),
+          "and so does a flush with a page fault's read behind it");
+
+    model_reset(2);
+    dma_on_reads = 0;
+    on_sleep = drive_restarts_after_dma;
+    rc = ata_write(&d->dev, 100, 4, sectors);
+    CHECK(rc == -EIO && sector_is(durable[100], 100) && d->dev.restarts == 1,
+          "a write whose drive started again before the flush fails");
+    model_reset(2);
+}
+
+/** Check that a restart of the drive is found before another command, of the
+ * other drive too, and fails the flush of what was lost, once; and that neither
+ * the driver's own reset, which keeps the cache, nor a write whose registers
+ * read as a start's is taken for one. */
+static void restart_found_rows(struct ata_drive *d)
+{
+    static uint8_t sectors[4 * SECTOR];
+    int rc;
+
+    k_memset(sectors, 0xD3, sizeof(sectors));
+    model_reset(2);
+    rc = ata_write_cached(&d->dev, 100, 4, sectors);
+    model_restart();
+    CHECK(rc == 0 && ata_read(&d->dev, 50, 4, owner_buf) == 0 && sector_is(owner_buf, 50),
+          "a read of a drive that started again is done");
+    CHECK(ata_write(&d->dev, 60, 4, sectors) == 0, "and so is a write of other sectors");
+    CHECK(ata_flush_now(&d->dev) == -EIO && d->dev.restarts == 1,
+          "and the flush for the sectors that were lost before them fails");
+    CHECK(ata_flush_now(&d->dev) == 0, "once");
+
+    model_reset(2);
+    rc = ata_write_cached(&d->dev, 100, 4, sectors);
+    model_restart();
+    drives[1].dev.restarts = drives[1].dev.restarts_told = 0;
+    CHECK(rc == 0 && ata_flush_now(&drives[1].dev) == 0 && drives[1].dev.restarts == 0,
+          "a flush of the slave is done when the master started again");
+    CHECK(ata_flush_now(&d->dev) == -EIO, "and the master's flush fails");
+
+    model_reset(2);
+    rc = ata_write_cached(&d->dev, 100, 4, sectors);
+    phase = PIO_READ_DRQ;
+    (void)ata_give_up(d->channel, 0);
+    CHECK(rc == 0 && resets == 1 && ata_flush_now(&d->dev) == 0 && d->dev.restarts == 0 &&
+              bytes_equal(durable[100], sectors, sizeof(sectors)),
+          "a flush after the driver's own reset is done");
+
+    model_reset(2);
+    rc = ata_write_cached(&d->dev, 1, 1, sectors);
+    cur[1] = 1; /* what a drive leaves here after a good command is its own */
+    CHECK(rc == 0 && ata_flush_now(&d->dev) == 0 && d->dev.restarts == 0,
+          "and so is one after a write whose registers read as a start's");
+    rc = ata_write_cached(&d->dev, 1, 1, sectors);
+    restarts_in_flush = 1;
+    CHECK(rc == 0 && ata_flush_now(&d->dev) == -EIO && d->dev.restarts == 1,
+          "but not when the drive started again in it");
+    model_reset(2);
+}
+
 /** Run the rows that follow the numbered ones of `main`, in order. */
 static void later_rows(struct ata_drive *d)
 {
@@ -1712,6 +1858,8 @@ static void later_rows(struct ata_drive *d)
     failed_read_rows(d);
     gone_rows(d);
     ended_rows(d);
+    restart_rows(d);
+    restart_found_rows(d);
     late_interrupt_rows(d);
     wait_tick_rows(d);
     write_rate_rows(d);
@@ -1750,8 +1898,8 @@ static void later_rows(struct ata_drive *d)
  * 9. The tick counts a sleeper's wait: four ticks while the owner sleeps,
  *    three of them counted by one call, are four in `disk-wait-ticks`.
  *
- * Then the rows of IDENTIFY, of the sleeping wait's bound, of a command
- * given up, of a failed flush, of a polled read that failed after the owner's
+ * Then the rows of IDENTIFY, of the sleeping wait's bound, of a command given
+ * up, of a failed flush, of a polled read that failed after the owner's
  * command, of a drive that has gone or started again, of the write rate and of
  * durability, of the paths that find the channel's lock held, and of the
  * interrupt's registration.

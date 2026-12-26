@@ -57,6 +57,13 @@ since a mount would go on with another card's blocks or without the lost ones.
 A reader or a stick with no other unit in use then comes back as a new disk by
 itself; one with others has to be plugged in again, and an old mount is
 unmounted first.
+When a disk of the old ATA controller has started again by itself, as after a
+dip of its power, with writes in its cache that no flush had followed, the write
+or the
+.Xr fsync 2
+that was to put them on the medium fails with
+.Er EIO ,
+once.
 An AHCI disk that is away after a reset of its port is waited for, and the port
 is reset again up to three times, about 30 seconds apart.
 When none brings the disk back, or another disk answers in its place, every
