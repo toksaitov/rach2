@@ -350,7 +350,7 @@ static void other_none(void)
                 close(spare[0]);
                 close(spare[1]);
             }
-            for (i = 0, error = 0; i < (k < ROUTE ? HELD : 4000) && !error; i++) {
+            for (i = 0, error = 0; i < (k == FLOCK || k == TIMER ? HELD : 4000) && !error; i++) {
                 t = now();
                 error = other(k, i, 1);
                 t = now() - t;
