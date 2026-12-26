@@ -34,6 +34,15 @@
  * attaches the copy to /dev/loop0, mounts it at /pu and writes the loop
  * device's node, in whole sectors as it takes them.
  *
+ * `incore`: mincore(2) of a private mapping of a file of three pages whose
+ * second is a hole, no page of which the process has touched, reports the two
+ * written pages in memory and the hole not, as Linux asks the page cache and
+ * not the page tables. A forked child of a process that touched the first page
+ * has the same answer for the written pages, since a fork leaves a file's
+ * pages to the child to fault in. A child of another user is told that the
+ * hole is in memory too while it may not write the file, and is told that it
+ * is not once the file's mode lets it.
+ *
  * Prints `PAGECACHEMUSL OK` and exits 0, or prints `PAGECACHEMUSL FAIL
  * (detail)` and exits 1. The counts are fixed; nothing reads a clock.
  */
@@ -51,6 +60,7 @@
 #include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define DIR      "/pc"
@@ -533,6 +543,70 @@ static void row_mmap(void)
     close(fd);
 }
 
+/** The user a child of the `incore` row becomes, who owns no file here. */
+#define STRANGER 1000
+
+/** mincore's answer for the three pages at `map`, a bit each. */
+static int incore(void *map)
+{
+    unsigned char in[3];
+
+    if (mincore(map, 3u * BLOCK, in) != 0) {
+        fail("incore: mincore: %s", strerror(errno));
+    }
+    return (in[0] & 1) | (in[1] & 1) << 1 | (in[2] & 1) << 2;
+}
+
+/** mincore's answer for the pages at `map` in a forked child, run by the user
+ * `uid` unless that is 0. */
+static int incore_child(void *map, uid_t uid)
+{
+    int status;
+    pid_t pid = fork();
+
+    if (pid == 0) {
+        _exit(uid != 0 && setresuid(uid, uid, uid) != 0 ? 64 : incore(map));
+    }
+    if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status) ||
+        WEXITSTATUS(status) >= 8) {
+        fail("incore: a child that asks mincore");
+    }
+    return WEXITSTATUS(status);
+}
+
+/** The row of mincore's answers for pages of a file that the caller has not
+ * touched. */
+static void row_incore(void)
+{
+    static unsigned char block[BLOCK];
+    volatile unsigned char *map;
+    int in, fd = open(FILE_, O_RDWR | O_CREAT | O_TRUNC, 0644);
+
+    memset(block, 'I', sizeof(block));
+    if (fd < 0 || fchmod(fd, 0644) != 0 || pwrite(fd, block, BLOCK, 0) != (ssize_t)BLOCK ||
+        pwrite(fd, block, BLOCK, 2u * BLOCK) != (ssize_t)BLOCK) {
+        fail("incore: write the file: %s", strerror(errno));
+    }
+    map = mmap(NULL, 3u * BLOCK, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (map == MAP_FAILED) {
+        fail("incore: mmap: %s", strerror(errno));
+    }
+    if ((in = incore((void *)map)) != 5) {
+        fail("incore: two pages written and a hole, none touched, are %d, not 5", in);
+    }
+    if ((in = incore_child((void *)map, STRANGER)) != 7) {
+        fail("incore: a user who may not write the file is told %d, not 7", in);
+    }
+    if (fchmod(fd, 0666) != 0 || (in = incore_child((void *)map, STRANGER)) != 5) {
+        fail("incore: a user who may write the file is told %d, not 5", in);
+    }
+    if (map[0] != 'I' || ((in = incore_child((void *)map, 0)) & 5) != 5) {
+        fail("incore: a child of a process that touched the file is told %d", in);
+    }
+    munmap((void *)map, 3u * BLOCK);
+    close(fd);
+}
+
 /** Read or, with `out` set, write the sector at byte `at` of the device
  * `dev` to or from `sector`, by lseek and a transfer of the whole sector,
  * as a device's node takes them. */
@@ -704,6 +778,7 @@ int main(int argc, char **argv)
     rows_size();
     rows_copy();
     row_mmap();
+    row_incore();
     if (unlink(FILE_) != 0 || umount(DIR) != 0) {
         fail("clean up: %s", strerror(errno));
     }

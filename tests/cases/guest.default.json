@@ -8062,6 +8062,7 @@
         {"assertion_id": "mlockall", "checks": "mlockall and munlockall succeed.", "source": "program"},
         {"assertion_id": "mlock-gap", "checks": "mlock across a gap is ENOMEM.", "source": "program"},
         {"assertion_id": "mincore", "checks": "mincore reports a touched page resident.", "source": "program"},
+        {"assertion_id": "mincore-file", "checks": "Of a mapping of a memfd that the process has not touched, mincore reports the page a write put there in memory and the hole after it not.", "source": "program"},
         {"assertion_id": "getcpu", "checks": "getcpu reports a processor of the caller's affinity and node 0.", "source": "program"},
         {"assertion_id": "personality", "checks": "personality keeps and returns its value.", "source": "program"},
         {"assertion_id": "ids-unsigned", "checks": "On x86-64, the ids 0xfffffffe read back from getuid, geteuid, getgid and getegid unsigned, not as an error.", "source": "program"},
