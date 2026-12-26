@@ -1336,11 +1336,10 @@ static int rename_volume(int synced, uint64_t *root, uint64_t *table)
 }
 
 /**
- * Whether the stopped rename rows' volume names the renamed file by `name`, and
- * by the other name too or not as `both` says, in use with `links` links; or by
- * neither name when `name` is NULL.
+ * Whether the stopped rename rows' volume names the renamed file by `name`
+ * alone, in use with `links` links, or by neither name when `name` is NULL.
  */
-static int rename_names(const char *name, int both, const char *links)
+static int rename_names(const char *name, const char *links)
 {
     char testi[32], count[32];
 
@@ -1350,20 +1349,19 @@ static int rename_names(const char *name, int both, const char *links)
     snprintf(testi, sizeof testi, "testi /%s", name);
     snprintf(count, sizeof count, "stat /%s", name);
     return debugfs_lists(wimg, "/", name) &&
-           !debugfs_lists(wimg, "/", strcmp(name, "new.txt") ? "new.txt" : "old.txt") == !both &&
+           !debugfs_lists(wimg, "/", strcmp(name, "new.txt") ? "new.txt" : "old.txt") &&
            debugfs_says(wimg, testi, "is marked in use") && debugfs_says(wimg, count, links);
 }
 
 /**
  * A rename to a free name in the block of a name the device has, on a
- * mount that writes back: the new name goes to the device at once, after the
- * table block with the raised count, and the removal of the old one in the same
- * block after it (`rename_file`, `moved_first`), so the root's block is written
- * twice, with both names and with the new one alone. A stop after each of the
- * rename's writes leaves the old name until the first, both until the second
- * and the new one after it, naming the inode in use with the raised count,
- * which e2fsck lowers. What a part of either write leaves is the matter of
- * `newname_torn_row`.
+ * mount that writes back: the new name goes in with no order, and the
+ * removal of the old one in the same block is written at once
+ * (`rename_file`, `ext2_name_unwritten`), so the root's block is written once,
+ * after the table block with the raised count, and holds the new name
+ * alone. A stop after each of the rename's writes leaves one name, the old
+ * one until the root's block is written and the new one after it, naming
+ * the inode in use with the raised count, which e2fsck lowers.
  */
 static void async_rename_had_row(void)
 {
@@ -1378,13 +1376,13 @@ static void async_rename_had_row(void)
     at_table = first_write_of(table / 8);
     first = first_write_of(root);
     last = last_write_of(root);
-    ok = rc == 0 && !wlog_overflow && at_table >= 0 && first > at_table && last == first + 1;
+    ok = rc == 0 && !wlog_overflow && at_table >= 0 && first > at_table && last == first;
     if (!ok) {
         printf("  rc %d: table block at write %d, the root's at %d to %d of %d\n", rc, at_table,
                first, last, n);
     }
     check(ok, "a rename to a free name in the block of a name the device has writes the table "
-              "block, then the root's block with the new name and once more without the old");
+              "block, then the root's block once");
     check(unmount_rw() == 0 && e2fsck_clean(wimg), "and its volume unmounts clean");
     if (!ok) {
         return;
@@ -1397,13 +1395,13 @@ static void async_rename_had_row(void)
         (void)OPS->rename(&mnt, mnt.root, "old.txt", mnt.root, "new.txt");
         drop_as_crash();
         fflush(image);
-        ok = rename_names(k > last ? "new.txt" : "old.txt", k > first && k <= last,
-                          k > at_table ? "Links: 2" : "Links: 1");
+        ok =
+            rename_names(k > first ? "new.txt" : "old.txt", k > at_table ? "Links: 2" : "Links: 1");
         if (!ok) {
             printf("  stopped after write %d of %d\n", k, n);
         }
-        check(ok, "a stop of that rename leaves the old name until the root's block is written, "
-                  "both until it is written again and the new one after it, in use");
+        check(ok, "a stop of that rename leaves the old name until the root's block is written "
+                  "and the new one after it, in use");
         check(fsck_judged(wimg) >= 0 &&
                   findings_among(growth_findings,
                                  sizeof(growth_findings) / sizeof(growth_findings[0])),
@@ -1446,7 +1444,7 @@ static void async_rename_never_row(void)
                first, last, n);
     }
     check(ok, "and the sync after it writes the table block, then the root's block once");
-    check(unmount_rw() == 0 && e2fsck_clean(wimg) && rename_names("new.txt", 0, "Links: 1"),
+    check(unmount_rw() == 0 && e2fsck_clean(wimg) && rename_names("new.txt", "Links: 1"),
           "and its volume unmounts clean, with the new name alone");
     if (!ok) {
         return;
@@ -1460,7 +1458,7 @@ static void async_rename_never_row(void)
         (void)OPS->sync(&mnt);
         drop_as_crash();
         fflush(image);
-        ok = rename_names(k > first ? "new.txt" : 0, 0, k > last_table ? "Links: 1" : "Links: 2");
+        ok = rename_names(k > first ? "new.txt" : 0, k > last_table ? "Links: 1" : "Links: 2");
         if (!ok) {
             printf("  stopped after write %d of %d\n", k, n);
         }

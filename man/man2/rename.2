@@ -228,11 +228,6 @@ A file that backs an attached loop device may be renamed and may be
 replaced: it then loses its name and the loop device keeps it until the
 detach, as on Linux.
 .Pp
-On ext2 without a journal a loss of power in a rename leaves a file or a
-directory that the disk has under its old name, its new one or both, also
-when the disk wrote only a part of the directory's block.
-Of two names of a directory the check at the next mount keeps one.
-.Pp
 The i386 system call numbers are 38 for
 .Nm rename ,
 302 for
