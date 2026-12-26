@@ -65,8 +65,8 @@ A unit is a control group right below the root, such as
 with all the groups under it, or the programs in the root group itself, and
 the process ended is one of the unit's.
 The kernel ends none when free
-memory is back at the high watermark and was not short in the last second,
-since the shortage is over.
+memory is back at twice the high watermark, or at the high watermark after a
+second in which it was not short, since the shortage is over.
 It ends one at once when more than 90% of swap is used and more than 90%
 of memory, MemTotal less the MemAvailable of
 .Pa /proc/meminfo ,

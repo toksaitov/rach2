@@ -2352,23 +2352,43 @@ struct stall_found {
     int starved;
 };
 
+/** Whether the shortage that made a victim due is over. Swap's is once swap or
+ * memory is no longer nearly full, by `swapped` and `available` as `swap_note`
+ * reads them: the victim of another rule may have given its memory back since,
+ * before its swap. A stall's is with the free count at twice the high
+ * watermark, which only a program's end or a file's leaves, or at the mark with
+ * memory short at no look of the second the rule read last nor since. The mark
+ * alone does not say so: kswapd, which asks here, has often just brought the
+ * count to it for programs that take it all again. Under `rules_lock`. */
+static int shortage_over(const struct swap_counts *swapped, size_t available)
+{
+    size_t free = frame_free_count();
+
+    if (due_reason == OOM_SWAP) {
+        return !nearly_full(swapped->free, swapped->total) ||
+               !nearly_full(available, frame_total_count());
+    }
+    return free >= 2u * wmark_high || (free >= wmark_high && !stall_lately && !stall_short);
+}
+
 /** Whether a victim is due (`stall_note`), with what its rule read in `*d`.
- * With the free count at the high watermark or above once the processors'
- * lists are given back, and memory short at no look of the second the rule
- * read last nor since, the shortage is over, and none is due; the rule stays
- * held, or swap's armed, for the next reading to judge. The free count alone
- * does not say so: kswapd, which asks here, has often just brought it to the
- * mark for programs that take it all again. */
+ * Once the shortage is over, with the processors' lists given back, none is;
+ * the rule stays held, or swap's armed, for the next reading to judge. */
 static int stall_take(struct stall_found *d)
 {
+    struct swap_counts swapped;
+    size_t available;
     uint32_t flags;
     int due;
 
-    if (stall_due) {
-        (void)paging_lists_drain();
+    if (!stall_due) {
+        return 0;
     }
+    (void)paging_lists_drain();
+    swap_counts(&swapped);
+    available = mem_available();
     flags = spin_lock_irqsave(&rules_lock);
-    if (stall_due && frame_free_count() >= wmark_high && !stall_lately && !stall_short) {
+    if (stall_due && shortage_over(&swapped, available)) {
         stall_due = 0;
         if (due_reason == OOM_SWAP) {
             swap_armed = 1;
