@@ -375,6 +375,36 @@ static int frame_plan(struct ext2_mount *em, const struct ext2_node *n, uint32_t
     return 0;
 }
 
+/** Whether page `pg` of `n` begins with the first block that another block of
+ * pointers maps: that block lies as a rule between this page and the one before
+ * it, and is read with a wait when the cache does not hold it. */
+static int frame_map_turns(const struct ext2_mount *em, const struct ext2_node *n, uint32_t pg)
+{
+    uint64_t off = (uint64_t)pg * PAGE_SIZE, at = off >> em->block_shift;
+
+    return !ext4_has_tree(em, n) && at >= EXT2_NDIR && (at << em->block_shift) == off &&
+           ((at - EXT2_NDIR) & (em->block_size / 4u - 1u)) == 0;
+}
+
+/** Plan the `left` pages of `n` from page `pg` (`frame_plan`), up to the first
+ * with an error, which `*err` gets, and up to the first after `pg` that another
+ * block of pointers maps, which the next plan begins with once these pages are
+ * read or started. The pages planned. */
+static uint32_t frames_plan(struct ext2_mount *em, const struct ext2_node *n, uint32_t pg,
+                            uint32_t left, uint64_t *plan, int *err)
+{
+    uint32_t i;
+
+    *err = 0;
+    for (i = 0; i < left && !(i > 0 && frame_map_turns(em, n, pg + i)); i++) {
+        *err = frame_plan(em, n, pg + i, &plan[i]);
+        if (*err != 0) {
+            break;
+        }
+    }
+    return i;
+}
+
 /* The pages one call of `frame_fill` reads and how. */
 struct frame_read {
     struct vfs_mount *mnt;
@@ -548,7 +578,11 @@ static uint32_t frame_fill(const struct frame_read *fr, uint32_t pg, uint32_t le
  * answer is the pages started, its completion being called for each as
  * `frame_fill` says, from page `first` on as `vfs_ops` says; a read still in
  * flight then holds no lock, and a free of its blocks waits for it instead
- * (`ext2_punch`).
+ * (`ext2_punch`). The pages in front of one that another block of pointers maps
+ * (`frame_map_turns`) are started before that block is read, as the pages
+ * Linux's `mpage_readahead` has gathered go to the disk when its reader sleeps
+ * for the block (`sched_submit_work`, kernel/sched/core.c), so that a disk that
+ * turns reads the three in their order on it.
  */
 int32_t ext2_read_frames(struct vfs_mount *mnt, void *handle, uint32_t first, uint32_t count,
                          const uintptr_t *frames, const struct block_frames_done *done_with)
@@ -588,12 +622,7 @@ int32_t ext2_read_frames(struct vfs_mount *mnt, void *handle, uint32_t first, ui
     }
     while (done < count) {
         left = count - done < room ? count - done : room;
-        for (i = 0; i < left; i++) {
-            rc = frame_plan(em, n, first + done + i, &plan[i]);
-            if (rc != 0) {
-                break;
-            }
-        }
+        i = frames_plan(em, n, first + done, left, plan, &rc);
         if (i == 0) {
             break;
         }

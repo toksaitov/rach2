@@ -918,6 +918,54 @@ static void run_pointers(ext2_blk_t at)
     check(run_give(at + 65, 1, 0) == 1, "the block in the way");
 }
 
+/* Pages 8 to 23 of the file of pointers read ahead: how many have ended, and
+ * how many of them before the block of pointers was in the cache. */
+static uint32_t ahead_ended, ahead_before;
+
+/** Count the `count` pages that end; `arg` is the file's node. */
+static void ahead_end(void *arg, uint32_t index, const uintptr_t *frames, uint32_t count,
+                      int status)
+{
+    const struct ext2_node *n = arg;
+
+    (void)index;
+    (void)frames;
+    check(status == 0, "a page read ahead: %d", status);
+    ahead_ended += count;
+    ahead_before += bcache_cached(em->dev, n->block[EXT2_NDIR]) ? 0 : count;
+}
+
+/** A read ahead starts the pages it has the places of before it waits for the
+ * block of pointers that maps the next, in the file `run_pointers` made, on a
+ * volume mounted anew. */
+static void run_ahead(void)
+{
+    static uint8_t page[2 * PAGE_SIZE];
+    uintptr_t frames[16];
+    struct block_frames_done done;
+    void *node = 0, *open = 0;
+    uint32_t i;
+    int rc;
+
+    for (i = 0; i < 16; i++) {
+        frames[i] = ((uintptr_t)page + PAGE_SIZE - 1) & ~(uintptr_t)(PAGE_SIZE - 1);
+    }
+    check(OPS->lookup(&mnt, mnt.root, "pointers", &node) == 0, "the file: %.120s", records);
+    check(OPS->open(&mnt, node, 0, &open) == 0, "its open");
+    check(!bcache_cached(em->dev, ((struct ext2_node *)node)->block[EXT2_NDIR]),
+          "the block of pointers is in the cache of a new mount");
+    ahead_ended = ahead_before = 0;
+    done.fn = ahead_end;
+    done.arg = node;
+    done.index = 0;
+    rc = OPS->read_frames(&mnt, open, 8, 16, frames, &done);
+    check(rc == 16 && ahead_ended == 16 && ahead_before == 4,
+          "a read ahead over a block of pointers: %d, %u pages, %u before it", rc, ahead_ended,
+          ahead_before);
+    OPS->release(&mnt, open);
+    OPS->put(&mnt, node);
+}
+
 /** The runs of a volume without `flex_bg`, and of one whose third group begins
  * with free blocks: one goes over the group's edge only when it is freed. */
 static void runs_rows(void)
@@ -936,6 +984,11 @@ static void runs_rows(void)
     run_spare(third + 400);
     run_pointers(third + 100);
     judged("4K", "with runs taken and freed");
+    volume_unmount();
+    free(v);
+    v = disk_copy();
+    (void)volume_mount(v, 1);
+    run_ahead();
     volume_unmount();
     free(v);
 
