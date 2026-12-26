@@ -2025,15 +2025,20 @@ static int is_ping(int call)
  * Run the echo sub-call `call` with its arguments `args`, in the caller's
  * network namespace (icmp.h). SC_PING returns the round-trip time in ticks or
  * the error of `icmp_ping`, and the others what `do_ping_data` and `do_ping6`
- * do.
+ * do, but for -ENOMEM when no memory was free for the first request.
  */
 static int32_t do_ping(int call, const unsigned long *args)
 {
+    int32_t rc;
+
     if (call == SC_PING_DATA) {
-        return do_ping_data(args);
+        rc = do_ping_data(args);
+    } else if (call == SC_PING6) {
+        rc = do_ping6(args);
+    } else {
+        rc = (int32_t)icmp_ping((uint32_t)args[0]);
     }
-    return call_refused_end(call == SC_PING6 ? do_ping6(args)
-                                             : (int32_t)icmp_ping((uint32_t)args[0]));
+    return call_refused_end(rc);
 }
 
 /** Whether the handshake of `sock` has completed: ESTABLISHED, or

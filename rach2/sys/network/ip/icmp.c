@@ -42,6 +42,7 @@
 #include "../../lib/kstring.h"
 #include "../../proc/percpu.h"
 #include "../../proc/process.h"
+#include "../../proc/refusal.h"
 #include "../../proc/wait_queue.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kirq.h"
@@ -460,9 +461,9 @@ static void ping_release(struct icmp_pinger *p)
 /**
  * Send the echo request of `len` bytes at `echo` for the ping `p`, in its
  * network namespace, to its peer, an IPv6 one in the scope of `ifindex`, with
- * the hop limit `ttl`. Returns 0, or the error of an IPv6 send; an IPv4 one's
- * is not reported, and that attempt goes unanswered. The caller holds
- * `net_lock`.
+ * the hop limit `ttl`. Returns 0, or the error of an IPv6 send; of an IPv4
+ * one only the want of memory that the call's mark keeps is reported, and any
+ * other leaves the attempt unanswered. The caller holds `net_lock`.
  */
 static int ping_send(const struct icmp_pinger *p, int ifindex, uint8_t *echo, uint16_t len,
                      uint8_t ttl)
@@ -473,8 +474,13 @@ static int ping_send(const struct icmp_pinger *p, int ifindex, uint8_t *echo, ui
     ip_ns = p->ns;
     if (p->v6) {
         rc = icmp6_send(0, p->peer6, ifindex, echo, len, ttl);
-    } else if (ip_tx(p->peer_ip, IP_PROTO_ICMP, echo, len, ttl) == 0) {
-        icmp_count_out(ICMP_ECHO_REQUEST);
+    } else {
+        rc = ip_tx(p->peer_ip, IP_PROTO_ICMP, echo, len, ttl);
+        if (rc == 0) {
+            icmp_count_out(ICMP_ECHO_REQUEST);
+        } else if (!call_refused_is(rc)) {
+            rc = 0;
+        }
     }
     ip_ns = was;
     return rc;
