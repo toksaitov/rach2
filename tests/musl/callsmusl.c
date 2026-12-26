@@ -48,7 +48,8 @@
  * in VmLck, a mapping made under MCL_FUTURE is locked, an
  * unprivileged mlock past RLIMIT_MEMLOCK fails with ENOMEM and with a limit
  * of 0 with EPERM, and mlock fails on a gap with ENOMEM; mincore reports a
- * touched page resident.
+ * touched page resident, and of a memfd mapped and never touched the page a
+ * write put there and not the hole after it.
  * getcpu reports a processor of the caller's affinity and node 0, and
  * personality keeps and returns its value. On x86-64 the ids 0xfffffffe read
  * back from getuid, geteuid, getgid and getegid unsigned, not as an error.
@@ -124,7 +125,8 @@
  * assertion for each row in order, a setup step joined to the row after it:
  * `sigtimedwait-pending`, `sigtimedwait-eagain`, `sigtimedwait-thread-first`,
  * `sigtimedwait-far`, `zombie-kill`, `zombie-esrch`, `mlock`, `mlockall`,
- * `mlock-gap`, `mincore`, `getcpu`, `personality`, `ids-unsigned`, `sendmmsg`,
+ * `mlock-gap`, `mincore`, `mincore-file`, `getcpu`, `personality`,
+ * `ids-unsigned`, `sendmmsg`,
  * `recvmmsg`, `recvmmsg-wide-count`, `socket-wide-domain`, `clock-gettime64`,
  * `time-call`, `close-range-cloexec`, `close-range-below`,
  * `close-range-einval-flag`, `close-range-backward`, `close-range-end`,
@@ -1500,12 +1502,34 @@ static int lock_all(long page, long base)
     return 0;
 }
 
+/** Whether mincore reports of a mapping of a memfd that the process has not
+ * touched the page a write put there, and not the hole after it: it asks the
+ * file's pages, not the caller's page tables. */
+static int mincore_untouched(size_t page)
+{
+    unsigned char vec[2] = {0, 1};
+    int ok, fd = memfd_create("callsmusl", 0);
+    char *m = MAP_FAILED;
+
+    if (fd >= 0 && ftruncate(fd, (off_t)(2 * page)) == 0 && write(fd, "m", 1) == 1) {
+        m = mmap(NULL, 2 * page, PROT_READ, MAP_SHARED, fd, 0);
+    }
+    ok = m != MAP_FAILED && mincore(m, 2 * page, vec) == 0 && (vec[0] & 1) && !(vec[1] & 1);
+    if (m != MAP_FAILED) {
+        munmap(m, 2 * page);
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
+    return ok;
+}
+
 /**
  * Check mlock, mlock2 with MLOCK_ONFAULT and munlock on a mapped range, with
  * VmLck read after each call, and RLIMIT_MEMLOCK's errors; mlockall and
  * munlockall, and MCL_FUTURE's lock of a later mapping; mlock across a gap;
- * and mincore of a touched page. Returns 0, or 1 after the failure is
- * printed.
+ * and mincore of a touched page and of a file's pages never touched. Returns
+ * 0, or 1 after the failure is printed.
  */
 static int memory(void)
 {
@@ -1543,6 +1567,10 @@ static int memory(void)
     p[0] = 1;
     if (mincore(p, page, vec) != 0 || !(vec[0] & 1)) {
         return fail("mincore of a touched page");
+    }
+    held();
+    if (!mincore_untouched((size_t)page)) {
+        return fail("mincore of a memfd's written page and hole, neither touched");
     }
     held();
     munmap(p, page);
@@ -3707,6 +3735,7 @@ static void plan(void)
                                          "mlockall",
                                          "mlock-gap",
                                          "mincore",
+                                         "mincore-file",
                                          "getcpu",
                                          "personality"};
     static const char *const message_ids[] = {"sendmmsg", "recvmmsg"};
