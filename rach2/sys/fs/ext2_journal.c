@@ -316,7 +316,9 @@ int ext2_log_load(struct ext2_mount *em, int how)
         vol.flush = replay_flush;
     }
     jbd2_log_close(&em->log.place);
-    rc = log_find(em, &vol, &em->log.place, &why);
+    do {
+        rc = log_find(em, &vol, &em->log.place, &why);
+    } while (ext2_mount_again(em, rc));
     if (rc == 0) {
         why = "the cache cannot be written before it";
         rc = bcache_sync(em->dev);
@@ -326,8 +328,9 @@ int ext2_log_load(struct ext2_mount *em, int how)
         rc = errors_note(em);
     }
     if (rc == 0) {
-        k_memset(&found, 0, sizeof(found));
-        rc = jbd2_recover(&vol, &em->log.place, how, &found);
+        do {
+            rc = jbd2_recover(&vol, &em->log.place, how, &found);
+        } while (ext2_mount_again(em, rc));
         why = found.why ? found.why : "a read or a write failed";
     }
     if (rc != 0) {
@@ -356,7 +359,9 @@ int ext2_log_again(struct ext2_mount *em)
 
     log_volume(em, &vol);
     k_memset(&now, 0, sizeof(now));
-    rc = log_find(em, &vol, &now, &why);
+    do {
+        rc = log_find(em, &vol, &now, &why);
+    } while (ext2_mount_again(em, rc));
     if (rc == 0 && (now.blocks != em->log.place.blocks ||
                     !jbd2_table_same(&now.by_block, &em->log.place.by_block))) {
         why = "it has other blocks";
@@ -584,7 +589,9 @@ static int log_open(struct ext2_mount *em, uint32_t share)
     setup.sequence = em->log.next;
     setup.share = share;
     setup.sums = em->csum.on;
-    rc = jbd2_open(&setup, &j);
+    do {
+        rc = jbd2_open(&setup, &j);
+    } while (ext2_mount_again(em, rc));
     if (rc != 0) {
         klog(KLOG_ERR, "ext2", "journal: cannot be opened (%d)", rc);
         return rc;

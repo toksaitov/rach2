@@ -1612,16 +1612,16 @@ static int zones_make(struct ext2_mount *em)
             continue;
         }
         em->overhead += base + (em->mnt->type == &vfs_ext2_type ? 0 : em->reserved_gdt);
-        rc = ext2_zone_add(&em->zones, ext2_group_first(em, g), base, EXT2_ZONE_TABLE);
+        rc = ext2_zone_add(em, &em->zones, ext2_group_first(em, g), base, EXT2_ZONE_TABLE);
         if (rc == 0 && em->reserved_gdt != 0) {
-            rc = ext2_zone_add(&em->zones, ext2_group_first(em, g) + base, em->reserved_gdt,
+            rc = ext2_zone_add(em, &em->zones, ext2_group_first(em, g) + base, em->reserved_gdt,
                                EXT2_RESIZE_INO);
         }
     }
     for (i = 0; i < 3 * em->groups && rc == 0; i++) {
         g = flex ? i % em->groups : i / 3;
         k = flex ? i / em->groups : i % 3;
-        rc = ext2_zone_add(&em->zones, ext2_gd_place(em, g, kinds[k]), k == 2 ? tables : 1,
+        rc = ext2_zone_add(em, &em->zones, ext2_gd_place(em, g, kinds[k]), k == 2 ? tables : 1,
                            EXT2_ZONE_TABLE);
     }
     if (rc == 0) {
@@ -1642,7 +1642,7 @@ static int zones_make(struct ext2_mount *em)
 static int groups_read(struct ext2_mount *em, const char **why)
 {
     uint32_t per = em->block_size / em->desc_size, g;
-    uint8_t *raw = kzalloc(em->block_size);
+    uint8_t *raw = ext2_mount_zalloc(em, em->block_size);
     int rc = raw ? ext2_gds_make(em) : -ENOMEM;
 
     em->free_blocks = em->free_inodes = 0;
@@ -1665,11 +1665,14 @@ static int groups_read(struct ext2_mount *em, const char **why)
  * or -errno. */
 static int zone_inode(struct ext2_mount *em, uint32_t ino, struct jbd2_table *own, uint32_t *blocks)
 {
-    struct ext2_node *n = ext2_node_make(em);
+    struct ext2_node *n;
     struct ext2_run run;
     uint32_t at = 0, count = 0;
     int rc;
 
+    do {
+        n = ext2_node_make(em);
+    } while (!n && ext2_mount_again(em, -ENOMEM));
     if (!n) {
         return -ENOMEM;
     }
@@ -1691,7 +1694,7 @@ static int zone_inode(struct ext2_mount *em, uint32_t ino, struct jbd2_table *ow
             rc = -EUCLEAN;
         }
         if (rc == 0) {
-            rc = ext2_zone_add(own, run.phys, run.count, ino);
+            rc = ext2_zone_add(em, own, run.phys, run.count, ino);
             at += run.count;
         }
     }
@@ -1718,7 +1721,7 @@ static int zone_join(struct ext2_mount *em, uint32_t ino, uint32_t *blocks)
     for (i = 0; rc == 0 && i < own.count; i++) {
         const struct jbd2_run *run = jbd2_table_at(&own, i);
 
-        rc = ext2_zone_add(&em->zones, run->phys, run->count, ino);
+        rc = ext2_zone_add(em, &em->zones, run->phys, run->count, ino);
     }
     jbd2_table_free(&own);
     if (rc != 0) {
@@ -1933,7 +1936,7 @@ static void volume_take(struct ext2_mount *em, const struct ext2_mount *now)
  */
 static int volume_again(struct ext2_mount *em, const char **why)
 {
-    struct ext2_mount *now = kzalloc(sizeof(*now));
+    struct ext2_mount *now = ext2_mount_zalloc(em, sizeof(*now));
     int rc;
 
     if (!now) {
@@ -2207,7 +2210,9 @@ static int ext2_mount_on(struct ext2_mount *em, struct vfs_mount *mnt, block_dev
     }
     most_bytes_set(em);
     em->alloc_hint = em->first_data;
-    root = ext2_node_for(em, EXT2_ROOT_INO, &rc);
+    do {
+        root = ext2_node_for(em, EXT2_ROOT_INO, &rc);
+    } while (!root && ext2_mount_again(em, rc));
     if (!root) {
         return rc == -ESTALE ? refuse("the root inode is freed") : rc;
     }

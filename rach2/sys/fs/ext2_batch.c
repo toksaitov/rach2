@@ -1484,7 +1484,7 @@ int ext2_writeback_room(struct ext2_mount *em, int synchronous)
  * buffer needs pages next to another's. The heap refuses a page at the
  * reserve without reclaiming, and the batch takes EXT2_WB_DATA + EXT2_WB_META
  * of them in a row, so a refused page is asked for again once reclaim has had
- * a turn (`ext2_memory_wait`), as Linux's allocator reclaims before it refuses
+ * a turn (`ext2_mount_again`), as Linux's allocator reclaims before it refuses
  * a page: on a machine of 32 MiB a mount failed here with the caches holding
  * 168 frames. A mount that cannot have them all, its caller being ended or the
  * device lost, fails with ENOMEM, gives back what it took and leaves `em->wb`
@@ -1493,7 +1493,7 @@ int ext2_writeback_room(struct ext2_mount *em, int synchronous)
  */
 int ext2_writeback_init(struct ext2_mount *em)
 {
-    struct ext2_writeback *wb = kzalloc(sizeof(*wb));
+    struct ext2_writeback *wb = ext2_mount_zalloc(em, sizeof(*wb));
     int i;
 
     if (!wb) {
@@ -1503,7 +1503,7 @@ int ext2_writeback_init(struct ext2_mount *em)
     for (i = 0; i < EXT2_WB_DATA + EXT2_WB_META; i++) {
         do {
             wb->slot[i] = kalloc_pages(1, 0);
-        } while (!wb->slot[i] && !ext2_write_killed() && ext2_memory_wait(em));
+        } while (!wb->slot[i] && ext2_mount_again(em, -ENOMEM));
         if (!wb->slot[i]) {
             ext2_writeback_free(wb);
             return -ENOMEM;

@@ -1333,6 +1333,8 @@ int ext2_meta_get_node(struct ext2_mount *em, int kind, const struct ext2_node *
 int ext2_meta_put(struct ext2_meta *m, int changed);
 int ext2_device_lost(const struct ext2_mount *em);
 int ext2_memory_wait(const struct ext2_mount *em);
+int ext2_mount_again(const struct ext2_mount *em, int rc);
+void *ext2_mount_zalloc(const struct ext2_mount *em, uint32_t size);
 void ext2_plan_begin(struct ext2_mount *em, int tries);
 uint64_t ext2_plan_end(struct ext2_mount *em);
 int ext2_zone_check(struct ext2_mount *em, uint32_t ino, const char *what, ext2_blk_t b);
@@ -1382,7 +1384,8 @@ uint32_t ext2_group_blocks(const struct ext2_mount *em, uint32_t g);
 int ext2_has_super(const struct ext2_mount *em, uint32_t g);
 uint32_t ext2_gd_blocks(const struct ext2_mount *em);
 uint32_t ext2_inode_table_blocks(const struct ext2_mount *em);
-int ext2_zone_add(struct jbd2_table *t, ext2_blk_t first, uint32_t count, uint32_t ino);
+int ext2_zone_add(const struct ext2_mount *em, struct jbd2_table *t, ext2_blk_t first,
+                  uint32_t count, uint32_t ino);
 int ext2_zones_settle(struct jbd2_table *t);
 int ext2_run_ok(const struct ext2_mount *em, uint32_t ino, ext2_blk_t blk, uint32_t count);
 int ext2_data_run_ok(const struct ext2_mount *em, ext2_blk_t blk, uint32_t count);

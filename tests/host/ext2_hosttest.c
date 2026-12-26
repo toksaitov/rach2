@@ -596,6 +596,7 @@ void sched_service_point(void)
 
 /* A refusal row gives the heap pages back at the first reclaim. */
 extern long kheap_host_pages_left;
+extern long kheap_host_fail_in; /* the block that fails, from 1 */
 static int pressure_grant, pressure_reclaims, pressure_kill;
 
 /** The pressure row's reclaim makes the next allocation possible, or with
@@ -1404,6 +1405,14 @@ static void against_reader(const char *img)
 #define PROFILE_LARGE                                                                  \
     "sparse_super,large_file,filetype,^dir_index,resize_inode,^ext_attr,^has_journal," \
     "^extent,^64bit,^flex_bg,^metadata_csum,^huge_file,^dir_nlink,extra_isize"
+
+/* PROFILE with a journal, and with the main features of `mke2fs -t ext4`. */
+#define PROFILE_EXT3                                                                  \
+    "sparse_super,large_file,filetype,^dir_index,resize_inode,^ext_attr,has_journal," \
+    "^extent,^64bit,^flex_bg,^metadata_csum,^huge_file,^dir_nlink,^extra_isize"
+#define PROFILE_EXT4                                                                \
+    "sparse_super,large_file,filetype,dir_index,resize_inode,ext_attr,has_journal," \
+    "extent,64bit,flex_bg,metadata_csum,huge_file,dir_nlink,extra_isize"
 
 /**
  * Stage the tree in the fixture directory: files, links, a sparse file and a
@@ -5157,14 +5166,71 @@ static void remount_nomem_row(void)
     check(unmount_rw() == 0 && e2fsck_clean(wimg), "and the volume unmounts clean");
 }
 
+/** Mount the volume made with `features`, by the type `type` and with
+ * `flags`, once for each page of the heap that the mount takes, up to
+ * `most`, and once for each of its blocks, which the heap refuses that once:
+ * each time the mount asks again after one reclaim (`ext2_mount_again`) and
+ * succeeds. The block that is refused first is the mount's own record, which
+ * fails it with `ENOMEM`. */
+static void mount_memory_rows(const struct vfs_type *type, int inode, const char *features,
+                              uint32_t flags, long most)
+{
+    long k, pages = 0, blocks = 0;
+    int rc, hit = 1;
+
+    wbytes = build_image(wimg, 4096, inode, features, 16, "tree");
+    mounted_as = type;
+    for (k = 0; hit && k < most; k++) {
+        use_image(wimg, wbytes);
+        kheap_host_pages_left = k;
+        pressure_grant = 1;
+        pressure_reclaims = 0;
+        rc = mount_flags(flags);
+        pressure_grant = 0;
+        kheap_host_pages_left = -1;
+        hit = pressure_reclaims != 0;
+        pages += hit;
+        check(rc == 0 && pressure_reclaims <= 1, "a mount has its refused page after one reclaim");
+        if (rc == 0) {
+            unmount_image();
+        }
+    }
+    check(pages >= 3, "a mount takes three pages or more for the map of its own blocks");
+    for (k = 1, hit = 1; hit; k++) {
+        use_image(wimg, wbytes);
+        kheap_host_fail_in = k;
+        rc = mount_flags(flags);
+        hit = kheap_host_fail_in == 0;
+        kheap_host_fail_in = 0;
+        blocks += hit;
+        check(rc == (k == 1 ? -ENOMEM : 0), "a mount asks again for a refused block");
+        if (rc == 0) {
+            unmount_image();
+        }
+    }
+    mounted_as = &vfs_ext2_type;
+    check(blocks >= 4, "the record, a block of descriptors, their table and a page of it");
+}
+
+/** A mount as each type, to read, and one of ext2 to write, whose memory the
+ * heap refuses once. */
+static void mount_nomem_rows(void)
+{
+    mount_memory_rows(&vfs_ext2_type, 128, PROFILE, VFS_MS_RDONLY, 64);
+    mount_memory_rows(&vfs_ext2_type, 128, PROFILE, 0, 8);
+    mount_memory_rows(&vfs_ext3_type, 128, PROFILE_EXT3, VFS_MS_RDONLY, 64);
+    mount_memory_rows(&vfs_ext4_type, 256, PROFILE_EXT4, VFS_MS_RDONLY, 64);
+}
+
 /**
  * The write batch's rows: the rows of ext2_batch_cases.h and
  * ext2_batch_lifecycle.h, `batch_rows_under` and the cross-call order rows
  * at 16 and 512 buffers, from blocks 11, 1035 and 2059, then the default
  * mount, an rmdir of a held directory, a remount, a remount the heap cannot
- * give a batch, the failed drain and flush rows, the unlocked sync, and on a
- * mount that writes back a batch kept across namespace calls, a drain past
- * dirty victims and two interleaved truncates.
+ * give a batch, mounts it refuses each page and each block once, the failed
+ * drain and flush rows, the unlocked sync, and on a mount that writes back a
+ * batch kept across namespace calls, a drain past dirty victims and two
+ * interleaved truncates.
  */
 static void batch_rows(void)
 {
@@ -5200,6 +5266,7 @@ static void batch_rows(void)
     remount_row();
     reused_ino_row();
     remount_nomem_row();
+    mount_nomem_rows();
     batch_error_row();
     for (barrier = 1; barrier <= 5; barrier++) {
         batch_flush_error_row(barrier, 0);

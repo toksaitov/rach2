@@ -77,6 +77,46 @@ int ext2_memory_wait(const struct ext2_mount *em)
     return 1;
 }
 
+/* The tables a mount keeps may take this part of the frames and of the heap. */
+#define EXT2_TABLE_SHARE 4
+
+/** Whether the descriptors in memory and the map of the volume's own blocks,
+ * which grow with the volume, stay within their share of the machine
+ * (EXT2_TABLE_SHARE). */
+static int tables_fit(const struct ext2_mount *em)
+{
+    uint32_t pages = em->groups / EXT2_GD_PAGE + em->zones.pages;
+
+    return pages <= frame_total_count() / EXT2_TABLE_SHARE &&
+           pages <= kheap_region_pages() / EXT2_TABLE_SHARE;
+}
+
+/**
+ * Whether a mount, or a remount to write, asks again for the memory that a step
+ * of it was refused, which answered `rc`: after -ENOMEM, once reclaim has had a
+ * turn (`ext2_memory_wait`), since the heap refuses a page at the reserve
+ * without reclaiming, while the caches still hold frames, where Linux's
+ * allocator reclaims first. 0 for another `rc`, for a caller that is being
+ * ended, where no wait may be made or would help, and for a volume whose tables
+ * need more than their share of the machine, which reclaim may never give.
+ */
+int ext2_mount_again(const struct ext2_mount *em, int rc)
+{
+    return rc == -ENOMEM && tables_fit(em) && !ext2_write_killed() && ext2_memory_wait(em);
+}
+
+/** `size` bytes of zeros for a mount, asked for until the heap has them
+ * (`ext2_mount_again`), or NULL. */
+void *ext2_mount_zalloc(const struct ext2_mount *em, uint32_t size)
+{
+    void *p;
+
+    do {
+        p = kzalloc(size);
+    } while (!p && ext2_mount_again(em, -ENOMEM));
+    return p;
+}
+
 struct bbuf *ext2_cache_get(struct ext2_mount *em, uint64_t blk, int blank, int *rc)
 {
     struct bbuf *b;
@@ -425,9 +465,9 @@ int ext2_gds_make(struct ext2_mount *em)
     uint32_t pages = (em->groups + EXT2_GD_PAGE - 1) / EXT2_GD_PAGE, i;
 
     ext2_gds_free(em);
-    em->gd = kzalloc((pages + 1) * (uint32_t)sizeof(em->gd[0])); /* a NULL ends it */
+    em->gd = ext2_mount_zalloc(em, (pages + 1) * (uint32_t)sizeof(em->gd[0])); /* a NULL ends it */
     for (i = 0; em->gd && i < pages; i++) {
-        em->gd[i] = kzalloc(sizeof(struct ext2_gd_page));
+        em->gd[i] = ext2_mount_zalloc(em, sizeof(struct ext2_gd_page));
         if (!em->gd[i]) {
             ext2_gds_free(em);
         }
@@ -538,13 +578,17 @@ uint32_t ext2_group_blocks(const struct ext2_mount *em, uint32_t g)
  * volume, to `t`, a map of the volume's own (`em->zones`) or what goes into it,
  * as those of inode `ino` or EXT2_ZONE_TABLE. A run that goes on where the last
  * one added ended joins it, so the caller adds what lies together one after the
- * other. Until `ext2_zones_settle` the map answers nothing. 0, -EFBIG for more
- * runs than the map may have, or -ENOMEM.
+ * other. Until `ext2_zones_settle` the map answers nothing. A page the heap
+ * refuses is asked for again (`ext2_mount_again`), and those the map has taken
+ * stay in it meanwhile. 0, -EFBIG for more runs than the map may have, or
+ * -ENOMEM.
  */
-int ext2_zone_add(struct jbd2_table *t, ext2_blk_t first, uint32_t count, uint32_t ino)
+int ext2_zone_add(const struct ext2_mount *em, struct jbd2_table *t, ext2_blk_t first,
+                  uint32_t count, uint32_t ino)
 {
     struct jbd2_run *last = t->count != 0 ? jbd2_table_at(t, t->count - 1) : 0;
     struct jbd2_run run;
+    int rc;
 
     if (last && last->block == ino && last->phys + last->count == first &&
         last->count <= 0xFFFFFFFFu - count) {
@@ -554,7 +598,10 @@ int ext2_zone_add(struct jbd2_table *t, ext2_blk_t first, uint32_t count, uint32
     run.phys = first;
     run.block = ino;
     run.count = count;
-    return jbd2_table_add(t, &run, EXT2_ZONE_PAGES);
+    do {
+        rc = jbd2_table_add(t, &run, EXT2_ZONE_PAGES);
+    } while (ext2_mount_again(em, rc));
+    return rc;
 }
 
 /**

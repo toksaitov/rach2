@@ -630,7 +630,9 @@ static int orphan_file_load(struct ext2_mount *em, struct ext2_node *n)
     return rc;
 }
 
-int ext2_orphan_open(struct ext2_mount *em)
+/** One try of `ext2_orphan_open`, which gives back what it took when it
+ * fails. */
+static int orphans_load(struct ext2_mount *em)
 {
     struct ext2_orphans *all = &em->orphans;
     struct ext2_node *n;
@@ -669,6 +671,16 @@ int ext2_orphan_open(struct ext2_mount *em)
     if (rc == -EIO) {
         ext2_mark_error(em);
     }
+    return rc;
+}
+
+int ext2_orphan_open(struct ext2_mount *em)
+{
+    int rc;
+
+    do {
+        rc = orphans_load(em);
+    } while (ext2_mount_again(em, rc));
     return rc;
 }
 
