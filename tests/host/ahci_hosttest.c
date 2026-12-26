@@ -892,6 +892,12 @@ static uint8_t pool[POOL_PAGES][4096] __attribute__((aligned(4096)));
 static int pool_taken[POOL_PAGES];
 static unsigned pool_out;
 
+/** The memory of the machine, 1 GiB: `ahci_init` alone asks. */
+size_t frame_total_count(void)
+{
+    return 0x40000u;
+}
+
 /** Place ordinary pages above 4 GiB, retaining their offsets and low words. */
 uintptr_t paging_virt_to_phys(uintptr_t va)
 {
@@ -1056,6 +1062,7 @@ static void model_reset(void)
     for (i = 0; i < 2; i++) {
         ahci_disks[i].dead = ahci_disks[i].stuck = 0;
         ahci_disks[i].polled = polled_pages[i];
+        ahci_disks[i].polled_pages = AHCI_POLL_PAGES;
     }
     look_in = 0;
     ahci_set_io(&model_io);
@@ -3298,6 +3305,10 @@ static void polled_pages_rows(void)
     issued = 0;
     CHECK("a transfer larger than the pages is refused with nothing issued",
           ahci_read(&d->dev, 0, AHCI_REQ_SECTORS + 1, buf) == -EIO && issued == 0);
+
+    CHECK("a port has 64 KiB for polled commands on 32 MiB, and all of 1 MiB from 256 MiB",
+          poll_pages(2247u) == 16u && poll_pages(0x8000u) == 128u && poll_pages(0x10000u) == 256u &&
+              poll_pages(0x400000u) == 256u);
 }
 
 /* The ways into the recovery of a port, which stops its command engine: what

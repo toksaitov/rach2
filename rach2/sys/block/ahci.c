@@ -353,11 +353,12 @@ struct ahci_disk {
     /* The pages a controller without 64-bit addressing moves a buffer's
      * pieces above 4 GiB through, or NULL on one with it. */
     struct ahci_bounce *bounce;
-    /* The `AHCI_POLL_PAGES` heap pages that a polled command's data moves
+    /* The `polled_pages` heap pages that a polled command's data moves
      * through, its claim's holder's (`ahci_transfer_claimed`): the caller has
      * its own buffer back when the command failed, and a controller whose
      * engine does not stop must not have that one. */
     uint8_t *polled;
+    uint32_t polled_pages;
     /* Native command queuing. `depth` is the queued commands the port may
      * have at once, 0 when the disk runs one command at a time
      * (`ahci_ncq_depth`). A queued command's tag is its slot. `sactive`
@@ -460,9 +461,13 @@ static volatile uint8_t ahci_reset_fis[32][AHCI_RECV_FIS_SIZE] __attribute__((al
 /* The most one request to the disk may move: the block layer's whole
  * limit, which the table describes page by page. */
 #define AHCI_REQ_SECTORS BLOCK_REQ_MAX_SECTORS
-/* The pages of a port that its polled commands' data moves through, as many as
- * the largest request has. A larger polled command fails. */
+/* The pages of a port that its polled commands' data moves through: as many as
+ * the largest request has, but within a share of the memory, which they stay
+ * under from 256 MiB, and no fewer than AHCI_POLL_LEAST. A port with fewer
+ * takes smaller requests (`max_sectors`), and a larger polled command fails. */
 #define AHCI_POLL_PAGES  (AHCI_REQ_SECTORS / BLOCK_REQ_SECTORS)
+#define AHCI_POLL_SHARE  256u
+#define AHCI_POLL_LEAST  16u
 #define AHCI_DBC_MASK    0x3FFFFFu /* PRDT byte count, bits 0-21 */
 
 /* The first address a controller without CAP.S64A cannot reach. */
@@ -2106,7 +2111,7 @@ static int ahci_command_claimed(struct ahci_disk *d, uint8_t command, uint64_t l
 
 /**
  * Run a polled command that moves the `bytes` at `buf`, at most what
- * `AHCI_POLL_PAGES` hold, as `ahci_command_claimed` does, through the port's
+ * `polled_pages` hold, as `ahci_command_claimed` does, through the port's
  * own pages: a write's bytes are copied into them before the command and a
  * read's out of them once it ended well. The controller is so never given the
  * caller's buffer, which the caller has back when the command failed, whatever
@@ -2118,7 +2123,7 @@ static int ahci_transfer_claimed(struct ahci_disk *d, uint8_t command, uint64_t 
 {
     int rc;
 
-    if (bytes > AHCI_POLL_PAGES * PAGE_SIZE) {
+    if (bytes > d->polled_pages * PAGE_SIZE) {
         return -EIO;
     }
     if (write && !d->dead) {
@@ -3291,6 +3296,18 @@ static int ahci_flush_now(block_device_t *device)
     return ahci_flush((struct ahci_disk *)device->drvdata);
 }
 
+/** The pages a port's polled commands get on a machine with `frames` frames of
+ * memory. */
+static uint32_t poll_pages(size_t frames)
+{
+    size_t n = frames / AHCI_POLL_SHARE;
+
+    if (n < AHCI_POLL_LEAST) {
+        return AHCI_POLL_LEAST;
+    }
+    return n < AHCI_POLL_PAGES ? (uint32_t)n : AHCI_POLL_PAGES;
+}
+
 /**
  * Bring the controller up and publish every disk on it.
  *
@@ -3355,7 +3372,8 @@ int ahci_init(void)
             continue;
         }
         if (!d->polled) {
-            d->polled = kalloc_pages(AHCI_POLL_PAGES, 0);
+            d->polled_pages = poll_pages(frame_total_count());
+            d->polled = kalloc_pages(d->polled_pages, 0);
         }
         if (!d->polled) {
             klog(KLOG_ERR, "ahci", "port %d: unusable: no memory for its polled commands", d->port);
@@ -3368,7 +3386,7 @@ int ahci_init(void)
         }
         d->dev.sector_size = BLOCK_SECTOR_SIZE;
         d->dev.sector_count = d->sectors;
-        d->dev.max_sectors = AHCI_REQ_SECTORS;
+        d->dev.max_sectors = d->polled_pages * BLOCK_REQ_SECTORS;
         d->dev.flags = BLOCK_FAULT_SAFE | BLOCK_POLLABLE | BLOCK_WRITE_THROUGH;
         d->dev.unflushed = 0;
         d->dev.read = ahci_read;
