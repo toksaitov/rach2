@@ -208,8 +208,9 @@ struct msc_lun {
     int fixed;       /* its medium cannot be taken out, by INQUIRY's RMB bit */
     int lost;        /* its medium is no longer the one it was published with
                       * (`unit_lost`): every request for it fails */
-    int absent;      /* it said that it has no medium (`sense_done`): the next
-                      * request only asks whether one is in it */
+    int absent;      /* it said that it has no medium, or may have said so
+                      * (`sense_done`): the next request only asks whether one
+                      * is in it */
     int write_lost;  /* a write answered as done has failed since
                       * (`deferred_noted`): the next flush fails */
     char serial[64]; /* the unit's serial page, or empty when it has none */
@@ -1578,8 +1579,9 @@ static void serve_end(struct msc_device *m, int status)
 /* What a sense says, in either of its formats. */
 struct msc_sense {
     int key;      /* the sense key, or -1 when it did not arrive */
-    int asc;      /* the additional sense code, 0 when it was not given */
+    int asc;      /* the additional sense code, 0 when it did not arrive */
     int ascq;     /* and its qualifier */
+    int coded;    /* the additional sense code arrived */
     int current;  /* it is about the command it follows */
     int deferred; /* it is about an earlier one */
 };
@@ -1609,7 +1611,8 @@ static void sense_read(const struct msc_device *m, int status, struct msc_sense 
     }
     given = given < moved ? given : moved;
     s->key = given > key ? (m->scratch[key] & 0x0F) : -1;
-    s->asc = given > asc ? m->scratch[asc] : 0;
+    s->coded = given > asc;
+    s->asc = s->coded ? m->scratch[asc] : 0;
     s->ascq = given > asc + 1 ? m->scratch[asc + 1] : 0;
     s->current = s->key >= 0 && (code == SENSE_CURRENT || code == SENSE_CURRENT_DESCRIPTOR);
     s->deferred = s->key >= 0 && (code == SENSE_DEFERRED || code == SENSE_DEFERRED_DESCRIPTOR);
@@ -1619,6 +1622,14 @@ static void sense_read(const struct msc_device *m, int status, struct msc_sense 
 static int sense_no_medium(const struct msc_sense *s)
 {
     return s->key == SENSE_NOT_READY && s->asc == ASC_NO_MEDIUM;
+}
+
+/** Whether `s`, of the unit served, may have said that its medium is gone: it
+ * is not ready, it did not come as far as the reason, and its medium can be
+ * taken out. */
+static int medium_may_be_gone(const struct msc_device *m, const struct msc_sense *s)
+{
+    return s->key == SENSE_NOT_READY && !s->coded && !m->luns[m->lun].fixed;
 }
 
 /** Whether `s` says that the unit does nothing before START STOP UNIT. */
@@ -1756,9 +1767,14 @@ static int serve_again(struct msc_device *m, const struct msc_sense *s)
  * be another than the one its holders know.
  *
  * After a lost answer (`unanswered`) the sense says only whether the unit still
- * has its medium and its writes, and the request fails. A sense that is lost
- * itself, the CSW_PHASE_ERROR here, may have been any, so it is taken for an
- * attention without a code (`medium_lost`).
+ * has its medium and its writes, and the request fails. The unit gives a sense
+ * once, so what did not arrive of it is never told again and is taken for the
+ * worst that it may have been: a sense without its key, which was lost, refused
+ * or cut short, for an attention without a code (`medium_lost`), and a unit not
+ * ready for a reason that did not arrive for one without a medium
+ * (`medium_may_be_gone`). Linux resets the port after a sense it could not get
+ * (`usb_stor_invoke_transport`, drivers/usb/storage/transport.c) and learns
+ * of another medium from the attention that follows.
  */
 static void sense_done(struct msc_device *m, int status)
 {
@@ -1770,9 +1786,10 @@ static void sense_done(struct msc_device *m, int status)
     m->sensing = 0;
     m->starting = 0;
     m->refused = s.key == SENSE_ILLEGAL_REQUEST && s.deferred;
-    if (sense_no_medium(&s)) {
+    if (sense_no_medium(&s) || medium_may_be_gone(m, &s)) {
         if (!u->absent) {
-            klog(KLOG_WARN, "usbdisk", "device %d: lun %d: its medium is gone", m->device, m->lun);
+            klog(KLOG_WARN, "usbdisk", "device %d: lun %d: its medium %s gone", m->device, m->lun,
+                 s.coded ? "is" : "may be");
         }
         u->absent = 1;
         serve_end(m, -EIO);
@@ -1794,7 +1811,7 @@ static void sense_done(struct msc_device *m, int status)
         serve_end(m, 0);
         return;
     }
-    if ((s.key == SENSE_UNIT_ATTENTION || status == CSW_PHASE_ERROR) && medium_lost(m, s.asc)) {
+    if ((s.key == SENSE_UNIT_ATTENTION || s.key < 0) && medium_lost(m, s.asc)) {
         unit_lost(m);
         return;
     }

@@ -123,6 +123,7 @@ static struct {
     int back_at_reset;  /* until its class reset */
     int sense_lost;     /* the wrapper after the next sense has the wrong signature */
     int sense_unsent;   /* the next REQUEST SENSE cannot be handed over */
+    int sense_refused;  /* the next REQUEST SENSE fails */
     int sense_key;      /* what the next REQUEST SENSE answers with, or 0 */
     int sense_asc;      /* and its additional sense code */
     int sense_short;    /* how many of the 18 bytes it leaves out */
@@ -683,6 +684,12 @@ static int scsi_carried_out(void)
     case 0x1A: /* MODE SENSE(6) */
         if (dev.mode_fails) {
             dev.sense_key = 0x05; /* illegal request */
+            return 1;
+        }
+        return 0;
+    case 0x03: /* REQUEST SENSE */
+        if (dev.sense_refused) {
+            dev.sense_refused = 0;
             return 1;
         }
         return 0;
@@ -1788,7 +1795,9 @@ static void sense_table_rows(void)
         const char *want;
     } table[] = {
         {"no sense", {0x70, 0x00, 0x00, 0}, 0, "aaa aaa aaa aaa"},
-        {"a sense that did not come", {0x70, 0x06, 0x28, 0}, 18, "fff fff fff fff"},
+        {"a sense that did not come", {0x70, 0x06, 0x28, 0}, 18, "lll lll fff lll"},
+        {"one cut short before its key", {0x70, 0x06, 0x28, 0}, 16, "lll lll fff lll"},
+        {"the same in descriptors", {0x72, 0x06, 0x28, 0}, 17, "lll lll fff lll"},
         {"recovered", {0x70, 0x01, 0x17, 0}, 0, "ddd ddd ddd ddd"},
         {"recovered, in descriptors", {0x72, 0x01, 0x17, 0}, 0, "ddd ddd ddd ddd"},
         {"recovered, in no known format", {0x00, 0x01, 0x17, 0}, 0, "fff fff fff fff"},
@@ -1807,6 +1816,8 @@ static void sense_table_rows(void)
         {"waiting for a start", {0x70, 0x02, 0x04, 2}, 0, "sss sss sss sss"},
         {"waiting for a person", {0x70, 0x02, 0x04, 3}, 0, "fff fff fff fff"},
         {"no medium", {0x70, 0x02, 0x3A, 0}, 0, "nnn nnn nnn nnn"},
+        {"no medium, cut short before it", {0x70, 0x02, 0x3A, 0}, 6, "nnn nnn fff fff"},
+        {"not ready, with no reason", {0x70, 0x02, 0x00, 0}, 0, "fff fff fff fff"},
         {"a medium error", {0x70, 0x03, 0x11, 0}, 0, "fff fff fff fff"},
         {"a hardware error", {0x70, 0x04, 0x44, 0}, 0, "fff fff fff fff"},
         {"one with a code of 0x15, in descriptors", {0x72, 0x04, 0x15, 0}, 0, "fff fff fff fff"},
@@ -1953,6 +1964,14 @@ static void absent_medium_rows(void)
 
     attach_units(1);
     meet(0x70, 0x02, 0x3A, 0);
+    dev.sense_short = 8;
+    CHECK("a write to a reader that may have no card fails", served_kind(1) == -EIO && drops == 0);
+    dev.sense_short = 0;
+    CHECK("and the next is not sent to the card that is in it by then",
+          served_kind(1) == -EIO && dev.sent == 1 && dev.medium[9 * SECTOR] != 0x5A && drops == 1);
+
+    attach_units(1);
+    meet(0x70, 0x02, 0x3A, 0);
     meet(0x70, 0x06, 0x28, 0);
     CHECK("a flush with no card fails", served_kind(2) == -EIO && drops == 0);
     CHECK("and the next is told of the new one", served_kind(2) == -EIO && drops == 1);
@@ -2047,6 +2066,27 @@ static void lost_sense_rows(void)
           msc_block_device(0)->flush(msc_block_device(0), make_request(0, 0, 0, page)) == 0);
     CHECK("and answered neither itself nor by its sense", still_out(900));
     CHECK("in 90 seconds hands the stick to the core", !still_out(50) && drops == 1);
+}
+
+/** A card changed in a reader whose answer to why it refused a write is cut
+ * short, `left` of its 18 bytes missing, or, for -1, refused as well. The
+ * attention is told once, so the write after it would meet nothing. */
+static void partial_sense_rows(void)
+{
+    int left;
+
+    for (left = -1; left <= 18; left++) {
+        attach_units(1);
+        dev.sense_refused = left < 0;
+        dev.sense_short = left < 0 ? 0 : left;
+        meet(0x70, 0x06, 0x28, 0);
+        if (served_kind(1) != -EIO || served_kind(1) != -EIO || dev.sent != 1 ||
+            dev.medium[9 * SECTOR] == 0x5A || drops != 1) {
+            printf("  FAIL: a write reached the changed card with %d bytes of the sense gone\n",
+                   left);
+            fails++;
+        }
+    }
 }
 
 /** A stick that refuses MODE SENSE, and takes no next command until it has been
@@ -2597,6 +2637,7 @@ int main(void)
     absent_medium_rows();
     lost_answer_rows();
     lost_sense_rows();
+    partial_sense_rows();
     mode_refused_rows();
 
     /* The flush's three answers. */
