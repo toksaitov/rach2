@@ -652,11 +652,11 @@ static int read_only(void)
 /**
  * Fill the volume: empty files fill.N in its root until no inode is left,
  * then each file in turn with FILL_BYTES of its line, "fill N", repeated,
- * until no block is. ext2 decides ENOSPC for a whole write, so a write it
- * refuses is tried again as one block, and a file that takes no more blocks,
- * where the next one needs a pointer block too, ends the fill only when no
- * block is free. An inode or a block in use whose bit is clear is so given
- * out a second time, which the host finds.
+ * until no block is. A write may stop short, a write that is refused is tried
+ * again as one block, and a file that takes no more blocks, where the next one
+ * needs a pointer block too, ends the fill only when no block is free. An
+ * inode or a block in use whose bit is clear is so given out a second time,
+ * which the host finds.
  */
 static void fill_volume(void)
 {

@@ -2171,10 +2171,11 @@ static void *make_file(void *dir, const char *name, int *rc)
 }
 
 /**
- * Write `len` bytes at `off` through a description opened for writing.
- * Returns 0, a negative errno, or -1 for a short write.
+ * Write `len` bytes at `off` of `node` through a handle of its own; the count
+ * that went in, less than `len` when the volume had no room for the rest, or a
+ * negative errno.
  */
-static int write_at(void *node, const void *buf, uint32_t len, uint64_t off)
+static int32_t write_some(void *node, const void *buf, uint32_t len, uint64_t off)
 {
     void *h;
     int32_t got;
@@ -2185,6 +2186,17 @@ static int write_at(void *node, const void *buf, uint32_t len, uint64_t off)
     }
     got = OPS->write(&mnt, h, buf, len, off);
     OPS->release(&mnt, h);
+    return got;
+}
+
+/**
+ * Write `len` bytes at `off` through a description opened for writing.
+ * Returns 0, a negative errno, or -1 for a short write.
+ */
+static int write_at(void *node, const void *buf, uint32_t len, uint64_t off)
+{
+    int32_t got = write_some(node, buf, len, off);
+
     return got < 0 ? got : (got == (int32_t)len ? 0 : -1);
 }
 
@@ -7251,19 +7263,16 @@ static int fill_volume(void)
     int rc;
     void *n = make_file(mnt.root, "fill", &rc);
     uint64_t off = 0;
+    int32_t got;
 
     if (!n) {
         return rc;
     }
-    for (;;) {
-        rc = write_at(n, pattern, 4096, off);
-        if (rc != 0) {
-            break;
-        }
-        off += 4096;
+    while ((got = write_some(n, pattern, 4096, off)) > 0) {
+        off += (uint32_t)got;
     }
     OPS->put(&mnt, n);
-    return rc == -ENOSPC ? 0 : rc;
+    return got == -ENOSPC ? 0 : (got == 0 ? -1 : got);
 }
 
 /** Make a tree volume with its state 0, not valid, and `script` applied. */
