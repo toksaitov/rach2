@@ -2000,17 +2000,18 @@ static int build_option(struct build *b, const char *opt)
  *   cluster boundary.
  *
  * `--sector-4k` makes the sectors 4 KiB; `--big-upcase` and
- * `--uncompressed-upcase` write the up-case table out as `upcase_bytes`
- * says; `--no-utc` gives the timestamps no valid UTC offset, and `--zoned`
- * an offset of six hours and 34 hundredths of a second. `--empty` writes the
- * system objects alone, a volume for a suite to write; `--demo` writes
- * hello.txt with "hello, world" and no more, for the demonstration volume a
- * person mounts; `--offset=N` sets PartitionOffset and takes no other
- * option. Each of the rest breaks one rule, and exfatcheck_hosttest.c names
- * each by the finding it must give. A set an option damages has its
- * checksum written again unless the checksum is the rule broken;
- * `--hash-and-checksum` leaves both wrong. `--dirty-X` makes X's damage
- * under the dirty bit, the state a crash of another writer leaves. The
+ * `--uncompressed-upcase` write the up-case table out as `upcase_bytes` says;
+ * `--no-utc` gives the timestamps no valid UTC offset, and `--zoned` an offset
+ * of six hours and 34 hundredths of a second. `--empty` writes the system
+ * objects alone, a volume for a suite to write; `--demo` writes hello.txt with
+ * "hello, world" and no more, for the demonstration volume a person mounts;
+ * `--junk1k` is `--empty` with clusters of 1 KiB, four in a block of the
+ * kernel's cache, and junk as `--junk` has it; `--offset=N` sets
+ * PartitionOffset and takes no other option. Each of the rest breaks one rule,
+ * and exfatcheck_hosttest.c names each by the finding it must give. A set an
+ * option damages has its checksum written again unless the checksum is the
+ * rule broken; `--hash-and-checksum` leaves both wrong. `--dirty-X` makes X's
+ * damage under the dirty bit, the state a crash of another writer leaves. The
  * states that exist only under the dirty bit are:
  *
  * - `--dirty-orphan`: two in-use name entries with no primary before them
@@ -2056,7 +2057,7 @@ static int build(const char *out, const char *opt)
     if (build_option(&b, opt) != 0)
         return 2;
     b.bps_shift = b_is(&b, "--sector-4k") ? 12 : B_BPS_SHIFT;
-    b.spc_shift = b_is(&b, "--sector-4k") ? 0 : B_SPC_SHIFT;
+    b.spc_shift = b_is(&b, "--sector-4k") ? 0 : b_is(&b, "--junk1k") ? 1 : B_SPC_SHIFT;
     b.sectors = B_SECTORS >> (b.bps_shift - B_BPS_SHIFT);
     b.fat_offset = B_FAT_OFFSET;
     b.img = calloc((size_t)b.sectors, b_bps(&b));
@@ -2131,7 +2132,7 @@ static int build(const char *out, const char *opt)
     wr16(entry + 2, b_set_checksum(entry, 1)); /* a set of one entry */
     dw_put(&root, entry);
     free(table);
-    if (b_is(&b, "--empty")) {
+    if (b_is(&b, "--empty") || b_is(&b, "--junk1k")) {
         goto finish;
     }
 
@@ -2389,7 +2390,7 @@ static int build(const char *out, const char *opt)
         dw_put(&dir, e);
     }
 finish:
-    if (b_is(&b, "--junk") || b.dirty) {
+    if (b_is(&b, "--junk") || b_is(&b, "--junk1k") || b.dirty) {
         for (c = 2; c < b.clusters + 2; c++)
             if (!(b_cluster(&b, 2)[(c - 2) / 8] & (1u << ((c - 2) % 8))))
                 memset(b_cluster(&b, c), 0xEE, b_cbytes(&b));

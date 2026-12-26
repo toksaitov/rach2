@@ -2197,12 +2197,13 @@ static uint32_t refused_cluster(uint32_t lba)
 
 #include "fat_refused_rows.h"
 
-/** The volume of the refused rows, whose clusters are blocks of the cache. */
+/** The volumes of the refused rows: clusters of a block of the cache, and of a
+ * quarter of one. */
 static void refused_all(void)
 {
-    static const char *const opts[] = {"--junk"};
+    static const char *const opts[] = {"--junk", "--junk1k"};
 
-    refused_rows(opts, 1);
+    refused_rows(opts, 2);
 }
 
 /** Whether the file `name` of the root is on the mount with `size` bytes. */
