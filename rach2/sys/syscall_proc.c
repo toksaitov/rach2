@@ -1679,7 +1679,9 @@ static int exec_is_link(const struct vfs_ref *ref)
  * of the node that a change of them holds, as Linux's bprm_fill_uid does
  * (fs/exec.c): the bits may have come since the first judgement, with a mode
  * that keeps the caller out. A caller kept out now runs the program without
- * them.
+ * them. Called once no writer can open the file (`exec_keep`), since a write
+ * takes the bits off: judged before, they would go to an image of the bytes
+ * that a writer put in the file in between.
  */
 static void exec_judge_setid(const struct vfs_ref *ref, struct vfs_stat *st)
 {
@@ -1720,7 +1722,6 @@ static int32_t exec_check(struct exec_file *f, const struct vfs_ref *ref, struct
     }
     if (rc == 0) {
         f->ref = *ref;
-        exec_judge_setid(ref, vst);
     }
     return rc;
 }
@@ -1819,6 +1820,7 @@ static int32_t exec_open(struct exec_file *f, const char *path, int end, int how
     vfs_name_put(entry);
     path_buf_put(real);
     if (rc == 0 && id != NULL) {
+        exec_judge_setid(&ref, &vst);
         k_memset(&id->cap, 0, sizeof(id->cap));
         if (!nosuid) {
             filecap_read(&ref, proc_userns(current_proc), &id->cap);
