@@ -1097,32 +1097,36 @@ static int row_shebang_path(void)
 
 /** Exec the script SETID_SCRIPT as user 1000, whose image is to judge itself
  * by `who`. Returns only when it fails. */
-static int setid_exec(const char *who)
+static void setid_exec(const char *who)
 {
     char *argv[3] = {"z", (char *)who, NULL};
 
     if (become(user) == 0) {
         execv(SETID_SCRIPT, argv);
     }
-    return 0;
 }
 
 /** The interpreter's set-user-ID bit gives effective uid 0. */
 static int setid_root(void)
 {
-    return setid_exec("root");
+    setid_exec("root");
+    return 0;
 }
 
 /** No bit gives anything. */
 static int setid_user(void)
 {
-    return setid_exec("user");
+    setid_exec("user");
+    return 0;
 }
 
 /** The interpreter's bit under no_new_privs gives nothing. */
 static int setid_no_new_privs(void)
 {
-    return prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && setid_exec("user");
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0) {
+        setid_exec("user");
+    }
+    return 0;
 }
 
 /** The shebang-setid row: a script whose interpreter is the set-user-ID root
