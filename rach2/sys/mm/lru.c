@@ -51,10 +51,13 @@
 /* The pages a scan looks at, at the least, as Linux's SWAP_CLUSTER_MAX. */
 #define LRU_BATCH 32u
 
-/* The pages reclaim tries between two flushes of its unmap batch, at which
- * kswapd also gives other threads a turn (`lru_shrink`). Its scans give one at
- * least every LRU_BATCH pages they look at, tried or not, as Linux's scans
- * reschedule (`scan_break`). */
+/* The anonymous pages reclaim tries between two flushes of its unmap batch, at
+ * which kswapd also gives other threads a turn (`lru_shrink`): the flush
+ * settles those that went to swap, a compression each. A file page leaves
+ * nothing to settle, so the file lists' scan flushes after LRU_BATCH, as Linux
+ * flushes once for each batch of SWAP_CLUSTER_MAX (shrink_folio_list). The
+ * scans give a turn at least every LRU_BATCH pages they look at, tried or not,
+ * as Linux's scans reschedule (`scan_break`). */
 #define LRU_GIVE_WAY 4u
 
 /* The pages of the unevictable list a scan puts back on the inactive list
@@ -1221,17 +1224,18 @@ static int pass_ends(int anon, int rc)
  * page taken counts against what the list may still give the call `c`. A file
  * page that is due and cannot be taken, for a lock that another thread holds,
  * goes round once more, marked LRU_LATE. The unmaps of the pages it tries wait
- * in the call's batch, which is flushed every LRU_GIVE_WAY pages, sooner when
- * it has no room for the next, and at the end; with `c->give_way` other threads
- * may run at each flush, and once LRU_BATCH pages were looked at since the
- * last, tried or not (`scan_break`), as Linux's shrink_folio_list reschedules
- * at each folio. Each page is back on a list by then. The frames freed count
- * those the flush gives back: a frame of the swap cache is settled only then.
- * An anonymous page kept for want of a slot ends the pass once no slot is free
- * (`pass_ends`), since every page after it would have its entries read only to
- * be kept too. The scan's cost is the pages it sent to swap and the pages it
- * judged less the frames freed (`lru_note_cost`), as Linux's
- * shrink_inactive_list notes nr_pageout and nr_scanned less nr_reclaimed.
+ * in the call's batch, which is flushed every LRU_GIVE_WAY anonymous pages or
+ * LRU_BATCH file pages, sooner when it has no room for the next, and at the
+ * end; with `c->give_way` other threads may run at each flush, and once
+ * LRU_BATCH pages were looked at since the last, tried or not (`scan_break`),
+ * as Linux's shrink_folio_list reschedules at each folio. Each page is back on
+ * a list by then. The frames freed count those the flush gives back: a frame of
+ * the swap cache is settled only then. An anonymous page kept for want of a
+ * slot ends the pass once no slot is free (`pass_ends`), since every page after
+ * it would have its entries read only to be kept too. The scan's cost is the
+ * pages it sent to swap and the pages it judged less the frames freed
+ * (`lru_note_cost`), as Linux's shrink_inactive_list notes nr_pageout and
+ * nr_scanned less nr_reclaimed.
  */
 static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t want, uint32_t *seen,
                                 struct shrink_call *c)
@@ -1297,7 +1301,7 @@ static uint32_t shrink_inactive(int anon, uint32_t nr, uint32_t room, uint32_t w
             i++;
             break;
         }
-        if (++tried % LRU_GIVE_WAY == 0) {
+        if (++tried % (anon ? LRU_GIVE_WAY : LRU_BATCH) == 0) {
             freed += batch_flush(&c->batch, c->give_way);
             looked = 0;
         }
