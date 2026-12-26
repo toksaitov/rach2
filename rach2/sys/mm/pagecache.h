@@ -21,18 +21,19 @@
 /* Base of the demand-paged window, the architecture's KVA_PCWIN. */
 #define PCWIN_BASE KVA_PCWIN
 
-/* Policy: the most resident pages, in PAGE_SIZE frames, and a power of two,
- * since the lookup hash is sized at twice this. A page's frame is taken
- * when the page is first read and given back under memory pressure
- * (`pc_shrink`), so the cache holds at most 16 MiB and often less. A compile
- * on a KRFFS disk root needs its hot set resident: the compiler, the headers
- * and the objects, and the header page of every node in the ring, since a
- * lookup walks the ring. Once the kernel's own build has added its nodes to
- * os-real's root, the ring's header pages alone outnumber 2048 slots, and
- * every lookup reads the disk again; 4096 holds them beside the hot set
- * with room for the ring to grow (tests/host/pagecache_ring_hosttest.c). */
+/* Policy: the most resident pages any machine's cache has, in PAGE_SIZE
+ * frames. A machine's own bound is the caches' target, a quarter of its
+ * memory, and half of the DMA pool at most (`pc_slots_for`), which this is
+ * for a whole pool of 64 MiB. A page's frame is taken when the page is first
+ * read and given back under memory pressure (`pc_shrink`), so the cache
+ * holds at most 32 MiB and often less. A compile on a KRFFS disk root needs
+ * its hot set resident: the compiler, the headers and the objects, and the
+ * header page of every node in the ring, since a lookup walks the ring. When
+ * they do not fit, every lookup reads the disk again. The kernel's own build
+ * on os-real's root needs some 4400 pages at its end, on a machine of 128
+ * MiB (tests/host/pagecache_ring_hosttest.c). */
 #ifndef PC_SLOTS
-#define PC_SLOTS 4096u
+#define PC_SLOTS 8192u
 #endif
 
 /* The most pages that one backing write takes: the page being written and
@@ -58,10 +59,12 @@ typedef int (*pc_flush_fn)(void);
 
 /**
  * Size the window against the lowest device memory BAR inside it, make its
- * page tables in the kernel's directory, and set the cache's capacity to
- * half the caches' target (`mem_cache_target`); no frame is taken here. The
- * boot calls it once, after `init_paging` and before the first fork, and it
- * panics when the tables cannot be had. The cache serves no fault until
+ * page tables in the kernel's directory, and make the cache's own tables for
+ * as many pages as the machine's cache may hold: the caches' target
+ * (`mem_cache_target`), but half of the DMA pool at most, and 1 to PC_SLOTS.
+ * No frame is taken for a page here. The boot calls it once, after
+ * `init_paging`, which starts the heap, and before the first fork, and it
+ * panics when a table cannot be had. The cache serves no fault until
  * `pc_set_backing` names a backing store.
  */
 void init_pagecache(void);
@@ -215,13 +218,13 @@ int pc_wait_release_until(uint32_t seen, uint64_t until);
 uint32_t pc_window_size(void);
 
 /**
- * Cap the live cache to `slots` frames, clamped to 1 to PC_SLOTS, for the
- * host tests' eviction checks: each resident page at or above the new
- * capacity is written back and dropped. Returns 0, or -1 if a page's
- * writeback failed: that page is left dirty and the capacity is held high
- * enough to keep it reclaimable, so a later sync still writes it. The tests
- * call it on a cache with no window fault in flight, so taking those pages
- * races nothing.
+ * Cap the live cache to `slots` frames, clamped to 1 to the slots that
+ * `init_pagecache` made, for the host tests' eviction checks: each resident
+ * page at or above the new capacity is written back and dropped. Returns 0,
+ * or -1 if a page's writeback failed: that page is left dirty and the
+ * capacity is held high enough to keep it reclaimable, so a later sync still
+ * writes it. The tests call it on a cache with no window fault in flight, so
+ * taking those pages races nothing.
  */
 int pc_set_capacity(uint32_t slots);
 

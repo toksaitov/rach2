@@ -2,30 +2,31 @@
  * pressure: what memory the caches may hold, what is kept back, and who
  * gives frames up when they run short.
  *
- * The page cache and the buffer cache together have a target of a quarter
- * of managed memory, half each, which is the most either grows to; the file
- * cache takes what free memory is left above the high watermark. They give
- * frames back under pressure, as Linux's zones do at their watermarks: below
- * the low watermark kswapd, a kernel thread, evicts clean cached pages and
- * buffers, writes dirty ones back and asks the shrinkers drivers registered,
- * a batch at a time with way given between, until the free count
- * is at the high watermark or a whole round gives nothing. Each source looks
- * at a bounded number of entries in a batch, those it keeps included, and
- * one that looked at all it had and gave nothing is passed over until it
- * says something changed (`changes`), so no pass walks an unchanged list
- * again. An allocation that finds the count below the min watermark
- * reclaims a small batch for itself first, writing nothing back, as Linux's
- * direct reclaim leaves writeback to kswapd: in fork, exec, mmap and brk,
- * and before a user page is backed for a fault or a copy. One that gets
- * nothing back waits a tick for kswapd's progress, with no lock of its own
- * held, as Linux's reclaim_throttle. Only when such reclaims have given
- * nothing back, or only the working set's refaults, sixteen times in a row
- * and for a second, with the count still below min, does the caller choose
- * a victim, as Linux's allocator calls the OOM killer once its retries make
- * no progress, and the next victim waits for the last one's pages. After a
- * refused user fault has dropped its address-space locks, `mem_oom_fault`
- * reclaims clean frames and chooses a victim if the caller's usable pools
- * are still empty. The allocators themselves never sleep.
+ * The caches' target is a quarter of managed memory. The buffer cache grows
+ * to half of it at most, and the page cache of a KRFFS root to all of it, or
+ * to half the DMA pool when that is less; the file cache takes what free
+ * memory is left above the high watermark. They give frames back under
+ * pressure, as Linux's zones do at their watermarks: below the low watermark
+ * kswapd, a kernel thread, evicts clean cached pages and buffers, writes
+ * dirty ones back and asks the shrinkers drivers registered, a batch at a
+ * time with way given between, until the free count is at the high watermark
+ * or a whole round gives nothing. Each source looks at a bounded number of
+ * entries in a batch, those it keeps included, and one that looked at all it
+ * had and gave nothing is passed over until it says something changed
+ * (`changes`), so no pass walks an unchanged list again. An allocation that
+ * finds the count below the min watermark reclaims a small batch for itself
+ * first, writing nothing back, as Linux's direct reclaim leaves writeback to
+ * kswapd: in fork, exec, mmap and brk, and before a user page is backed for a
+ * fault or a copy. One that gets nothing back waits a tick for kswapd's
+ * progress, with no lock of its own held, as Linux's reclaim_throttle. Only
+ * when such reclaims have given nothing back, or only the working set's
+ * refaults, sixteen times in a row and for a second, with the count still
+ * below min, does the caller choose a victim, as Linux's allocator calls the
+ * OOM killer once its retries make no progress, and the next victim waits for
+ * the last one's pages. After a refused user fault has dropped its address-
+ * space locks, `mem_oom_fault` reclaims clean frames and chooses a victim if
+ * the caller's usable pools are still empty. The allocators themselves never
+ * sleep.
  *
  * Reclaim takes no lock over its whole: kswapd and any number of processes
  * that reclaim for themselves run at once, as in Linux's mm/vmscan.c, each
@@ -134,8 +135,10 @@ void mem_oom_fault(void);
 int mem_call_wait(void);
 
 /** Frames the caches together aim to hold at most while memory is short, a
- * quarter of what the frame allocator manages; the buffer cache and the
- * page cache are each given half. */
+ * quarter of what the frame allocator manages. The buffer cache is given
+ * half of it. The disk page cache may take all of it (`init_pagecache`),
+ * since it holds pages only on a machine whose root is a KRFFS volume, which
+ * the buffer cache does not serve. */
 size_t mem_cache_target(void);
 
 /** Frames kept back for the kernel and root, a thirty-second of what the

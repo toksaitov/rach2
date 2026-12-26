@@ -10,17 +10,22 @@
  * its own pages resident together; when they do not fit, every lookup
  * refills the cache from the disk.
  *
- * The test models that on a count. The headers of os-real's ring are on 916
- * pages as staged, and on some 2056 once the kernel's build has copied its
- * tree there and compiled it, 1140 of them the build's; the compile has 560
- * pages of its own. The staged ring fits 2048 slots beside them, and the
- * ring with the build's nodes does not. A round is the compile's pages and
- * then two lookups, each reading every header page in ring order; the first
- * round fills the cache, and the rows count the pages the next three read
- * from the backing. At `PC_SLOTS` they must read none. Two control rows run
- * the same rounds at 2048 slots: without the build's nodes they read none,
- * and with them every round reads the ring again, so the model does show
- * the fault.
+ * The test models that on a count, at the slots that the kernel's
+ * `pc_slots_for` gives the machine of machine.selfbuild.kernel, 128 MiB. The
+ * headers of os-real's ring are on 1686 pages as staged, and on some 3831
+ * once the kernel's build has copied its tree there and compiled it, 2145 of
+ * them the build's; the compile has 560 pages of its own. An eighth of that
+ * machine's memory, which was the bound once, holds the staged ring beside
+ * them, and not the ring with the build's nodes. A round is the compile's
+ * pages and then two lookups, each reading every header page in ring order;
+ * the first round fills the cache, and the rows count the pages the next
+ * three read from the backing. At the machine's slots they must read none.
+ * Two control rows run the same rounds at the old bound: without the build's
+ * nodes they read none, and with them every round reads the ring again, so
+ * the model does show the fault.
+ *
+ * The other rows are of `pc_slots_for` alone: a small machine, one whose
+ * pool is short, a large one, and one with next to nothing.
  *
  * Built with PAGECACHE_HOSTTEST and the slots pagecache.h sets, it includes
  * pagecache.c whole; the backing is a function that stamps each page with
@@ -44,12 +49,16 @@ void k_panic(const char *s)
 }
 
 /* The ring's header pages once the build's nodes are in it, the build's
- * share of them, the compile's own pages, and the slots of the control
- * rows. */
-#define RING_PAGES  2056u
-#define BUILD_PAGES 1140u
+ * share of them, and the compile's own pages. */
+#define RING_PAGES  3831u
+#define BUILD_PAGES 2145u
 #define HOT_PAGES   560u
-#define OLD_SLOTS   2048u
+/* The machine's caches' target and its DMA pool, in frames, on i686, whose
+ * figures are the smaller, and the slots of the control rows, half the
+ * target. */
+#define TARGET      7393u
+#define POOL        13221u
+#define OLD_SLOTS   (TARGET / 2u)
 /* A round to fill the cache, then the rounds that are counted. */
 #define ROUNDS      4u
 
@@ -107,16 +116,14 @@ static void compile_round(uint32_t ring)
 }
 
 /** The pages the rounds after the first read from the backing, on a fresh
- *  cache of `slots` slots, or of PC_SLOTS when that is fewer. */
+ *  cache of `slots` slots, at most PC_SLOTS. */
 static uint32_t fills_once_warm(uint32_t ring, uint32_t slots)
 {
     uint32_t round, before;
 
     init_pagecache();
     pc_set_backing(backing_read, backing_write, 0, (ring + HOT_PAGES) * PC_PAGE_SIZE);
-    if (slots < PC_SLOTS) {
-        pc_set_capacity(slots);
-    }
+    pc_set_capacity(slots);
     compile_round(ring);
     before = pc_stat_reads();
     for (round = 1; round < ROUNDS; round++) {
@@ -125,24 +132,31 @@ static uint32_t fills_once_warm(uint32_t ring, uint32_t slots)
     return pc_stat_reads() - before;
 }
 
-/** Run the row at `PC_SLOTS` and the two control rows at 2048 slots, and
- *  print the counts. Returns 0 when every check passed and 1 otherwise. */
+/** Run the row at the machine's slots, the two control rows at the old bound
+ *  and the rows of `pc_slots_for`, and print the counts. Returns 0 when
+ *  every check passed and 1 otherwise. */
 int main(void)
 {
-    uint32_t now = fills_once_warm(RING_PAGES, PC_SLOTS);
+    uint32_t slots = pc_slots_for(TARGET, POOL);
+    uint32_t now = fills_once_warm(RING_PAGES, slots);
     uint32_t old_without = fills_once_warm(RING_PAGES - BUILD_PAGES, OLD_SLOTS);
     uint32_t old_with = fills_once_warm(RING_PAGES, OLD_SLOTS);
 
     check(unserved == 0, "every page of the model is served");
-    check(old_without == 0, "at 2048 slots the staged ring fits beside a compile");
+    check(old_without == 0, "at the old bound the staged ring fits beside a compile");
     check(old_with >= (ROUNDS - 1u) * RING_PAGES,
           "and with the build's nodes every round reads the ring from the disk again");
     check(now == 0,
-          "at PC_SLOTS a compile's lookups over the ring with the build's nodes read nothing "
-          "from the disk once warm");
-    printf("pagecache_ring_hosttest: fills once warm: %u at %u slots, %u and %u at 2048 slots "
+          "at the machine's slots a compile's lookups over the ring with the build's nodes read "
+          "nothing from the disk once warm");
+    check(pc_slots_for(1250, 5000) == 1250, "a small machine's slots are the caches' target");
+    check(pc_slots_for(1u << 20, 9000) == 4500, "and never more than half the DMA pool");
+    check(pc_slots_for(1u << 20, 16384) == PC_SLOTS, "a whole pool's half is PC_SLOTS");
+    check(pc_slots_for(1u << 20, 1u << 20) == PC_SLOTS, "which no machine's slots pass");
+    check(pc_slots_for(0, 1) == 1, "and every machine has one");
+    printf("pagecache_ring_hosttest: fills once warm: %u at %u slots, %u and %u at %u slots "
            "without and with the build's nodes\n",
-           now, (unsigned)PC_SLOTS, old_without, old_with);
+           now, slots, old_without, old_with, OLD_SLOTS);
     if (fails == 0) {
         printf("pagecache_ring_hosttest: result: pass: the ring's header pages and a compile's "
                "fit the page cache\n");
