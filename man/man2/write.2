@@ -543,6 +543,19 @@ A raw write has an offset or length not divisible by 512.
 A device control write has an invalid argument or command.
 .It Er EIO
 A file system or device write failed, including a write to a protected stick.
+On FAT32, exFAT and KRFFS, whose writes wait for the disk, the disk refused
+bytes of the call: the file keeps its length, and in the place of the refused
+bytes the older ones that it had there.
+The next
+.Xr fsync 2
+of each descriptor of the file reports the error once more, but for the one
+written through when it has
+.Dv O_SYNC
+or
+.Dv O_DSYNC ,
+or
+.Dv O_DIRECT
+on FAT32 and exFAT.
 A pseudoterminal slave has lost its master.
 A background terminal write with
 .Dv TOSTOP

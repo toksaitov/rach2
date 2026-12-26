@@ -10,13 +10,14 @@ fourth guest then looks at, and one goes through those that must stop. ARCH is
 i686 or x86_64, and DIR has the Linux that ../../../tests/system/ext4/mklinux.sh
 makes. With --waits the disks have FAT32, exFAT and KRFFS, whose writes wait for
 the disk, in place of ext2, ext3 and ext4, and DIR is an Alpine linux-lts
-package unpacked, which has the modules of the first two. The table has a line for each answer and a column for each NAME; a name
-that begins with `after` is judged too, by EXPECT and by e2fsck, and the status
-is 0 when each of these is as it should be.
+package unpacked, which has the modules of the first two. The table has a line
+for each answer and a column for each NAME; a name that begins with `after` is
+judged too, by EXPECT or WAITS_EXPECT and by the checker of its type, and the
+status is 0 when each of these is as it should be.
 
 TREE names a built tree for its musl and its KRFFS tools, and this one unless
 set. The disks, the consoles and what refused.c said go into a directory of
-TMPDIR, best on a tmpfs, or stay in DIR. It takes some 20 s.
+TMPDIR, best on a tmpfs, or stay in DIR. It takes some 20 s, and 45 with --waits.
 """
 import gzip
 import os

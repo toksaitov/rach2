@@ -39,13 +39,22 @@ Buffers whose writes fail remain dirty for a later attempt, until the
 unmount drops them unwritten.
 A failed buffer write makes mounts on that device read-only for the
 rest of their lifetime.
-On ext2, ext3 and ext4 a failed write of a file's data does not: once the
-disk has refused the data twice it is lost, and the file system goes on.
+A failed write of a file's data does not: once the disk has refused the data
+twice it is lost, and the file system goes on.
 The error is recorded for the file and for
 .Fn syncfs
 as that of a shared mapping's page is, below.
 Bytes written over older ones of the file then leave the older ones on the
-disk, and bytes written where the file had none read as zeros.
+disk.
+Bytes written where the file had none read as zeros on ext2, ext3 and ext4.
+On FAT32, exFAT and KRFFS, where
+.Xr write 2
+waits for the disk, it fails with
+.Er EIO
+and they are no part of the file.
+On KRFFS the bytes in one sector with a header of the file system, which are
+all of a small file, count as its own, and a failed write of them makes the
+mount read-only.
 .Pp
 .Fn syncfs
 flushes everything
