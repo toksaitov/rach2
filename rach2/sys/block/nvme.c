@@ -1,6 +1,6 @@
 /*
  * nvme.c: the NVMe driver: bring-up of the controllers, their admin and I/O
- * queues, the polled and the interrupt-driven transfer, and recovery, each
+ * queues, the polled and the interrupt-driven transfer, and the reset, each
  * controller under its I/O queue's locks. `sys/block/Readme.md` describes the
  * design.
  */
@@ -16,6 +16,8 @@
 #include "../mm/paging.h"
 #include "../pci.h"
 #include "../proc/smp.h"
+#include "../rtc.h"
+#include "../svctimer.h"
 #include "../irq.h"
 #include "../timer.h"
 #include "../udelay.h"
@@ -99,9 +101,40 @@
 #define NVME_READY_POLL_US    1000u
 #define NVME_READY_STEPS_PER  500u
 
-/* The status a polled command is given when recovery took its slot: not a
-   value `nvme_status` returns, which is eleven bits. */
+/* The status a polled command is given when a reset took it from the
+   controller, not a value `nvme_status` returns, which is eleven bits; and what
+   `nvme_polled_once` answers for it. */
 #define NVME_STATUS_RESET 0xFFFFu
+#define NVME_TAKEN_BACK   1
+
+/* The ticks after which a command of the interrupt-driven path is taken for
+   one that the controller will not answer, when a period of its request ends
+   (`nvme_late`): a second less than two of the request pool's periods, since a
+   command is issued a little after its request was taken. Linux aborts a
+   command after 30 s and resets the controller when 30 s more have not brought
+   it back (`nvme_timeout`, drivers/nvme/host/pci.c). NVME_LATE_PERIODS of the
+   request must have ended meanwhile too, since the clock of a guest that stood
+   moves on by minutes in which the disk could not answer. A controller that has
+   answered no command for as long after a reset is given up. */
+#define NVME_LATE_TICKS   (59u * TICK_HZ)
+#define NVME_LATE_PERIODS 2u
+
+/* The steps of a reset, in `resetting`, where 0 is none: a controller still on
+   its way up is let finish, the controller stops, it starts, and the commands
+   that make its I/O queues are answered one by one. */
+#define NVME_RESET_RISE   1
+#define NVME_RESET_STOP   2
+#define NVME_RESET_START  3
+#define NVME_RESET_QUEUES 4
+
+/* The microseconds an admin command of a reset is waited for, the bound of any
+   command, and the most that one look at a reset counts, so that a guest whose
+   host slept does not give its controller up. */
+#define NVME_RESET_ADMIN_US 30000000u
+#define NVME_RESET_LOOK_US  1000000u
+
+/* The admin commands that make the I/O queues, in order. */
+#define NVME_QUEUE_COMMANDS 3
 
 /** A submission queue entry, as the controller reads it. */
 struct nvme_sqe {
@@ -165,7 +198,9 @@ struct nvme_slot {
     uint8_t opcode;
     struct nvme_ns *ns;
     struct block_request *request;
-    uint32_t generation; /* the request's, which its completion gives back */
+    uint32_t generation;   /* the request's, which its completion gives back */
+    uint64_t sent;         /* `rtc_ticks_now` when the request's command was issued */
+    uint32_t sent_periods; /* the request's `periods` then */
     volatile int done;
     volatile uint16_t status;
     volatile uint64_t *prp_list;
@@ -186,11 +221,11 @@ struct nvme_slot {
  * paths take it (pci.c:1210-1227); an entry taken is acted on under `sq_lock`
  * inside it. The order is `cq_poll_lock`, `sq_lock`, then the request pool's
  * lock, which a completion takes, and the drivers' counters' last; both are
- * taken with interrupts off. `resetting` is set and cleared under both, so
- * either lock reads it; while it is set the recovery alone touches the
- * controller, its queues and `dead`, as Linux's `nvme_dev_disable` runs under
- * `shutdown_lock` with the queues quiesced (pci.c:2785-2831). The admin queue
- * and the identify page are the bring-up's and the recovery's alone.
+ * taken with interrupts off. `resetting` and `dead` are written under both, so
+ * either lock reads them; while `resetting` is set the steps of the reset alone
+ * touch the controller and its queues, each under both locks
+ * (`nvme_reset_step`). The admin queue is the bring-up's and the reset's alone,
+ * and the identify page the bring-up's.
  * `bounce_lock` keeps the bounce page for one polled transfer at a time and is
  * taken before the other two.
  */
@@ -204,7 +239,13 @@ struct nvme_ctrl {
     uintptr_t base;
     int up;               /* brought up, its namespaces taken */
     int dead;             /* out of use; every command answers EIO */
-    int resetting;        /* recovery is running; the handler leaves it alone */
+    int resetting;        /* the step of the reset that runs, NVME_RESET_*, or 0 */
+    uint32_t reset_us;    /* `timer_now_us` at the last look at the reset */
+    uint32_t reset_left;  /* the microseconds its step has left */
+    int reset_queue;      /* the admin command of NVME_QUEUE_COMMANDS under way */
+    uint16_t reset_cid;   /* and its identifier */
+    int silent;           /* no I/O command was answered since a reset */
+    uint64_t silent_at;   /* `rtc_ticks_now` at the first such reset */
     int vector;           /* -1 while polled */
     uint32_t stride;      /* bytes from one doorbell to the next */
     uint32_t ready_steps; /* polls of CSTS that CAP.TO allows */
@@ -411,44 +452,56 @@ static void nvme_queue_reset(struct nvme_queue *q)
 
 static int nvme_disable(struct nvme_ctrl *c);
 
-/**
- * Run one admin command by polling.
- *
- * Returns 0 with the completion's first dword in `*result`, the status the
- * controller answered when it is not success, or -1 when it did not answer
- * within the wait, which leaves the controller stopped and out of use, or
- * when it was out of use already. Admin commands run one at a time, at
- * bring-up and in recovery, so a completion for another identifier is an
- * old one and is passed over. A command not answered may still write into
- * the page it was given, the identify page among them, so the controller is
- * stopped and kept out of use, and no later command reads a page it may
- * still write.
- */
-static int nvme_admin(struct nvme_ctrl *c, struct nvme_sqe *cmd, uint32_t *result)
+/** Send the admin command `cmd` under an identifier of its own, which is
+ * returned. */
+static uint16_t nvme_admin_send(struct nvme_ctrl *c, struct nvme_sqe *cmd)
+{
+    uint16_t cid = c->admin_cid++;
+
+    cmd->cdw0 = (cmd->cdw0 & 0xFFFFu) | ((uint32_t)cid << 16);
+    nvme_push(c, &c->admin, cmd);
+    return cid;
+}
+
+/** Whether the controller has answered the admin command `cid`, with its status
+ * in `*status`. Admin commands run one at a time, so a completion for another
+ * identifier is an old one and is passed over. */
+static int nvme_admin_answered(struct nvme_ctrl *c, uint16_t cid, uint16_t *status)
 {
     struct nvme_cqe e;
+
+    while (nvme_pop(c, &c->admin, &e)) {
+        if (e.cid == cid) {
+            *status = nvme_status(e.status);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/**
+ * Run one admin command of the bring-up by polling.
+ *
+ * Returns 0, the status the controller answered when it is not success, or -1
+ * when it did not answer within the wait, which leaves the controller stopped
+ * and out of use, or when it was out of use already. A command not answered may
+ * still write into the page it was given, the identify page among them, so the
+ * controller is stopped and kept out of use, and no later command reads a page
+ * it may still write.
+ */
+static int nvme_admin(struct nvme_ctrl *c, struct nvme_sqe *cmd)
+{
     uint32_t steps = nvme_cmd_steps();
-    uint16_t cid;
+    uint16_t cid, status;
 
     if (c->dead) {
         return -1;
     }
-    cid = c->admin_cid++;
-    cmd->cdw0 = (cmd->cdw0 & 0xFFFFu) | ((uint32_t)cid << 16);
-    nvme_push(c, &c->admin, cmd);
+    cid = nvme_admin_send(c, cmd);
     while (steps-- > 0) {
         block_count_poll();
-        while (nvme_pop(c, &c->admin, &e)) {
-            if (e.cid != cid) {
-                continue;
-            }
-            if (nvme_status(e.status) != 0) {
-                return nvme_status(e.status);
-            }
-            if (result) {
-                *result = e.result;
-            }
-            return 0;
+        if (nvme_admin_answered(c, cid, &status)) {
+            return status;
         }
         nvme_poll_step(NVME_POLL_US);
     }
@@ -481,7 +534,7 @@ static int nvme_identify(struct nvme_ctrl *c, uint32_t cns, uint32_t nsid)
     cmd.nsid = nsid;
     cmd.prp1 = c->identify_phys;
     cmd.cdw10 = cns;
-    return nvme_admin(c, &cmd, 0);
+    return nvme_admin(c, &cmd);
 }
 
 /**
@@ -515,15 +568,23 @@ static int nvme_wait_ready(struct nvme_ctrl *c, uint32_t want)
 }
 
 /**
+ * Turn the controller's bus mastering off, so that it writes into no memory
+ * more whatever it does, as Linux's `nvme_dev_disable` turns the PCI function
+ * off before it gives the requests back (drivers/nvme/host/pci.c:2815, in
+ * 6.12.115); the command register is then read, whose answer comes after every
+ * write the controller had sent. Only a start turns it on again.
+ */
+static void nvme_cut_off(struct nvme_ctrl *c)
+{
+    pci_disable_bus_master(&c->pci);
+    (void)pci_read_config16(c->pci.bus, c->pci.device, c->pci.function, PCI_COMMAND);
+}
+
+/**
  * Disable the controller and wait until CSTS.RDY reads 0. A controller
  * still on its way up is let finish first, since changing EN before RDY
  * has followed it is undefined. One that does not stop, or does not answer,
- * has its bus mastering turned off, so that it writes into no memory more
- * whatever it does, as Linux's `nvme_dev_disable` turns the PCI function off
- * before it gives the requests back (drivers/nvme/host/pci.c:2815, in
- * 6.12.115); the command register is then read, whose answer comes after every
- * write the controller had sent. Only a start turns it on again. Returns as
- * `nvme_wait_ready` does.
+ * is cut off from memory (`nvme_cut_off`). Returns as `nvme_wait_ready` does.
  */
 static int nvme_disable(struct nvme_ctrl *c)
 {
@@ -536,14 +597,13 @@ static int nvme_disable(struct nvme_ctrl *c)
     if (nvme_wait_ready(c, 0) == 0) {
         return 0;
     }
-    pci_disable_bus_master(&c->pci);
-    (void)pci_read_config16(c->pci.bus, c->pci.device, c->pci.function, PCI_COMMAND);
+    nvme_cut_off(c);
     return -1;
 }
 
-/** Program the admin queue and enable the controller. Returns as
- * `nvme_wait_ready` does. */
-static int nvme_enable(struct nvme_ctrl *c)
+/** Program the admin queue and enable the controller, whose CSTS.RDY then
+ * follows. */
+static void nvme_enable(struct nvme_ctrl *c)
 {
     nvme_queue_reset(&c->admin);
     nvme_w32(c, NVME_AQA, ((NVME_ADMIN_DEPTH - 1u) << 16) | (NVME_ADMIN_DEPTH - 1u));
@@ -551,44 +611,49 @@ static int nvme_enable(struct nvme_ctrl *c)
     nvme_w64(c, NVME_ACQ, c->admin.cq_phys);
     nvme_w32(c, NVME_CC, NVME_CC_ENTRIES);
     nvme_w32(c, NVME_CC, NVME_CC_ENTRIES | NVME_CC_EN);
-    return nvme_wait_ready(c, 1);
 }
 
+/* What it means that the controller refused each command of
+   `nvme_queue_command`. */
+static const char *const nvme_queue_refused[NVME_QUEUE_COMMANDS] = {
+    "the controller gave no I/O queue", "the I/O completion queue was refused",
+    "the I/O submission queue was refused"};
+
 /**
- * Ask for one I/O queue pair and create it: the completion queue first,
- * with its interrupts on vector 0, then the submission queue on it. The
- * messages reach the processor only once `nvme_start` enables them. Returns
- * 0, or -1 with `nvme_why` set.
+ * Build in `cmd` the `n`th of the commands that make one I/O queue pair: ask
+ * for the pair, then create the completion queue, with its interrupts on vector
+ * 0, and then the submission queue on it. The messages reach the processor only
+ * once `nvme_start` enables them.
  */
+static void nvme_queue_command(const struct nvme_ctrl *c, int n, struct nvme_sqe *cmd)
+{
+    nvme_cmd_clear(cmd);
+    if (n == 0) {
+        cmd->cdw0 = NVME_ADMIN_SET_FEATURES;
+        cmd->cdw10 = NVME_FEATURE_QUEUES;
+        return;
+    }
+    cmd->cdw0 = n == 1 ? NVME_ADMIN_CREATE_CQ : NVME_ADMIN_CREATE_SQ;
+    cmd->prp1 = n == 1 ? c->io.cq_phys : c->io.sq_phys;
+    cmd->cdw10 = ((uint32_t)(c->io.depth - 1u) << 16) | c->io.qid;
+    cmd->cdw11 =
+        NVME_QUEUE_CONTIGUOUS | (n == 1 ? NVME_QUEUE_INTERRUPTS : (uint32_t)c->io.qid << 16);
+}
+
+/** Make the I/O queue pair by polling (`nvme_queue_command`). Returns 0, or -1
+ * with `nvme_why` set. */
 static int nvme_create_io_queues(struct nvme_ctrl *c)
 {
     struct nvme_sqe cmd;
+    int n;
 
     nvme_queue_reset(&c->io);
-    nvme_cmd_clear(&cmd);
-    cmd.cdw0 = NVME_ADMIN_SET_FEATURES;
-    cmd.cdw10 = NVME_FEATURE_QUEUES;
-    if (nvme_admin(c, &cmd, 0) != 0) {
-        nvme_why = "the controller gave no I/O queue";
-        return -1;
-    }
-    nvme_cmd_clear(&cmd);
-    cmd.cdw0 = NVME_ADMIN_CREATE_CQ;
-    cmd.prp1 = c->io.cq_phys;
-    cmd.cdw10 = ((uint32_t)(c->io.depth - 1u) << 16) | c->io.qid;
-    cmd.cdw11 = NVME_QUEUE_INTERRUPTS | NVME_QUEUE_CONTIGUOUS;
-    if (nvme_admin(c, &cmd, 0) != 0) {
-        nvme_why = "the I/O completion queue was refused";
-        return -1;
-    }
-    nvme_cmd_clear(&cmd);
-    cmd.cdw0 = NVME_ADMIN_CREATE_SQ;
-    cmd.prp1 = c->io.sq_phys;
-    cmd.cdw10 = ((uint32_t)(c->io.depth - 1u) << 16) | c->io.qid;
-    cmd.cdw11 = ((uint32_t)c->io.qid << 16) | NVME_QUEUE_CONTIGUOUS;
-    if (nvme_admin(c, &cmd, 0) != 0) {
-        nvme_why = "the I/O submission queue was refused";
-        return -1;
+    for (n = 0; n < NVME_QUEUE_COMMANDS; n++) {
+        nvme_queue_command(c, n, &cmd);
+        if (nvme_admin(c, &cmd) != 0) {
+            nvme_why = nvme_queue_refused[n];
+            return -1;
+        }
     }
     return 0;
 }
@@ -791,7 +856,8 @@ static int nvme_bring_up(struct nvme_ctrl *c)
     for (i = 0; i < NVME_SLOTS; i++) {
         c->slots[i].busy = 0;
     }
-    if (nvme_enable(c) != 0) {
+    nvme_enable(c);
+    if (nvme_wait_ready(c, 1) != 0) {
         (void)nvme_disable(c);
         return -1;
     }
@@ -1245,6 +1311,13 @@ static void nvme_flushed(struct nvme_ns *ns, uint32_t fseq)
     }
 }
 
+/** Note when the command of the request in `s` is issued (`nvme_out_long`). */
+static void nvme_note_sent(struct nvme_slot *s)
+{
+    s->sent = rtc_ticks_now();
+    s->sent_periods = s->request->periods;
+}
+
 /**
  * Issue a flush of `ns` as the second half of the write in slot `s`, which
  * the controller has answered: FUA made that write's own blocks durable and
@@ -1271,6 +1344,7 @@ static int nvme_flush_half(struct nvme_ctrl *c, struct nvme_slot *s, struct nvme
     }
     s->flushing = 1;
     s->fseq = ns->wseq;
+    nvme_note_sent(s);
     block_count_flush();
     nvme_push(c, &c->io, &cmd);
     return 0;
@@ -1303,6 +1377,7 @@ static void nvme_complete(struct nvme_ctrl *c, const struct nvme_cqe *e)
         klog(KLOG_WARN, "nvme", "%d: namespace %d: command 0x%X failed: status 0x%X", c->number,
              (int)s->ns->nsid, (unsigned)s->opcode, (unsigned)status);
     }
+    c->silent = 0;
     if (!r) {
         s->status = status;
         s->done = 1;
@@ -1396,6 +1471,7 @@ static int nvme_issue(struct nvme_ctrl *c, struct nvme_slot *s, struct nvme_ns *
     }
     s->request = r;
     s->generation = r->generation;
+    nvme_note_sent(s);
     nvme_push(c, &c->io, &cmd);
     return 0;
 }
@@ -1430,30 +1506,6 @@ static void nvme_start_next(struct nvme_ctrl *c)
     }
 }
 
-/**
- * Take a slot from its owner when recovery has reset the controller: a
- * request is answered with EIO and its slot is free; a polled command is
- * marked done with `NVME_STATUS_RESET`, and its slot stays busy until its
- * caller has read that and frees it, since a slot freed here could be taken
- * by another command before the caller looked. `sq_lock` is held.
- */
-static void nvme_slot_fail(struct nvme_slot *s)
-{
-    struct block_request *r = s->request;
-
-    if (!s->busy || s->done) {
-        return;
-    }
-    if (r) {
-        s->busy = 0;
-        s->request = 0;
-        block_request_complete(r, s->generation, -EIO);
-        return;
-    }
-    s->status = NVME_STATUS_RESET;
-    s->done = 1;
-}
-
 /** Take both of `c`'s locks, `cq_poll_lock` first, with interrupts off, and
  * return the state `nvme_unlock` puts back. */
 static uint32_t nvme_lock(struct nvme_ctrl *c)
@@ -1471,157 +1523,289 @@ static void nvme_unlock(struct nvme_ctrl *c, uint32_t flags)
     spin_unlock_irqrestore(&c->cq_poll_lock, flags);
 }
 
+/** Go on to `step` of `c`'s reset, which has `us` microseconds. Both locks are
+ * held. */
+static void nvme_reset_to(struct nvme_ctrl *c, int step, uint32_t us)
+{
+    c->resetting = step;
+    c->reset_left = us;
+}
+
+/** The microseconds CAP.TO allows for CSTS.RDY to follow CC.EN. */
+static uint32_t nvme_ready_us(const struct nvme_ctrl *c)
+{
+    return c->ready_steps * NVME_READY_POLL_US;
+}
+
 /**
- * Reset `c` after a command it did not answer, and create its queues
- * again.
+ * Take back every command in flight on `c`, which holds none of them any more:
+ * it has stopped, or was cut off from memory. A request goes to the head of its
+ * namespace's queue and is sent once more, and ends with `EIO` when it had been
+ * sent twice, or when `c` is out of use. A write the disk had already done is
+ * done again with the same bytes, and nothing newer is on its sectors, since no
+ * request that shares one runs beside it and the request pool refuses a write
+ * over one it gave up on. A flush covers what it covered, since it runs again
+ * after the writes it was issued after. A polled command is marked done with
+ * `NVME_STATUS_RESET`, and its slot stays busy until its caller has read that
+ * and frees it, since a slot freed here could be taken by another command
+ * before the caller looked. Both locks are held.
+ */
+static void nvme_take_back(struct nvme_ctrl *c)
+{
+    uint32_t i;
+
+    for (i = NVME_SLOTS; i-- > 0;) {
+        struct nvme_slot *s = &c->slots[i];
+        struct block_request *r = s->request;
+
+        if (!s->busy || s->done) {
+            continue;
+        }
+        if (!r) {
+            s->status = NVME_STATUS_RESET;
+            s->done = 1;
+            continue;
+        }
+        s->flushing = 0;
+        s->request = 0;
+        s->busy = 0;
+        if (c->dead || r->again) {
+            block_request_complete(r, s->generation, -EIO);
+            continue;
+        }
+        r->again = 1;
+        r->queued = s->ns->queue_head;
+        s->ns->queue_head = r;
+        if (!s->ns->queue_tail) {
+            s->ns->queue_tail = r;
+        }
+    }
+}
+
+/** End `c`'s reset, or do without one, because of `why`: the controller is
+ * stopped, cut off from memory and out of use until the next start, and every
+ * command it had or is given ends with `EIO`. Both locks are held. */
+static void nvme_give_up(struct nvme_ctrl *c, const char *why)
+{
+    nvme_w32(c, NVME_CC, NVME_CC_ENTRIES);
+    nvme_cut_off(c);
+    klog(KLOG_ERR, "nvme", "%d: recovery: failed: %s; the controller is out of use", c->number,
+         why);
+    c->dead = 1;
+    c->resetting = 0;
+    nvme_take_back(c);
+    nvme_start_next(c);
+}
+
+static void nvme_reset_run(void);
+static struct svc_timer nvme_reset_timer = SVC_TIMER_INIT(nvme_reset_run);
+
+/**
+ * Begin a reset of `c` because of `why`, as Linux's `nvme_timeout` and
+ * `nvme_reset_work` do (drivers/nvme/host/pci.c).
  *
  * Disabling the controller is the way to be sure it writes into no buffer it
  * was given again: the reset aborts every command in flight, and none of them
- * completes after. One that does not stop can write no more either, since
- * `nvme_disable` has turned its bus mastering off by then, before their owners
- * have the buffers back. That one, and one that stops and does not come back,
- * is out of use, and every later command answers EIO.
- *
- * `resetting`, set under both locks, keeps the interrupt, the polled
- * callers and the queue off the controller while the reset runs without
- * the locks; a caller that finds another's recovery running waits for its
- * end, which has aborted that caller's command too, as Linux's second
- * reset finds the controller already resetting. The reset runs with this
- * processor's interrupts masked, so that it is not switched away from while
- * callers on other processors wait for it. They stay masked from
- * `nvme_lock` to the end: the locks are released with `spin_unlock` and the
- * caller's flags restored only once `resetting` is clear, splitting the
- * pair that Linux's `__raw_spin_unlock_irqrestore` makes
- * (include/linux/spinlock_api_smp.h:146-151). An interrupt taken between the
- * two would hold up the callers that wait for this recovery, as Linux's
- * `nvme_dev_disable` keeps `shutdown_lock` from its start to its end
- * (pci.c:2785-2831).
+ * completes after. Its register waits may take as long as CAP.TO says, up to
+ * two minutes, so the reset is a row of steps and no processor waits it out:
+ * `nvme_reset_step` looks once and moves it on, at each tick by
+ * `nvme_reset_timer`, and more often while a polled caller waits. Meanwhile
+ * `resetting` keeps the interrupt, the polled commands and the queues off the
+ * controller. One that has answered no command since a reset NVME_LATE_TICKS
+ * ago is given up instead. No reset runs, `c` is in use, and both locks are
+ * held.
  */
-static void nvme_recover(struct nvme_ctrl *c, const char *why)
+static void nvme_reset_begin(struct nvme_ctrl *c, const char *why)
 {
-    uint32_t flags = nvme_lock(c);
-    uint32_t i;
-    int stopped, failed;
+    uint32_t control = nvme_r32(c, NVME_CC), csts = nvme_r32(c, NVME_CSTS);
+    uint64_t now = rtc_ticks_now();
 
-    if (c->resetting) {
-        while (c->resetting) {
-            nvme_unlock(c, flags);
-            nvme_poll_step(NVME_POLL_US);
-            flags = nvme_lock(c);
-        }
-        nvme_unlock(c, flags);
+    klog(KLOG_WARN, "nvme", "%d: recovery: %s; resetting the controller", c->number, why);
+    if (!c->silent) {
+        c->silent = 1;
+        c->silent_at = now;
+    } else if (now - c->silent_at >= NVME_LATE_TICKS) {
+        nvme_give_up(c, "no command was answered since the last reset");
         return;
     }
-    c->resetting = 1;
-    spin_unlock(&c->sq_lock);
-    spin_unlock(&c->cq_poll_lock);
-    klog(KLOG_WARN, "nvme", "%d: recovery: %s; resetting the controller", c->number, why);
-    stopped = nvme_disable(c) == 0;
-    spin_lock(&c->sq_lock);
-    for (i = 0; i < NVME_SLOTS; i++) {
-        nvme_slot_fail(&c->slots[i]);
+    c->reset_us = timer_now_us();
+    if ((control & NVME_CC_EN) && !(csts & (NVME_CSTS_RDY | NVME_CSTS_CFS))) {
+        nvme_reset_to(c, NVME_RESET_RISE, nvme_ready_us(c));
+    } else {
+        nvme_w32(c, NVME_CC, control & ~NVME_CC_EN);
+        nvme_reset_to(c, NVME_RESET_STOP, nvme_ready_us(c));
     }
-    spin_unlock(&c->sq_lock);
-    failed = !stopped || nvme_enable(c) != 0 || nvme_create_io_queues(c) != 0;
-    if (failed) {
-        if (stopped) {
-            (void)nvme_disable(c);
+    svc_timer_in(&nvme_reset_timer, 1);
+}
+
+/** Send the admin command `n` of `c`'s reset, which makes the I/O queues. Both
+ * locks are held. */
+static void nvme_reset_queue(struct nvme_ctrl *c, int n)
+{
+    struct nvme_sqe cmd;
+
+    nvme_queue_command(c, n, &cmd);
+    c->reset_queue = n;
+    c->reset_cid = nvme_admin_send(c, &cmd);
+    nvme_reset_to(c, NVME_RESET_QUEUES, NVME_RESET_ADMIN_US);
+}
+
+/** A look at `c`'s reset while its I/O queues are made: send the next command
+ * when the last was answered, and after the last end the reset, with the
+ * commands it took back sent again. `over` says that the wait has run out. Both
+ * locks are held. */
+static void nvme_reset_queues(struct nvme_ctrl *c, int over)
+{
+    uint16_t status;
+
+    if (!nvme_admin_answered(c, c->reset_cid, &status)) {
+        if (over) {
+            nvme_give_up(c, "an admin command was not answered");
         }
-        klog(KLOG_ERR, "nvme", "%d: recovery: failed: %s; the controller is out of use", c->number,
-             nvme_why);
+        return;
+    }
+    if (status != 0) {
+        nvme_give_up(c, nvme_queue_refused[c->reset_queue]);
+    } else if (c->reset_queue + 1 < NVME_QUEUE_COMMANDS) {
+        nvme_reset_queue(c, c->reset_queue + 1);
     } else {
         klog(KLOG_WARN, "nvme", "%d: recovery: the controller answers again", c->number);
+        c->resetting = 0;
+        nvme_start_next(c);
     }
-    spin_lock(&c->cq_poll_lock);
+}
+
+/**
+ * Look once at the reset that runs on `c` and move it on: from a controller on
+ * its way up to one told to stop; from one that has stopped, whose commands are
+ * taken back, to one told to start; and from one that has started to its queues
+ * (`nvme_reset_queues`). A controller that has gone from the bus, fails, or
+ * does not get there in its time is given up (`nvme_give_up`). Both locks are
+ * held.
+ */
+static void nvme_reset_step(struct nvme_ctrl *c)
+{
+    uint32_t now = timer_now_us(), passed = now - c->reset_us, csts = nvme_r32(c, NVME_CSTS);
+    int over;
+
+    passed = passed < NVME_RESET_LOOK_US ? passed : NVME_RESET_LOOK_US;
+    over = passed >= c->reset_left;
+    c->reset_left -= over ? c->reset_left : passed;
+    c->reset_us = now;
+    if (csts == 0xFFFFFFFFu) {
+        nvme_give_up(c, "the controller does not answer");
+    } else if (c->resetting == NVME_RESET_QUEUES) {
+        nvme_reset_queues(c, over);
+    } else if (c->resetting == NVME_RESET_RISE) {
+        if (over || (csts & (NVME_CSTS_RDY | NVME_CSTS_CFS))) {
+            nvme_w32(c, NVME_CC, nvme_r32(c, NVME_CC) & ~NVME_CC_EN);
+            nvme_reset_to(c, NVME_RESET_STOP, nvme_ready_us(c));
+        }
+    } else if (c->resetting == NVME_RESET_STOP) {
+        if (!(csts & NVME_CSTS_RDY)) {
+            nvme_take_back(c);
+            nvme_enable(c);
+            nvme_reset_to(c, NVME_RESET_START, nvme_ready_us(c));
+        } else if (over) {
+            nvme_give_up(c, "the controller did not stop");
+        }
+    } else if (csts & NVME_CSTS_CFS) {
+        nvme_give_up(c, "the controller reported a fatal status");
+    } else if (csts & NVME_CSTS_RDY) {
+        nvme_queue_reset(&c->io);
+        nvme_reset_queue(c, 0);
+    } else if (over) {
+        nvme_give_up(c, "the controller did not become ready");
+    }
+}
+
+/** Move on each reset that runs, and come again a tick later while one does.
+ * The function of `nvme_reset_timer`, with interrupts off and no lock held. */
+static void nvme_reset_run(void)
+{
+    int i, running = 0;
+
+    for (i = 0; i < nvme_nctrls; i++) {
+        struct nvme_ctrl *c = &nvme_ctrls[i];
+        uint32_t flags = nvme_lock(c);
+
+        if (c->resetting) {
+            nvme_reset_step(c);
+        }
+        running |= c->resetting;
+        nvme_unlock(c, flags);
+    }
+    if (running) {
+        svc_timer_in(&nvme_reset_timer, 1);
+    }
+}
+
+/** Take what the controller has answered, or, while a reset runs, move that on.
+ * Returns with both locks held, for `nvme_unlock` of the state returned. */
+static uint32_t nvme_look(struct nvme_ctrl *c)
+{
+    uint32_t flags = spin_lock_irqsave(&c->cq_poll_lock);
+
+    if (!c->resetting) {
+        nvme_reap(c);
+    }
     spin_lock(&c->sq_lock);
-    if (failed) {
-        c->dead = 1;
+    if (c->resetting) {
+        nvme_reset_step(c);
     }
-    c->resetting = 0;
-    nvme_start_next(c);
-    spin_unlock(&c->sq_lock);
-    spin_unlock(&c->cq_poll_lock);
-    kirq_restore(flags);
+    return flags;
 }
 
 /**
  * A slot for a polled command, reaping completions while every slot is
  * busy. Slots that stay busy through the whole wait are a controller that
- * stopped answering, which is recovered; a recovery that another caller
- * runs is waited out. NULL when the controller is out of use.
+ * stopped answering, which is reset; a reset that runs is waited for. NULL when
+ * the controller is out of use.
  */
 static struct nvme_slot *nvme_slot_wait(struct nvme_ctrl *c)
 {
     uint32_t steps = nvme_cmd_steps();
 
     for (;;) {
-        uint32_t flags = spin_lock_irqsave(&c->cq_poll_lock);
+        uint32_t flags = nvme_look(c);
         struct nvme_slot *s = 0;
-        int dead, resetting = c->resetting;
+        int dead;
 
-        if (!resetting) {
-            nvme_reap(c);
-        }
-        spin_lock(&c->sq_lock);
-        dead = !resetting && c->dead;
-        if (!resetting && !dead) {
+        if (!c->resetting && !c->dead) {
             s = nvme_slot_take(c);
+            if (!s && --steps == 0) {
+                nvme_reset_begin(c, "no command slot came free");
+                steps = nvme_cmd_steps();
+            }
         }
-        spin_unlock(&c->sq_lock);
-        spin_unlock_irqrestore(&c->cq_poll_lock, flags);
+        dead = c->dead;
+        nvme_unlock(c, flags);
         if (s || dead) {
             return s;
-        }
-        if (!resetting && --steps == 0) {
-            nvme_recover(c, "no command slot came free");
-            steps = nvme_cmd_steps();
-            continue;
         }
         nvme_poll_step(NVME_POLL_US);
     }
 }
 
 /**
- * End a polled command whose slot `s` is done, with both of `c`'s locks
- * held from `nvme_lock`'s `flags`: free the slot, give the locks back and
- * set `*rc` to 0 for success or `-EIO`, and return 1. A slot not done is
- * left as it is, the locks are given back, and the answer is 0.
- */
-static int nvme_polled_done(struct nvme_ctrl *c, struct nvme_slot *s, uint32_t flags, int *rc)
-{
-    if (!s->done) {
-        nvme_unlock(c, flags);
-        return 0;
-    }
-    *rc = s->status ? -EIO : 0;
-    s->busy = 0;
-    nvme_start_next(c);
-    nvme_unlock(c, flags);
-    return 1;
-}
-
-/**
- * Issue `xf` and poll for its answer: 0 when the controller answered
- * success, `-EIO` when it answered an error or did not answer within the
- * wait, after recovery, and -1 when the command could not be built.
+ * Issue `xf` and poll for its answer: 0 when the controller answered success,
+ * `-EIO` when it answered an error or is out of use, -1 when the command could
+ * not be built, and `NVME_TAKEN_BACK` when a reset took the command from the
+ * controller, or ran before it was issued.
  *
  * The completion may be taken by this loop or by the interrupt handler,
  * on any processor, which marks the slot done either way under `sq_lock`.
- * The slot stays this caller's until it frees it: after the answer, after
- * a recovery that took it (`nvme_slot_fail`), or after its own recovery
- * once the wait ran out, which has aborted the command. The wait neither
- * sleeps nor allocates, so it serves a page fault with interrupts off.
+ * The slot stays this caller's until it frees it, after the answer or after the
+ * reset that took the command (`nvme_take_back`). The wait neither sleeps nor
+ * allocates, so it serves a page fault with interrupts off.
  *
- * When the wait runs out, the slot is reaped and tested once more under
- * both locks before the recovery, since the handler on another processor,
- * or another caller's recovery that has just ended, may have marked it done
- * after the last test; only a command still in flight resets the
- * controller, as Linux's `nvme_timeout` polls for a missed completion first
- * (drivers/nvme/host/pci.c:1458-1471). After the recovery the slot answers
- * with its own status: the reset fails only a command not yet answered
- * (`nvme_slot_fail`), so one answered just before it keeps its success.
+ * When the wait runs out, the command is still in flight at a look made under
+ * both locks, and the controller is reset under the same hold of them, as
+ * Linux's `nvme_timeout` polls for a missed completion first
+ * (drivers/nvme/host/pci.c:1458-1471). A reset that another caller began is
+ * waited for as this one is, and its time is not the command's.
  */
-static int nvme_polled(struct nvme_ctrl *c, const struct nvme_xfer *xf)
+static int nvme_polled_once(struct nvme_ctrl *c, const struct nvme_xfer *xf)
 {
     struct nvme_slot *s = nvme_slot_wait(c);
     struct nvme_sqe cmd;
@@ -1635,7 +1819,7 @@ static int nvme_polled(struct nvme_ctrl *c, const struct nvme_xfer *xf)
     }
     flags = spin_lock_irqsave(&c->sq_lock);
     if (c->resetting || c->dead || s->done || nvme_build(c, s, xf, &cmd) != 0) {
-        rc = c->resetting || c->dead || s->done ? -EIO : -1;
+        rc = c->dead ? -EIO : c->resetting || s->done ? NVME_TAKEN_BACK : -1;
         s->busy = 0;
         nvme_start_next(c);
         spin_unlock_irqrestore(&c->sq_lock, flags);
@@ -1643,36 +1827,40 @@ static int nvme_polled(struct nvme_ctrl *c, const struct nvme_xfer *xf)
     }
     nvme_push(c, &c->io, &cmd);
     spin_unlock_irqrestore(&c->sq_lock, flags);
-    while (steps-- > 0) {
-        flags = spin_lock_irqsave(&c->cq_poll_lock);
-        if (!c->resetting) {
-            nvme_reap(c);
-        }
-        spin_lock(&c->sq_lock);
+    for (;;) {
+        flags = nvme_look(c);
         block_count_poll();
-        if (nvme_polled_done(c, s, flags, &rc)) {
-            return rc;
+        if (s->done) {
+            break;
         }
+        if (!c->resetting && steps-- == 0) {
+            klog(KLOG_WARN, "nvme", "%d: namespace %d: command 0x%X failed: %s", c->number,
+                 (int)xf->ns->nsid, (unsigned)xf->opcode,
+                 masked ? "no answer in five seconds with interrupts off"
+                        : "no answer in thirty seconds");
+            nvme_reset_begin(c, "a command was not answered");
+        }
+        nvme_unlock(c, flags);
         nvme_poll_step(NVME_POLL_US);
     }
-    flags = spin_lock_irqsave(&c->cq_poll_lock);
-    if (!c->resetting) {
-        nvme_reap(c);
-    }
-    spin_lock(&c->sq_lock);
-    if (nvme_polled_done(c, s, flags, &rc)) {
-        return rc;
-    }
-    klog(KLOG_WARN, "nvme", "%d: namespace %d: command 0x%X failed: %s", c->number,
-         (int)xf->ns->nsid, (unsigned)xf->opcode,
-         masked ? "no answer in five seconds with interrupts off" : "no answer in thirty seconds");
-    nvme_recover(c, "a command was not answered");
-    flags = spin_lock_irqsave(&c->sq_lock);
-    rc = s->done && s->status == 0 ? 0 : -EIO;
+    rc = s->status == 0 ? 0 : s->status == NVME_STATUS_RESET && !c->dead ? NVME_TAKEN_BACK : -EIO;
     s->busy = 0;
     nvme_start_next(c);
-    spin_unlock_irqrestore(&c->sq_lock, flags);
+    nvme_unlock(c, flags);
     return rc;
+}
+
+/** Issue `xf` and poll for its answer, once more when a reset took it back, as
+ * a queued request is sent twice (`nvme_take_back`). Returns as
+ * `nvme_polled_once` does, with `-EIO` when a reset took both. */
+static int nvme_polled(struct nvme_ctrl *c, const struct nvme_xfer *xf)
+{
+    int rc = nvme_polled_once(c, xf);
+
+    if (rc == NVME_TAKEN_BACK) {
+        rc = nvme_polled_once(c, xf);
+    }
+    return rc == NVME_TAKEN_BACK ? -EIO : rc;
 }
 
 /**
@@ -1887,6 +2075,96 @@ static int nvme_flush_submit(block_device_t *device, struct block_request *r)
     return nvme_submit(device, r);
 }
 
+/** Whether a request's command has been out on `c` for `NVME_LATE_TICKS` and
+ * `NVME_LATE_PERIODS`. A polled command is its caller's to wait for. `sq_lock`
+ * is held. */
+static int nvme_out_long(const struct nvme_ctrl *c)
+{
+    uint64_t now = rtc_ticks_now();
+    uint32_t i;
+
+    for (i = 0; i < NVME_SLOTS; i++) {
+        const struct nvme_slot *s = &c->slots[i];
+
+        if (s->busy && s->request && now - s->sent >= NVME_LATE_TICKS &&
+            s->request->periods - s->sent_periods >= NVME_LATE_PERIODS) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/** Why `c` has to be reset when a request on it has waited a period, or NULL:
+ * it has failed or was switched off, which Linux resets for at the first
+ * timeout too (`nvme_should_reset`, drivers/nvme/host/pci.c), or a command has
+ * been out too long. `sq_lock` is held. */
+static const char *nvme_reset_why(const struct nvme_ctrl *c)
+{
+    uint32_t csts = nvme_r32(c, NVME_CSTS);
+
+    if (csts == 0xFFFFFFFFu) {
+        return "the controller does not answer";
+    }
+    if (csts & NVME_CSTS_CFS) {
+        return "the controller reported a fatal status";
+    }
+    if (!(nvme_r32(c, NVME_CC) & NVME_CC_EN)) {
+        return "the controller started again by itself";
+    }
+    return nvme_out_long(c) ? "a command was not answered in a minute" : NULL;
+}
+
+/** Whether a request of `ns` was taken back by a reset and has not had its
+ * periods again. `sq_lock` is held. */
+static int nvme_wants_periods(const struct nvme_ns *ns)
+{
+    const struct block_request *r;
+    uint32_t i;
+
+    for (r = ns->queue_head; r; r = r->queued) {
+        if (r->again && !r->renewed) {
+            return 1;
+        }
+    }
+    for (i = 0; i < NVME_SLOTS; i++) {
+        const struct nvme_slot *s = &ns->ctrl->slots[i];
+
+        if (s->busy && s->request && s->ns == ns && s->request->again && !s->request->renewed) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/**
+ * The device's `late`: a request has waited a period. The completions whose
+ * message never came are taken first, and only then is the controller reset,
+ * when it has to be (`nvme_reset_why`), with every namespace on it. Returns
+ * whether the requests of this namespace are to have their periods again: a
+ * reset runs, now begun or for another caller, or one that has ended took back
+ * a request that has not had them.
+ */
+static int nvme_late(block_device_t *device)
+{
+    struct nvme_ns *ns = (struct nvme_ns *)device->drvdata;
+    struct nvme_ctrl *c = ns->ctrl;
+    uint32_t flags = nvme_look(c);
+    int again;
+
+    if (!c->resetting && !c->dead) {
+        const char *why = nvme_reset_why(c);
+
+        if (why) {
+            nvme_reset_begin(c, why);
+        } else {
+            nvme_start_next(c);
+        }
+    }
+    again = !c->dead && (c->resetting || nvme_wants_periods(ns));
+    nvme_unlock(c, flags);
+    return again;
+}
+
 /**
  * The controllers' message: every controller moved to messages, unless it is
  * being reset, has its completions taken under `cq_poll_lock` and its waiting
@@ -1976,6 +2254,7 @@ static void nvme_start_one(struct nvme_ctrl *c)
         c->ns[i].dev.flags |= BLOCK_FRAMES;
         c->ns[i].dev.submit = nvme_submit;
         c->ns[i].dev.flush = nvme_flush_submit;
+        c->ns[i].dev.late = nvme_late;
     }
     klog(KLOG_INFO, "nvme", "interrupts: messages on vector %d, %s, %d disks queued", vector, kind,
          c->nns);

@@ -72,8 +72,13 @@ When none brings the disk back, or another disk answers in its place, every
 transfer fails with
 .Er EIO
 until the next boot.
+An NVMe controller that does not answer a command for a minute is reset, and
+its commands are sent once more; when it answers none for another minute, every
+transfer fails with
+.Er EIO
+until the next boot.
 A write that a disk has not answered in two minutes, or in four when its port
-was reset meanwhile, fails with
+or controller was reset meanwhile, fails with
 .Er EIO ,
 and so does every later write over its sectors until the disk has answered it,
 since the disk could still carry out the older one after the newer.

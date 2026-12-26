@@ -80,19 +80,22 @@ them, or metadata, or did not answer Identify; it is not published.
 The controller failed the command, and the transfer fails with
 .Er EIO .
 .It Ql nvme: N: namespace M: command 0xC failed: no answer in thirty seconds
-The controller did not answer within the wait, five seconds with
-interrupts off.
-The transfer fails with
-.Er EIO ,
-and the controller is reset and its queues created again; every request
-it held fails with
+The controller did not answer a command the kernel polls for, five seconds
+with interrupts off, and is reset.
+.It Ql nvme: N: recovery: reason; resetting the controller
+The controller did not answer a command, for a minute when the caller sleeps,
+or it has failed, started again by itself or gone from the bus.
+Its queues are created again, and every command it held is sent once more; one
+that a second reset takes back fails with
 .Er EIO .
-A controller that does not stop for the reset stops the kernel with a
-panic, since it may still write into memory given back to its owner.
+.It Ql nvme: N: recovery: the controller answers again
+The reset is over.
 .It Ql nvme: N: recovery: failed: reason; the controller is out of use
-The controller did not come back from the reset, and every later transfer
-to its namespaces fails with
-.Er EIO .
+The controller did not stop, did not come back, or answered no command for a
+minute after a reset.
+It is cut off from memory, and every transfer to its namespaces fails with
+.Er EIO
+until the next boot.
 .It Ql nvme: interrupts: messages on vector V, msi-x, K disks queued
 The controller was moved to its messages, MSI-X or MSI.
 .It Ql nvme: polled: reason

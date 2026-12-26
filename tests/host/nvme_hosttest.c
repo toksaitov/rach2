@@ -8,11 +8,11 @@
  * command and keeps its namespace in 512-byte blocks unless asked otherwise.
  * A boot cannot produce on demand a controller that does not: one that
  * never becomes ready, a command that fails, a command that is never
- * answered, a controller that will not stop for the recovery, a namespace
- * of 4096-byte blocks. The test includes nvme.c, compiled natively, and
- * gives it a model of a controller through its register interface, `struct
- * nvme_io`; the model reads the queues and moves the data through the PRP
- * entries the driver wrote, as a controller does.
+ * answered, a controller that fails, starts again by itself or will not stop
+ * for a reset, a namespace of 4096-byte blocks. The test includes nvme.c,
+ * compiled natively, and gives it a model of a controller through its register
+ * interface, `struct nvme_io`; the model reads the queues and moves the data
+ * through the PRP entries the driver wrote, as a controller does.
  *
  * A physical address the driver gives the controller is a host address,
  * except where a row scatters a buffer's pages. The model keeps the memory
@@ -38,6 +38,10 @@ extern int vsnprintf(char *out, unsigned long size, const char *fmt, va_list ap)
 #include "../../rach2/sys/pci.h"
 #include "../../rach2/sys/irq.h"
 #include "../../rach2/sys/mm/paging.h"
+#include "../../rach2/sys/rtc.h"
+#include "../../rach2/sys/svctimer.h"
+#include "../../rach2/sys/timer.h"
+#include "../../rach2/sys/lib/kerrno.h"
 
 /* The pages `alloc_kernel_frame` hands out, and the size of a buffer the
    rows transfer through. */
@@ -142,9 +146,13 @@ static struct {
     int fatal;             /* EN set, CFS instead of RDY */
     int stuck;             /* EN cleared, RDY stays */
     int gone;              /* every register reads all ones */
-    int ready_again;       /* a second enable comes up; 0 makes recovery fail */
+    int ready_again;       /* a second enable comes up; 0 makes a reset fail */
+    int rise;              /* the reads of CSTS before RDY follows EN */
     int no_active;         /* Identify CNS 2 is refused */
     int drop_io;           /* I/O commands are taken and never answered */
+    int drop_n;            /* so are the next N of them */
+    int drop_lba;          /* and those at this block, unless 0 */
+    int drop_admin;        /* admin commands are taken and never answered */
     int fail_io;           /* the next N I/O commands answer LBA out of range */
     int defer;             /* I/O completions wait for model_release */
     uint32_t mdts;         /* Identify Controller byte 77 */
@@ -164,6 +172,8 @@ static struct {
 static uint32_t cc, csts, aqa;
 static uint64_t asq, acq;
 static unsigned enables, disables, aqa_before_disable, cc_entries_bad;
+/* The disables of a controller on its way up, whose RDY had not followed EN. */
+static unsigned disabled_early;
 
 /* A queue pair of the model, the admin pair `q[0]` and the I/O pair `q[1]`.
    `phase` is the phase tag the controller writes in its next completion. */
@@ -331,6 +341,9 @@ static void model_admin(const uint8_t *e)
     uint16_t cid = (uint16_t)(get32(e) >> 16);
     uint8_t *page;
 
+    if (m.drop_admin) {
+        return;
+    }
     switch (opcode) {
     case 0x06:
         if ((get32(e + 40) & 0xFFu) == 0 && m.drop_ident != 0 && get32(e + 4) == m.drop_ident) {
@@ -409,10 +422,11 @@ static void model_dma(const uint8_t *e, uint8_t *disk, uint32_t bytes, int to_ho
 /**
  * Answer I/O entry `e`.
  *
- * While `m.drop_io` it is taken and never answered, and while `m.fail_io`
- * lasts it fails with LBA out of range (0x80), as does a read or write past
- * the medium. A flush is counted. A read or write moves its data through its
- * PRP entries, and a write's FUA bit is counted.
+ * While `m.drop_io` it is taken and never answered, as the next `m.drop_n`
+ * are and every one at `m.drop_lba`, and while `m.fail_io` lasts it fails
+ * with LBA out of range (0x80), as does a read or write past the medium. A
+ * flush is counted. A read or write moves its data through its PRP entries,
+ * and a write's FUA bit is counted.
  */
 static void model_io(const uint8_t *e)
 {
@@ -423,7 +437,8 @@ static void model_io(const uint8_t *e)
 
     io_commands++;
     last_cid = cid;
-    if (m.drop_io) {
+    if (m.drop_io || m.drop_n > 0 || (m.drop_lba != 0 && slba == (uint64_t)m.drop_lba)) {
+        m.drop_n -= m.drop_n > 0;
         dropped++;
         return;
     }
@@ -502,9 +517,10 @@ static void model_cc(uint32_t v)
         q[0].sq_head = q[0].sq_tail = q[0].cq_head = q[0].cq_tail = 0;
         q[0].phase = 1;
         q[0].live = q[0].sq && q[0].cq;
-        csts |= 1u;
+        csts |= m.rise ? 0u : 1u;
     } else if (was && !(v & 1u)) {
         disables++;
+        disabled_early += (csts & 3u) == 0;
         if (m.stuck) {
             return;
         }
@@ -532,6 +548,9 @@ static uint32_t model_r32(uintptr_t base, uint32_t off)
     case 0x14:
         return cc;
     case 0x1C:
+        if (m.rise > 0 && --m.rise == 0) {
+            csts |= 1u;
+        }
         return csts;
     default:
         return 0;
@@ -585,6 +604,7 @@ static void model_w32(uintptr_t base, uint32_t off, uint32_t v)
  * made; and what a row does at each delay, standing for another processor,
  * or NULL. */
 static uint64_t waited_us;
+static uint64_t clock_us; /* the clock: the delays, and what a row adds */
 static unsigned delays;
 static void (*delay_hook)(void);
 
@@ -605,6 +625,7 @@ void smp_service(void)
 static void model_udelay(uint32_t us)
 {
     waited_us += us;
+    clock_us += us;
     delays++;
     if (masked) {
         masked_delays++;
@@ -830,10 +851,49 @@ void k_udelay(uint32_t us)
     (void)us;
 }
 
-/** The clock reads 0. */
+/** The clock, in microseconds. */
 uint32_t timer_now_us(void)
 {
-    return 0;
+    return (uint32_t)clock_us;
+}
+
+/** The clock, in ticks. */
+uint64_t rtc_ticks_now(void)
+{
+    return clock_us / (1000000u / TICK_HZ);
+}
+
+/* The timer the driver has started, or NULL. */
+static struct svc_timer *started;
+
+/** Start `t`, which `run_timer` runs. */
+void svc_timer_in(struct svc_timer *t, uint32_t ticks)
+{
+    (void)ticks;
+    started = t;
+}
+
+/** The function of the timer's record, which nothing here calls. */
+void svc_timer_event(struct hrtimer *timer)
+{
+    (void)timer;
+}
+
+/** A tick later, run the timer the driver has started, up to `n` times while it
+ *  starts it again. Returns how often it ran. */
+static int run_timer(int n)
+{
+    int ran = 0;
+
+    while (started && ran < n) {
+        struct svc_timer *t = started;
+
+        started = 0;
+        clock_us += 1000000u / TICK_HZ;
+        t->run();
+        ran++;
+    }
+    return ran;
 }
 
 /** Delays are not noted. */
@@ -844,11 +904,6 @@ void latency_span(int kind, uint32_t from, uint32_t to)
     (void)to;
 }
 
-/* The first controller's `resetting`, which `model_reset` points at, and
- * the restores that unmasked interrupts while it was set. */
-static const int *resetting_flag;
-static unsigned unmasked_in_reset;
-
 /** Mask interrupts, and return whether they were masked. */
 uint32_t kirq_save(void)
 {
@@ -858,13 +913,9 @@ uint32_t kirq_save(void)
     return old;
 }
 
-/** Restore the mask `kirq_save` returned, counting in `unmasked_in_reset` a
- * restore that unmasks while the recovery runs. */
+/** Restore the mask `kirq_save` returned. */
 void kirq_restore(uint32_t flags)
 {
-    if (!flags && resetting_flag && *resetting_flag) {
-        unmasked_in_reset++;
-    }
     masked = flags;
 }
 
@@ -1014,8 +1065,7 @@ static void model_reset(void)
     __builtin_memset(q, 0, sizeof(q));
     __builtin_memset(nvme_ctrls, 0, sizeof(nvme_ctrls));
     nvme_nctrls = 0;
-    resetting_flag = &nvme_ctrls[0].resetting;
-    unmasked_in_reset = 0;
+    started = 0;
     masked_delays = services = 0;
     nvme_messages = 0;
     m.mdts = 5;
@@ -1027,7 +1077,7 @@ static void model_reset(void)
     m.ready_again = 1;
     cc = csts = aqa = 0;
     asq = acq = 0;
-    enables = disables = aqa_before_disable = cc_entries_bad = 0;
+    enables = disables = aqa_before_disable = cc_entries_bad = disabled_early = 0;
     created_cq = created_sq = cq_flags_bad = set_queues = 0;
     io_commands = reads = writes = flushes = fua_writes = max_nlb = dropped = 0;
     prp_faults = list_entries = overflows = model_faults = 0;
@@ -1263,8 +1313,22 @@ static void row_failed_command(void)
     CHECK("and the stray completion is reported", was_logged("a completion for no command"));
 }
 
-/** A command never answered: the polled wait gives up, the controller is
- * reset and its queues created again, and the next command works. */
+/** Whether the polled read of a sector of `dev` ended with `rc` after `s`
+ * seconds of waiting, to within one more. */
+static int read_in(block_device_t *dev, int rc, unsigned s)
+{
+    int got;
+
+    waited_us = 0;
+    polls = 0;
+    got = dev->read(dev, 5, 1, big);
+    return got == rc && waited_us >= (uint64_t)s * 1000000u &&
+           waited_us < (uint64_t)(s + 1u) * 1000000u && (rc != 0 || big[0] == medium[5 * 512]);
+}
+
+/** A polled command never answered: the wait ends, the controller is reset and
+ * its queues created again, and the command is sent once more. A controller
+ * that answers nothing in the minute after a reset is out of use. */
 static void row_timeout(void)
 {
     block_device_t *dev;
@@ -1272,43 +1336,60 @@ static void row_timeout(void)
     model_reset();
     CHECK("the timeout row brings a controller up", nvme_init() == 0);
     dev = &ns0()->dev;
-    m.drop_io = 1;
-    polls = 0;
-    waited_us = 0;
-    CHECK("a read nobody answers returns EIO", dev->read(dev, 0, 1, big) == -EIO);
-    CHECK("after thirty seconds of polls",
-          polls >= NVME_CMD_STEPS && waited_us >= 30000000u && waited_us < 31000000u);
+    m.drop_n = 1;
+    CHECK("a read the controller loses is answered when it is sent again, after thirty seconds",
+          read_in(dev, 0, 30) && polls >= NVME_CMD_STEPS && io_commands == 2);
     CHECK("logged as such", was_logged("command 0x2 failed: no answer in thirty seconds"));
-    CHECK("the controller is reset and its queues made again",
+    CHECK("the controller was reset and its queues made again",
           disables == 1 && enables == 2 && created_sq == 2 && set_queues == 2);
-    CHECK("and logs that it answers again", was_logged("recovery: the controller answers again"));
-    CHECK("with interrupts masked from its locks to its end, and unmasked after",
-          unmasked_in_reset == 0 && !masked);
-    m.drop_io = 0;
-    CHECK("the next read works", dev->read(dev, 5, 2, big) == 0 && big[0] == medium[5 * 512]);
+    CHECK("and the log says that it answers again",
+          was_logged("recovery: the controller answers again") && !nvme_ctrls[0].resetting);
 
-    m.drop_io = 1;
+    m.drop_n = 1;
     masked = 1;
-    polls = 0;
-    waited_us = 0;
-    CHECK("with interrupts off the wait is five seconds",
-          dev->read(dev, 0, 1, big) == -EIO && polls >= NVME_CMD_STEPS_MASKED &&
-              polls < NVME_CMD_STEPS && waited_us >= 5000000u && waited_us < 6000000u);
+    masked_delays = services = 0;
+    CHECK("with interrupts off the wait is five seconds", read_in(dev, 0, 5));
     CHECK("and the log says so", was_logged("no answer in five seconds with interrupts off"));
+    CHECK("each delay of it, the reset's among them, answers other processors first",
+          masked_delays > NVME_CMD_STEPS_MASKED && services == masked_delays);
     masked = 0;
 
-    m.ready_again = 0;
-    CHECK("a controller that does not come back fails the command",
-          dev->read(dev, 0, 1, big) == -EIO);
-    CHECK("and is out of use", nvme_ctrls[0].dead && was_logged("recovery: failed"));
-    CHECK("each delay with interrupts off, the recovery's ready waits among them, answers other "
-          "processors first",
-          masked_delays > NVME_CMD_STEPS_MASKED && services == masked_delays);
+    disables = 0;
+    m.drop_io = 1;
+    CHECK("a read lost twice ends with EIO, after two waits and two resets",
+          read_in(dev, -EIO, 60) && disables == 2 && !nvme_ctrls[0].dead);
+    CHECK("a controller silent for a minute after a reset is out of use at the next read",
+          read_in(dev, -EIO, 30) && nvme_ctrls[0].dead &&
+              was_logged("recovery: failed: no command was answered since the last reset"));
+    CHECK("with its bus mastering off", !(pci_command & PCI_CMD_BUS_MASTER));
     io_commands = 0;
     m.drop_io = 0;
-    CHECK("its next command answers EIO at once",
-          dev->read(dev, 0, 1, big) == -EIO && io_commands == 0);
+    CHECK("its next command answers EIO at once", read_in(dev, -EIO, 0) && io_commands == 0);
     CHECK("and no timeout left a slot taken", slots_free());
+}
+
+/** Resets that fail: a controller that does not come back, one that fails on
+ * its way, and one that does not answer the commands that make its queues. */
+static void row_reset_fails(void)
+{
+    static const char *const why[3] = {"recovery: failed: the controller did not become ready",
+                                       "recovery: failed: the controller reported a fatal status",
+                                       "recovery: failed: an admin command was not answered"};
+    int i;
+
+    for (i = 0; i < 3; i++) {
+        model_reset();
+        (void)nvme_init();
+        m.drop_n = 1;
+        m.ready_again = i != 0;
+        m.fatal = i == 1;
+        m.drop_admin = i == 2;
+        CHECK("a controller that does not come back fails the command",
+              read_in(&ns0()->dev, -EIO, i == 2 ? 60 : 30));
+        CHECK("and is out of use, stopped, for the reason logged",
+              nvme_ctrls[0].dead && !(cc & 1u) && !(pci_command & PCI_CMD_BUS_MASTER) &&
+                  was_logged(why[i]) && slots_free());
+    }
 }
 
 /** Answer the dropped command at the polled wait's last delay, as the
@@ -1320,58 +1401,46 @@ static void answer_at_last_delay(void)
     }
 }
 
-/* Whether the polled slot was still taken, and marked done, while another
- * caller's recovery that failed it ran. */
-static int busy_in_recovery;
+/* Whether the polled slot was still taken, and marked done, when another
+ * caller's reset had taken its command back. */
+static int busy_in_reset;
 
-/** Begin another caller's recovery at the tenth delay, failing every slot
- *  and leaving `resetting` set, as it is while that recovery resets the
- *  controller. */
-static void recover_elsewhere_early(void)
+/** Begin another caller's reset at the tenth delay, and see at the next what it
+ *  left of the polled slot. */
+static void reset_elsewhere_early(void)
 {
-    unsigned i;
+    struct nvme_ctrl *c = &nvme_ctrls[0];
 
     if (delays == 10) {
-        nvme_ctrls[0].resetting = 1;
-        for (i = 0; i < NVME_SLOTS; i++) {
-            nvme_slot_fail(&nvme_ctrls[0].slots[i]);
-        }
-        busy_in_recovery = nvme_ctrls[0].slots[0].busy && nvme_ctrls[0].slots[0].done;
+        nvme_reset_begin(c, "another caller's command");
+        nvme_reset_run();
+        busy_in_reset = c->resetting && c->slots[0].busy && c->slots[0].done;
     }
 }
 
-/** Begin another caller's recovery at the polled wait's last delay, and end
- *  it, with every slot failed, five delays later. */
-static void recover_elsewhere_late(void)
+/** Begin another caller's reset at the polled wait's last delay. */
+static void reset_elsewhere_late(void)
 {
-    unsigned i;
-
     if (delays == NVME_CMD_STEPS) {
-        nvme_ctrls[0].resetting = 1;
-    }
-    if (delays == NVME_CMD_STEPS + 5u) {
-        for (i = 0; i < NVME_SLOTS; i++) {
-            nvme_slot_fail(&nvme_ctrls[0].slots[i]);
-        }
-        nvme_ctrls[0].resetting = 0;
+        nvme_reset_begin(&nvme_ctrls[0], "another caller's command");
     }
 }
 
 /**
  * A polled command at the end of its wait, beside other callers: one
  * answered after its last test is taken without a reset; one that another
- * caller's recovery fails answers EIO, its slot kept until it frees it;
- * and one whose wait runs out while another recovery runs waits for that
- * recovery instead of resetting the controller again.
+ * caller's reset takes back keeps its slot until it has read that, and is sent
+ * again; and one whose wait runs out while that reset runs waits for it
+ * instead of resetting the controller again.
  */
-static void row_timeout_beside_recovery(void)
+static void row_timeout_beside_reset(void)
 {
     block_device_t *dev;
 
     model_reset();
-    CHECK("the recovery row brings a controller up", nvme_init() == 0);
+    CHECK("the row of two callers brings a controller up", nvme_init() == 0);
     dev = &ns0()->dev;
-    m.drop_io = 1;
+    m.drop_n = 1;
     delays = 0;
     delay_hook = answer_at_last_delay;
     CHECK("a command answered during the wait's last delay succeeds",
@@ -1379,28 +1448,25 @@ static void row_timeout_beside_recovery(void)
     CHECK("without a reset, and its slot is free", disables == 0 && slots_free());
 
     delays = 0;
-    busy_in_recovery = 0;
-    delay_hook = recover_elsewhere_early;
-    CHECK("a command another caller's recovery fails answers EIO",
-          dev->read(dev, 0, 1, big) == -EIO);
-    CHECK("its slot stayed taken while that recovery ran, and it freed it",
-          busy_in_recovery && slots_free());
-    CHECK("and it reset nothing itself", disables == 0);
-    nvme_ctrls[0].resetting = 0;
+    busy_in_reset = 0;
+    m.drop_n = 1;
+    delay_hook = reset_elsewhere_early;
+    CHECK("a command another caller's reset takes back is sent again",
+          read_in(dev, 0, 0) && io_commands == 3);
+    CHECK("its slot stayed taken until it had read that, and it freed it",
+          busy_in_reset && slots_free());
+    CHECK("and it reset nothing itself", disables == 1);
 
     delays = 0;
-    delay_hook = recover_elsewhere_late;
-    CHECK("a command whose wait runs out during another's recovery answers EIO",
-          dev->read(dev, 0, 1, big) == -EIO);
-    CHECK("after waiting that recovery out, with no reset of its own",
-          delays > NVME_CMD_STEPS + 4u && disables == 0 && !nvme_ctrls[0].resetting);
-    CHECK("and its slot is free", slots_free());
+    m.drop_n = 1;
+    delay_hook = reset_elsewhere_late;
+    CHECK("so is one whose wait runs out during another's reset", read_in(dev, 0, 30));
+    CHECK("with no reset of its own", disables == 2 && slots_free());
     delay_hook = 0;
-    m.drop_io = 0;
 }
 
 /**
- * The controller does not stop for the recovery, or has `gone` from the bus,
+ * The controller does not stop for a reset, or has `gone` from the bus,
  * where every register reads all ones. Its bus mastering is off before the
  * queued request is given back; that request and the polled read end with
  * -EIO, once each; the controller is not enabled again, and a later read, a
@@ -1565,8 +1631,8 @@ static void flush_rows_mark(block_device_t *dev)
 }
 
 /**
- * Check the flushes that leave the mark: one the controller fails and one a
- * recovery fails, and between them a flush by polling and a polled write,
+ * Check the flushes that leave the mark: one the controller fails and one that
+ * two resets took back, and between them a flush by polling and a polled write,
  * which each clear it.
  */
 static void flush_rows_failures(block_device_t *dev)
@@ -1592,8 +1658,8 @@ static void flush_rows_failures(block_device_t *dev)
     m.drop_io = 1;
     make_requests(1, 0, 1, 0);
     CHECK("a flush nobody answers is issued", dev->flush(dev, &reqs[0]) == 0);
-    CHECK("and a polled read nobody answers resets the controller",
-          dev->read(dev, 0, 1, big) == -EIO && disables >= 1);
+    CHECK("and a polled read nobody answers resets the controller twice",
+          dev->read(dev, 0, 1, big) == -EIO && disables == 2);
     CHECK("which fails the flush and leaves the mark",
           done[ndone - 1].status == -EIO && dev->unflushed == 1);
     m.drop_io = 0;
@@ -1604,8 +1670,8 @@ static void flush_rows_failures(block_device_t *dev)
  * a write that must be on the medium has a flush after it while the mark
  * is set, since FUA covers its own blocks alone; a flush clears the mark
  * when it finishes, not when it is issued, and not when a write was
- * answered unflushed while it ran; a failed flush, and one a recovery
- * fails, leave it set.
+ * answered unflushed while it ran; a failed flush, and one that two resets
+ * took back, leave it set.
  */
 static void row_flushes(void)
 {
@@ -1641,6 +1707,216 @@ static void row_flushes(void)
 
     flush_rows_mark(dev);
     flush_rows_failures(dev);
+}
+
+/** A controller on its messages with `n` requests of one sector from `lba` sent
+ * to it, as the rows of `late` begin. Returns the disk. */
+static block_device_t *late_begin(int n, uint64_t lba)
+{
+    block_device_t *dev;
+    int i;
+
+    (void)nvme_init();
+    nvme_start();
+    dev = &ns0()->dev;
+    make_requests(n, lba, 0, 0);
+    for (i = 0; i < n; i++) {
+        (void)dev->submit(dev, &reqs[i]);
+    }
+    return dev;
+}
+
+/** A period of the pool is over on `n` requests: `seconds` later, each has one
+ * more behind it, and the disk is told. As the pool does, give the requests
+ * their periods again when it says so. Returns what it said. */
+static int period(block_device_t *dev, int n, unsigned seconds)
+{
+    int i, again;
+
+    clock_us += (uint64_t)seconds * 1000000u;
+    for (i = 0; i < n; i++) {
+        reqs[i].periods++;
+    }
+    again = dev->late(dev);
+    for (i = 0; again && i < n; i++) {
+        reqs[i].renewed = 1;
+    }
+    return again;
+}
+
+/** A request the controller never answers: it is reset a minute after the
+ * request was sent, with no processor waiting for it, and the request is sent
+ * again and answered. */
+static void row_late_reset(void)
+{
+    block_device_t *dev;
+
+    model_reset();
+    m.drop_n = 1;
+    dev = late_begin(2, 60);
+    handler(0);
+    CHECK("one of two requests is not answered", ndone == 1 && done[0].r == &reqs[1]);
+    CHECK("which a period does not reset the controller for",
+          period(dev, 1, 30) == 0 && disables == 0);
+    waited_us = 0;
+    CHECK("a second one does, and gives the request its periods again",
+          period(dev, 1, 30) == 1 && disables == 1 && waited_us == 0 &&
+              was_logged("recovery: a command was not answered in a minute"));
+    CHECK("while the reset runs the controller gets no request",
+          dev->submit(dev, &reqs[1]) == 0 && (handler(0), io_commands == 2) && ndone == 1);
+    CHECK("the timer ends the reset", run_timer(10) < 10 && !nvme_ctrls[0].resetting && !started);
+    handler(0);
+    CHECK("after which both are sent, the older first, and answered",
+          io_commands == 4 && ndone == 3 && done[1].r == &reqs[0] && done[1].status == 0 &&
+              done[2].r == &reqs[1] && done[2].status == 0 && big[0] == medium[60 * 512]);
+    CHECK("with nothing out of place", model_faults == 0 && overflows == 0 && slots_free());
+}
+
+/** A controller that answers nothing more: the requests end with `-EIO` two
+ * minutes after they were sent, and every later one at once. */
+static void row_late_silent(void)
+{
+    block_device_t *dev;
+
+    model_reset();
+    m.drop_io = 1;
+    dev = late_begin(10, 60);
+    CHECK("a silent controller is reset after a minute",
+          period(dev, 10, 30) == 0 && period(dev, 10, 30) == 1 && disables == 1);
+    (void)run_timer(10);
+    CHECK("and gets its requests again", io_commands == 16 && ndone == 0);
+    CHECK("which have not their periods a third time", period(dev, 10, 30) == 0 && ndone == 0);
+    CHECK("after another minute it is out of use, and all of them end",
+          period(dev, 10, 30) == 0 && nvme_ctrls[0].dead && all_done(10, -EIO) && slots_free() &&
+              was_logged("no command was answered since the last reset"));
+    CHECK("with its bus mastering off, and no timer left",
+          !(pci_command & PCI_CMD_BUS_MASTER) && run_timer(10) <= 1 && !started);
+    CHECK("a later request ends at once",
+          dev->submit(dev, &reqs[0]) == 0 && ndone == 11 && done[10].status == -EIO);
+}
+
+/** One command that is lost each time, on a controller that answers the others:
+ * its request ends after the second reset and the controller stays in use. */
+static void row_late_one_command(void)
+{
+    block_device_t *dev;
+
+    model_reset();
+    m.drop_lba = 60;
+    dev = late_begin(1, 60);
+    (void)period(dev, 1, 30);
+    CHECK("a lost command resets the controller", period(dev, 1, 30) == 1 && disables == 1);
+    (void)run_timer(10);
+    CHECK("which answers another", dev->read(dev, 5, 1, big + 8192) == 0 && ndone == 0);
+    (void)period(dev, 1, 30);
+    CHECK("lost again, it resets it again", period(dev, 1, 30) == 1 && disables == 2);
+    (void)run_timer(10);
+    CHECK("and its request ends with EIO, alone", ndone == 1 && done[0].status == -EIO &&
+                                                      !nvme_ctrls[0].dead && slots_free() &&
+                                                      dev->read(dev, 5, 1, big) == 0);
+}
+
+/** A reset that a polled command began: the request it took back has its
+ * periods again at the next one that ends, and only then. */
+static void row_late_after_polled(void)
+{
+    block_device_t *dev;
+
+    model_reset();
+    m.drop_lba = 60;
+    dev = late_begin(1, 60);
+    m.drop_n = 1;
+    CHECK("a polled read resets the controller", read_in(dev, 0, 30) && disables == 1);
+    CHECK("the request it took back has its periods again",
+          period(dev, 1, 1) == 1 && disables == 1 && ndone == 0);
+    CHECK("once", period(dev, 1, 1) == 0 && ndone == 0);
+}
+
+/** What `late` does not reset for: an answer whose message was lost, and a
+ * guest that stood for minutes. */
+static void row_late_no_reset(void)
+{
+    block_device_t *dev;
+
+    model_reset();
+    dev = late_begin(10, 60);
+    CHECK("answers whose message was lost are taken, and the next requests sent",
+          period(dev, 10, 30) == 0 && ndone == 8 && io_commands == 10);
+    CHECK("with no reset", period(dev, 10, 30) == 0 && all_done(10, 0) && disables == 0);
+
+    model_reset();
+    m.defer = 1;
+    dev = late_begin(1, 60);
+    CHECK("a guest that stood for ten minutes resets nothing",
+          period(dev, 1, 600) == 0 && disables == 0);
+    model_release();
+    handler(0);
+    CHECK("and has its answer after", all_done(1, 0));
+}
+
+/** The controller failed, or is gone: one period is enough for a reset. */
+static void row_late_at_once(void)
+{
+    block_device_t *dev;
+
+    model_reset();
+    m.drop_io = 1;
+    dev = late_begin(1, 60);
+    csts |= 2u;
+    CHECK("a failed controller is reset after one period",
+          period(dev, 1, 30) == 1 && disables == 1 &&
+              was_logged("recovery: the controller reported a fatal status"));
+    m.drop_io = 0;
+    (void)run_timer(10);
+    handler(0);
+    CHECK("and answers after it", all_done(1, 0));
+
+    model_reset();
+    m.drop_io = 1;
+    dev = late_begin(1, 60);
+    m.gone = 1;
+    (void)period(dev, 1, 30);
+    (void)run_timer(10);
+    CHECK("one that is gone from the bus is out of use after one period",
+          nvme_ctrls[0].dead && all_done(1, -EIO) &&
+              was_logged("recovery: the controller does not answer; resetting") &&
+              was_logged("recovery: failed: the controller does not answer"));
+}
+
+/** The steps of a reset: a controller on its way up is let finish before it is
+ * disabled, and the time that a guest stood is not the controller's. */
+static void row_reset_steps(void)
+{
+    block_device_t *dev;
+
+    model_reset();
+    m.drop_n = 1;
+    dev = late_begin(1, 60);
+    (void)period(dev, 1, 30);
+    csts = 0;
+    m.rise = 6;
+    CHECK("a controller on its way up is not disabled", period(dev, 1, 30) == 1 && disables == 0);
+    (void)run_timer(3);
+    CHECK("until it is there", disables == 0 && nvme_ctrls[0].resetting == NVME_RESET_RISE);
+    (void)run_timer(20);
+    handler(0);
+    CHECK("and then it is reset", disables == 1 && disabled_early == 0 && all_done(1, 0));
+
+    model_reset();
+    m.drop_n = 1;
+    dev = late_begin(1, 60);
+    (void)period(dev, 1, 30);
+    m.drop_admin = 1;
+    (void)period(dev, 1, 30);
+    (void)run_timer(5);
+    clock_us += 600000000u;
+    (void)run_timer(5);
+    CHECK("ten minutes in which the guest stood do not end a reset",
+          nvme_ctrls[0].resetting == NVME_RESET_QUEUES && !nvme_ctrls[0].dead);
+    (void)run_timer(31 * TICK_HZ);
+    CHECK("half a minute without an answer does",
+          nvme_ctrls[0].dead && all_done(1, -EIO) &&
+              was_logged("recovery: failed: an admin command was not answered"));
 }
 
 /** Namespaces past the sixteen one list page gives at a time: sixteen of
@@ -1687,7 +1963,7 @@ static void row_identify_timeout(void)
 
 /** A polled command beside queued ones: it takes a slot of its own and does
  * not take their completions. With every slot held, it waits, and a
- * controller that answers none of them is reset, failing them first. */
+ * controller that answers none of them is reset, and gets them again first. */
 static void row_polled_beside_queued(void)
 {
     block_device_t *dev;
@@ -1723,7 +1999,7 @@ static void row_polled_beside_queued(void)
     CHECK("a polled read with every slot held and never answered works after a reset",
           dev->read(dev, 11, 1, big + 8192) == 0 && big[8192] == medium[11 * 512]);
     masked = 0;
-    CHECK("the reset failed the eight it held", all_done(8, -EIO));
+    CHECK("which sent the eight it held again", all_done(8, 0));
     CHECK("and said why", was_logged("recovery: no command slot came free"));
 }
 
@@ -1795,11 +2071,19 @@ int main(void)
     row_split_and_bounce();
     row_failed_command();
     row_timeout();
-    row_timeout_beside_recovery();
+    row_reset_fails();
+    row_timeout_beside_reset();
     row_stuck(0);
     row_stuck(1);
     row_queued();
     row_flushes();
+    row_late_reset();
+    row_late_silent();
+    row_late_one_command();
+    row_late_after_polled();
+    row_late_no_reset();
+    row_late_at_once();
+    row_reset_steps();
     row_scan();
     row_identify_timeout();
     row_polled_beside_queued();
