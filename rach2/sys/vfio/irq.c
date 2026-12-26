@@ -236,15 +236,16 @@ static void unmask_drop(struct vfio_device *d)
     kfree(hook);
 }
 
-/** Make the eventfd `fd` the line's unmask eventfd, or with -1 drop it. */
+/** Make the eventfd `fd` the line's unmask eventfd, or with -1 drop it. On an
+ * error the line keeps the one it has. */
 static int32_t unmask_set(struct vfio_device *d, int32_t fd)
 {
     struct unmask_hook *u;
     struct eventfd *ev;
     int32_t err = 0;
 
-    unmask_drop(d);
     if (fd < 0) {
+        unmask_drop(d);
         return 0;
     }
     ev = eventfd_get(fd, &err);
@@ -256,6 +257,7 @@ static int32_t unmask_set(struct vfio_device *d, int32_t fd)
         eventfd_put(ev);
         return -ENOMEM;
     }
+    unmask_drop(d);
     u->h.signal = unmask_signal;
     u->d = d;
     d->intx_unmask = ev;
