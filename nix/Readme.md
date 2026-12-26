@@ -249,7 +249,11 @@ Most of the desktop depends on GLib, and much of the rest on e2fsprogs, so a pat
 * **GLib 2.90.1**, with the repair of 2.91.1: a save that fails, as on a full disk, leaves the old file, where `g_file_replace_contents` left it empty. Mousepad, Thunar, the panel's launchers, dconf and GTK's list of places save so. The 32-bit GLib of Steam's libraries has it too.
 * **e2fsprogs 1.47.4**, with [the patches](../vendor/e2fsprogs/Readme.md#local-changes) that the other systems of the machine have: `e2fsck` then ends a truncation that a power cut left half done with the right bytes, attributes and counts, and mends a superblock that was half written.
 
-Nix reads the references of `base` as it evaluates `toplevel`, so it builds or fetches `base` first. A machine must therefore keep the `base` of its system, or evaluating its own unchanged configuration would fetch or build it again. `/etc/nixos/repaired-from` names it, which keeps it in the store with the shell and tools that read the references. The copies take 2.6 GB of the Lenovo's store beside their originals. A repair goes when the pinned nixpkgs has it.
+Nix reads the references of `base` as it evaluates `toplevel`, so it builds or fetches `base` first. A machine must therefore keep the `base` of its system, or evaluating its own unchanged configuration would fetch or build it again. `/etc/nixos/repaired-from` names it, which keeps it in the store with the shell and tools that read the references. No program that runs uses it.
+
+On the Lenovo's system the file holds 483 paths, 2.7 GB. Without them the first rebuild after a collection would fetch 2.1 GB and build the other paths from source, QEMU and Docker among them. Where the space matters more than rebuilds on the machine, take the replacement of `marker` out of [`replace.nix`](repairs/replace.nix), with `cutoffPackages`.
+
+A repair goes when the pinned nixpkgs has it.
 
 ### Generations
 
