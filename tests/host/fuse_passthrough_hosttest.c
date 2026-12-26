@@ -83,7 +83,8 @@ static char pages[BYTES];
 static int looped;
 
 /* The syncs asked, in order: 'p' for the pages of the mappings, 'd' for
- * fdatasync, 's' for fsync; and what the next one answers. */
+ * fdatasync, 's' for fsync, 'w' for a range's bytes; and what the next one
+ * answers. */
 static char syncs[16];
 static uint32_t synced;
 static int sync_error;
@@ -518,6 +519,19 @@ int vfs_fdatasync(struct vfs_mount *mnt, void *handle, uint32_t *seen)
     return sync_noted('d');
 }
 
+/* The bytes the last write-back of a range was asked for. */
+static uint64_t range_from, range_end;
+
+/** Note a write-back of the file's data, with no cursor of an error. */
+int vfs_write_data(struct vfs_mount *mnt, void *handle, uint64_t from, uint64_t end)
+{
+    (void)mnt;
+    CHECK(handle == &opened, "a write-back through the file's own open");
+    range_from = from;
+    range_end = end;
+    return sync_noted('w');
+}
+
 /* The backing file is an overlay's, whose upper layer is on a mount with
  * `sync`. */
 static int upper_syncs;
@@ -855,7 +869,8 @@ static void read_row(void)
     end();
 }
 
-/** What a sync asks of the backing file, and a write on a mount with `sync`. */
+/** What a sync asks of the backing file, and a write-back of a range, and a
+ * write on a mount with `sync`. */
 static void sync_row(void)
 {
     uint64_t at = 0;
@@ -885,6 +900,10 @@ static void sync_row(void)
     fuse_file_io_release(&file);
     CHECK(fuse_file_io_open(&file) == 0 && fuse_backing_sync(&file, 0) == 0,
           "and tells it to no later open");
+    synced = 0;
+    CHECK(fuse_backing_write_data(&file, 4096, 8192) == 0 && k_bytes_same(syncs, "pw", 2) &&
+              range_from == 4096 && range_end == 8192,
+          "a range's write-back writes the pages of the mappings and the bytes, and syncs nothing");
     pages_error = -EROFS;
     CHECK(fuse_backing_sync(&file, 0) == -EROFS, "the pages' failure is the sync's");
     sync_error = -EIO;
