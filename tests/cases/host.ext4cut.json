@@ -2164,14 +2164,14 @@
     {
       "case_id": "host.ext4cut.rach2-ext3-fails",
       "behavior": "the disk fails one request under a writer: one of the journal's log, its superblock, a file's data, a block in its place or a flush, or every request from one on, on ext3 written by Rach2",
-      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/broken.c", "tests/system/ext4/disk.py"],
+      "units": ["ext3", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_refused.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/broken.c", "tests/system/ext4/disk.py"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["ext4cut", "rach2-ext3-fails"], "inputs": {}, "repetitions": 1, "seed": 6988},
       "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs"], "features": {}},
       "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the judge's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
       "assertions": [
-        {"assertion_id": "passed", "checks": "check.py passes for each of the six: the writer is told, nothing is written to the log or in place from then on, the error is noted in the journal and flushed when the disk works again, Linux mounts what the failure left and every file synced before it is there, and after the replay e2fsck -fn finds the volume clean with every file that was synced before", "source": "program"}
+        {"assertion_id": "passed", "checks": "check.py passes for each of the six: the writer is told, Linux mounts what the failure left and every file synced before it is there, and after the replay e2fsck -fn finds the volume clean with every file that was synced before; behind a file's data the volume goes on, a file that nobody synced is whole in the next mount and the one that lost bytes has zeros for them; behind any other request nothing is written to the log or in place from then on, and the error is noted in the journal and flushed when the disk works again", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},
@@ -3034,14 +3034,14 @@
     {
       "case_id": "host.ext4cut.rach2-ext4-fails",
       "behavior": "the disk fails one request under a writer: one of the journal's log, its superblock, a file's data, a block in its place or a flush, or every request from one on, on ext4 written by Rach2",
-      "units": ["ext4", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext4_extents.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/broken.c", "tests/system/ext4/disk.py"],
+      "units": ["ext4", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_refused.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_orphan.c", "rach2/sys/fs/ext4_extents.c", "rach2/sys/fs/ext2_tx.c", "rach2/sys/fs/ext2_journal.c", "rach2/sys/fs/jbd2_tx.c", "rach2/sys/fs/jbd2_commit.c", "rach2/sys/fs/jbd2_recover.c", "tests/system/ext4/check.py", "tests/system/ext4/cuts.py", "tests/system/ext4/cases.py", "tests/system/ext4/journal.py", "tests/system/ext4/volume.py", "tests/system/ext4/broken.c", "tests/system/ext4/disk.py"],
       "domain": "host",
       "architectures": ["x86_64"],
       "workload": {"arguments": ["ext4cut", "rach2-ext4-fails"], "inputs": {}, "repetitions": 1, "seed": 6988},
       "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "debugfs", "dumpe2fs"], "features": {}},
       "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the judge's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
       "assertions": [
-        {"assertion_id": "passed", "checks": "check.py passes for each of the six: the writer is told, nothing is written to the log or in place from then on, the error is noted in the journal and flushed when the disk works again, Linux mounts what the failure left and every file synced before it is there, and after the replay e2fsck -fn finds the volume clean with every file that was synced before", "source": "program"}
+        {"assertion_id": "passed", "checks": "check.py passes for each of the six: the writer is told, Linux mounts what the failure left and every file synced before it is there, and after the replay e2fsck -fn finds the volume clean with every file that was synced before; behind a file's data the volume goes on, a file that nobody synced is whole in the next mount and the one that lost bytes has zeros for them; behind any other request nothing is written to the log or in place from then on, and the error is noted in the journal and flushed when the disk works again", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},

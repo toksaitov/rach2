@@ -21,9 +21,13 @@
 #include "../ext2cut/cut.h"
 
 /* The most files a load here keeps, and the most bytes of one. */
-#define KEPT 1024
-#define MOST (4 * CHUNK)
-#define DIR  VOLUME "/p0"
+#define KEPT   1024
+#define MOST   (4 * CHUNK)
+#define DIR    VOLUME "/p0"
+/* The file that nobody syncs, by its number, and the name that the one whose
+ * data the disk refused gets. */
+#define BESIDE 0xbe51deu
+#define LOST   DIR "/lost"
 
 /* The files that a sync answered for: each one's number is its place. */
 static struct {
@@ -106,6 +110,49 @@ static int arm(const char *place, long n)
     return question("arm %s %ld", place, n) == 'y';
 }
 
+/** Write generation `gen` of the file that nobody syncs over the one before. */
+static void put_beside(unsigned gen)
+{
+    static char buf[MOST];
+    int fd = open(path(BESIDE), O_CREAT | O_RDWR, 0644);
+
+    records(buf, BESIDE, gen, 0, MOST);
+    require(fd >= 0 && pwrite(fd, buf, MOST, 0) == MOST && close(fd) == 0, path(BESIDE));
+}
+
+/** Read the file at `p`, of file `id` and its generation `gen`: how many of its
+ * records are zeros. Stop at one that is neither those nor its own. */
+static long zeros_of(const char *p, unsigned id, unsigned gen)
+{
+    static const char none[RECORD];
+    static char buf[MOST], own[MOST];
+    int fd = open(p, O_RDONLY);
+    long size = fd < 0 ? -1 : read(fd, buf, MOST), at, zeros = 0;
+
+    require(size >= 0 && close(fd) == 0, p);
+    records(own, id, gen, 0, size);
+    for (at = 0; at < size; at += RECORD) {
+        if (memcmp(buf + at, none, RECORD) == 0)
+            zeros++;
+        else if (memcmp(buf + at, own + at, RECORD) != 0)
+            fail("%s has other bytes at %ld: %.31s", p, at, buf + at);
+    }
+    return zeros;
+}
+
+/** The disk has refused data of the last file made: go on writing, with that
+ * file under the name LOST, whose loss was told once. */
+static void go_on(void)
+{
+    const char *p = path(had + files + 1);
+    int fd = open(p, O_RDWR), i;
+
+    require(fd >= 0 && fsync(fd) == 0 && close(fd) == 0, "a second fsync after the loss");
+    require(rename(p, LOST) == 0, "a rename after the loss");
+    for (i = 0; i < 3; i++)
+        require(make_kept(), "a file after the loss");
+}
+
 /** The first file of a volume, `cut.first=` of them, each synced. */
 void first_load(void)
 {
@@ -155,28 +202,44 @@ static void refused(void)
  * volume can be unmounted; mounted again, unless the disk is gone, it has the
  * files too and takes a new one. A disk that is not gone works again as soon
  * as the call has told: what the driver writes then, the host judges.
+ *
+ * With `data` for PLACE the file alone loses what the disk refused. Changes go
+ * on, a file that is written before each of the others and never synced has its
+ * last bytes in the next mount, and the one that lost some has zeros for them.
  */
 void broken_load(void)
 {
-    long n = opt("cut.files=", 400), i;
+    long n = opt("cut.files=", 400), i, zeros;
     char place[16];
     const char *then;
+    unsigned lost;
+    int data;
 
     argument("cut.fail=", "log", place, sizeof(place));
     then = strcmp(place, "gone") == 0 ? "gone" : "none";
+    data = strcmp(place, "data") == 0;
     enter(opt("cut.seed=", 6988), 0);
     require(mkdir(DIR, 0755) == 0 && make_kept(), DIR);
+    put_beside(1);
     sync();
     (void)arm(place, opt("cut.after=", 0));
-    for (i = 0; i < n && make_kept(); i++)
-        ;
+    for (i = 0; i < n; i++) {
+        if (data)
+            put_beside((unsigned)i + 2);
+        if (!make_kept())
+            break;
+    }
     if (!arm(then, 0))
         fail(i == n ? "the disk failed nothing in %ld files"
                     : "file %ld was refused and the disk has failed nothing",
              i);
     if (i == n)
         fail("no call told of the failure in %ld files", n);
-    refused();
+    lost = had + files + 1;
+    if (data)
+        go_on();
+    else
+        refused();
     check_kept();
     require(umount(VOLUME) == 0, "unmount the volume after the failure");
     (void)arm(then, 0);
@@ -187,6 +250,13 @@ void broken_load(void)
     }
     require(mount_volume("/dev/disk0", 0) == 0, "mount the volume again");
     check_kept();
+    if (data) {
+        require(zeros_of(path(BESIDE), BESIDE, (unsigned)i + 2) == 0, "the file nobody synced");
+        zeros = zeros_of(LOST, lost, 1);
+        if (zeros == 0)
+            fail("void: the file that lost bytes has all");
+        say("ext2cut: did lose %ld\n", zeros);
+    }
     /* The refused file's name may be there. */
     had++;
     require(unlink(path(had + files)) == 0 || errno == ENOENT, path(had + files));

@@ -27,8 +27,9 @@ finds each of the faults that journal.py and cuts.py can build in: the log of
 the load that forces a fault must pass without it and fail with it; or
 rach2-FS-fails-KIND, in which the disk fails one request of that kind of
 disk.py's under a writer, who must be told, must write nothing in place from
-then on and must keep each file it had synced, where Linux, which mounts what
-the failure left, finds them too, and without its -KIND stands for them all; or
+then on, but for `data`, which costs one file those bytes and nothing else, and
+must keep each file it had synced, where Linux, which mounts what the failure
+left, finds them too, and without its -KIND stands for them all; or
 rach2-FS-mounts, in which it fails one request after the other of the mounts of
 a volume that was cut, and of their ends; or FS-turns, FS being ext2 too, in
 which Linux and Rach2 write one volume TURNS times each, one after the other:
@@ -473,11 +474,15 @@ def run_fails(name, work, how):
           % (len(disk.writes), len(fell), fell[0][:3] if fell else None, len(files)), flush=True)
     # Between the call that told and the end of the mount.
     late = [w for w in disk.between(1, 2) if w[0] in ("log", "data", "place")]
-    if late:
+    if kind == "data":
+        if not any(w[0] == "log" for w in late):
+            raise Failed("nothing was committed after a file had lost data")
+        ext2cut.run([volume.E2FSCK, "-fn", after])
+    elif late:
         raise Failed("%d writes after the failure was told, the first %s" % (len(late), late[0]))
     # A disk that works again gets the journal's note of the error, flushed.
     behind = [w[0] for w in disk.writes[disk.writes.index(fell[0]) + 1:disk.arms[2]]]
-    if kind not in ("head", "gone") and \
+    if kind not in ("head", "gone", "data") and \
             "flush" not in behind[behind.index("head") if "head" in behind else len(behind):]:
         raise Failed("the error was not noted in the journal and flushed")
     # The last file is one made after the failure, when the disk works again.

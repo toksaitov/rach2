@@ -2173,22 +2173,23 @@ $(IMAGES_DIR)/cgroup2-reclaim.disk: $(MKMBR)
 # again with a cache smaller than a quarter of either journal and the outer
 # volume full, and a disk that fails one request,
 # of a writer, whom it must be told and whose synced files Linux must find
-# behind the failure, and of each of the mounts of a volume that was cut; and on
-# ext4 files that are written at the flusher's turns and closed, that get a name
-# while they are written, and whose note of fresh blocks is full; and some of
-# these loads on ext3 and on ext4 with blocks of 1 and 2 KiB. They are the cases
-# of tests/cases/host.ext4cut.json, each a case of tests/system/ext4/check.py,
-# whose Linux guest and replay are made below and whose Rach2 guest is
-# ext2cut's.
+# behind the failure, where a file's data that fails costs that file alone and
+# any other request stops the volume, and of each of the mounts of a volume that
+# was cut; and on ext4 files that are written at the flusher's turns and closed,
+# that get a name while they are written, and whose note of fresh blocks is
+# full; and some of these loads on ext3 and on ext4 with blocks of 1 and 2 KiB.
+# They are the cases of tests/cases/host.ext4cut.json, each a case of
+# tests/system/ext4/check.py, whose Linux guest and replay are made below and
+# whose Rach2 guest is ext2cut's.
 #
 # `tests/run ahcisafe`: the data a disk on QEMU's AHCI controller keeps while
 # eight writers, half through the page cache with an fdatasync after every
 # eighth write and half with O_DIRECT, write numbered blocks of their own files,
 # each sector holding its writer, block, write and checksum: through a write
-# that QEMU's blkdebug fails for good, which its writer must see as EIO, writes
-# that it fails once and five times, which none may see, a write held past the
-# request deadline until every writer has stopped with EIO, a reset of the
-# machine with commands in flight, and a power cut the moment an fdatasync
+# that QEMU's blkdebug fails for good, which its writer alone must see, as EIO,
+# writes that it fails once and five times, which none may see, a write held
+# past the request deadline until every writer has stopped with EIO, a reset of
+# the machine with commands in flight, and a power cut the moment an fdatasync
 # returns, judged at every flush of QEMU's log of the writes; every block is
 # read back by the guest and the host and must hold a whole record of its own,
 # at least as new as the last write a sync acknowledged. They are the cases of

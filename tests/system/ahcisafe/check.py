@@ -17,7 +17,7 @@ the faults among a full queue, the host faults the disk:
 
 * `abort`: QEMU's blkdebug fails, with EIO, writer ABORT_WRITER's write
   ABORT_AT as often as it is sent, which the disk then reports as an aborted
-  command.
+  command; the others stop after RETRY_WRITES writes.
 * `retry`: blkdebug fails that write once, and writer RETRY_WRITER's write
   ABORT_AT RETRIES times, as often as the driver sends a command again; the
   writers stop after RETRY_WRITES writes.
@@ -36,8 +36,8 @@ of a write to that block, and that every block holds a write at least as new
 as the last that a sync acknowledged: read by the guest from the volume
 mounted afresh, after the fault in the same boot or at the next boot, and
 read here from the volume after QEMU has ended. `abort` requires too that
-the write the disk failed was not acknowledged and that its writer was
-answered EIO; `retry` that the kernel logged each failure and no writer was
+the write the disk failed was not acknowledged, that its writer was
+answered EIO and that no other writer was answered an error; `retry` that the kernel logged each failure and no writer was
 answered an error; `stall` that every writer stopped with an error, EIO for each
 one the held write kept waiting, and that the held write was let go. `cut`
 also cuts the log at the last flush before the host read each
@@ -499,7 +499,7 @@ def run_case(case, work, kernel, shape, patient, arch):
     base = os.path.join(work, "base.img")
     where = make_volume(work, base, shape)
     shape = dict(shape, where=where)
-    if case == "retry":
+    if case in ("abort", "retry"):
         shape["writes"] = min(shape["writes"], RETRY_WRITES)
     disk = os.path.join(work, "disk.img")
     shutil.copyfile(base, disk)
@@ -585,6 +585,9 @@ def run_case(case, work, kernel, shape, patient, arch):
         if r["acked"] >= ABORT_AT:
             raise Failed("w%d's write %d, which the disk failed, was acknowledged"
                          % (ABORT_WRITER, ABORT_AT))
+        for w, r in final.items():
+            if w != ABORT_WRITER and (r["err"] or r["synced"] or r["acked"] != shape["writes"]):
+                raise Failed("w%d paid for w%d's failed write: %s" % (w, ABORT_WRITER, r))
     if case == "retry":
         failures = sum(line.startswith(FAILURE) for line in m.lines)
         if failures != 1 + RETRIES:
