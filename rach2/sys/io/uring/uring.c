@@ -562,7 +562,9 @@ static int32_t run_sqe(struct uring *ring, const struct uring_sqe *sqe, const vo
  * The dispatcher cannot do it, since the entry has left the queue and the call
  * returns the count of those consumed. An operation that fails so has given
  * back what it had and changed nothing. A limit marks nothing, and its error
- * stands at once. The caller holds no lock but the descriptors of its call.
+ * stands at once. Memory asked for in vain gives the error that the operation
+ * left in the mark (`call_refused_as`), or ENOMEM, as the dispatcher gives it.
+ * The caller holds no lock but the descriptors of its call.
  * Only a submission comes here: the worker and a completion ask for no memory.
  */
 static int32_t run_sqe_waiting(struct uring *ring, const struct uring_sqe *sqe, const void *command,
@@ -578,6 +580,9 @@ static int32_t run_sqe_waiting(struct uring *ring, const struct uring_sqe *sqe, 
         p->heap_refused = 0;
         rc = run_sqe(ring, sqe, command, last, queued);
     } while (rc == -ENOMEM && p->call_refused && mem_call_wait(&since));
+    if (rc == -ENOMEM && p->call_refused >> CALL_ERRNO_SHIFT) {
+        rc = -(int32_t)(p->call_refused >> CALL_ERRNO_SHIFT);
+    }
     return rc;
 }
 
