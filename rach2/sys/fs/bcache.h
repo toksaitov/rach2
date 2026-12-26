@@ -25,7 +25,9 @@
  * `sync` and an unmount end with it. A dirty victim is written before its
  * buffer is reused. A write that fails, by either path, is recorded
  * against the device through `vfs_device_failed`: the mounts on it go
- * read-only, and the buffer stays dirty for a later sync to try again.
+ * read-only, and the buffer stays dirty for a later sync to try again. Where
+ * the file system asks for it (`bcache_refusals`), a write of a file's data
+ * that fails twice is that file's loss alone, and all else goes on.
  *
  * A held buffer is busy: a second process that asks for it sleeps on the
  * buffer's queue and is woken at release, as Linux's `lock_buffer` sleeps.
@@ -66,6 +68,9 @@
 #define BCACHE_BLOCK_SECTORS (1u << BCACHE_BLOCK_PLACES)
 #define BCACHE_BLOCK_BYTES   (BCACHE_BLOCK_SECTORS * BLOCK_SECTOR_SIZE)
 #define BCACHE_HOLD_MAX      4
+/* The least part of a buffer that is one file's (`bcache_data`): the smallest
+ * block of a volume, in sectors. */
+#define BCACHE_FILE_SECTORS  2u
 /* A dirty buffer's place in its device's writeback: a `first` buffer reaches
  * the device before any `after` buffer of the device marked after it,
  * whichever path writes; 0 is no place. The marks clear with the write. */
@@ -157,9 +162,25 @@ struct bbuf {
     void *journal;              /* the journal's record of its blocks, for
                                  * its use; while it is set the buffer keeps
                                  * its block */
-    wait_queue_t wq;            /* who waits for the hold to end */
-    struct bbuf *hold_next;     /* the next buffer its holder holds */
-    struct bbuf *lru_prev;      /* the keyed buffers in release order, oldest first */
+    /* What the disk refuses of files' data (`bcache_refusals`), a bit for each
+     * sector: the file whose data each part is, or 0; those of blocks new to
+     * the file, which the disk has not had yet; those it refused, which no
+     * write takes; those of them that `bcache_refused_untold` has yet to give;
+     * and those of new blocks that it refused and has not had since. Then
+     * whether its next write goes alone, since a run with it failed, the count
+     * of refusals at its last, and its place among the device's. */
+    uint32_t file[BCACHE_BLOCK_SECTORS / BCACHE_FILE_SECTORS];
+    uint32_t unhad;
+    uint32_t refused;
+    uint32_t untold;
+    uint32_t missing;
+    int alone;
+    uint64_t refusal;
+    struct bbuf *refused_next;
+    struct bbuf *refused_prev;
+    wait_queue_t wq;        /* who waits for the hold to end */
+    struct bbuf *hold_next; /* the next buffer its holder holds */
+    struct bbuf *lru_prev;  /* the keyed buffers in release order, oldest first */
     struct bbuf *lru_next;
     struct bbuf *empty_next; /* the next buffer keyed to nothing */
     struct bbuf *dirty_prev; /* its dirty list, by class, latest first */
@@ -840,6 +861,78 @@ int bcache_sync_unflushed(block_device_t *dev);
  *         device a write of which has failed; or the first failure's -errno.
  */
 int bcache_write_blocks(block_device_t *dev, const uint64_t *blk, uint32_t n);
+
+/*
+ * A file's data that the disk refuses. A disk that is well may fail a request:
+ * a transfer to a stick goes wrong once, or a loop device's file finds no room.
+ * A file system that names whose data it marks (`bcache_data`) and asks for it
+ * (`bcache_refusals`) then loses that data and no more. The buffers of a
+ * request that failed go again, each alone, and what fails there too is
+ * refused: no write takes it any more, and its buffer keeps its block, so that
+ * a reader finds the bytes. The writer or the sync that met it goes on.
+ *
+ * The file system then tells each file its error (`bcache_refused_untold`), has
+ * the volume name no new block of a file without its data (`bcache_missing`),
+ * since the disk has another file's old bytes there, and gives the data up
+ * (`bcache_refused_end`). A write of the same bytes before that clears them of
+ * the refusal and is tried like any other.
+ *
+ * On a device without a journal what names refused data, or waits behind such a
+ * block, is not written before the data is given up. A sync leaves it, writes
+ * all else and answers -EAGAIN: its caller settles the refused data and syncs
+ * again.
+ *
+ * A failed write of anything else, a failed flush, and any failure on a device
+ * that is gone, halted, under repair or marked failed are the volume's as
+ * before (`vfs_device_failed`). So is a refusal once a quarter of the cache
+ * holds such data.
+ */
+
+/** Say whose data the bytes [`at`, `at` + `len`) of the held buffer `b` are,
+ * whole sectors of blocks marked or about to be written through: the file
+ * `file`, the same number for all its data on the device, or 0 for none.
+ * `fresh` says that the blocks are new to the file or read as zeros so far, so
+ * that the disk has other bytes there. A later mark by `bcache_dirty_owned` or
+ * `bcache_dirty_part` for an owner keeps what was said, and any other ends
+ * it. */
+void bcache_data(struct bbuf *b, uint32_t at, uint32_t len, uint32_t file, int fresh);
+
+/**
+ * Have a request of `dev` that fails with files' data be that data's loss
+ * alone. `refusal` is called with `arg` at each such failure, with the requests
+ * refused in a row, and answers whether to go on so, or 0 to have it be the
+ * volume's failure. It runs under the cache's write lock, holds buffers and
+ * must not sleep. NULL ends it and forgets what was refused.
+ */
+void bcache_refusals(block_device_t *dev, int (*refusal)(void *arg, uint32_t row), void *arg);
+
+/** How many buffers of `dev` have data refused, or missing since a refusal
+ * (`bcache_missing`), with the count of refusals so far in `*upto` unless
+ * NULL. */
+uint32_t bcache_refused(const block_device_t *dev, uint64_t *upto);
+
+/** A file of `dev` with data refused since it was last given here, or 0: each
+ * refusal is given once, for the file's next `fsync` to report. */
+uint32_t bcache_refused_untold(block_device_t *dev);
+
+/** The file of `dev` with the lowest number above `after` that has refused
+ * data, or 0. */
+uint32_t bcache_refused_file(block_device_t *dev, uint32_t after);
+
+/**
+ * The first stretch, among the `*count` sectors of `dev` from `*lba` on, of
+ * data of `file`, or of any file for 0, that the disk refused and has had
+ * neither before nor since, in blocks new to the file. With `refused` set only
+ * what no write is to try again. 1 with the stretch in `*lba` and `*count`, or
+ * 0 with none.
+ */
+int bcache_missing(block_device_t *dev, uint32_t file, int refused, uint64_t *lba, uint64_t *count);
+
+/** Give up the data of `file` on `dev` that was refused up to the count of
+ * refusals `upto` (`bcache_refused`) and is refused still: the disk keeps what
+ * it has there. The caller has seen to it that the volume names none of it that
+ * is missing. */
+void bcache_refused_end(block_device_t *dev, uint32_t file, uint64_t upto);
 
 /*
  * A device with a journal (jbd2.h). A block that a transaction has changed goes
