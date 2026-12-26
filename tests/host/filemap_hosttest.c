@@ -78,8 +78,9 @@
  * taken only when free, and never one that an entry maps, a fault or a device
  * holds, or a store made dirty until a pass has written it. Its walk of a
  * file's pages goes on where it ended, also past a try of the lock that failed,
- * and a write-back pass rests with the lock let go once such a try has. One
- * pass of the walk goes at a time, and another beside it ends no round. With
+ * and a write-back pass rests with the lock let go once such a try has, as a
+ * fault does before it reads the disk. One pass of the walk goes at a time, and
+ * another beside it ends no round. With
  * --idle-only the rows of that walk run alone.
  *
  * A pass cleans a page as Linux's write-back does, while a writable mapping
@@ -1761,6 +1762,89 @@ static void fault_wait_rows(struct vm_file *f, struct dshare *ds)
     ds->misses = 0;
 }
 
+/* The rests for reclaim, of write-back passes and of faults, and what one does
+ * besides. */
+static int turns;
+static void (*turn_hook)(void);
+
+/** Count a rest, which finds the file's lock free. */
+void mem_reclaim_turn(void)
+{
+    turns++;
+    check(file_locked == 0, "a pass or a fault rests with the file's lock let go");
+    if (turn_hook) {
+        turn_hook();
+    }
+}
+
+/** Another fault brings the page in during a rest. */
+static void page_comes(void)
+{
+    model_page = MODEL_FRAME;
+}
+
+/* Whether SIGKILL is pending for the thread. */
+static int kill_waits;
+
+int signal_kill_pending(void)
+{
+    return kill_waits;
+}
+
+/** The file is cut to nothing during a rest. */
+static void file_goes(void)
+{
+    model_size = 0;
+}
+
+/** The rests of a fault through `f` whose window brings no page, with `wanted`
+ * as reclaim left it and `hook` run in a rest; its answer in `*rc`. */
+static int fault_turns(struct vm_file *f, int wanted, void (*hook)(void), int *rc)
+{
+    struct dshare *ds = ((struct filemap *)f)->ds;
+    uintptr_t phys;
+
+    turns = 0;
+    turn_hook = hook;
+    ds->wanted = wanted;
+    *rc = fault_once(f, fault_fails, &phys);
+    turn_hook = NULL;
+    return turns;
+}
+
+/** A fault that is about to read the disk rests once with the file's lock let
+ * go when reclaim has found it held, and looks for its page again after. */
+static void fault_rest_rows(struct vm_file *f, struct dshare *ds)
+{
+    uintptr_t phys;
+    int rc;
+
+    check(fault_turns(f, 0, NULL, &rc) == 0 && rc == 1 && reads == 1,
+          "a fault that reclaim has not met reads without a rest");
+    check(fault_turns(f, 1, NULL, &rc) == 1 && rc == 1 && reads == 1 && !ds->wanted,
+          "one whose file's lock reclaim found held rests once and reads its page");
+    check(fault_turns(f, 1, page_comes, &rc) == 1 && rc == 0 && reads == 0 && cache_faults == 0,
+          "and reads nothing when the page came meanwhile");
+    check(fault_turns(f, 1, file_goes, &rc) == 1 && rc == -ENXIO && reads == 0 && file_locked == 0,
+          "nor past the end of a file cut meanwhile");
+    model_size = 2 * PAGE_SIZE;
+    model_page = MODEL_FRAME;
+    ds->wanted = 1;
+    turns = 0;
+    check(f->share(f, 1, &phys) == 0 && turns == 0 && ds->wanted,
+          "a fault that finds its page in memory does not rest");
+    cpu_table[0].current->file_locks = 1;
+    check(fault_turns(f, 1, NULL, &rc) == 0 && rc == 1, "nor one that holds a file's lock");
+    cpu_table[0].current->file_locks = 0;
+    kill_waits = 1;
+    check(fault_turns(f, 1, NULL, &rc) == 0 && rc == 1, "nor one of a thread that SIGKILL ends");
+    kill_waits = 0;
+    may_sleep = 0;
+    check(fault_turns(f, 1, NULL, &rc) == 0 && rc == 1, "nor one that may not sleep");
+    may_sleep = 1;
+    ds->wanted = 0;
+}
+
 /** The faults that the cache's read does not serve, or may not: the page is
  * read under the file's lock, or is no longer the file's. */
 static void fault_read_rows(struct vm_file *f, struct dshare *ds)
@@ -1818,6 +1902,7 @@ static void wait_rows(void)
     cpu_table[0].current = &faulting;
     may_sleep = model_keeps = 1;
     fault_wait_rows(f, ((struct filemap *)f)->ds);
+    fault_rest_rows(f, ((struct filemap *)f)->ds);
     fault_read_rows(f, ((struct filemap *)f)->ds);
     may_sleep = model_keeps = model_cached = 0;
     model_fault = NULL;
@@ -2029,16 +2114,6 @@ static void idle_place_row(struct vm_file *f)
           "a pass that finds the file's lock held costs the walk of its pages nothing");
     model_at = 0;
     ds->sh.npages = 1;
-}
-
-/* The rests of write-back passes for reclaim. */
-static int turns;
-
-/** Count a pass's rest, which finds the file's lock free. */
-void mem_reclaim_turn(void)
-{
-    turns++;
-    check(file_locked == 0, "a pass rests with the file's lock let go");
 }
 
 /** Reclaim asks for pages while a pass writes one, two ticks on. */
