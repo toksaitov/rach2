@@ -59,7 +59,7 @@
           "step_id": "window",
           "stage": "execute",
           "machine": "zoom",
-          "does": "once the desktop is drawn, its backdrop in the screen's corner, open the Whisker menu by its key, type Zoom's name and press Enter, and wait for Zoom's toplevel"
+          "does": "once the screen shows the panel, the dock and the first icon, open the Whisker menu by its key, type Zoom's name, press Enter once the menu at its place has an entry selected, or else the key again, and wait for Zoom's toplevel"
         },
         {
           "step_id": "pulse",
