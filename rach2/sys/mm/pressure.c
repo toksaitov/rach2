@@ -624,11 +624,24 @@ size_t mem_wmark_high(void)
     return wmark_high;
 }
 
+size_t mem_file_frames(void)
+{
+    size_t held = lru_file_frames(), cached = filecache_pages(), listed;
+    struct shmem_counts tables;
+    struct lru_counts lists;
+
+    lru_counts(&lists);
+    shmem_counts(&tables);
+    listed = lists.pages[LRU_INACTIVE_FILE] + lists.pages[LRU_ACTIVE_FILE];
+    return pc_resident() + (held > cached ? held : cached) +
+           (listed > tables.disk ? listed - tables.disk : 0);
+}
+
 size_t mem_available(void)
 {
     size_t kept = mem_wmark_high();
-    size_t frames = frame_free_total() + bcache_resident() + pc_resident() + filecache_pages() +
-                    kheap_reclaimable();
+    size_t frames =
+        frame_free_total() + bcache_resident() + mem_file_frames() + kheap_reclaimable();
 
     return frames > kept ? frames - kept : 0;
 }

@@ -125,6 +125,20 @@ void *kalloc_pages(uint32_t count, uintptr_t *phys)
     return NULL;
 }
 
+/** No table here is a disk file's, so no frame joins the files' count. */
+void lru_file_hold(uintptr_t phys, uint32_t holder)
+{
+    (void)phys;
+    (void)holder;
+}
+
+/** Nor leaves it. */
+void lru_file_drop(uintptr_t phys, uint32_t holder)
+{
+    (void)phys;
+    (void)holder;
+}
+
 /** Free what `kalloc_pages` gave: nothing. */
 void kfree_pages(void *p, uint32_t count)
 {

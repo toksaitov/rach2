@@ -380,6 +380,7 @@ static void fc_unlink(struct fc_page *p)
     file->count--;
     fc_unlink_use(p);
     pages--;
+    lru_file_drop(fc_phys(p), LRU_FILE_CACHE);
     if (!file->pages && file->link && !file->walks) {
         fc_detach_file(file);
         kfree(file);
@@ -800,6 +801,7 @@ static int fc_insert(const struct fc_file *f, uint32_t pgoff, struct fc_page *p,
     file->count++;
     fc_add_use(p);
     pages++;
+    lru_file_hold(fc_phys(p), LRU_FILE_CACHE);
     inserted++;
     if (lru_refault(lru_file_key(f->mnt, f->ino), pgoff, fc_phys(p))) {
         p->pfn |= FC_WS;

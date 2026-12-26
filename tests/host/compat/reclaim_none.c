@@ -51,6 +51,20 @@ void lru_refault_run(uint32_t a, uint32_t first, uint32_t which, const uintptr_t
     (void)phys;
 }
 
+/** No count of the frames that files hold is kept. */
+__attribute__((weak)) void lru_file_hold(uintptr_t phys, uint32_t holder)
+{
+    (void)phys;
+    (void)holder;
+}
+
+/** Nor of those they let go. */
+__attribute__((weak)) void lru_file_drop(uintptr_t phys, uint32_t holder)
+{
+    (void)phys;
+    (void)holder;
+}
+
 /** The cache keeps no frame. */
 __attribute__((weak)) int filecache_holds(const struct vfs_mount *mnt, uint64_t ino, uint32_t pgoff,
                                           uintptr_t phys)
