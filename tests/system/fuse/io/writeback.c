@@ -145,8 +145,7 @@ static void w_tell(int code, uint64_t child, const char *name)
 {
     struct {
         struct fuse_out out;
-        uint64_t body[3];
-        char name[8];
+        uint64_t body[4]; /* the record and then the name, of up to 7 bytes */
     } told;
     uint32_t len = (uint32_t)strlen(name), head = child ? 24 : 16;
 

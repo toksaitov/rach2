@@ -282,7 +282,8 @@ static struct fuse_gone *gone_begin(struct fuse_node *n, const struct fuse_node 
     g->told = 0;
     k_memcpy((char *)(g + 1), name, len);
     n->gone = g;
-    for (at = &g->next, i = 1; *at && i < FUSE_GONE_MOST; i++) {
+    at = &g->next;
+    for (i = 1; *at && i < FUSE_GONE_MOST; i++) {
         at = &(*at)->next;
     }
     gone_free(at);

@@ -367,7 +367,7 @@ static void signal_waiter(pid_t pid, const char *name)
         fd = open(path, O_RDONLY);
         n = fd < 0 ? -1 : read(fd, line, sizeof(line) - 1);
         require(n > 0 && close(fd) == 0, "the state of a client");
-        line[n] = '\0';
+        line[n > 0 ? n : 0] = '\0';
         state = strrchr(line, ')');
         require(state != NULL, "the state of a client after its name");
         require(waitpid(pid, &status, WNOHANG) == 0, "a signal with a handler ends no wait");

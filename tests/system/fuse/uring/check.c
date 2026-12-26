@@ -428,27 +428,32 @@ static void workload(int file, int ring, unsigned cpu, unsigned size)
             2 * TRIALS * size);
 }
 
+/** Read the file `name` of /proc/PID of process `pid` into `line`, of `size`
+ * bytes, as a string. */
+static void about(pid_t pid, const char *name, char *line, size_t size)
+{
+    char path[32];
+    int fd;
+    ssize_t n;
+
+    snprintf(path, sizeof(path), "/proc/%d/%s", (int)pid, name);
+    fd = open(path, O_RDONLY);
+    n = fd < 0 ? -1 : read(fd, line, size - 1);
+    require(n >= 0 && close(fd) == 0, path);
+    line[n > 0 ? n : 0] = '\0';
+}
+
 /** Whether process `pid` sleeps for its request's answer in the state D, which
  * SIGKILL alone ends, or with `killable` 0 in any state. */
 static int waits(pid_t pid, int killable)
 {
-    char path[32], line[256], *state;
-    int fd;
-    ssize_t n;
+    char line[256], *state;
 
-    snprintf(path, sizeof(path), "/proc/%d/wchan", (int)pid);
-    fd = open(path, O_RDONLY);
-    n = fd < 0 ? -1 : read(fd, line, sizeof(line) - 1);
-    require(n >= 0 && close(fd) == 0, "the wait of a client");
-    line[n] = '\0';
+    about(pid, "wchan", line, sizeof(line));
     if (strcmp(line, "request_wait_answer") != 0) {
         return 0;
     }
-    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
-    fd = open(path, O_RDONLY);
-    n = fd < 0 ? -1 : read(fd, line, sizeof(line) - 1);
-    require(n > 0 && close(fd) == 0, "the state of a client");
-    line[n] = '\0';
+    about(pid, "stat", line, sizeof(line));
     state = strrchr(line, ')');
     return state && (!killable || state[2] == 'D');
 }
