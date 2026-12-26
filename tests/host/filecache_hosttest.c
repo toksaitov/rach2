@@ -14,13 +14,14 @@
  * the restore it names, which stands for another processor that takes the
  * lock the moment it is free.
  *
- * The rows: a page stored is read back; a second copy of a page held is
- * not kept, and the page held stays, as Linux's -EEXIST; a page inserted
- * while a shrink between the insertion's two holds of `fc_lock` frees the
- * file's record, the record of its one page, is not kept, and nothing reads
- * the freed record, which AddressSanitizer would stop; a page whose file
- * changed, so that its insertion makes a new record, is kept under that
- * record though the old one is freed between the holds; and every frame
+ * The rows: an empty cache takes a page at the high watermark, where reclaim
+ * stops, since a read below it waits for reclaim; a page stored is read back; a
+ * second copy of a page held is not kept, and the page held stays, as Linux's
+ * -EEXIST; a page inserted while a shrink between the insertion's two holds of
+ * `fc_lock` frees the file's record, the record of its one page, is not kept,
+ * and nothing reads the freed record, which AddressSanitizer would stop; a page
+ * whose file changed, so that its insertion makes a new record, is kept under
+ * that record though the old one is freed between the holds; and every frame
  * goes back.
  *
  * The readahead rows start a window of a file as a read past its mark
@@ -629,6 +630,34 @@ static int insert_page(struct fake_file *node, uint32_t pgoff, int fill, void (*
         fc_free(p);
     }
     return kept;
+}
+
+/** With the cache empty a page is had while the free count is at the high
+ * watermark, where reclaim stops, and none one frame below, where a reader has
+ * reclaim give one back first. */
+static void row_at_high(void)
+{
+    static uint8_t held[FRAMES];
+    uint32_t i, flags;
+    struct fc_page *p;
+
+    check(filecache_pages() == 0, "the cache is empty");
+    for (i = 0; i < FRAMES && frame_free_count() > mem_wmark_high(); i++) {
+        held[i] = frame_refs[i] == 0;
+        frame_refs[i] += held[i];
+    }
+    flags = spin_lock_irqsave(&fc_lock);
+    p = fc_new();
+    check(p != NULL && frame_free_count() == mem_wmark_high() - 1u,
+          "a page is had at the high watermark");
+    check(fc_new() == NULL, "and none below it with no page to use again");
+    spin_unlock_irqrestore(&fc_lock, flags);
+    if (p) {
+        fc_free(p);
+    }
+    while (i-- > 0) {
+        frame_refs[i] -= held[i];
+    }
 }
 
 /** Whether page `pgoff` of `node` reads back as bytes of `fill`. */
@@ -1525,6 +1554,7 @@ int main(void)
     mount.state = VFS_ACTIVE;
     init_filecache();
     check(buckets != NULL, "the tables are made");
+    row_at_high();
 
     check(insert_page(&file_a, 0, 0x11, 0) && filecache_pages() == 1,
           "a page is kept under a new record");
