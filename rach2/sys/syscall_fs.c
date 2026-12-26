@@ -486,21 +486,34 @@ static uint32_t fd_mode_of(fd_entry_t *e)
     return mode;
 }
 
-/**
- * The FD_MODE_* bits of `e`, decided by the first call that asks
- * (`fd_mode_of`) and kept in the entry for the rest. Two sharers of a table
- * that ask at once each store the same word, so the store takes no lock; a
- * copy of the entry made before it decides again.
- */
-static uint32_t fd_mode(const fd_entry_t *e)
+/** The caller's descriptor `fd`, or NULL for one that is not open. */
+static __inline__ fd_entry_t *caller_fd(int fd)
+{
+    const process_t *p = current_proc;
+
+    return p ? fd_get(p->fds, fd) : NULL;
+}
+
+/** Decide the FD_MODE_* bits of `e` (`fd_mode_of`), keep them in the entry and
+ * return them. Two sharers of a table that ask at once each store the same
+ * word, so the store takes no lock; a copy of the entry made before it decides
+ * again. */
+static uint32_t fd_mode_set(const fd_entry_t *e)
+{
+    uint32_t mode = fd_mode_of((fd_entry_t *)(uintptr_t)e);
+
+    ((fd_entry_t *)(uintptr_t)e)->mode = mode;
+    return mode;
+}
+
+/** The FD_MODE_* bits of `e`, decided by the first call that asks
+ * (`fd_mode_set`) and read by the rest, those of every read and write among
+ * them. */
+static __inline__ uint32_t fd_mode(const fd_entry_t *e)
 {
     uint32_t mode = e->mode;
 
-    if (!(mode & FD_MODE_SET)) {
-        mode = fd_mode_of((fd_entry_t *)(uintptr_t)e);
-        ((fd_entry_t *)(uintptr_t)e)->mode = mode;
-    }
-    return mode;
+    return (mode & FD_MODE_SET) ? mode : fd_mode_set(e);
 }
 
 /** Whether pread64 can read `entry` at an offset, or it is a stream that
@@ -541,7 +554,7 @@ static int rw_end_past(fd_entry_t *entry, uint64_t pos, uint64_t count)
  * transfer asks again under the description's lock, since a sharer's seek
  * can move the offset while the buffer is faulted in (`file_read`).
  */
-static int32_t rw_offset_end(fd_entry_t *entry, size_t count)
+static __inline__ int32_t rw_offset_end(fd_entry_t *entry, size_t count)
 {
     const uint64_t max = 0x7FFFFFFFFFFFFFFFull;
     uint32_t mode;
@@ -565,11 +578,9 @@ static struct open_file *ops_offset_held(fd_entry_t *entry)
     return (fd_mode(entry) & FD_MODE_POS_HELD) ? entry->ofd : NULL;
 }
 
-/** Dispatch an ops-backed write, holding the description of one whose write
- * uses its offset (`ops_offset_held`); -EBADF for a descriptor not open for
- * writing, and -EINVAL for an object without a write, such as an epoll set,
- * as Linux's vfs_write tests FMODE_CAN_WRITE after FMODE_WRITE, or for an
- * end of `asked` bytes, the request before its cut, past 2^63-1 at the
+/** Dispatch an ops-backed write that `write_allowed` lets through, holding the
+ * description of one whose write uses its offset (`ops_offset_held`); -EINVAL
+ * for an end of `asked` bytes, the request before its cut, past 2^63-1 at the
  * offset the held description has under its lock (`rw_offset_end`), which a
  * sharer's seek may have moved since the caller's check. */
 static int32_t write_ops(fd_entry_t *entry, const char __user *buf, uint32_t count, size_t asked)
@@ -577,9 +588,6 @@ static int32_t write_ops(fd_entry_t *entry, const char __user *buf, uint32_t cou
     struct open_file *held = ops_offset_held(entry);
     int32_t rc;
 
-    if (!(entry->flags & FD_FLAG_WRITE)) {
-        return -EBADF;
-    }
     if (held) {
         fd_ofd_lock(held);
         if (rw_offset_end(entry, asked) != 0) {
@@ -587,7 +595,7 @@ static int32_t write_ops(fd_entry_t *entry, const char __user *buf, uint32_t cou
             return -EINVAL;
         }
     }
-    rc = entry->ops->write ? entry->ops->write(entry, buf, count) : -EINVAL;
+    rc = entry->ops->write(entry, buf, count);
     if (held) {
         fd_ofd_unlock(held);
     }
@@ -608,15 +616,29 @@ static void desc_told(struct open_file *ofd, uint32_t mask)
     }
 }
 
+/** Whether a watch is on the file system of the file or the device node `ofd`
+ * is open on: `inotify_mount_watched`, written out here for the path of every
+ * read and write. The caller has seen FD_MODE_TOLD, which says that the
+ * description has a mount. */
+static __inline__ int desc_watched(const struct open_file *ofd)
+{
+    const struct vfs_mount *mnt = ofd->vmnt      ? ofd->vmnt
+                                  : ofd->dev_mnt ? ofd->dev_mnt
+                                                 : ofd->synth_mnt;
+    const struct vfs_mount *of = rcu_dereference(struct vfs_mount, mnt->bind_of);
+
+    return *(volatile const int *)&(of ? of : mnt)->inotify_watched != 0;
+}
+
 /** Report the event `mask` of a read or a write through `entry` that moved
  * bytes, once a call, as Linux's vfs_read and its fellows do once the file's
  * own method has answered. One test for a descriptor inotify hears nothing of,
  * a pipe's, a socket's or a /proc file's (FD_MODE_TOLD), and for another one
  * comparison more while no watch is on its file system. The caller holds no
  * lock of the file. May sleep. */
-static void entry_told(const fd_entry_t *entry, uint32_t mask)
+static __inline__ void entry_told(const fd_entry_t *entry, uint32_t mask)
 {
-    if (fd_mode(entry) & FD_MODE_TOLD) {
+    if ((fd_mode(entry) & FD_MODE_TOLD) && desc_watched(entry->ofd)) {
         desc_told(entry->ofd, mask);
     }
 }
@@ -1364,17 +1386,22 @@ static int32_t rw_buffer_range(uintptr_t addr, size_t count)
 /** Check the descriptor's write access before its buffer or vector.
  * Return -EBADF for a missing descriptor, O_PATH, no write access or an
  * unsupported kind, -EINVAL for an object without a write method, or 0.
- * A socket's send checks its protocol after this, as Linux's does. */
+ * A socket's send checks its protocol after this, as Linux's does. It is all a
+ * writev(2) of no bytes asks, which is 0 for /dev/full and an unconnected
+ * datagram socket, since Linux's `vfs_writev` then calls no write. */
 static int32_t write_allowed(const fd_entry_t *entry)
 {
-    if (!entry || (entry->flags & FD_FLAG_PATH)) {
+    if (!entry) {
         return -EBADF;
     }
     if (entry->ops) {
-        if (!(entry->flags & FD_FLAG_WRITE)) {
+        if ((entry->flags & (FD_FLAG_PATH | FD_FLAG_WRITE)) != FD_FLAG_WRITE) {
             return -EBADF;
         }
         return entry->ops->write ? 0 : -EINVAL;
+    }
+    if (entry->flags & FD_FLAG_PATH) {
+        return -EBADF;
     }
     if (entry->type == FD_TYPE_SOCKET) {
         return entry->sock ? 0 : -EBADF;
@@ -1395,7 +1422,7 @@ static int32_t write_allowed(const fd_entry_t *entry)
  * The shared body of write(2) and of each element of writev(2). Returns the
  * bytes written or a negative errno: -EBADF for a descriptor that is not
  * open, not open for writing, or of a kind with no write, and -EINVAL for
- * one open for writing whose object has no write method (`write_ops`).
+ * one open for writing whose object has no write method (`write_allowed`).
  * After those checks, rw_buffer_range checks the original range and count,
  * and rw_offset_end the end at the description's offset, -EINVAL past
  * 2^63-1, before USER_RW_MAX limits the transfer.
@@ -1466,22 +1493,6 @@ static int32_t write_entry(fd_entry_t *entry, const char __user *buf, size_t req
         entry_told(entry, IN_MODIFY);
     }
     return rc;
-}
-
-/**
- * Whether descriptor `entry`, NULL for one that is not open, takes a write,
- * asked without writing, for a writev(2) of no bytes, which Linux answers with
- * 0 once the file is known to be open for writing and to have a write
- * (`vfs_writev`), never calling the write itself: /dev/full and an unconnected
- * datagram socket return 0 there. Returns 0, or -EBADF for a descriptor that is
- * not open, is an O_PATH one, is not open for writing, or is of a kind with no
- * write, and -EINVAL for one open for writing whose object has no write method,
- * as an epoll set has none, which Linux tests after the mode (FMODE_CAN_WRITE):
- * the refusals `write_entry` gives before it writes.
- */
-static int32_t write_check(const fd_entry_t *entry)
-{
-    return current_proc ? write_allowed(entry) : -ESRCH;
 }
 
 static int size_guarded(struct vfs_mount *mnt, void *node);
@@ -1583,7 +1594,7 @@ long sys_ftruncate(isr_params_t *params)
  * fdget_pos. */
 long sys_write(isr_params_t *params)
 {
-    fd_entry_t *e = current_proc ? fd_get(current_proc->fds, (int)SC_ARG(params, 0)) : NULL;
+    fd_entry_t *e = caller_fd((int)SC_ARG(params, 0));
 
     return write_entry(e, (const char __user *)SC_ARG(params, 1), SC_ARG(params, 2));
 }
@@ -1754,7 +1765,7 @@ static int block_vec_misaligned(fd_entry_t *entry, uintptr_t iov_user, int count
     uint64_t at, size, left;
     int i;
 
-    if (!entry || !entry->ofd || !(entry->ofd->status_flags & OFD_DIRECT) ||
+    if (!entry->ofd || !(entry->ofd->status_flags & OFD_DIRECT) ||
         !devfs_fd_raw_size(entry, &size)) {
         return 0;
     }
@@ -1827,13 +1838,15 @@ static long writev_whole(fd_entry_t *entry, uintptr_t addr, int count)
         }
     }
     asked = rc = iov_import(iov, addr, count, -1);
-    if (rc > 0 && tap_is(entry)) {
-        rc = tap_writev(entry, iov, count, (uint32_t)rc);
-    } else if (rc > 0 && fuse_device_is(entry)) {
-        rc = fuse_device_writev(entry, iov, count, (uint32_t)rc);
-    } else if (rc > 0) {
+    if (rc > 0) {
         if (entry->type == FD_TYPE_SOCKET) {
             rc = socket_writev(entry, iov, count);
+        } else if (pipe_is(entry)) {
+            rc = pipe_writev(entry, iov, count);
+        } else if (tap_is(entry)) {
+            rc = tap_writev(entry, iov, count, (uint32_t)rc);
+        } else if (fuse_device_is(entry)) {
+            rc = fuse_device_writev(entry, iov, count, (uint32_t)rc);
         } else if (entry->type == FD_TYPE_CONSOLE) {
             rc = console_writev(entry, iov, count);
         } else if (pty_slave_tty(entry)) {
@@ -1842,10 +1855,8 @@ static long writev_whole(fd_entry_t *entry, uintptr_t addr, int count)
             rc = pty_master_writev(entry, iov, count);
         } else if (entry->type == FD_TYPE_UNIX) {
             rc = unix_writev(entry, iov, count, (uint32_t)rc);
-        } else if (kmsg_is(entry)) {
-            rc = kmsg_writev(iov, count);
         } else {
-            rc = pipe_writev(entry, iov, count);
+            rc = kmsg_writev(iov, count);
         }
         (void)fasync_wrote(entry, (int32_t)rc, (uint32_t)asked);
     }
@@ -1871,8 +1882,8 @@ static long writev_whole(fd_entry_t *entry, uintptr_t addr, int count)
  * (`writev_elements`). The vector is checked whole first (`iov_import`), and
  * its total cut at MAX_RW_COUNT. The descriptor is checked before the count and
  * the vector, as Linux tests FMODE_WRITE first, and a vector of no bytes then
- * returns 0 without a write (`write_check`). Returns the bytes written, or a
- * negative errno: -EBADF or -EINVAL for a descriptor `write_check` refuses,
+ * returns 0 without a write (`write_allowed`). Returns the bytes written, or a
+ * negative errno: -EBADF or -EINVAL for a descriptor `write_allowed` refuses,
  * -EINVAL for a count below 0 or past IOV_MAX_LOCAL, a negative length or a
  * total whose end at the description's offset passes 2^63-1 (`rw_offset_end`),
  * -EFAULT for a vector or a range outside user space, -EPERM for a vector of
@@ -1885,7 +1896,7 @@ static long writev(fd_entry_t *entry, uintptr_t iov_user, int iovcnt)
     long wanted;
     int32_t rc;
 
-    rc = write_check(entry);
+    rc = write_allowed(entry);
     if (rc != 0) {
         return rc;
     }
@@ -1921,7 +1932,7 @@ static long writev(fd_entry_t *entry, uintptr_t iov_user, int iovcnt)
  * whatever another sharer of the table puts in its place. */
 long sys_writev(isr_params_t *params)
 {
-    fd_entry_t *e = current_proc ? fd_get(current_proc->fds, (int)SC_ARG(params, 0)) : NULL;
+    fd_entry_t *e = caller_fd((int)SC_ARG(params, 0));
 
     return vector_told(e, 1, writev(e, SC_ARG(params, 1), (int)SC_ARG(params, 2)));
 }
@@ -3834,7 +3845,9 @@ static int write_kill_setid(struct open_file *ofd)
     uint32_t events;
     int rc = cut_kill_setid(ofd, &events);
 
-    attr_told_desc(ofd, events);
+    if (events) {
+        attr_told_desc(ofd, events);
+    }
     return rc;
 }
 
@@ -10427,7 +10440,7 @@ static int read_finds_empty(const fd_entry_t *e, uintptr_t buf, size_t requested
  */
 long sys_read(isr_params_t *params)
 {
-    fd_entry_t *e = current_proc ? fd_get(current_proc->fds, (int)SC_ARG(params, 0)) : NULL;
+    fd_entry_t *e = caller_fd((int)SC_ARG(params, 0));
 
     if (read_finds_empty(e, SC_ARG(params, 1), SC_ARG(params, 2))) {
         return -EAGAIN;
@@ -10795,12 +10808,11 @@ static long readv(fd_entry_t *entry, uintptr_t iov_user, int iovcnt)
         }
     }
     wanted = iov_import(iov, iov_user, iovcnt, -1);
-    if (wanted > 0 && (rw_offset_end(entry, (size_t)wanted) != 0 ||
-                       block_vec_misaligned(entry, iov_user, iovcnt, -1))) {
-        wanted = -EINVAL;
-    }
     if (wanted > 0) {
-        wanted = readv_elements(entry, iov, iovcnt, (uint32_t)wanted);
+        wanted = rw_offset_end(entry, (size_t)wanted) != 0 ||
+                         block_vec_misaligned(entry, iov_user, iovcnt, -1)
+                     ? -EINVAL
+                     : readv_elements(entry, iov, iovcnt, (uint32_t)wanted);
     }
     if (iov != local) {
         kfree(iov);
@@ -10812,7 +10824,7 @@ static long readv(fd_entry_t *entry, uintptr_t iov_user, int iovcnt)
  * descriptor is looked up once, as `sys_writev` does. */
 long sys_readv(isr_params_t *params)
 {
-    fd_entry_t *e = current_proc ? fd_get(current_proc->fds, (int)SC_ARG(params, 0)) : NULL;
+    fd_entry_t *e = caller_fd((int)SC_ARG(params, 0));
 
     return vector_told(e, 0, readv(e, SC_ARG(params, 1), (int)SC_ARG(params, 2)));
 }
@@ -18662,9 +18674,6 @@ static int32_t pio_check(fd_entry_t *entry, int write, uintptr_t buf, size_t cou
     if (pos < 0) {
         return -EINVAL;
     }
-    if (!current_proc) {
-        return -ESRCH;
-    }
     if (!entry || (entry->flags & FD_FLAG_PATH)) {
         return -EBADF;
     }
@@ -18693,8 +18702,7 @@ static int32_t pio_check(fd_entry_t *entry, int write, uintptr_t buf, size_t cou
 static int32_t pio_entry(int fd, int write, uintptr_t buf, size_t count, long long pos,
                          fd_entry_t **out)
 {
-    return pio_check(current_proc ? fd_get(current_proc->fds, fd) : NULL, write, buf, count, pos,
-                     out);
+    return pio_check(caller_fd(fd), write, buf, count, pos, out);
 }
 
 /**
@@ -18800,7 +18808,7 @@ static long pwrite_at(fd_entry_t *e, const char __user *buf, size_t requested, l
 /** `pread_at` on the descriptor looked up once. */
 long ksys_pread64(int fd, char __user *buf, size_t requested, long long pos)
 {
-    fd_entry_t *e = current_proc ? fd_get(current_proc->fds, fd) : NULL;
+    fd_entry_t *e = caller_fd(fd);
 
     return pread_at(e, buf, requested, pos);
 }
@@ -18808,7 +18816,7 @@ long ksys_pread64(int fd, char __user *buf, size_t requested, long long pos)
 /** `pwrite_at` on the descriptor looked up once. */
 long ksys_pwrite64(int fd, const char __user *buf, size_t requested, long long pos)
 {
-    fd_entry_t *e = current_proc ? fd_get(current_proc->fds, fd) : NULL;
+    fd_entry_t *e = caller_fd(fd);
 
     return pwrite_at(e, buf, requested, pos);
 }
@@ -18908,7 +18916,7 @@ static long iov_at_move(fd_entry_t *e, uintptr_t iov_user, int iovcnt, long long
  */
 static long iov_at(fd_entry_t *e, uintptr_t iov_user, int iovcnt, long long pos, int write)
 {
-    fd_entry_t *entry = NULL, *held;
+    fd_entry_t *entry = NULL;
     uint32_t wanted;
     long rc = pio_check(e, write, 0, 0, pos, &entry);
     int dir = rc == -EISDIR, mounted;
@@ -18919,12 +18927,10 @@ static long iov_at(fd_entry_t *e, uintptr_t iov_user, int iovcnt, long long pos,
     if (iovcnt < 0 || iovcnt > IOV_MAX_LOCAL) {
         return -EINVAL;
     }
-    held = entry;
-    entry = write ? entry : NULL;
-    if (iov_append_file(entry)) {
+    mounted = !dir && iov_mount_file(entry);
+    if (write && mounted && (entry->ofd->status_flags & OFD_APPEND)) {
         return iov_file_write(entry, iov_user, iovcnt, pos, 1);
     }
-    mounted = !dir && iov_mount_file(held);
     rc = iov_import(NULL, iov_user, iovcnt, mounted ? -1 : !write);
     if (rc < 0) {
         return rc;
@@ -18936,14 +18942,14 @@ static long iov_at(fd_entry_t *e, uintptr_t iov_user, int iovcnt, long long pos,
         }
         return write ? pwrite_untold(e, NULL, 0, pos) : pread_untold(e, NULL, 0, pos);
     }
-    if (rw_end_past(held, (uint64_t)pos, (uint64_t)wanted)) {
+    if (rw_end_past(entry, (uint64_t)pos, (uint64_t)wanted)) {
         return -EINVAL;
     }
     if (mounted) {
-        return write ? iov_file_write(held, iov_user, iovcnt, pos, 0)
-                     : iov_file_read(held, iov_user, iovcnt, pos);
+        return write ? iov_file_write(entry, iov_user, iovcnt, pos, 0)
+                     : iov_file_read(entry, iov_user, iovcnt, pos);
     }
-    if (block_vec_misaligned(held, iov_user, iovcnt, pos)) {
+    if (entry && block_vec_misaligned(entry, iov_user, iovcnt, pos)) {
         return -EINVAL;
     }
     return iov_at_move(e, iov_user, iovcnt, pos, write, wanted);
@@ -18953,7 +18959,7 @@ static long iov_at(fd_entry_t *e, uintptr_t iov_user, int iovcnt, long long pos,
  * `params`. */
 static long piov(isr_params_t *params, int write)
 {
-    fd_entry_t *e = current_proc ? fd_get(current_proc->fds, (int)SC_ARG(params, 0)) : NULL;
+    fd_entry_t *e = caller_fd((int)SC_ARG(params, 0));
 
     return vector_told(e, write,
                        iov_at(e, SC_ARG(params, 1), (int)SC_ARG(params, 2),
