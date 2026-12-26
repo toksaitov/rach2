@@ -296,8 +296,10 @@ and a filter with
 .Dv SECCOMP_FILTER_FLAG_TSYNC
 .Pq Xr seccomp 2
 waits for the call in the same way, as on Linux.
-Script execution applies neither the script's nor the interpreter's
-set-ID bits.
+For a script they are the bits and the file capabilities of the
+interpreter, the last one where an interpreter is a script, and of the mount
+it is on, under the same rules; those of the script itself have no effect,
+as on Linux.
 Real IDs are unchanged; saved IDs become the resulting effective IDs.
 The initial stack's
 .Dv AT_SECURE
@@ -379,7 +381,8 @@ A descriptor opened with
 .Dv O_PATH
 runs its file, and so does one whose file has lost its name.
 The file is held to the rules its own path would be: execute permission,
-the noexec and nosuid flags of the mount it is on, and its set-ID bits.
+the noexec and nosuid flags of the mount it is on, and its set-ID bits,
+or for a script those of its interpreter.
 A descriptor of a directory, a pipe, a socket, a device or a node of
 .Pa /dev
 or
@@ -676,12 +679,15 @@ A directory, a copy without an execute bit, a copy on a tmpfs mounted
 and a pipe must be refused with
 .Er EACCES ,
 and a set-user-ID copy owned by root must give user 1000 an effective
-user ID of 0, except on a tmpfs mounted
+user ID of 0, as a script's interpreter too, except on a tmpfs mounted
 .Dv MS_NOSUID .
 .Pp
 .Pa tests/musl/isomusl.c
 runs scripts by paths of each kind, whose interpreter must be given the
-path as passed.
+path as passed, and one whose interpreter is a set-user-ID root program,
+which must give user 1000 an effective user ID of 0 and
+.Dv AT_SECURE ,
+but not under no_new_privs.
 .Pp
 .Pa tests/musl/prctlmusl.c
 runs a copy of itself that renames its file, puts a script at the old

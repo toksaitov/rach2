@@ -1848,14 +1848,15 @@ static int32_t exec_open(struct exec_file *f, const char *path, int end, int how
  * and the interpreter is opened in the script's place, as the program the
  * new address space keeps and is named by, which is Linux's exe for a
  * script: its open (`exec_keep`) replaces the script's name, the one its
- * descriptor gave among them. A set-id script runs as its invoker, as on
- * Linux, since the interpreter can be made to read a different file than
- * the one whose bits were checked; the interpreter's own bits are not read
- * either, which Linux would apply. An interpreter may itself be a script,
- * through EXEC_SCRIPT_LEVELS scripts in all, as Linux's `exec_binprm`
- * allows; one more, as a chain that loops reaches, is -ELOOP once its
- * interpreter is open. A script execveat reached through a close-on-exec
- * descriptor is
+ * descriptor gave among them. The set-id bits and capabilities in `s->id`
+ * are those of the last file opened, the program that runs, as Linux's
+ * `bprm_creds_from_file` takes them from bprm->file: the interpreter's count
+ * as those of a program run directly, and a set-id script gives nothing,
+ * since the interpreter can be made to read a different file than the one
+ * whose bits were checked. An interpreter may itself be a script, through
+ * EXEC_SCRIPT_LEVELS scripts in all, as Linux's `exec_binprm` allows; one
+ * more, as a chain that loops reaches, is -ELOOP once its interpreter is
+ * open. A script execveat reached through a close-on-exec descriptor is
  * -ENOENT, since its interpreter could not open it, as Linux's
  * BINPRM_FLAGS_PATH_INACCESSIBLE has it. 0, -ENOEXEC, -ENOENT, -ELOOP, or an
  * error of the open or the read.
@@ -1885,12 +1886,10 @@ static int32_t exec_script(struct exec_state *s)
         if (rc <= 0) {
             return rc < 0 ? rc : -ENOEXEC;
         }
-        s->id.mode = 0;
-        k_memset(&s->id.cap, 0, sizeof(s->id.cap));
         exec_file_close(&s->prog);
         s->scripts[level - 1] = s->mm->exe_file;
         s->mm->exe_file = NULL;
-        rc = exec_open(&s->prog, s->walk, s->path_end, EXEC_WALK, NULL, s->mm);
+        rc = exec_open(&s->prog, s->walk, s->path_end, EXEC_WALK, &s->id, s->mm);
         path_buf_put(s->walk);
         s->walk = NULL;
         if (rc != 0) {
