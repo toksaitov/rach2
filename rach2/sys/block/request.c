@@ -1787,7 +1787,7 @@ static int transfer_caller_sync(block_device_t *device, int write, uint64_t lba,
 /**
  * The most sectors the next request of a write of `req_flags` to `device`
  * may carry, of `most`: VOLATILE_SHORT for a volatile write to a disk that
- * runs one command at a time (`BLOCK_ONE_AT_A_TIME`) while the disk that
+ * runs one command at a time (`one_at_a_time`) while the disk that
  * answers for `device` has had a read in the last READ_RECENT_US, as Linux's
  * writeback throttling lowers the depth of background writes while reads
  * wait (block/blk-wbt.c), and `most` otherwise. Such a disk makes a read
@@ -1802,8 +1802,7 @@ static uint32_t volatile_most(block_device_t *device, uint32_t req_flags, uint32
     block_device_t *owner = block_submitter(device);
     uint32_t flags, since;
 
-    if (!(req_flags & BLOCK_REQ_VOLATILE) || most <= VOLATILE_SHORT ||
-        !(block_flags(device) & BLOCK_ONE_AT_A_TIME)) {
+    if (!(req_flags & BLOCK_REQ_VOLATILE) || most <= VOLATILE_SHORT || !owner->one_at_a_time) {
         return most;
     }
     flags = pool_lock();
