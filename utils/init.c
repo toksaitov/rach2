@@ -2107,12 +2107,11 @@ static int check_root_image(const char *spec, char uuid[37])
 }
 
 /**
- * Tell the boot partition that the check has ended, with `bootctl checked`,
- * and which volumes it left with faults: the UUIDs of `list`, separated by
- * commas, if any. init waits for it and says when it failed; the check may
- * then be armed again, which bootctl bounds.
+ * Run `bootctl` with the verb `verb` and, unless it is empty, the operand
+ * `word`, on the boot partition, for the check. init waits for it and says when
+ * it failed.
  */
-static void record_check(char *list)
+static void check_bootctl(const char *verb, char *word)
 {
     char *argv[4];
     int status = -1;
@@ -2120,8 +2119,8 @@ static void record_check(char *list)
 
     if (pid == 0) {
         argv[0] = (char *)"bootctl";
-        argv[1] = (char *)"checked";
-        argv[2] = list[0] != '\0' ? list : 0;
+        argv[1] = (char *)verb;
+        argv[2] = word[0] != '\0' ? word : 0;
         argv[3] = 0;
         execve(BOOTCTL_PROGRAM, argv, environ);
         _exit(127);
@@ -2129,7 +2128,7 @@ static void record_check(char *list)
     while (pid > 0 && waitpid(pid, &status, 0) < 0 && errno == EINTR) {
     }
     if (pid < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        fprintf(stderr, "init: e2fsck: bootctl checked failed (status 0x%x)\n", (unsigned)status);
+        fprintf(stderr, "init: e2fsck: bootctl %s failed (status 0x%x)\n", verb, (unsigned)status);
     }
 }
 
@@ -2146,10 +2145,17 @@ static void record_check(char *list)
  * the console saying so, since a person must look at it. `bootctl booted`
  * does, with `rach2.fsckreturn`, for volumes the kernel mounted writable
  * with something kept for e2fsck. The system runs on those as they are, so
- * that check restarts whatever it found, having recorded the volumes it left
- * with faults, for which it is not run again (`record_check`). One that could
- * not read what it was to check, or whose e2fsck did not run to its end,
- * records nothing, and counts for `bootctl` as one that the power cut off.
+ * that check restarts whatever it found, having told the boot partition, with
+ * `bootctl checked`, that it ended and which volumes it left with faults, for
+ * which it is not run again. One that could not read what it was to check, or
+ * whose e2fsck did not run to its end, records nothing, and counts for
+ * `bootctl` as one that the power cut off; so does one that could not be
+ * recorded.
+ *
+ * `bootctl mend` comes first. GRUB runs a part of the entry at every start when
+ * an older `bootctl` put it behind a line that ends in a backslash, and then
+ * the machine comes here and nowhere else, whatever the check finds and even
+ * if it never ends.
  */
 static void check_named_volumes(void)
 {
@@ -2163,8 +2169,9 @@ static void check_named_volumes(void)
         return;
     }
     fprintf(stderr, "init: e2fsck: %s: checking after an unclean stop, then restarting\n", list);
-    ok = check_partitions(list, &mended, &left) == 0;
     named[0] = '\0';
+    check_bootctl("mend", named);
+    ok = check_partitions(list, &mended, &left) == 0;
     for (p = list, i = 0; p != NULL && i < 32; p = strchr(p, ','), i++) {
         p += *p == ',';
         if (left & 1ul << i) {
@@ -2181,7 +2188,7 @@ static void check_named_volumes(void)
     }
     if (boot_line_has("rach2.fsckreturn")) {
         if (ok || named[0] != '\0') {
-            record_check(named);
+            check_bootctl("checked", named);
         }
         if (!ok) {
             fprintf(stderr, "init: e2fsck: %s: not every volume mended; restarting all the same\n",

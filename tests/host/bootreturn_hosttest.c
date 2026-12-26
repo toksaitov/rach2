@@ -578,29 +578,32 @@ static int kept_mine(void)
     return clear;
 }
 
-/** Open the disk for a command that writes, with each menu of `mend_rows_of` in
- *  the slot, which is mended then, and for `status`, which leaves it. An entry
- *  behind what is taken out is there after each write. Returns how many rows
- *  failed. */
+/** With each menu of `mend_rows_of` in the slot, open the disk for `status`,
+ *  which leaves it, and for a command that writes, which mends it, and run
+ *  `mend`, which does that alone. A whole menu is not written. An entry behind
+ *  what is taken out is there after each write. Returns how many rows fail. */
 static int mend_rows(void)
 {
+    static const char *const ways[] = {"read", "opened for a command", "mended"};
     uint32_t i, size;
-    int bad = 0, read_only, wrong;
+    int bad = 0, way, wrong;
 
-    for (i = 0; i < 2 * sizeof(mend_rows_of) / sizeof(mend_rows_of[0]); i++) {
-        const char *text = mend_rows_of[i / 2].text, *left = mend_rows_of[i / 2].left;
+    for (i = 0; i < 3 * sizeof(mend_rows_of) / sizeof(mend_rows_of[0]); i++) {
+        const char *text = mend_rows_of[i / 3].text, *left = mend_rows_of[i / 3].left;
 
-        read_only = i % 2 == 0;
+        way = (int)(i % 3);
         size = (uint32_t)strlen(text);
         wrong = open_volume() != 0 ||
                 bootslot_write_menu(&bs, (const uint8_t *)text, size, errbuf, sizeof(errbuf)) != 0;
         close(devfd);
         kept_count = 0;
         kept_on = 1;
-        wrong |= read_only ? open_partition(O_RDONLY) != 0 || slot_read() != 0 || menu_read() != 0
-                           : open_slot() != 0;
+        wrong |= way == 0   ? open_partition(O_RDONLY) != 0 || slot_read() != 0 || menu_read() != 0
+                 : way == 1 ? open_slot() != 0
+                            : cmd_mend() != 0;
         kept_on = 0;
-        wrong |= note_count != mend_rows_of[i / 2].notes ||
+        wrong |= note_count != mend_rows_of[i / 3].notes ||
+                 (strcmp(text, left) == 0 && kept_count != 0) ||
                  (strstr(text, "menuentry mine {") != NULL && !kept_mine()) ||
                  bootslot_read_menu(&bs, menu, errbuf, sizeof(errbuf)) != 0;
         close(devfd);
@@ -608,10 +611,9 @@ static int mend_rows(void)
         for (menu_len = bs.menu.size; menu_len > 0 && menu[menu_len - 1] == '#'; menu_len--) {
         }
         menu_pack();
-        left = read_only ? text : left;
+        left = way == 0 ? text : left;
         if (wrong || menu_len != strlen(left) || memcmp(menu, left, menu_len) != 0) {
-            fprintf(stderr, "  FAIL: %s, %s\n", mend_rows_of[i / 2].name,
-                    read_only ? "read" : "mended");
+            fprintf(stderr, "  FAIL: %s, %s\n", mend_rows_of[i / 3].name, ways[way]);
             bad++;
         }
     }

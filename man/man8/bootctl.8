@@ -1,4 +1,4 @@
-.Dd December 25, 2026
+.Dd December 27, 2026
 .Dt BOOTCTL 8
 .Os
 .Sh NAME
@@ -37,6 +37,8 @@
 .Cm checked Op Ar UUID Ns Op , Ns Ar UUID ...
 .Nm
 .Cm fsck Ar UUID Ns Op , Ns Ar UUID ...
+.Nm
+.Cm mend
 .Nm
 .Cm return
 .Nm
@@ -311,6 +313,8 @@ start with no menu shown.
 Each command that writes the disk but
 .Cm config
 first takes them out of the slot, and says what it took out;
+.Cm mend
+does only that, and
 .Cm status
 says so too and leaves them.
 The first is a line without an end in front of a block, for GRUB takes the
@@ -645,6 +649,17 @@ runs it when the run has ended.
 It reports:
 .Dl bootctl: checked: every volume is mended
 .Dl bootctl: checked: e2fsck -p left faults on UUIDS; it is not run again for them
+.It Cm mend
+Take out of the menu slot what makes GRUB run a part of a block at every start,
+as described under
+.Cm config ,
+and change nothing else.
+A slot without such a thing is not written.
+Where that part is recovery's check, each start goes to recovery and none to a
+system that would give another command, so recovery's
+.Xr init 8
+runs this one before each check of the volumes that its boot line names.
+The status is 0 unless the slot could not be read or written.
 .It Cm fsck Ar UUID Ns Op , Ns Ar UUID ...
 Boot the recovery system once to run
 .Ql e2fsck -p

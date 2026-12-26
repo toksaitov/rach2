@@ -34,7 +34,8 @@ static const struct {
              {"generation", BOOTVERB_GENERATION, 0, 1},
              {"return", BOOTVERB_RETURN, 0, 0},
              {"checked", BOOTVERB_CHECKED, 0, 1},
-             {"check-config", BOOTVERB_CHECK_CONFIG, 1, 1}};
+             {"check-config", BOOTVERB_CHECK_CONFIG, 1, 1},
+             {"mend", BOOTVERB_MEND, 0, 0}};
 
 #define VERB_COUNT ((int)(sizeof(verbs) / sizeof(verbs[0])))
 

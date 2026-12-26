@@ -584,7 +584,6 @@ The boot menu:
 
 * The rest of an entry of a person's own, whose start a loss of power took, can start its kernel at every start with no menu shown. Nothing tells it from commands that were written so. `bootctl status` and each command that writes the disk name it, and it stays until `bootctl config` puts a menu in. The entry of a trial root's block that lost its first line alone stays too, and is named once. This milestone's `bootctl` leaves no such rest. The installed system has it.
 * A menu slot that has no room for a new block gets some by taking out the comments that stand where older blocks were, and an entry that a person has put behind one moves up then. A loss of power in that one write can leave the slot without it. The menu in front of the comment stays.
-* A slot that an older `bootctl` left with a part of recovery's check that GRUB runs at every start is mended by the next `bootctl` command that writes the disk. Recovery gives one itself only for a check that was armed for a root image. After `bootctl fsck` by hand each start goes to recovery until a person gives such a command there. The installed system has it.
 
 Memory and FUSE:
 

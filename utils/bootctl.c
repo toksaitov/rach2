@@ -31,6 +31,8 @@
  *                            volumes it left with faults
  *     bootctl fsck UUID[,UUID...]
  *                            run recovery's e2fsck -p on those volumes once
+ *     bootctl mend           take out of the menu what GRUB runs at every
+ *                            start of a block that is not whole
  *
  * `--target PARTITION` before the verb selects a boot partition other than
  * `/dev/bootpart`, for every verb but `grub` and `commit`.
@@ -87,6 +89,12 @@
  * after a power cut, pass through the same check. That boot has a key of its
  * own, CHECK_KEY, and not `next_entry`, which a trial may need and which
  * `commit` wants empty. `checked`, which recovery's init runs, ends it.
+ *
+ * `mend` changes nothing but a menu slot of which GRUB runs a part of a block
+ * at every start, as an older version of this tool or a loss of power leaves
+ * one. Every verb that writes mends such a slot first, but where that part is
+ * recovery's check no start comes as far as a verb, so recovery's init runs
+ * this before each check.
  *
  * `image` is the permanent root image. Its place is the key
  * `rach2_rootimage` of the environment block and not text in the menu slot,
@@ -1820,20 +1828,46 @@ static int menu_store(void)
 }
 
 /**
- * `open_volume`, and then write the menu slot without what makes GRUB run a
- * part of a block at every start, saying so, since such a machine comes to its
- * system no more. A slot that does not take the write is said and fails
- * nothing, since the command may be about something else.
+ * Write the menu slot, which `menu_read` has just read, without what makes GRUB
+ * run a part of a block at every start, saying so, since such a machine comes
+ * to its system no more. A slot with no such thing is not written. Returns 0,
+ * or -1 when the slot does not take the write, which is said.
+ */
+static int slot_mend(void)
+{
+    int rc = mend_count > 0 ? menu_store() : 0;
+
+    if (note_count > 0) {
+        print_notes(stderr, rc == 0);
+    }
+    return rc;
+}
+
+/**
+ * `open_volume`, and then `slot_mend`. A slot that does not read or does not
+ * take the write fails nothing here, since the command may be about something
+ * else.
  */
 static int open_slot(void)
 {
     if (open_volume() != 0) {
         return -1;
     }
-    if (bs.have_menu && menu_read() == 0 && note_count > 0) {
-        print_notes(stderr, mend_count == 0 || menu_store() == 0);
+    if (bs.have_menu && menu_read() == 0) {
+        (void)slot_mend();
     }
     return 0;
+}
+
+/** Mend the menu slot and change nothing else, for recovery's init. Returns 0,
+ *  for a slot that is whole and a disk without one too, or 1 having said why it
+ *  could not. */
+static int cmd_mend(void)
+{
+    if (open_volume() != 0) {
+        return 1;
+    }
+    return !bs.have_menu || (menu_load() == 0 && slot_mend() == 0) ? 0 : 1;
 }
 
 /** Take the comments that stand where blocks were out of `menu`, for the room
@@ -3988,6 +4022,7 @@ static void usage(void)
     fprintf(stderr, "       bootctl return\n");
     fprintf(stderr, "       bootctl checked [<uuid>[,<uuid>...]]\n");
     fprintf(stderr, "       bootctl fsck <uuid>[,<uuid>...]\n");
+    fprintf(stderr, "       bootctl mend\n");
     fprintf(stderr, "       bootctl --target <partition> <command> ...\n");
 }
 
@@ -4062,6 +4097,8 @@ int main(int argc, char **argv)
         return cmd_fsck(arg);
     case BOOTVERB_CHECKED:
         return cmd_checked(arg);
+    case BOOTVERB_MEND:
+        return cmd_mend();
     default:
         break;
     }
