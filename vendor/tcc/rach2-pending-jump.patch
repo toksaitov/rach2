@@ -1,0 +1,115 @@
+Lose no value to a jump or to a register that is not in use: fetch a
+pending `a && b` before an x86-64 call copies a structure argument, save
+the registers in use before a comparison of two long longs on i386 jumps,
+and take the second register of a value for used only where its type has
+one.
+
+A value that `&&`, `||` or a comparison of long longs makes is, until gv
+loads it, a list of jumps not yet joined: VT_JMP or VT_JMPI. Code generated
+meanwhile lies on the path that did not jump. expr_land, expr_lor and
+expr_cond therefore save every register before their first jump. Two
+places did not take care.
+
+The x86-64 gfunc_call copies the arguments passed in memory, a structure of
+more than 16 bytes or a long double, before it loads those passed in
+registers. It first fetched a last argument that was a comparison's flags,
+VT_CMP, but not one that was a pending jump. With
+
+    struct s { long w[4]; };
+    int f(int k, struct s a, int b);
+
+    f(1, a, x && y)
+
+the jump of a false x went past the copy of a, and f read what the stack
+held. The kernel's connect(2) passes an address of 28 bytes and `file &&
+(flags & OFD_NONBLOCK)` so, and its blocking connect found no route. The
+i386 gfunc_call takes the arguments from the last one, and fetches each
+before it goes on.
+
+gen_opl compares the high halves of two long longs, and jumps over the
+comparison of the low halves when they decide. It saved no register first,
+so a save made later, to load the low halves or by expr_land, expr_lor or
+expr_cond, lay on the path that did not jump, and the other path read the
+value from memory nobody had written. In
+
+    printf("%d %d", c && x < y, x == y || x != y)
+
+the first value came out wrong when x and y differed. gen_opl now saves the
+registers before the first jump.
+
+A value converted from a long long to char, short, float, double or long
+double keeps r2, the register of the high half. get_reg took that register
+for used, but save_reg, which looks at the type, did not free it. Once the
+other registers were in use as well, get_reg gave the same register out for
+both operands of an operation, and gen_opi encoded an operand that was in
+memory as a register. get_reg now asks second_reg, which knows that on a
+32-bit target only a long long has two.
+
+diff --git a/tccgen.c b/tccgen.c
+--- a/tccgen.c
++++ b/tccgen.c
+@@ -1089,6 +1089,18 @@
+ }
+ #endif
+ 
++/* the second register of 'p', or VT_CONST. On a 32-bit target only a long
++   long has one: r2 of a value converted from a long long still names a
++   register that save_reg() would not free */
++static int second_reg(SValue *p)
++{
++#if PTR_SIZE == 4
++    if ((p->type.t & VT_BTYPE) != VT_LLONG)
++        return VT_CONST;
++#endif
++    return p->r2 & VT_VALMASK;
++}
++
+ /* find a free register of class 'rc'. If none, save one register */
+ ST_FUNC int get_reg(int rc)
+ {
+@@ -1101,8 +1113,7 @@
+             if (nocode_wanted)
+                 return r;
+             for(p=vstack;p<=vtop;p++) {
+-                if ((p->r & VT_VALMASK) == r ||
+-                    (p->r2 & VT_VALMASK) == r)
++                if ((p->r & VT_VALMASK) == r || second_reg(p) == r)
+                     goto notfound;
+             }
+             return r;
+@@ -1115,7 +1126,7 @@
+        spill registers used in gen_opi()) */
+     for(p=vstack;p<=vtop;p++) {
+         /* look at second register (if long long) */
+-        r = p->r2 & VT_VALMASK;
++        r = second_reg(p);
+         if (r < VT_CONST && (reg_classes[r] & rc))
+             goto save_found;
+         r = p->r & VT_VALMASK;
+@@ -1870,6 +1881,9 @@
+         vtop[-1] = vtop[-2];
+         vtop[-2] = tmp;
+         /* stack: L1 L2 H1 H2 */
++        /* the high halves decide by a jump over the low ones' code, so
++           save every other value here, on both paths */
++        save_regs(4);
+         /* compare high */
+         op1 = op;
+         /* when values are equal, we need to compare low words. since
+diff --git a/x86_64-gen.c b/x86_64-gen.c
+--- a/x86_64-gen.c
++++ b/x86_64-gen.c
+@@ -1271,8 +1271,11 @@
+     if (nb_sse_args && tcc_state->nosse)
+       tcc_error("SSE disabled but floating point arguments passed");
+ 
+-    /* fetch cpu flag before generating any code */
+-    if (vtop >= vstack && (vtop->r & VT_VALMASK) == VT_CMP)
++    /* fetch cpu flag, or the value a pending jump decides, before generating
++       any code: code made while a jump is pending runs on one of its two
++       paths only, and the copy of a struct argument would be skipped */
++    if (vtop >= vstack && ((vtop->r & VT_VALMASK) == VT_CMP ||
++                           (vtop->r & VT_VALMASK & ~1) == VT_JMP))
+       gv(RC_INT);
+ 
+     /* for struct arguments, we need to call memcpy and the function
