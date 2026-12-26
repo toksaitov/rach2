@@ -331,7 +331,7 @@ A record has nine limits, `RLIM_COUNT` in `process.h`, each a soft value that is
 
 | Limit | Default soft, hard | Enforced by |
 | --- | --- | --- |
-| `RLIMIT_NPROC` | 4096, 4096 (`PROC_COUNT_POLICY`) | `fork_nproc`: the records of the caller's real user, each thread and zombie counted; real user id 0 is exempt |
+| `RLIMIT_NPROC` | 4096, 4096 (`PROC_COUNT_POLICY`) | `fork_nproc`: the records of the caller's real user, each thread and zombie counted, and on i686 2048 of them at most whatever the limit (`NPROC_MOST`); real user id 0 is exempt |
 | `RLIMIT_NOFILE` | 1024, 524288 (`FD_TABLE_LIMIT`, `FD_NOFILE_HARD`) | the descriptor allocator, `rach2/sys/fs/fd.c` |
 | `RLIMIT_AS` | none, none | `brk`, `mmap`, `mremap`, the growth of the stack at a page fault (`rach2/sys/mm/paging.c`), and the image `execve` builds |
 | `RLIMIT_STACK` | 8 MiB (`RLIM_STACK_DEFAULT`), none | `execve`: the room for the strings and their pointers, and how far the new stack may grow |

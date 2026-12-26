@@ -3113,6 +3113,12 @@ static int fork_fs(process_t *child, process_t *parent, uint32_t flags)
     return busy ? -EAGAIN : 0;
 }
 
+/* The most threads of a user whatever RLIMIT_NPROC says: small processes, of
+ * some 16 pages of the kernel heap each for the stack and its guard, the page
+ * tables and the records, that take half of the addresses the layout gives it.
+ * 2048 on i686, and out of reach on x86-64. */
+#define NPROC_MOST (KVA_HEAP_SIZE / PAGE_SIZE / 2u / 16u)
+
 /**
  * RLIMIT_NPROC for a fork or a clone by `parent`, whose new record is
  * `child`: the threads of its real user, the child included, against its
@@ -3123,20 +3129,27 @@ static int fork_fs(process_t *child, process_t *parent, uint32_t flags)
  * with setuid counts for that user. The child is charged before it is judged,
  * as Linux's copy_process looks at the limit after copy_creds, so that threads
  * that fork at once cannot pass the limit together; two of them may both be
- * refused where one had room. A SCHED_DEADLINE parent without
- * SCHED_RESET_ON_FORK may not fork at all, as Linux's sched_fork refuses it.
- * 0, or -EAGAIN.
+ * refused where one had room. NPROC_MOST bounds them too, as threads-max does
+ * on Linux: a user's forks would else fill the heap of i686, and each process
+ * of another user ended for it (OOM_HEAP) would make room for the next ones.
+ * A SCHED_DEADLINE parent without SCHED_RESET_ON_FORK may not fork at all, as
+ * Linux's sched_fork refuses it. 0, or -EAGAIN.
  */
 static int32_t fork_nproc(const process_t *child, const process_t *parent)
 {
+    unsigned long most = parent->rlim[RLIM_NPROC].cur;
+
     if (parent->sched_policy == SCHED_DEADLINE && !parent->sched_reset) {
         return -EAGAIN; /* Linux's sched_fork refuses a deadline thread's child */
     }
-    if (parent->cred->ruid == 0 || parent->rlim[RLIM_NPROC].cur == RLIM_INFINITY ||
-        proc_capable(parent, CAP_SYS_RESOURCE) || proc_capable(parent, CAP_SYS_ADMIN)) {
+    if (parent->cred->ruid == 0 || proc_capable(parent, CAP_SYS_RESOURCE) ||
+        proc_capable(parent, CAP_SYS_ADMIN)) {
         return 0;
     }
-    return proc_user_records(child) > parent->rlim[RLIM_NPROC].cur ? -EAGAIN : 0;
+    if (most > NPROC_MOST) {
+        most = NPROC_MOST;
+    }
+    return proc_user_records(child) > most ? -EAGAIN : 0;
 }
 
 /**
