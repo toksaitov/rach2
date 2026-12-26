@@ -978,13 +978,17 @@ static int32_t blob_commands(struct virtio_gpu_device *vg, uint32_t ctx_id, uint
 }
 
 /**
- * Queue `bo`'s RESOURCE_CREATE_BLOB under resource id `id`, with its pages'
- * entries for a blob with guest memory, without a wait, as Linux's
+ * Queue the commands of `a` that make a blob of host memory, then `bo`'s
+ * RESOURCE_CREATE_BLOB under resource id `id`, with its pages' entries for
+ * a blob with guest memory, without a wait, as Linux's
  * virtio_gpu_cmd_resource_create_blob, and put its fence in the object's
- * reservation. Once queued, `bo` has the id, which its UNREF undoes, and
- * an error answer is logged. 0, or the entries' -ENOMEM, -EINVAL or -E2BIG
- * with nothing queued and no id given, or the reservation's -ENOMEM after
- * the queueing. May sleep.
+ * reservation, whose first writer needs no memory. The commands go once all
+ * that the request needs is there, so that a call refused memory, which
+ * runs again, has not sent them, or has made and undone the blob that took
+ * what they left on the host. Once queued, `bo` has the id, which its UNREF
+ * undoes, and an error answer is logged. 0, or the entries' or the
+ * commands' -ENOMEM, -EINVAL, -E2BIG or -EFAULT with no blob queued and no
+ * id given. May sleep.
  */
 static int32_t blob_create_cmd(struct virtio_gpu_device *vg, struct virtio_gpu_object *bo,
                                const struct drm_virtgpu_resource_create_blob *a, uint32_t ctx_id,
@@ -1014,6 +1018,11 @@ static int32_t blob_create_cmd(struct virtio_gpu_device *vg, struct virtio_gpu_o
     req->nr_entries = n;
     req->blob_id = a->blob_mem == VIRTGPU_BLOB_MEM_GUEST ? 0 : a->blob_id;
     req->size = bo->shmem.base.size;
+    rc = a->cmd_size ? blob_commands(vg, ctx_id, a->cmd, a->cmd_size) : 0;
+    if (rc != 0) {
+        vgpu_cmd_free(cmd);
+        return rc;
+    }
     vgpu_cmd_prepare(cmd);
     rc = dma_resv_add_fence(bo->shmem.base.resv, cmd->fence, 1);
     vgpu_cmd_send(cmd, NULL, NULL);
@@ -1106,8 +1115,8 @@ static struct virtio_gpu_object *blob_create(struct virtio_gpu_device *vg,
 /**
  * RESOURCE_CREATE_BLOB, Linux's virtio_gpu_resource_create_blob_ioctl: the
  * blob is checked (`blob_verify`), the file's context made under virgl, the
- * commands that make a blob of host memory queued in it, the blob made
- * (`blob_create`), attached to the context, and given a handle. EINVAL for
+ * blob made in it (`blob_create`), after the commands that make a blob of
+ * host memory, attached to the context, and given a handle. EINVAL for
  * a blob the device cannot make, ENODEV for a dead device, or the error of
  * a step. May sleep.
  */
@@ -1138,12 +1147,6 @@ int32_t vgpu_blob_ioctl(struct drm_device *dev, void *data, struct drm_file *fil
         }
         ctx = file->driver_priv;
         ctx_id = ctx ? ctx->id : 0;
-    }
-    if (a->cmd_size) {
-        rc = blob_commands(vg, ctx_id, a->cmd, a->cmd_size);
-        if (rc != 0) {
-            return rc;
-        }
     }
     bo = blob_create(vg, a, ctx_id, &rc);
     if (!bo) {
