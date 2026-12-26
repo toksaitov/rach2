@@ -2980,9 +2980,9 @@ static const process_t *oom_candidate(const process_t *p, uint32_t *flags)
 /** Set the adjustment of `tg` and, for a privileged writer, its floor. */
 static void oom_set_adjustment(struct tgroup *tg, int value, int privileged)
 {
-    tg->oom_score_adj = value;
+    tg->oom_score_adj = (int16_t)value;
     if (privileged) {
-        tg->oom_score_adj_min = value;
+        tg->oom_score_adj_min = (int16_t)value;
     }
 }
 

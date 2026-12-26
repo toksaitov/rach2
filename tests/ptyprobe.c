@@ -32,7 +32,9 @@
  *   the close is dropped, each read gives the end of input, poll gives an
  *   error and a hangup, and a write and TCGETS are EIO (`hangup-queued`); and
  *   the session's leader is sent SIGHUP and SIGCONT, though another group has
- *   the foreground (`hangup-leader`).
+ *   the foreground (`hangup-leader`). That group is sent the two when the
+ *   leader ends, unless the leader has taken another terminal since
+ *   (`hangup-group`).
  * * The terminal holds its foreground group by identity: once the group has
  *   ended and a new group of the session is given its number, through
  *   /proc/sys/kernel/ns_last_pid, TIOCGPGRP still gives the number and no
@@ -65,7 +67,7 @@
  * `tcsets`, `tcgets2`, `tcsetsw2`, `cooked-read`, `slave-output`, `echo`,
  * `master-unopened`, `master-open`, `master-hangup`,
  * `hangup-ignored`, `hangup-queued`, `hangup-blocked`, `hangup-leader`,
- * `fg-reused`, `leader-exit` and `fg-pidns`. The child's rows,
+ * `hangup-group`, `fg-reused`, `leader-exit` and `fg-pidns`. The child's rows,
  * `ctty` to `tcsetsw2` and the cooked read, are reported from its exit status
  * and its readiness line. The first failure fails its assertion and leaves the
  * rest not run; a child that ends before it is ready with a status no row gives
@@ -920,6 +922,102 @@ static int hangup_leader(void)
 }
 
 /**
+ * The leader `told_late` forks, with SIGHUP and SIGCONT blocked: it leads a new
+ * session on the slave at `path`, gives the foreground to the group of a
+ * member, writes a byte to `up` and waits for one on `end`; with `anew` it then
+ * takes a new pair's slave as its terminal. It exits 0, or 80 to 82 for the
+ * step that failed. The member writes to `up`, for each byte it reads from
+ * `go`, how many of the two signals are pending in it, until `go` ends. Neither
+ * returns.
+ */
+static void told_leader(const char *path, const int *up, const int *go, const int *end, int anew)
+{
+    int slave, member, fresh = -1, other = -1;
+    char byte;
+
+    slave = sys_setsid() < 0 ? -1 : sys_open(path, O_RDWR);
+    if (slave < 0 || sys_ioctl(slave, TIOCSCTTY, 0) < 0) {
+        sys_exit(80);
+    }
+    member = sys_fork();
+    if (member == 0) {
+        sys_close(end[0]);
+        sys_close(slave);
+        while (sys_read(go[0], &byte, 1) == 1) {
+            byte = (char)('0' + ((sys_pending() & SIGBIT(SIGHUP)) != 0) +
+                          ((sys_pending() & SIGBIT(SIGCONT)) != 0));
+            sys_write(up[1], &byte, 1);
+        }
+        sys_exit(0);
+    }
+    sys_close(go[0]);
+    if (member < 0 || sys_setpgid(member, member) != 0 ||
+        sys_ioctl(slave, TIOCSPGRP, &member) != 0 || sys_write(up[1], "r", 1) != 1) {
+        sys_exit(81);
+    }
+    sys_close(up[1]);
+    if (sys_read(end[0], &byte, 1) != 1 ||
+        (anew && (!open_pair(&fresh, &other) || sys_ioctl(other, TIOCSCTTY, 0) < 0))) {
+        sys_exit(82);
+    }
+    sys_exit(0);
+}
+
+/**
+ * The foreground group at the master's close, which Linux tells when the
+ * session's leader ends and not before (`disassociate_ctty`): with the slave
+ * hung up, neither signal is pending in the group while the leader lives, and
+ * both are once it has ended, but none when the leader took another terminal
+ * first (`anew`). Returns 1 when all of it held.
+ */
+static int told_late(int anew)
+{
+    int up[2] = {-1, -1}, go[2] = {-1, -1}, end[2] = {-1, -1};
+    int master, index = -1, unlock = 0, leader = -1, status = -1, i, ok = 0;
+    char byte = 0, before = 0, after = 0, path[32];
+
+    master = sys_open("/dev/ptmx", O_RDWR);
+    if (sys_block(SIGBIT(SIGHUP) | SIGBIT(SIGCONT)) != 0 || master < 0 ||
+        sys_ioctl(master, TIOCGPTN, &index) < 0 || index < 0 ||
+        sys_ioctl(master, TIOCSPTLCK, &unlock) < 0 || sys_pipe(up) < 0 || sys_pipe(go) < 0 ||
+        sys_pipe(end) < 0) {
+        goto done;
+    }
+    numbered_path(path, "/dev/pts/", index, "");
+    leader = sys_fork();
+    if (leader == 0) {
+        sys_close(master);
+        sys_close(up[0]);
+        sys_close(go[1]);
+        sys_close(end[1]);
+        told_leader(path, up, go, end, anew);
+    }
+    sys_close(up[1]);
+    sys_close(go[0]);
+    sys_close(end[0]);
+    up[1] = go[0] = end[0] = -1;
+    if (leader < 0 || sys_read(up[0], &byte, 1) != 1) {
+        goto done;
+    }
+    sys_close(master);
+    master = -1;
+    ok = sys_write(go[1], "g", 1) == 1 && sys_read(up[0], &before, 1) == 1 &&
+         sys_write(end[1], "e", 1) == 1 && sys_waitpid(leader, &status, 0) == leader &&
+         sys_write(go[1], "g", 1) == 1 && sys_read(up[0], &after, 1) == 1 && WIFEXITED(status) &&
+         WEXITSTATUS(status) == 0 && before == '0' && after == (anew ? '0' : '2');
+done:
+    for (i = 0; i < 2; i++) {
+        sys_close(up[i]);
+        sys_close(go[i]);
+        sys_close(end[i]);
+    }
+    if (master >= 0) {
+        sys_close(master);
+    }
+    return ok;
+}
+
+/**
  * The terminal's foreground group by identity, as Linux's reference to its
  * struct pid. On a new pair that is the probe's controlling terminal, the
  * foreground goes to the group of a child, which ends and is reaped; a new
@@ -1379,8 +1477,8 @@ static void plan(unsigned long *sp)
         "tcgets",          "tcsets",        "tcgets2",        "tcsetsw2",
         "cooked-read",     "slave-output",  "echo",           "master-unopened",
         "master-open",     "master-hangup", "hangup-ignored", "hangup-queued",
-        "hangup-blocked",  "hangup-leader", "fg-reused",      "leader-exit",
-        "fg-pidns"};
+        "hangup-blocked",  "hangup-leader", "hangup-group",   "fg-reused",
+        "leader-exit",     "fg-pidns"};
     unsigned i;
 
     report_begin(report_case((char **)(sp + 1) + sp[0] + 1, "guest.default.ptyprobe"));
@@ -1480,6 +1578,11 @@ void probe_main(unsigned long *sp)
     hangup_row(hangup_readers(1));
     if (!hangup_leader()) {
         fail("the master's close did not send the session's leader SIGHUP and SIGCONT");
+    }
+    report_held();
+    if (!told_late(0) || !told_late(1)) {
+        fail("the foreground group of a slave whose master closed was not told at the end of "
+             "the session's leader alone");
     }
     report_held();
     if (!fg_reused()) {

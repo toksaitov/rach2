@@ -1973,7 +1973,9 @@ void proc_end_others(void);
  * takes from its session: the framebuffer the process owns, the console its
  * session leads, hung up, and the pty slaves that session controls, each
  * after SIGHUP to its foreground group, so that a later session can claim
- * them, as Linux's disassociate_ctty does at the end of a session's leader.
+ * them, as Linux's disassociate_ctty does at the end of a session's leader;
+ * and tell the foreground group of a terminal that was hung up before
+ * (`tty_hung_leader_ends`).
  * Called before the process is a zombie; may sleep. Defined in
  * syscall_proc.c. */
 void proc_session_end(void);

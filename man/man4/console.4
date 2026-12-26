@@ -141,6 +141,16 @@ reports
 and
 .Dv POLLHUP ;
 an open of the slave ends that hangup.
+.Pp
+The master's close hangs the slave up for good: a read that waits fails with
+.Er EIO ,
+input not yet read is dropped, and later reads give the end of input.
+The leader of the slave's session is sent
+.Dv SIGHUP
+and then
+.Dv SIGCONT ,
+and the foreground group the same two when the leader ends, unless the
+leader has taken another terminal since.
 The pair is freed after both ends close, and its index may be reused.
 .Ss Line discipline and job control
 Canonical mode collects input into lines; raw mode permits input without

@@ -95,12 +95,20 @@ struct tgroup {
     struct spinlock sem_undo_lock;
     struct sem_undo *sem_undo;
     /* A successful exec since this group was made; fork starts at 0. */
-    uint32_t execed;
+    uint16_t execed;
     /* clone with exit signal zero is reaped with __WCLONE, without SIGCHLD. */
-    uint32_t no_child_signal;
+    uint16_t no_child_signal;
     /* Exec generation of this group and of its real parent at clone. */
     uint32_t exec_generation;
     uint32_t parent_exec_generation;
+    /* The OOM score adjustment /proc/<pid>/oom_score_adj reads and writes,
+     * -1000 to 1000, which the choice of the process to end for its memory
+     * weighs (pressure.c), and the least value a caller without privilege may
+     * write there, which a privileged caller's write sets to what it wrote,
+     * as Linux keeps `oom_score_adj_min`. Both start at 0, a fork passes them
+     * on and an exec keeps them. */
+    int16_t oom_score_adj;
+    int16_t oom_score_adj_min;
     /* The user and system CPU time, in ticks, of the threads that ended. */
     uint64_t utime;
     uint64_t stime;
@@ -150,25 +158,24 @@ struct tgroup {
     uint64_t cpu_left[2];
     uint64_t cpu_interval[2];
     struct spinlock cpu_lock;
-    /* The OOM score adjustment /proc/<pid>/oom_score_adj reads and writes,
-     * -1000 to 1000, and the least value a caller without privilege may
-     * write there, which a privileged caller's write sets to what it wrote,
-     * as Linux keeps `oom_score_adj_min`. Both start at 0, a fork passes them
-     * on and an exec keeps them. Nothing else reads them: this kernel has no
-     * OOM killer to weigh a process by them. */
-    int32_t oom_score_adj;
-    int32_t oom_score_adj_min;
     /* Whether the process is a child subreaper, which prctl's
      * PR_SET_CHILD_SUBREAPER sets: the orphans of its descendants come to it
      * rather than to init (`reparent_children`). A fork starts at 0 and an
      * exec keeps it, as on Linux. */
-    uint32_t child_subreaper;
+    uint16_t child_subreaper;
     /* The process has left its session's controlling terminal by TIOCNOTTY
      * without leading the session, as Linux's no_tty clears signal->tty:
      * the terminal is not its controlling terminal (`tty_is_ctty`), though
      * the session keeps it. A fork passes it on, an exec keeps it and
      * setsid clears it, as on Linux. */
-    uint32_t tty_detached;
+    uint16_t tty_detached;
+    /* The foreground group of the terminal that a hangup took from the
+     * session the process leads, by the serial of its id's lifetime and the
+     * id, 0 for none, for `tty_hung_leader_ends`: Linux's
+     * signal->tty_old_pgrp. A fork does not pass it on, and a terminal the
+     * leader takes next clears it. Under `tty_mutex`. */
+    uint64_t tty_old_serial;
+    int tty_old_pgid;
     /* The pidfds of the process and of its threads, each open one, linked
      * through their `next` under `pidfd_lock`, which comes after the list
      * lock and before a wait queue's: an end or a reap wakes the pollers of

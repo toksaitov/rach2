@@ -592,13 +592,11 @@ int tty_tcflush(struct tty *t, int which);
 
 /**
  * Hang `t` up for good at the close of the other end of its pair, as Linux's
- * pty_close does (drivers/tty/pty.c): every read under way ends with -EIO, and
- * the rest is `tty_vhangup`'s, so that each description of `t` reads its end,
- * unread input is dropped, writes and ioctls are EIO and poll gives
- * TTY_HUNG_POLL. The session's leader and the foreground group are sent SIGHUP
- * and then SIGCONT, each process once. Linux sends the group its two at the
- * leader's exit; here they come with the leader's, since the terminal names no
- * group after the hangup. Under `tty_mutex`.
+ * pty_close does (drivers/tty/pty.c): every read under way is woken first and
+ * ends with -EIO, and the rest is `tty_vhangup`'s, so that the session's leader
+ * is sent SIGHUP and SIGCONT and the foreground group hears at the leader's
+ * end, each description of `t` reads its end, unread input is dropped, writes
+ * and ioctls are EIO and poll gives TTY_HUNG_POLL. Under `tty_mutex`.
  */
 void tty_other_closed(struct tty *t);
 
@@ -616,9 +614,18 @@ void tty_other_closed(struct tty *t);
  * as Linux aborts every reader during a hangup. A pty's master is left no
  * pending packet status (TTY_FLUSH_HANGUP). All of it but the signals is one
  * hold of the lock, so that no other call sees the terminal half hung up.
- * Under `tty_mutex`.
+ * The foreground group is told of it by `tty_hung_leader_ends` alone. Under
+ * `tty_mutex`.
  */
 void tty_vhangup(struct tty *t);
+
+/**
+ * At the end of the process `tg`, a session's leader, send SIGHUP and then
+ * SIGCONT to the group that had the foreground of the session's terminal when a
+ * hangup took it (`tty_vhangup`), if the session has had no terminal since, as
+ * Linux's disassociate_ctty does with signal->tty_old_pgrp. Under `tty_mutex`.
+ */
+void tty_hung_leader_ends(struct tgroup *tg);
 
 /**
  * Hang up `t`, the console, at the end of the leader of the session it

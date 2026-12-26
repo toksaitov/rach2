@@ -515,6 +515,7 @@ void proc_session_end(void)
         tty_vhangup_session(&console_tty);
     }
     pty_release_leader((int)current_proc->sid, (int)current_proc->tgid);
+    tty_hung_leader_ends(current_proc->tg);
     mutex_unlock(&tty_mutex);
 }
 

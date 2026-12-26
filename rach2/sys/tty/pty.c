@@ -17,6 +17,7 @@
 #include "../fs/vfs.h"
 #include "../fs/walkseq.h"
 #include "../proc/process.h"
+#include "../proc/tgroup.h"
 #include "../proc/ns.h"
 #include "../mm/usercopy.h"
 #include "../mm/kheap.h"
@@ -2066,6 +2067,7 @@ void tty_make_sole_ctty(struct tty *keep, int sid, int pgid, uint64_t serial)
     if (sid == 0 || !keep) {
         return;
     }
+    current_proc->tg->tty_old_pgid = 0;
     flags = kirq_save();
     tty_set_owner(keep, sid, pgid, serial);
     if (&console_tty != keep && console_tty.sid == sid) {

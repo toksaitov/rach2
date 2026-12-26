@@ -1433,46 +1433,64 @@ static void tty_hang(struct tty *t, int keep_ring)
     pid_nums_set(&t->fg_nums, 0);
 }
 
+/** The foreground group stays with the leader (`tty_old_pgid` in tgroup.h),
+ * since the terminal has none after the hangup, as Linux's
+ * tty_signal_session_leader keeps it. */
 void tty_vhangup(struct tty *t)
 {
-    process_t *p;
+    process_t *leader;
     uint32_t flags;
 
     if (t->sid != 0) {
         flags = tasklist_read_lock();
-        p = tty_live_process((uint32_t)t->sid);
-        if (p) {
-            signal_post(p, SIGHUP);
-            signal_post(p, SIGCONT);
+        leader = tty_live_process((uint32_t)t->sid);
+        if (leader) {
+            signal_post(leader, SIGHUP);
+            signal_post(leader, SIGCONT);
+            leader->tg->tty_old_pgid = t->fg_pgid;
+            leader->tg->tty_old_serial = t->fg_serial;
         }
         tasklist_read_unlock(flags);
     }
     tty_hang(t, 0);
 }
 
+void tty_hung_leader_ends(struct tgroup *tg)
+{
+    int pgid = tg->tty_old_pgid;
+
+    tg->tty_old_pgid = 0;
+    tty_signal_group(pgid, tg->tty_old_serial, SIGHUP);
+    tty_signal_group(pgid, tg->tty_old_serial, SIGCONT);
+}
+
+/** Whether the caller is the leader of the session `t` controls and is ending,
+ * `t`'s other end among the descriptors it leaves. */
+static int tty_leader_ends(const struct tty *t)
+{
+    return t->sid != 0 && t->sid == (int)current_proc->tgid && current_proc->futex_exit_state != 0;
+}
+
+/** The descriptions of `t` are hung up in the hold that marks the close, before
+ * any signal, so that a reader woken by it, or a leader in its handler, finds
+ * no terminal that still answers, as Linux's __tty_hangup changes the files'
+ * operations first; no open comes between that and the hangup, without a
+ * master. An ending leader gives the terminal up first, though its descriptors
+ * close before `proc_session_end`, since Linux closes them after
+ * disassociate_ctty (do_exit). */
 void tty_other_closed(struct tty *t)
 {
-    static const int told[] = {SIGHUP, SIGCONT};
-    process_t *leader;
-    uint32_t flags;
-    int i;
+    uint32_t flags = tty_lock(t);
 
-    flags = tty_lock(t);
     t->hungup = 1;
+    t->vhangups++;
+    wq_wake_all(&t->input_wq);
+    wq_wake(t->space_wq, WQ_ROOM);
     tty_unlock(t, flags);
-    flags = tasklist_read_lock();
-    leader = t->sid != 0 ? tty_live_process((uint32_t)t->sid) : NULL;
-    if (leader && (int)leader->pgid == t->fg_pgid) {
-        leader = NULL;
+    if (tty_leader_ends(t)) {
+        tty_disassociate(t, 1);
     }
-    for (i = 0; i < 2; i++) {
-        if (leader) {
-            signal_post(leader, told[i]);
-        }
-        tty_signal_group_locked(t->fg_pgid, t->fg_serial, told[i]);
-    }
-    tasklist_read_unlock(flags);
-    tty_hang(t, 0);
+    tty_vhangup(t);
 }
 
 /** Linux 6.12's __tty_hangup with exit_session set: its

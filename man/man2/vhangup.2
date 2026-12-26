@@ -31,6 +31,11 @@ first.
 .It
 It takes the terminal from that session: no process has it as its
 controlling terminal any longer, and it has no foreground process group.
+The group that was in the foreground is sent
+.Dv SIGHUP
+and then
+.Dv SIGCONT
+when the leader ends, unless the leader has taken a terminal since.
 .It
 It discards input not yet read and leaves a pseudo-terminal's master no
 packet status pending, as Linux does.
