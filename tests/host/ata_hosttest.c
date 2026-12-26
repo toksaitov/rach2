@@ -878,7 +878,7 @@ static void model_reset(int answer)
     k_memset(cur, 0, sizeof(cur));
     drives[0].cached = drives[1].cached = 0;
     drives[0].dev.restarts = drives[0].dev.restarts_told = 0;
-    channels[0].marked = 0;
+    channels[0].silent = channels[0].marked = 0;
     channels[0].selected = NULL;
     drive_at_flush = -1;
     scheduler_on = 1;
@@ -1848,6 +1848,50 @@ static void restart_found_rows(struct ata_drive *d)
     model_reset(2);
 }
 
+/** Check that a drive that is busy for ever, after its reset too, is waited for
+ * once, by the owner of the channel, and that every later command fails at its
+ * first look until the drive is idle again. */
+static void silent_rows(struct ata_drive *d)
+{
+    uint32_t before;
+    int rc;
+
+    model_reset(-1);
+    scheduler_on = 0;
+    phase = FLUSH_BUSY;
+    rc = ata_write(&d->dev, 100, 1, owner_buf);
+    CHECK(rc == -EIO && resets == 1 && commands == 0 && channels[0].silent,
+          "a write to a drive that is never idle resets it and fails");
+    before = polls;
+    rc = ata_write(&d->dev, 100, 1, owner_buf);
+    CHECK(rc == -EIO && polls - before == 1 && resets == 1, "the next one fails at the first look");
+    before = polls;
+    rc = ata_flush_now(&d->dev);
+    CHECK(rc == -EIO && polls - before == 1 && resets == 1, "and so does a flush");
+    channels[0].owner = 1;
+    before = polls;
+    rc = ata_read(&d->dev, 100, 1, polled_buf);
+    channels[0].owner = 0;
+    CHECK(rc == -EIO && polls - before == 1 && resets == 1, "and a read without the channel");
+    answer_after = 2;
+    while (phase != IDLE) {
+        model_advance();
+    }
+    rc = ata_read(&d->dev, 100, 1, polled_buf);
+    CHECK(rc == 0 && sector_is(polled_buf, 100) && !channels[0].silent,
+          "a read of the drive once it is idle is done");
+
+    model_reset(-1);
+    phase = FLUSH_BUSY;
+    on_sleep = thirty_seconds_while_asleep;
+    rc = ata_read(&d->dev, 100, 1, polled_buf);
+    CHECK(rc == -EIO && resets == 1 && sleeps == 1 && channels[0].silent,
+          "a read that sleeps for the idle drive in vain resets it and fails");
+    rc = ata_read(&d->dev, 100, 1, polled_buf);
+    CHECK(rc == -EIO && sleeps == 1, "and the next one does not sleep");
+    model_reset(2);
+}
+
 /** Run the rows that follow the numbered ones of `main`, in order. */
 static void later_rows(struct ata_drive *d)
 {
@@ -1860,6 +1904,7 @@ static void later_rows(struct ata_drive *d)
     ended_rows(d);
     restart_rows(d);
     restart_found_rows(d);
+    silent_rows(d);
     late_interrupt_rows(d);
     wait_tick_rows(d);
     write_rate_rows(d);
@@ -1900,9 +1945,9 @@ static void later_rows(struct ata_drive *d)
  *
  * Then the rows of IDENTIFY, of the sleeping wait's bound, of a command given
  * up, of a failed flush, of a polled read that failed after the owner's
- * command, of a drive that has gone or started again, of the write rate and of
- * durability, of the paths that find the channel's lock held, and of the
- * interrupt's registration.
+ * command, of a drive that has gone or started again, of one that is never
+ * idle, of the write rate and of durability, of the paths that find the
+ * channel's lock held, and of the interrupt's registration.
  */
 int main(void)
 {

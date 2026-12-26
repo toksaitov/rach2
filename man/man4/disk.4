@@ -64,6 +64,8 @@ or the
 that was to put them on the medium fails with
 .Er EIO ,
 once.
+One that stays busy for half a minute after its reset fails every transfer at
+once until it is ready again.
 An AHCI disk that is away after a reset of its port is waited for, and the port
 is reset again up to three times, about 30 seconds apart.
 When none brings the disk back, or another disk answers in its place, every
