@@ -1,12 +1,15 @@
 /*
  * Read a tree on a private KRFFS disk, then queue data on local sockets
- * while physical memory is plentiful. Record the cache size and read time.
+ * while physical memory is plentiful, more than the kernel heap's region has
+ * room for, and read it back. Record the cache size and read time.
  */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/mount.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -17,16 +20,17 @@
 #define FILES      16
 #define FILE_BYTES (9u * 1024u * 1024u)
 /* The heap's region of 256 MiB has room for some 460 pairs beside the least
- * that the buffer cache keeps, and for some 270 beside a full one. The count
- * leaves 20 MiB for what the kernel takes at boot. */
-#define PAIRS      400
+ * that the buffer cache keeps, and the machine's memory of 1 GiB for some
+ * 2000. The count takes 313 MiB, and leaves more than a quarter of the memory
+ * free beside a full cache. */
+#define PAIRS      1000
 #define PAYLOAD    (160u * 1024u)
 
 struct memory {
     unsigned long total, free, buffers, heap;
 };
 
-static unsigned char data[PAYLOAD];
+static unsigned char data[PAYLOAD], got[PAYLOAD];
 static int pairs[PAIRS][2];
 
 /** Read the counts used by the case from one snapshot of meminfo. */
@@ -97,6 +101,27 @@ static int fillpair(int *fd)
     return 1;
 }
 
+/** Whether both ends of a filled pair give the payload back whole. */
+static int readpair(const int *fd)
+{
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        size_t done = 0;
+
+        while (done < sizeof(got)) {
+            ssize_t n = recv(fd[i], got + done, sizeof(got) - done, 0);
+
+            if (n <= 0)
+                return 0;
+            done += (size_t)n;
+        }
+        if (memcmp(got, data, sizeof(got)) != 0)
+            return 0;
+    }
+    return 1;
+}
+
 /** Close the ends the pair acquired, including a partly filled pair. */
 static void closepair(int *fd)
 {
@@ -124,7 +149,8 @@ static int report_checks(int tree, int free, int sockets, int clean)
     if (sockets)
         report_pass("sockets");
     else
-        report_fail("sockets", "a local socket or its send was refused");
+        report_fail("sockets",
+                    "a local socket or its send was refused, or its data came back wrong");
     if (clean)
         report_pass("cleanup");
     else
@@ -138,9 +164,11 @@ int main(void)
 {
     struct memory before = {0}, warm = {0}, after = {0};
     struct timespec start = {0}, end = {0};
+    struct rlimit files = {2 * PAIRS + 64, 2 * PAIRS + 64};
     unsigned long minfree = 0;
     int mounted = 0, made = 0, tree = 0, counted = 0, complete = 0, i;
-    int refused = 0, error = 0, clean = 1;
+    int refused = 0, error = 0, clean = 1, whole = 0;
+    size_t at;
 
     report_begin(report_case(environ, "guest.pools.heap-room"));
     for (i = 0; i < PAIRS; i++)
@@ -155,7 +183,9 @@ int main(void)
         clock_gettime(CLOCK_MONOTONIC, &end);
         counted = meminfo(&warm);
     }
-    if (tree && counted) {
+    if (tree && counted && setrlimit(RLIMIT_NOFILE, &files) == 0) {
+        for (at = 0; at < sizeof(data); at++)
+            data[at] = (unsigned char)(at * 7 + at / 251);
         minfree = warm.free;
         after = warm;
         for (i = 0; i < PAIRS; i++) {
@@ -181,8 +211,10 @@ int main(void)
         else if (after.free < minfree)
             minfree = after.free;
     }
-    for (i = 0; i < PAIRS; i++)
+    for (i = 0; i < PAIRS; i++) {
+        whole += pairs[i][0] >= 0 && readpair(pairs[i]);
         closepair(pairs[i]);
+    }
     if (mounted && umount(MOUNTPOINT) != 0)
         clean = 0;
     if (made && rmdir(MOUNTPOINT) != 0)
@@ -191,8 +223,9 @@ int main(void)
         "heaproom: tree read %ld ms, buffers %lu -> %lu -> %lu KiB, heap pages %lu -> %lu -> %lu\n",
         (long)(end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000,
         before.buffers, warm.buffers, after.buffers, before.heap, warm.heap, after.heap);
-    printf("heaproom: completed %d/%d pairs, refused %d (errno %d), free at least %lu of %lu KiB\n",
-           complete, PAIRS, refused, error, minfree, warm.total);
+    printf("heaproom: completed %d/%d pairs, refused %d (errno %d), read back %d, "
+           "free at least %lu of %lu KiB\n",
+           complete, PAIRS, refused, error, whole, minfree, warm.total);
     return report_checks(tree, counted && warm.buffers >= 96u * 1024u && minfree > warm.total / 4,
-                         complete == PAIRS, clean);
+                         complete == PAIRS && whole == PAIRS, clean);
 }

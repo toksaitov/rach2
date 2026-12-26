@@ -86,7 +86,7 @@
     },
     {
       "case_id": "guest.pools.heap-room",
-      "behavior": "Reading a private tree grows the buffer cache; every local socket pair opens and queues its payload while physical memory is plentiful",
+      "behavior": "Reading a private tree grows the buffer cache; every local socket pair opens, queues its payload and gives it back while physical memory is plentiful, though the payloads are more than the kernel heap's region has room for",
       "units": ["pools", "musl/heaproommusl", "bcache", "kheap"],
       "domain": "guest",
       "architectures": ["i686", "x86_64"],
@@ -99,7 +99,7 @@
       "assertions": [
         {"assertion_id": "tree", "checks": "all the files of the private tree read whole", "source": "program"},
         {"assertion_id": "free", "checks": "the buffer cache held at least 96 MiB after the tree read and more than a quarter of physical memory stayed free", "source": "program"},
-        {"assertion_id": "sockets", "checks": "every local socket pair opens and queues its payload in both directions", "source": "program"},
+        {"assertion_id": "sockets", "checks": "every local socket pair opens, queues its payload in both directions and gives it back whole", "source": "program"},
         {"assertion_id": "cleanup", "checks": "the private mount and its mount point were removed", "source": "program"}
       ],
       "branches": [],

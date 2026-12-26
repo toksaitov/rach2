@@ -16,6 +16,7 @@
 #include "../proc/wait_queue.h"
 #include "../mm/kheap.h"
 #include "../mm/paging.h"
+#include "../mm/pressure.h"
 #include "../mm/usercopy.h"
 #include "../lib/kerrno.h"
 #include "../lib/ksignal.h"
@@ -45,6 +46,15 @@
 #define UNIX_BUF          212992u
 #define UNIX_DGRAM_QLEN   512u
 #define UNIX_CHUNK        65536u
+/* Policy: the most bytes that a message's record and data together take from
+ * the heap however short that is, its largest size class. The data of a longer
+ * message then has frames of its own (`msg_alloc`). */
+#define UNIX_BLOCK        2048u
+/* Policy: a longer message's data goes into the heap only while one page in
+ * this many of its region is free. The disks' cache keeps at most half of the
+ * region, and the records of a memory full of messages in frames fit in the
+ * rest: 64 MiB of i686's 256, 256 bytes for each page of 1 GiB. */
+#define UNIX_HEAP_SHARE   4u
 /* Format: the descriptors one message may have, Linux's SCM_MAX_FD. */
 #define UNIX_MAX_FDS      253u
 /* Policy: the sockets on queues past which a send of descriptors has the
@@ -165,8 +175,10 @@ struct unix_flight {
     struct unix_flight **at_pprev;
 };
 
-/* A message on a receive queue: `len` bytes at `data`, after the record,
- * and the sender's credentials and name. A stream reader has taken `off`
+/* A message on a receive queue: `len` bytes, at `data` behind the record or,
+ * when `data` is NULL, in the frames that the array `frames` behind the
+ * record names, a page of them in each but the last (`msg_copy`), and the
+ * sender's credentials and name. A stream reader has taken `off`
  * bytes of it so far; the others take it whole. `fds` are the `nfds`
  * descriptors sent with it, each holding its open file as a descriptor in a
  * table would. */
@@ -184,6 +196,8 @@ struct unix_msg {
     struct unix_sock *sender; /* a datagram's, with a reference until the
                                  message is freed (`sender_put`), or NULL */
     uint8_t *data;
+    uintptr_t *frames; /* charged to the sender's memory group, as Linux
+                          charges an skb's pages (GFP_KERNEL_ACCOUNT) */
 };
 
 /*
@@ -800,19 +814,100 @@ static void flight_empty(struct unix_flight *f)
     kfree(fds);
 }
 
-/** A message of `len` bytes, its data after the record and nothing else
- * set; NULL when the heap has no room. */
-static struct unix_msg *msg_alloc(uint32_t len)
+/** The pages that the data of a message of `len` bytes fills. */
+static uint32_t msg_pages(uint32_t len)
 {
-    struct unix_msg *m = kmalloc(sizeof(*m) + len);
+    return (len + PAGE_SIZE - 1) / PAGE_SIZE;
+}
 
+/** Give back the memory of the message `m`, which has no descriptors and no
+ * hold of its sender any more. Any context. */
+static void msg_drop(struct unix_msg *m)
+{
+    uint32_t i, n = m->frames ? msg_pages(m->len) : 0;
+
+    for (i = 0; i < n && m->frames[i]; i++) {
+        free_frame(m->frames[i]);
+    }
+    kfree(m);
+}
+
+/** Whether a send whose request for memory was just refused asks again: once
+ * it has waited for frames, when it was a frame that the reserve or a memory
+ * group's limit refused (`mem_call_wait`), or has taken clean buffers back for
+ * a heap that has no room (`mem_heap_room`). 0 when no buffer is left to take
+ * or the process is ending. It waits in a send that may not wait for room in a
+ * queue too, as Linux's sock_alloc_send_pskb allocates with GFP_KERNEL
+ * whatever the call's flags. With no spinlock held. May sleep. */
+static int memory_wait(void)
+{
+    if (current_proc->call_refused || current_proc->frame_refused) {
+        current_proc->call_refused = 0;
+        current_proc->frame_refused = 0;
+        return mem_call_wait() != 0;
+    }
+    return mem_heap_room() != 0;
+}
+
+/** A message with room for `len` bytes in frames of their own and nothing
+ * else set, or NULL (`memory_wait`). It keeps the frames it has while it waits
+ * for the next, so that a group at its limit is seen to be full. */
+static struct unix_msg *msg_in_frames(uint32_t len)
+{
+    uint32_t i, n = msg_pages(len);
+    struct unix_msg *m;
+
+    do {
+        m = kzalloc(sizeof(*m) + n * sizeof(uintptr_t));
+    } while (!m && memory_wait());
     if (!m) {
         return NULL;
     }
-    k_memset(m, 0, sizeof(*m));
     m->len = len;
-    m->data = (uint8_t *)(m + 1);
+    m->frames = (uintptr_t *)(m + 1);
+    for (i = 0; i < n; i++) {
+        do {
+            m->frames[i] = alloc_user_frame();
+        } while (!m->frames[i] && memory_wait());
+        if (!m->frames[i]) {
+            msg_drop(m);
+            return NULL;
+        }
+    }
     return m;
+}
+
+/**
+ * A message with room for `len` bytes and nothing else set, for a send, which
+ * reclaims first when memory is short (`mem_balance`); NULL when there is no
+ * memory for it even after a wait (`memory_wait`). The data lies behind the
+ * record, which one copy fills. Once less than one page in UNIX_HEAP_SHARE of
+ * the heap's region is free, or the heap has no run for it, that of a message
+ * past UNIX_BLOCK goes into frames, a page to a copy, so that what waits on
+ * sockets takes memory and leaves the heap's addresses, of which i686 has 256
+ * MiB whatever its memory, to the rest of the kernel. With no spinlock held.
+ * May sleep.
+ */
+static struct unix_msg *msg_alloc(uint32_t len)
+{
+    struct unix_msg *m = NULL;
+    int small = sizeof(*m) + len <= UNIX_BLOCK;
+
+    mem_balance();
+    current_proc->call_refused = 0;
+    current_proc->frame_refused = 0;
+    if (small || kheap_lacks(UNIX_HEAP_SHARE) == 0) {
+        do {
+            m = kmalloc(sizeof(*m) + len);
+        } while (!m && small && memory_wait());
+    }
+    if (m) {
+        k_memset(m, 0, sizeof(*m));
+        m->len = len;
+        m->data = (uint8_t *)(m + 1);
+        return m;
+    }
+    return small ? NULL : msg_in_frames(len);
 }
 
 /** Whether every descriptor of the socket `s` is on a queue, by the count
@@ -982,7 +1077,7 @@ static void reap(struct unix_msg *m)
             }
             spin_unlock_irqrestore(&flight_lock, flags);
             kfree(m->flight.fds);
-            kfree(m);
+            msg_drop(m);
         }
         flags = spin_lock_irqsave(&flight_lock);
     }
@@ -1040,7 +1135,7 @@ static void msg_free(struct unix_msg *m)
     if (m->flight.fds) {
         reap(m);
     } else {
-        kfree(m);
+        msg_drop(m);
     }
 }
 
@@ -2772,6 +2867,102 @@ static void release_out(struct unix_out *out)
     }
 }
 
+/** `iov_copy` between the caller's buffers and the `n` bytes at the physical
+ * address `at`, all in one frame, in parts by way of the stack, for when every
+ * temporary mapping is held: the processor's own is held across no access to
+ * user memory. */
+static int frame_copy(const struct kernel_iovec *iov, uint32_t iovlen, uint32_t skip, uintptr_t at,
+                      uint32_t n, int to_user)
+{
+    uint8_t part[256];
+    uint32_t in = (uint32_t)(at % PAGE_SIZE), done, take, flags;
+    uint8_t *page;
+
+    for (done = 0; done < n; done += take) {
+        take = n - done < sizeof(part) ? n - done : (uint32_t)sizeof(part);
+        if (!to_user && iov_copy(iov, iovlen, skip + done, part, take, 0) != 0) {
+            return -EFAULT;
+        }
+        page = kmap_cpu(at - in, &flags);
+        if (to_user) {
+            k_memcpy(part, page + in + done, take);
+        } else {
+            k_memcpy(page + in + done, part, take);
+        }
+        kunmap_cpu(page, flags);
+        if (to_user && iov_copy(iov, iovlen, skip + done, part, take, 1) != 0) {
+            return -EFAULT;
+        }
+    }
+    return 0;
+}
+
+/* The `n` bytes of the message `m` from `off` on. */
+struct msg_part {
+    const struct unix_msg *m;
+    uint32_t off;
+    uint32_t n;
+};
+
+/** Copy from the caller's buffers, `skip` bytes in, to the part `p` of a
+ * message, or with `to_user` from it to them; 0, or -EFAULT. */
+static int msg_copy(const struct kernel_iovec *iov, uint32_t iovlen, uint32_t skip,
+                    const struct msg_part *p, int to_user)
+{
+    uint32_t off = p->off, end = p->off + p->n, in, take;
+    uintptr_t frame;
+    uint8_t *page;
+    int rc = 0;
+
+    if (!p->m->frames) {
+        return iov_copy(iov, iovlen, skip, p->m->data + off, p->n, to_user);
+    }
+    for (; off < end && !rc; off += take, skip += take) {
+        while (iovlen > 0 && skip >= iov->iov_len) {
+            skip -= (uint32_t)iov->iov_len;
+            iov++;
+            iovlen--;
+        }
+        in = off % PAGE_SIZE;
+        take = PAGE_SIZE - in < end - off ? PAGE_SIZE - in : end - off;
+        frame = p->m->frames[off / PAGE_SIZE];
+        page = kmap_temp(frame);
+        if (page) {
+            rc = iov_copy(iov, iovlen, skip, page + in, take, to_user);
+            kunmap_temp(page);
+        } else {
+            rc = frame_copy(iov, iovlen, skip, frame + in, take, to_user);
+        }
+    }
+    return rc;
+}
+
+/** Fill the message `m` with the caller's bytes from `skip` on: 0, or
+ * -EFAULT. */
+static int msg_fill(const struct kernel_iovec *iov, uint32_t iovlen, uint32_t skip,
+                    const struct unix_msg *m)
+{
+    struct msg_part p;
+
+    p.m = m;
+    p.off = 0;
+    p.n = m->len;
+    return msg_copy(iov, iovlen, skip, &p, 0);
+}
+
+/** Copy `n` bytes of the message `m` from `off` on to the caller's buffers,
+ * `skip` bytes in: 0, or -EFAULT. */
+static int msg_take(const struct kernel_iovec *iov, uint32_t iovlen, uint32_t skip,
+                    const struct unix_msg *m, uint32_t off, uint32_t n)
+{
+    struct msg_part p;
+
+    p.m = m;
+    p.off = off;
+    p.n = n;
+    return msg_copy(iov, iovlen, skip, &p, 1);
+}
+
 /** A message of `len` bytes of the caller's buffers from `skip` bytes in,
  * with the sender's name and credentials and for a datagram a reference to
  * the sender, or NULL with -ENOBUFS or -EFAULT in `*err`. */
@@ -2784,8 +2975,8 @@ static struct unix_msg *build(struct unix_sock *s, const struct kernel_iovec *io
         *err = -ENOBUFS;
         return NULL;
     }
-    if (iov_copy(iov, iovlen, skip, m->data, len, 0) != 0) {
-        kfree(m);
+    if (msg_fill(iov, iovlen, skip, m) != 0) {
+        msg_drop(m);
         *err = -EFAULT;
         return NULL;
     }
@@ -3385,7 +3576,7 @@ static int32_t recv_stream(struct unix_sock *s, int nonblock, const struct kerne
         if (chunk > total - copied) {
             chunk = total - copied;
         }
-        if (iov_copy(iov, iovlen, copied, m->data + l.off, chunk, 1) != 0) {
+        if (msg_take(iov, iovlen, copied, m, l.off, chunk) != 0) {
             rc = -EFAULT;
             break;
         }
@@ -3449,7 +3640,7 @@ static int32_t recv_msg(struct unix_sock *s, int nonblock, const struct kernel_i
         recv_unlock(s);
     }
     chunk = m->len < total ? m->len : total;
-    rc = iov_copy(iov, iovlen, 0, m->data, chunk, 1);
+    rc = msg_take(iov, iovlen, 0, m, 0, chunk);
     if (!rc) {
         if (m->len > total) {
             in->flags |= MSG_TRUNC;
