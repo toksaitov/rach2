@@ -882,12 +882,14 @@ static void sectors_keep(struct bbuf *b, uint32_t kept)
  * the volume: its buffers go again, each alone, and what the disk refuses there
  * too is `refused`. No write takes it any more, its buffer keeps its block, and
  * the file system is told, which has the volume name no block without its data
- * and then gives it up (`bcache_refused_end`). On a device without a journal
- * the buffer stays dirty meanwhile, so that whatever names its block finds it
- * on its way and is not written either (-EAGAIN). What the disk refused of a
- * new block is `missing` until a write of it succeeds or it is given up, though
- * the file is written there again. The buffers with either are on the list of
- * their device, which changes under both locks.
+ * and then gives it up (`bcache_refused_end`). What the disk refused of a new
+ * block is `missing` until a write of it succeeds or it is given up, though the
+ * file is written there again. The buffers with either are on the list of their
+ * device, which changes under both locks.
+ *
+ * On a device without a journal a block that names others waits for no refused
+ * data. It goes alone, as the file system makes a copy of it that names nothing
+ * missing (`names_hide`), and stays dirty, since its own bytes are still to go.
  */
 
 /** The sectors of `sectors` of `b` that are data of `file`, or of any file for
@@ -962,23 +964,15 @@ static void files_forget(struct bbuf *b, uint32_t sectors)
 }
 
 /** `sectors` of `b` are marked anew, as a block of one file when `data` is set:
- * what the disk refused of them goes again, on a device without a journal with
- * the rest of the buffer. Under both locks. */
+ * what the disk refused of them goes again. Under both locks. */
 static void files_renew(struct bbuf *b, uint32_t sectors, int data)
 {
     if (!data) {
         files_forget(b, sectors);
     }
     if (b->refused) {
-        refused_set(b, b->dev->journal_wrote ? b->refused & ~sectors : 0, b->missing);
+        refused_set(b, b->refused & ~sectors, b->missing);
     }
-}
-
-/** Whether no write takes the dirty `b` before its refused data is given up:
- * on a device without a journal. */
-static int stays_dirty(const struct bbuf *b)
-{
-    return b->refused != 0 && b->dirty && !b->dev->journal_wrote;
 }
 
 /** Take `b` off the index and the release order, keyed to nothing, and put
@@ -2358,13 +2352,25 @@ static void way_turns(struct sync_turns *turns, struct bbuf *first, const struct
     }
 }
 
+/** Whether the dirty `b` may name data the disk refused, so that a write of it
+ * has a copy without those names (`names_hide`) and leaves it dirty: a pointer
+ * block of the lowest level or a block written last, on a device without a
+ * journal while it lacks such data. */
+static int names_lost(const struct bbuf *b)
+{
+    const block_device_t *dev = b->dev;
+
+    return dev->nrefused != 0 && dev->names && !dev->journal_wrote &&
+           (b->level == 1 || block_last(b));
+}
+
 /** Whether a write of `b` is kept from an eviction, a shrink or a reserve:
- * its own last write failed or was refused, its device's writes are halted, or
- * a write of its device failed and it is a block that names others, which may
- * name the block that failed. */
+ * its own last write failed, or one would leave it dirty (`names_lost`), its
+ * device's writes are halted, or a write of its device failed and it is a block
+ * that names others, which may name the block that failed. */
 static int write_barred(const struct bbuf *b)
 {
-    return b->write_failed || stays_dirty(b) || (b->dev->flags & BLOCK_WRITES_HALTED) ||
+    return b->write_failed || names_lost(b) || (b->dev->flags & BLOCK_WRITES_HALTED) ||
            ((b->dev->flags & BLOCK_WRITE_FAILED) && (names_blocks(b) || ordered(b)));
 }
 
@@ -2423,7 +2429,7 @@ static int data_alone(block_device_t *dev, uint32_t *row)
         dev->refused_row = 0;
     }
     *row = ++dev->refused_row;
-    return dev->refusal(dev->refusal_arg, *row);
+    return dev->refusal(dev->refusal_arg);
 }
 
 /** The disk has refused `sectors` of `b`, all of them files' data, which stood
@@ -2435,14 +2441,17 @@ static void data_refused(struct bbuf *b, uint32_t sectors, uint64_t version)
     block_device_t *dev = b->dev;
 
     if (dev && !b->discard && b->touched == version && b->dirty) {
-        sectors = dev->journal_wrote ? sectors & valid_sectors(b) : valid_sectors(b);
+        sectors &= valid_sectors(b);
         b->refusal = ++dev->refusals;
         refused_set(b, b->refused | sectors, b->missing | (sectors & b->unhad));
         b->untold |= sectors;
+        b->alone = 0;
         if (dev->journal_wrote) {
             sectors_clean(b, sectors);
+        } else {
+            set_clean(b);
+            b->order = 0;
         }
-        b->alone = 0;
     }
     cache_unlock(flags);
 }
@@ -3188,6 +3197,67 @@ static int write_owed(struct bbuf *b, uint32_t flags)
     return rc;
 }
 
+/* Who waits for the page of `names_hide`. */
+static wait_queue_t names_wq;
+
+/** The wait condition of `names_hide`: nobody writes the copy that the device
+ * `arg` has a page for. */
+static int names_idle(void *arg)
+{
+    return !*(const volatile int *)&((const block_device_t *)arg)->names_busy;
+}
+
+/**
+ * The bytes for a write of the held `t`, which may name data the disk refused
+ * (`names_lost`): a copy, in the page its device has for one such write at a
+ * time, of which the file system has taken those names, with `*hidden` set, or
+ * `t`'s own when it names none. `wb_lock` is held, and given up for a wait. The
+ * caller ends with `names_let`.
+ */
+static const uint8_t *names_hide(const struct bbuf *t, int *hidden)
+{
+    block_device_t *dev = t->dev;
+
+    while (dev->names_busy) {
+        int held = wb_out();
+
+        wq_wait_event_nointr(&names_wq, names_idle, dev);
+        wb_back(held);
+    }
+    dev->names_busy = 1;
+    k_memcpy(dev->names_page, t->data, t->bytes);
+    *hidden = dev->names(dev->refusal_arg, t->blk, t->level, dev->names_page);
+    return *hidden ? dev->names_page : t->data;
+}
+
+/** Give back the page of `names_hide`. `wb_lock` is held. */
+static void names_let(block_device_t *dev)
+{
+    dev->names_busy = 0;
+    wq_wake_all(&names_wq);
+}
+
+/** The held `b` was written without some of its names: it goes dirty anew, in
+ * no place of the order and with every wait on it and of it met, so that a sync
+ * leaves it to the next. `wb_lock` is held. */
+static void written_anew(struct bbuf *b)
+{
+    uint32_t flags = cache_lock();
+
+    if (b->dirty) {
+        dirty_unlink(b);
+        waits_clear(b);
+        b->order = 0;
+        b->after_names = 0;
+        b->nameless = 0;
+        b->write_failed = 0;
+        b->dirtied = b->touched = ++marks;
+        dirty_link(b);
+    }
+    write_gen++;
+    cache_unlock(flags);
+}
+
 /**
  * Write the buffer `b`, which the caller holds, to the device with the
  * request `flags`, with `wb_lock` given up for the request. The bytes of an
@@ -3199,15 +3269,16 @@ static int write_owed(struct bbuf *b, uint32_t flags)
  * against the device, through `vfs_device_failed`, and leaves the buffers
  * dirty and `b` and the one written marked failed. A buffer some of whose
  * sectors a journal may keep goes without those (`write_owed`). A file's data
- * that the disk refuses is set aside with 0 (`data_retry`).
+ * that the disk refuses is set aside with 0 (`data_retry`), and a block that
+ * names such data goes without the names and stays dirty (`names_hide`).
  */
 static int write_buffer_flags(struct bbuf *b, uint32_t flags)
 {
     uint64_t version = b->touched;
+    int held, took, hides, hidden = 0, rc;
+    const uint8_t *data;
     uint32_t refused = 0;
     struct bbuf *t;
-    int held, took;
-    int rc;
 
     if (b->dev->flags & BLOCK_WRITES_HALTED) {
         return -EIO;
@@ -3216,11 +3287,16 @@ static int write_buffer_flags(struct bbuf *b, uint32_t flags)
         return write_owed(b, flags);
     }
     t = newest_ready(b, &took);
+    hides = names_lost(t);
+    data = hides ? names_hide(t, &hidden) : t->data;
     held = wb_out();
     rc = block_request_flags(b->dev, 1, block_lba(b->dev, b->blk), b->bytes / BLOCK_SECTOR_SIZE,
-                             t->data, flags);
+                             (void *)(uintptr_t)data, flags);
 
     wb_back(held);
+    if (hides) {
+        names_let(b->dev);
+    }
     if (rc != 0 && t == b) {
         rc = data_retry(b, valid_sectors(b), flags, rc, &refused);
     }
@@ -3232,7 +3308,11 @@ static int write_buffer_flags(struct bbuf *b, uint32_t flags)
     } else {
         images_written(b, t, flags);
         count_written(t->dev, &t, 1, flags);
-        written_clean(&t, 1);
+        if (hidden && !t->version) {
+            written_anew(t);
+        } else {
+            written_clean(&t, 1);
+        }
     }
     if (took) {
         let_go(t);
@@ -3510,8 +3590,8 @@ static int way_sweep(struct bbuf *b, uint32_t flags, const struct sync_scope *an
  *
  * @return 0 with `b` written; 1 after a wait, or with `met` a buffer to
  *         wait on, with `b` unwritten; or the -errno of a failed write or
- *         flush, which leaves `b` dirty, -EIO for a block the caller
- *         holds itself, or -EAGAIN while it waits for data the disk refused.
+ *         flush, which leaves `b` dirty, or -EIO for a block the caller
+ *         holds itself.
  */
 static int write_follower(struct bbuf *b, uint32_t flags, struct buffer_wait *met,
                           struct sync_turns *turns)
@@ -3547,9 +3627,7 @@ static int write_follower(struct bbuf *b, uint32_t flags, struct buffer_wait *me
         if (way_grown(turns, d)) {
             way_turns(turns, first_before(b), d);
         }
-        if (stays_dirty(d)) {
-            rc = -EAGAIN;
-        } else if (holder != -1) {
+        if (holder != -1) {
             rc = -EIO;
         } else if (follows(d) && flush_due(b->dev, &d, 1) && writes_covered(b->dev) != swept) {
             swept = writes_covered(b->dev);
@@ -3581,16 +3659,12 @@ static int write_follower(struct bbuf *b, uint32_t flags, struct buffer_wait *me
  * after what it waits for (`write_follower`). 1 after a wait for a holder
  * that took `b` since the caller's look, or one `write_follower` gave;
  * with `met`, no wait is made, and the buffer to wait on is given in
- * `*met` (`held_met`). -EAGAIN with nothing written for one that waits until
- * refused data is given up (`stays_dirty`). The caller holds `wb_lock`. */
+ * `*met` (`held_met`). The caller holds `wb_lock`. */
 static int write_one_met(struct bbuf *b, uint32_t flags, struct buffer_wait *met,
                          struct sync_turns *turns)
 {
     int rc;
 
-    if (stays_dirty(b)) {
-        return -EAGAIN;
-    }
     if (follows(b)) {
         return write_follower(b, flags, met, turns);
     }
@@ -3644,11 +3718,12 @@ static int goes_in_part(const struct bbuf *b)
     return b->owed && b->owed != valid_sectors(b);
 }
 
-/** Whether the dirty `b` is in no run: it goes in part, or a run with it has
- * failed (`data_again`), or no write takes it. */
+/** Whether the dirty `b` is in no run: it goes in part or as a copy without
+ * some of its names (`names_lost`), or a run with it has failed
+ * (`data_again`). */
 static int goes_alone(const struct bbuf *b)
 {
-    return goes_in_part(b) || b->alone || stays_dirty(b);
+    return goes_in_part(b) || b->alone || names_lost(b);
 }
 
 /** Whether the dirty `b` has data of `owner`, alone or beside others'. */
@@ -4279,7 +4354,7 @@ static int several_way(struct sync_several *out, struct bbuf *b)
         while (c && c->older) {
             c = c->older;
         }
-        ready = c && c->dirty && c->holder == -1 && !c->alone && !stays_dirty(c) &&
+        ready = c && c->dirty && c->holder == -1 && !c->alone && !names_lost(c) &&
                 !(dev->flags & BLOCK_WRITES_HALTED);
         cache_unlock(flags);
         ready = ready && !way_to(c) && !(follows(c) && flush_due(dev, &c, 1));
@@ -4332,9 +4407,9 @@ static int several_wait(struct sync_several *out, struct bbuf *b, const struct b
  * that is out among them, or for the disk's flush, is left when `out` leaves
  * such (`several_wait`), and otherwise goes alone, once the writes out have
  * ended, as does one that another holds, one that waits for a block another
- * holds or for refused data, one whose run has failed, or one whose device
- * takes no writes any more. `wb_lock` is held, and
- * is not given up when the answer is SEVERAL_ALONE.
+ * holds or for one that goes alone, one whose run has failed, one that may name
+ * refused data (`names_lost`), or one whose device takes no writes any more.
+ * `wb_lock` is held, and is not given up when the answer is SEVERAL_ALONE.
  *
  * @return SEVERAL_*, or the -errno of a write that failed, with none out.
  */
@@ -4354,8 +4429,8 @@ static int several_next(struct sync_several *out, struct bbuf *b, uint32_t most,
     way = follows(b) ? way_to(b) : 0;
     waits = way || (follows(b) && flush_due(b->dev, &b, 1));
     alone = b->holder != -1 || (way && way->holder != -1 && !own_write(way)) || b->alone ||
-            (way && stays_dirty(way)) || (b->dev->flags & BLOCK_WRITES_HALTED) ||
-            (waits && !out->leaves);
+            names_lost(b) || (way && (way->alone || names_lost(way))) ||
+            (b->dev->flags & BLOCK_WRITES_HALTED) || (waits && !out->leaves);
     if (alone && out->set.n == 0) {
         return SEVERAL_ALONE;
     }
@@ -6367,11 +6442,10 @@ static void batch_sift_up(uint64_t *heap, int at)
 }
 
 /** Whether pass `pass` of a sync of `scope` writes `b`: dirty since before
- * the sync began, of its owner, not left for a later sync, and nothing the disk
- * refused. */
+ * the sync began, of its owner, and not left for a later sync. */
 static int sync_wants(const struct bbuf *b, int pass, const struct sync_scope *scope)
 {
-    return b->dirty && !stays_dirty(b) && (pass != 0 || b->order == BCACHE_ORDER_FIRST) &&
+    return b->dirty && (pass != 0 || b->order == BCACHE_ORDER_FIRST) &&
            (pass != 1 || !follows(b)) && (!scope->since || b->dirtied <= scope->since) &&
            (!scope->owner || owned_by(b, scope->owner)) &&
            (!scope->only || (b->only && b->blk != scope->but)) && !sync_leaves(b, scope);
@@ -6582,7 +6656,6 @@ static int level_flush(block_device_t *dev, int *flushed)
 struct sync_levels {
     uint32_t wrote;
     uint32_t later;
-    uint32_t stuck; /* the blocks it left for refused data (-EAGAIN) */
     int on;
     int idle;
 };
@@ -6591,30 +6664,11 @@ struct sync_levels {
  * without repeating whole scans beside a steady writer. */
 #define SYNC_LEVELS 4
 
-/** Whether the answer `rc` of a block's write leaves it for the next scan
- * (WRITE_LATER) or for refused data (-EAGAIN): it is counted, and `wb_lock`
- * given up for a service point. */
-static int block_left(struct sync_levels *lv, int rc)
-{
-    int held;
-
-    if (rc != WRITE_LATER && rc != -EAGAIN) {
-        return 0;
-    }
-    lv->later += rc == WRITE_LATER;
-    lv->stuck += rc == -EAGAIN;
-    held = wb_out();
-    sched_service_point();
-    wb_back(held);
-    return 1;
-}
-
 /** End a scan of a pass: flush the disk once when the scan left blocks for
  * the next (`level_flush`), and end the levels after a scan that wrote
  * nothing and needed no flush, after two scans that wrote nothing in a
  * row, or when the sync has spent its level budget. The ordinary writer
- * still checks the order of each run. 0, a failed flush's -errno, or -EAGAIN
- * after a scan that did nothing but leave blocks for refused data. */
+ * still checks the order of each run. 0, or a failed flush's -errno. */
 static int scan_end(block_device_t *dev, struct sync_levels *lv, struct sync_scope *scope)
 {
     int flushed, rc = 0;
@@ -6626,10 +6680,8 @@ static int scan_end(block_device_t *dev, struct sync_levels *lv, struct sync_sco
         lv->on = lv->wrote != 0 || (flushed && lv->idle < 2);
     } else if (lv->later != 0) {
         lv->on = 0;
-    } else if (lv->stuck != 0 && lv->wrote == 0) {
-        rc = -EAGAIN;
     }
-    lv->wrote = lv->later = lv->stuck = 0;
+    lv->wrote = lv->later = 0;
     return rc;
 }
 
@@ -6714,7 +6766,6 @@ static int batch_write(struct pass_writes *p, struct bbuf *next, struct sync_sco
     if (!rc) {
         rc = p->lv.on ? write_ready(next, last, scope->flags, scope, &p->lv.wrote, turns)
                       : write_run_met(next, last, scope->flags, scope, &turns->met, turns);
-        p->lv.wrote += !p->lv.on && rc == 0;
     }
     if (rc == 1) {
         turns_wait(turns, blk, 0);
@@ -6765,10 +6816,6 @@ static int batch_write(struct pass_writes *p, struct bbuf *next, struct sync_sco
  * wait for a buffer, a block that goes alone, a flush, a scan from the start,
  * its return. The states of a block that are left behind an image that is out
  * go in the next scan.
- *
- * A block that waits for data the disk refused is left, and the pass goes on
- * with the others. It answers -EAGAIN once a scan wrote nothing beside such
- * blocks.
  */
 static int sync_batches(block_device_t *dev, int pass, struct sync_scope *scope, uint64_t *batch,
                         int cap)
@@ -6813,8 +6860,13 @@ static int sync_batches(block_device_t *dev, int pass, struct sync_scope *scope,
             }
             cache_unlock(flags);
             rc = batch_write(&p, next, scope, &last);
-            if (block_left(&p.lv, rc)) {
+            if (rc == WRITE_LATER) {
+                int held = wb_out();
+
+                p.lv.later++;
                 from = batch[i] + 1;
+                sched_service_point();
+                wb_back(held);
                 continue;
             }
             if (rc < 0) {
@@ -6891,20 +6943,13 @@ static int sync_pass(block_device_t *dev, int pass, struct sync_scope *scope)
 
 /** The three passes of a sync: the firsts, then the blocks that wait for
  * nothing, then the rest, so that what the blocks that wait need is mostly
- * written before the first of them, and one flush covers it. 0; -EAGAIN when
- * all is written but what waits for data the disk refused; or -errno. */
+ * written before the first of them, and one flush covers it. */
 static int sync_passes(block_device_t *dev, struct sync_scope *scope)
 {
-    int pass, rc = 0, stuck = 0;
+    int rc = sync_pass(dev, 0, scope);
 
-    for (pass = 0; pass < 3 && rc == 0; pass++) {
-        rc = sync_pass(dev, pass, scope);
-        if (rc == -EAGAIN) {
-            stuck = rc;
-            rc = 0;
-        }
-    }
-    return rc != 0 ? rc : stuck;
+    rc = rc != 0 ? rc : sync_pass(dev, 1, scope);
+    return rc != 0 ? rc : sync_pass(dev, 2, scope);
 }
 
 /* How `sync_device` writes. */
@@ -7272,7 +7317,7 @@ static int sync_device(block_device_t *dev, int how, uint64_t since)
     scope.hold = dev->sync_last != 0;
     scope.levels = SYNC_LEVELS;
     rc = sync_passes(dev, &scope);
-    if ((rc == 0 || rc == -EAGAIN) && scope.hold) {
+    if (rc == 0 && scope.hold) {
         scope.hold = 0;
         rc = sync_passes(dev, &scope);
     }
@@ -7286,11 +7331,21 @@ static int sync_device(block_device_t *dev, int how, uint64_t since)
 
 /* A buffer that kept its block for refused data alone has other bytes than the
  * disk, so it goes with the end of the refusals. */
-void bcache_refusals(block_device_t *dev, int (*refusal)(void *arg, uint32_t row), void *arg)
+int bcache_refusals(block_device_t *dev, int (*refusal)(void *arg),
+                    int (*names)(void *arg, uint64_t blk, int level, uint8_t *data), void *arg)
 {
+    uint8_t *page = names ? kalloc_pages(1, 0) : 0, *old;
     uint32_t flags;
 
+    if (names && !page) {
+        return -ENOMEM;
+    }
     wb_take();
+    while (dev->names_busy) {
+        wb_give();
+        wq_wait_event_nointr(&names_wq, names_idle, dev);
+        wb_take();
+    }
     flags = cache_lock();
     while (!refusal && dev->refused) {
         struct bbuf *b = dev->refused;
@@ -7304,11 +7359,18 @@ void bcache_refusals(block_device_t *dev, int (*refusal)(void *arg, uint32_t row
             }
         }
     }
+    old = dev->names_page;
+    dev->names_page = page;
+    dev->names = names;
     dev->refusal = refusal;
     dev->refusal_arg = arg;
     dev->refused_row = 0;
     cache_unlock(flags);
     wb_give();
+    if (old) {
+        kfree_pages(old, 1);
+    }
+    return 0;
 }
 
 uint32_t bcache_refused(const block_device_t *dev, uint64_t *upto)
@@ -7364,34 +7426,69 @@ static uint32_t missing_of(const struct bbuf *b, uint32_t file, int refused)
     return sectors_of(b, refused ? b->missing & b->refused : b->missing, file);
 }
 
-int bcache_missing(block_device_t *dev, uint32_t file, int refused, uint64_t *lba, uint64_t *count)
+/** The first sector from `*lba` on, before `end`, that `missing_of` gives of
+ * `file`, or `end`, by a look at the buffer of each block, of which there are
+ * few. A holder of either lock keeps what it finds. */
+static uint64_t missing_near(block_device_t *dev, uint32_t file, int refused, uint64_t lba,
+                             uint64_t end)
 {
-    uint64_t end = *lba + *count, first = end, at;
-    uint32_t places = block_places(dev), mask = (1u << places) - 1u, flags;
+    uint32_t places = block_places(dev), mask = (1u << places) - 1u, flags = cache_lock();
+
+    while (lba < end) {
+        const struct bbuf *b = index_find(dev, lba >> places);
+        uint32_t of = b ? missing_of(b, file, refused) >> ((uint32_t)lba & mask) : 0;
+
+        if (of & 1u) {
+            break;
+        }
+        lba = of ? lba + 1 : (lba | mask) + 1;
+    }
+    cache_unlock(flags);
+    return lba < end ? lba : end;
+}
+
+/** `missing_near` for any range, by a walk of the device's list. */
+static uint64_t missing_far(block_device_t *dev, uint32_t file, int refused, uint64_t lba,
+                            uint64_t end)
+{
     const struct bbuf *b;
 
     wb_take();
     for (b = dev->refused; b; b = b->refused_next) {
         uint32_t of = missing_of(b, file, refused), i;
+        uint64_t at = block_lba(dev, b->blk);
 
         for (i = 0; of >> i; i++) {
-            at = block_lba(dev, b->blk) + i;
-            if ((of & (1u << i)) && at >= *lba && at < first) {
-                first = at;
+            if ((of & (1u << i)) && at + i >= lba && at + i < end) {
+                end = at + i;
             }
         }
     }
+    wb_give();
+    return end;
+}
+
+/* The most blocks of a range that `missing_near` looks at. */
+#define MISSING_NEAR 64u
+
+int bcache_missing(block_device_t *dev, uint32_t file, int refused, uint64_t *lba, uint64_t *count)
+{
+    uint64_t end = *lba + *count, first, stop;
+    uint32_t places = block_places(dev), mask = (1u << places) - 1u, flags;
+
+    first = *count <= (uint64_t)MISSING_NEAR << places ? missing_near(dev, file, refused, *lba, end)
+                                                       : missing_far(dev, file, refused, *lba, end);
     flags = cache_lock();
-    for (at = first; at < end; at++) {
-        b = index_find(dev, at >> places);
-        if (!b || !(missing_of(b, file, refused) & (1u << ((uint32_t)at & mask)))) {
+    for (stop = first; stop < end; stop++) {
+        const struct bbuf *b = index_find(dev, stop >> places);
+
+        if (!b || !(missing_of(b, file, refused) & (1u << ((uint32_t)stop & mask)))) {
             break;
         }
     }
     cache_unlock(flags);
-    wb_give();
     *lba = first;
-    *count = at - first;
+    *count = stop - first;
     return *count != 0;
 }
 
@@ -7410,10 +7507,6 @@ void bcache_refused_end(block_device_t *dev, uint32_t file, uint64_t upto)
             continue;
         }
         flags = cache_lock();
-        if (stays_dirty(b)) {
-            set_clean(b);
-            b->order = 0;
-        }
         refused_clear(b, of);
         if (!barred(b)) {
             fit_go(b);
@@ -7795,18 +7888,20 @@ static void slot_note(block_device_t *dev, uint64_t blk, const struct slot_shape
 /** Write `page` in place of the held `t`, with the request `flags`, as a
  * write in part that carried the parts of bits `carried` of the owners of
  * `s` as they stood at mark `mark`: counted as a write of `t`'s block
- * (`count_written`) and recorded (`slot_note`), with `t` left dirty. A
- * failure is recorded as `write_buffer_flags` records one. `wb_lock` is
- * held, and given up for the request. 0, or -errno. */
+ * (`count_written`) and recorded (`slot_note`), with `t` left dirty. What the
+ * page names of data the disk refused is taken out of it, and then no part
+ * counts as written. A failure is recorded as `write_buffer_flags` records
+ * one. `wb_lock` is held, and given up for the request. 0, or -errno. */
 static int slot_put(struct bbuf *t, uint8_t *page, uint32_t flags, const struct slot_shape *s,
                     uint32_t carried, uint64_t mark)
 {
     block_device_t *dev = t->dev;
-    int held, rc;
+    int held, rc, hidden;
 
     if (dev->flags & BLOCK_WRITES_HALTED) {
         return -EIO;
     }
+    hidden = names_lost(t) && dev->names(dev->refusal_arg, t->blk, t->level, page);
     held = wb_out();
     rc = block_request_flags(dev, 1, block_lba(dev, t->blk), t->bytes / BLOCK_SECTOR_SIZE, page,
                              flags);
@@ -7819,7 +7914,9 @@ static int slot_put(struct bbuf *t, uint8_t *page, uint32_t flags, const struct 
         return rc;
     }
     count_written(dev, &t, 1, flags);
-    slot_note(dev, t->blk, s, carried, mark);
+    if (!hidden) {
+        slot_note(dev, t->blk, s, carried, mark);
+    }
     return 0;
 }
 

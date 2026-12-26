@@ -261,11 +261,16 @@ struct block_device {
     block_device_t *journal_next;
     uint32_t journal_largest;
     /* What the buffer cache asks when the disk refuses a file's data, or NULL
-     * for a device any failed write of which is the volume's
-     * (`bcache_refusals`), with its argument; the buffers with data refused,
-     * and how many; the count of refusals; and the requests refused in a row,
-     * with `stats.writes` at the last. Under both of the cache's locks. */
-    int (*refusal)(void *arg, uint32_t row);
+     * for a file system for which that is the volume's failure
+     * (`bcache_refusals`); what takes the names of such data out of a copy of a
+     * block, with a page for the copy and whether a write has it; their
+     * argument; the buffers with data refused, and how many; the count of
+     * refusals; and the requests refused in a row, with `stats.writes` at the
+     * last. */
+    int (*refusal)(void *arg);
+    int (*names)(void *arg, uint64_t blk, int level, uint8_t *data);
+    uint8_t *names_page;
+    int names_busy;
     void *refusal_arg;
     struct bbuf *refused;
     uint32_t nrefused;

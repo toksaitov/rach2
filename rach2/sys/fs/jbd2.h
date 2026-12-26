@@ -167,6 +167,7 @@ struct jbd2 {
     struct jbd2_tx *running;    /* or NULL until a handle opens */
     struct jbd2_tx *committing; /* or NULL */
     struct jbd2_tx *placing;    /* committed, their blocks not all in place, oldest first */
+    uint32_t nkept;             /* of those blocks, what the log has otherwise than its buffer */
     uint32_t next_tid;
     uint32_t asked_tid; /* commit up to this one now */
     /* The free blocks a start waits for, or 0. The thread checkpoints up to it,

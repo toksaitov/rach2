@@ -173,6 +173,9 @@ static void block_place(struct jbd2_block *jb, struct jbd2_tx *tx)
     }
     tx->places = jb;
     tx->nplaces++;
+    if (jb->kept) {
+        tx->j->nkept++;
+    }
 }
 
 /** Let no checkpoint wait for `jb`. */
@@ -195,6 +198,9 @@ static void block_unplace(struct jbd2_block *jb)
     jb->after = jb->before = 0;
     jb->place_tx = 0;
     tx->nplaces--;
+    if (jb->kept) {
+        tx->j->nkept--;
+    }
 }
 
 /** Hand `jb` from the transaction that had it to the younger one that has
@@ -972,7 +978,7 @@ int jbd2_kept(struct jbd2 *j, uint64_t *blk)
     const struct jbd2_block *jb = 0;
     const struct jbd2_tx *tx;
 
-    for (tx = j->placing; tx && !jb; tx = tx->next) {
+    for (tx = j->nkept ? j->placing : 0; tx && !jb; tx = tx->next) {
         for (jb = tx->places; jb && (!jb->kept || jb->tx); jb = jb->after) {
         }
     }

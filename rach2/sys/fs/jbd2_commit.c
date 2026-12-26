@@ -230,13 +230,21 @@ static void sum_group(struct logging *l, uint32_t part, uint32_t count)
 /** Copy the bytes of `jb` for the log into `data`, as the file system has them
  * there (`image` of the ops), and note in the record when they differ from the
  * buffer's. 0 or -errno. */
-static int log_bytes(const struct jbd2 *j, struct jbd2_block *jb, uint8_t *data)
+static int log_bytes(struct jbd2 *j, struct jbd2_block *jb, uint8_t *data)
 {
+    uint32_t flags;
     int rc;
 
     jbd2_tx_bytes(jb, data);
     rc = j->ops->image ? j->ops->image(j->arg, jb->blk, data) : 0;
-    jb->kept = rc > 0;
+    if (jb->kept != (rc > 0)) {
+        flags = spin_lock_irqsave(&j->lock);
+        jb->kept = rc > 0;
+        if (jb->place_tx) {
+            j->nkept += jb->kept ? 1u : ~0u;
+        }
+        spin_unlock_irqrestore(&j->lock, flags);
+    }
     return rc < 0 ? rc : 0;
 }
 

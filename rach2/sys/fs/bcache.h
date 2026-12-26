@@ -877,10 +877,10 @@ int bcache_write_blocks(block_device_t *dev, const uint64_t *blk, uint32_t n);
  * (`bcache_refused_end`). A write of the same bytes before that clears them of
  * the refusal and is tried like any other.
  *
- * On a device without a journal what names refused data, or waits behind such a
- * block, is not written before the data is given up. A sync leaves it, writes
- * all else and answers -EAGAIN: its caller settles the refused data and syncs
- * again.
+ * On a device without a journal nothing waits for refused data. A block that
+ * names some goes to the disk as a copy without those names and stays dirty, so
+ * that it goes again, whole once the data has been written or as the file
+ * system leaves it.
  *
  * A failed write of anything else, a failed flush, and any failure on a device
  * that is gone, halted, under repair or marked failed are the volume's as
@@ -899,12 +899,17 @@ void bcache_data(struct bbuf *b, uint32_t at, uint32_t len, uint32_t file, int f
 
 /**
  * Have a request of `dev` that fails with files' data be that data's loss
- * alone. `refusal` is called with `arg` at each such failure, with the requests
- * refused in a row, and answers whether to go on so, or 0 to have it be the
- * volume's failure. It runs under the cache's write lock, holds buffers and
- * must not sleep. NULL ends it and forgets what was refused.
+ * alone. `refusal` is called with `arg` at each such failure and answers
+ * whether to go on so, or 0 to have it be the volume's failure. `names`, for a
+ * device without a journal, takes out of `data`, the bytes of block `blk` of
+ * the cache and of pointer level `level`, 0 for a block written last, the names
+ * of blocks whose data is missing (`bcache_missing`, for 64 blocks at most): 1
+ * when that changed them, or 0. Both run under the cache's write lock with
+ * buffers held, and must not sleep. A NULL `refusal` ends it and forgets what
+ * was refused. 0, or -ENOMEM with nothing changed.
  */
-void bcache_refusals(block_device_t *dev, int (*refusal)(void *arg, uint32_t row), void *arg);
+int bcache_refusals(block_device_t *dev, int (*refusal)(void *arg),
+                    int (*names)(void *arg, uint64_t blk, int level, uint8_t *data), void *arg);
 
 /** How many buffers of `dev` have data refused, or missing since a refusal
  * (`bcache_missing`), with the count of refusals so far in `*upto` unless
