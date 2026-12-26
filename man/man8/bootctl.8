@@ -297,10 +297,6 @@ to the next.
 It is taken out from its first word on, with all that follows it.
 A block that lost only its last lines hides nothing behind it, and only the
 block goes.
-An older
-.Nm
-could leave the start of one of its blocks with the end of the other behind
-it, and then both go, unless an entry of the file's own is between them.
 Where text of the file's own stands behind something that is taken out, a
 comment that begins
 .Ql # bootctl: taken out
@@ -308,16 +304,33 @@ takes its place, so that no write moves that text and a power cut leaves it
 whole.
 These comments go when the slot has no room for a new block; the text behind
 them moves up then, and a power cut in that one write can lose it.
-When a line without an end stands in front of a block, as an older
+An older
 .Nm
-could leave it, GRUB takes the start of the block for a part of that line and
-runs the rest of the block at every start.
+could leave two things in the slot that make GRUB start one image at every
+start with no menu shown.
 Each command that writes the disk but
 .Cm config
-first takes such a line out of the slot, and says which:
-.Dl bootctl: boot.cfg: the line \(dqTEXT\(dq has no end, and GRUB takes the start of the block behind it for a part of it and runs the rest at every start; it is taken out
+first takes them out of the slot, and says what it took out;
 .Cm status
-says so too and leaves it.
+says so too and leaves them.
+The first is a line without an end in front of a block, for GRUB takes the
+start of the block for a part of that line and runs the rest:
+.Dl bootctl: boot.cfg: the line \(dqTEXT\(dq has no end, and GRUB takes the start of the block behind it for a part of it and runs the rest at every start; it is taken out
+The second is the rest of a block whose start is gone, which a power cut left
+when the menu was written over an older one:
+.Dl bootctl: boot.cfg: from the line \(dqTEXT\(dq on there is the rest of a block that a loss of power cut; it is taken out
+It is known by the block's last line and by the block's own lines before that
+one, and nothing else goes with it but a command that the power cut off in
+front of it.
+When all of a trial root's block but its first line is there, the entry in it
+may be one that was copied to be kept, and it stays:
+.Dl bootctl: boot.cfg: the entry \(dqTEXT\(dq before it may be of that block or a person's own; it stays
+The rest of an entry of the file's own can start a kernel at every start in
+the same way.
+Nothing tells it from commands that were written so, and it stays until
+.Cm config
+puts a menu in; each of these commands names it:
+.Dl bootctl: boot.cfg: \(dqTEXT\(dq is started at every start with no menu shown; it may be the rest of an entry that a loss of power cut, or a person's own, and stays until bootctl config puts a menu in
 A faulty line that is not the file's unended last one stays, since GRUB
 drops it and goes on at the next.
 A NUL in the slot ends its line there, as it does for GRUB, and stays too.

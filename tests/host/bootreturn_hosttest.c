@@ -1,10 +1,11 @@
 /**
  * bootreturn_hosttest.c: `bootctl return` on the fallback after the
  * candidate's root image did not come up, and the blocks `bootctl` puts in a
- * menu that a loss of power cut short, in a block of its own or in a command of
- * the user's, what it reads of a menu with a block that is not whole, what a
- * loss of power leaves of an entry behind a block that is replaced, a slot that
- * the next command mends, and the end `bootctl config` gives a menu.
+ * menu that a loss of power cut short, in a block of its own or in a command
+ * of the user's, what it reads of a menu with a block that is not whole, what
+ * a loss of power leaves of an entry behind a block that is replaced, a slot
+ * with a line joined to a block or the rest of one, which the next command
+ * mends, and the end `bootctl config` gives a menu.
  *
  * host-tools: mkfatfixture
  * host-deps: tests/host/compat/command_host.c tools/etude/capture.c
@@ -359,6 +360,31 @@ static int user_rows(const char *marked, int cr)
 #define ROOT     ROOT_HEAD ROOT_IF ROOT_END
 #define MINE_IF  "if\n    true; then\n    boot\nfi\n"
 
+/* The blocks' lines as `bootctl` writes them, for the menus that have a part of
+ * a block only, and comments that put a cut in one at a sector's start. */
+#define LOAD_REST    "payload=auto; fi\n    boot\n"
+#define TRIAL_NAME   "# bootctl rootimage: one boot of a root image\n"
+#define TRIAL_SEARCH "    search --no-floppy --fs-uuid --set=root A-1\n"
+#define TRIAL_LOAD                                                                     \
+    TRIAL_SEARCH                                                                       \
+    "    multiboot2 /boot/kernel rach2.rootimage=UUID=A-1:/r.img rach2.slot=trialroot" \
+    " a=1\n    if [ \"$grub_platform\" = pc ]; then set gfx" LOAD_REST
+#define TRIAL_ENTRY                                                                              \
+    "menuentry \"Rach2 once from the root image UUID=A-1:/r.img\" --id trialroot {\n" TRIAL_LOAD \
+    "}\n"
+#define TRIAL_IF                                       \
+    "if [ \"${next_entry}\" = \"trialroot\" ]; then\n" \
+    "    set next_entry=\n    save_env next_entry\n" TRIAL_LOAD "fi\n"
+#define CHECK_LOAD                                                                                 \
+    TRIAL_SEARCH "    multiboot2 /boot/recovery rach2.root=ram rach2.slot=recovery rach2.fsck=A\n" \
+                 "    module2 /boot/recovery.krffs\n"                                              \
+                 "    if [ \"$grub_platform\" = pc ]; then set gfx" LOAD_REST                      \
+                 "fi\n# bootctl fsck: end\n"
+#define CHECK_SET "    set next_entry=\n    save_env next_entry\n" CHECK_LOAD
+#define PAD8      "########"
+#define PAD64     PAD8 PAD8 PAD8 PAD8 PAD8 PAD8 PAD8 PAD8
+#define PAD384    PAD64 PAD64 PAD64 PAD64 PAD64 PAD64
+
 /* Menus as a write that was cut off, or a person, may have left them in the
  * slot, and what is read of each. */
 static const struct {
@@ -394,12 +420,12 @@ static const struct {
      TEXT(USER ROOT_HEAD "if [ \"${next_entry}\" = \"trialroot\" ]; then\n    boot\nfi; echo b\n"),
      TEXT(USER " echo b\n")},
     {"the start of one block and the end of the other",
-     TEXT(USER FSCK_HEAD IF_FSCK
-          "    save_env nepayload=auto; fi\n    boot\n}\n" ROOT_IF ROOT_END MINE),
-     TEXT(USER MINE)},
+     TEXT(USER PAD384 PAD8 PAD8 PAD8 "\n" FSCK_HEAD IF_FSCK "    save_env ne" LOAD_REST
+                                     "}\n" TRIAL_IF ROOT_END MINE),
+     TEXT(USER PAD384 PAD8 PAD8 PAD8 "\n" MINE)},
     {"a person's entry between the two",
-     TEXT(USER FSCK_HEAD IF_FSCK "    boot\nfi\n" MINE ROOT_IF ROOT_END),
-     TEXT(USER MINE ROOT_IF ROOT_END)},
+     TEXT(USER FSCK_HEAD IF_FSCK "    boot\nfi\n" MINE ROOT_IF ROOT_END), TEXT(USER MINE)},
+    {"a last line alone", TEXT(USER ROOT_END MINE), TEXT(USER MINE)},
     {"a last line that has no newline", TEXT(USER ROOT_HEAD "# bootctl rootimage: end"),
      TEXT(USER ROOT_HEAD "# bootctl rootimage: end")},
     {"a line joined to a whole block", TEXT(USER "echo a \\\n" ROOT), TEXT(USER ROOT)},
@@ -504,13 +530,58 @@ static const struct {
      USER FSCK_HEAD IF_FSCK FSCK_TAIL, 1},
     {"the same with an entry behind it", USER "echo a \\\n" FSCK_HEAD IF_FSCK FSCK_TAIL MINE,
      USER "########\n" FSCK_HEAD IF_FSCK FSCK_TAIL MINE, 1},
+    {"the end of a trial root", USER MINE "    save_env next_entry\n" TRIAL_LOAD "fi\n" ROOT_END,
+     USER MINE, 1},
+    {"the end of a check", USER MINE CHECK_LOAD, USER MINE, 1},
+    {"the end of a block in front of an entry", USER CHECK_LOAD MINE, USER MINE, 1},
+    {"the end of a block behind the start of a comment",
+     USER PAD384 PAD64 PAD8 PAD8 PAD8 PAD8 PAD8
+     "#######\n# h2 once from the root image UUID=A-1:/r.img\" --id trialroot {\n" TRIAL_LOAD
+     "}\n" TRIAL_IF ROOT_END MINE,
+     USER PAD384 PAD64 PAD8 PAD8 PAD8 PAD8 PAD8 "#######\n# \n" MINE, 1},
+    {"the end of a block that ends a person's entry",
+     USER "menuentry two {\n    linux /v\n" TRIAL_SEARCH "    boot\n}\n" TRIAL_IF ROOT_END, USER,
+     1},
+    {"a trial root without its first line", USER TRIAL_ENTRY TRIAL_IF ROOT_END, USER TRIAL_ENTRY,
+     2},
+    {"a check behind three letters of an entry",
+     USER PAD384 PAD64 "\n" TRIAL_NAME "men"
+                       "entry}\" = \"fsck\" ]; then\n" CHECK_SET,
+     USER PAD384 PAD64 "\n", 1},
+    {"a check cut in its first line",
+     USER PAD384 PAD64 PAD8 PAD8
+     "####\n# bootctl fsck: armed at 1766ve_env next_entry\n" CHECK_LOAD,
+     USER PAD384 PAD64 PAD8 PAD8 "####\n", 1},
+    {"the end of an entry of a person's", USER "    linux /v\n    boot\n}\n" MINE,
+     USER "    linux /v\n    boot\n}\n" MINE, 1},
+    {"the same with no kernel", USER "    boot\n}\n" MINE, USER "    boot\n}\n" MINE, 0},
+    {"a person's kernel started at once", USER "linux /v\nboot\n" MINE,
+     USER "linux /v\nboot\n" MINE, 0},
+    {"whole blocks", USER TRIAL_NAME TRIAL_ENTRY TRIAL_IF ROOT_END FSCK_HEAD IF_FSCK CHECK_SET MINE,
+     USER TRIAL_NAME TRIAL_ENTRY TRIAL_IF ROOT_END FSCK_HEAD IF_FSCK CHECK_SET MINE, 0},
     {"a whole menu", USER FSCK_HEAD IF_FSCK FSCK_TAIL MINE, USER FSCK_HEAD IF_FSCK FSCK_TAIL MINE,
      0},
 };
 
+/** Whether GRUB would run the entry MINE in every slot that `kept` has, each as
+ *  a loss of power behind one write leaves it. */
+static int kept_mine(void)
+{
+    int i, clear = 1;
+
+    for (i = 0; i < kept_count; i++) {
+        memcpy(menu, kept[i], SLOT_BYTES);
+        for (menu_len = SLOT_BYTES; menu_len > 0 && menu[menu_len - 1] == '#'; menu_len--) {
+        }
+        clear &= menu_count("menuentry mine {") == 1 && menu_clear("menuentry mine {");
+    }
+    return clear;
+}
+
 /** Open the disk for a command that writes, with each menu of `mend_rows_of` in
- *  the slot, which is mended then, and for `status`, which leaves it. Returns
- *  how many rows failed. */
+ *  the slot, which is mended then, and for `status`, which leaves it. An entry
+ *  behind what is taken out is there after each write. Returns how many rows
+ *  failed. */
 static int mend_rows(void)
 {
     uint32_t i, size;
@@ -524,9 +595,13 @@ static int mend_rows(void)
         wrong = open_volume() != 0 ||
                 bootslot_write_menu(&bs, (const uint8_t *)text, size, errbuf, sizeof(errbuf)) != 0;
         close(devfd);
+        kept_count = 0;
+        kept_on = 1;
         wrong |= read_only ? open_partition(O_RDONLY) != 0 || slot_read() != 0 || menu_read() != 0
                            : open_slot() != 0;
+        kept_on = 0;
         wrong |= note_count != mend_rows_of[i / 2].notes ||
+                 (strstr(text, "menuentry mine {") != NULL && !kept_mine()) ||
                  bootslot_read_menu(&bs, menu, errbuf, sizeof(errbuf)) != 0;
         close(devfd);
         devfd = -1;

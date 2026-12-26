@@ -726,6 +726,9 @@ static struct {
 } taken[TAKEN_MAX];
 static int taken_count;
 
+/* How often `menu_take` was called. */
+static unsigned int takes;
+
 /** Whether the line at `at` in `menu`, from `skip` bytes on, is one of `#`
  *  alone or has nothing in it. */
 static int menu_empty(uint32_t at, size_t skip)
@@ -772,6 +775,7 @@ static void menu_take(uint32_t from, uint32_t to)
     uint32_t line = from > 0 && menu[from - 1] != '\n';
     int i, n = 0;
 
+    takes++;
     if (taken_count < TAKEN_MAX && !menu_ours(to)) {
         memset(menu + from, '#', to - from);
         /* Not as a sector's last byte: `slot_comment` wants a `#` there. */
@@ -1147,6 +1151,15 @@ static uint32_t script_past(uint32_t from, uint8_t *text, uint32_t at)
     return text[at - 1] == ';' ? last + 1 : menu_next(last);
 }
 
+/** Whether `token` ends a command with parts while none is open in `s`. */
+static int script_stray(const struct script *s, int token)
+{
+    return s->depth == 0 && (token == SCRIPT_RIGHT || token == SCRIPT_FI || token == SCRIPT_DONE);
+}
+
+/* How many `}`, `fi` and `done` the last `script_read` met that end nothing. */
+static int script_strays;
+
 /**
  * Read `menu` from the line of `from` on, where a command may begin, and return
  * how much of it GRUB is through with at its end: all of it, or as far as the
@@ -1170,6 +1183,7 @@ static uint32_t script_read(uint32_t from, int one)
     uint32_t at = 0, begin = 0, len;
     int cut;
 
+    script_strays = 0;
     (void)script_text(from, text, menu_len, &len);
     cut = len > 0 && text[len - 1] != '\n';
     if (cut) {
@@ -1195,6 +1209,7 @@ static uint32_t script_read(uint32_t from, int one)
             return one ? from : menu_len;
         }
         if (rc != 0) {
+            script_strays += script_stray(&s, token);
             at = token == SCRIPT_LINE ? at : script_line(text, at) + 1;
             s.depth = cut && at == len ? s.depth : 0;
             s.at = AT_FIRST;
@@ -1243,44 +1258,23 @@ static uint32_t menu_mark(uint32_t from, const char *trial, const char *check)
     return a < b ? a : b;
 }
 
-/** Whether an entry that is not a block's begins in `menu` from the line of
- *  `from` on and before `to`. */
-static int menu_foreign(uint32_t from, uint32_t to)
-{
-    for (; from < to; from = menu_next(from)) {
-        if ((menu_at(from, "menuentry ") || menu_at(from, "submenu ")) && !menu_own(from)) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
 /**
  * Take each block out of `menu` that has lost its last line: its first line and
  * its own commands behind that, each as far as GRUB reads it, since what stayed
  * of one would be run at every start. GRUB runs what else stands there, such as
- * an entry that a person has put behind the block, and it stays. An older
- * `bootctl` wrote a menu over the one before it, and a cut there puts the end
- * of one block behind the start of the other: when the next of the four lines
- * is the other block's last one, all up to it goes, unless a person's entry is
- * in it.
+ * an entry that a person has put behind the block, and it stays.
  */
 static void menu_uncut(void)
 {
-    uint32_t at = 0, from, to, end, next;
+    uint32_t at = 0, from, to, next;
+    int trial;
 
     while ((from = menu_mark(at, TRIAL_BEGIN, FSCK_BEGIN)) < menu_len) {
         to = menu_next(from);
-        end = menu_mark(to, TRIAL_END, FSCK_END);
-        if (end >= menu_mark(to, TRIAL_BEGIN, FSCK_BEGIN)) {
-            end = menu_len;
-        }
-        at = menu_next(end);
-        if (end < menu_len && menu_at(end, menu_at(from, TRIAL_BEGIN) ? TRIAL_END : FSCK_END)) {
+        trial = menu_at(from, TRIAL_BEGIN);
+        at = menu_line(to, trial ? TRIAL_END : FSCK_END);
+        if (at < menu_mark(to, TRIAL_BEGIN, FSCK_BEGIN)) {
             continue;
-        }
-        if (end < menu_len && !menu_foreign(to, end)) {
-            to = at;
         }
         while (menu_own(to) && (next = script_read(to, 1)) > to) {
             to = next;
@@ -1293,7 +1287,10 @@ static void menu_uncut(void)
 /* What `menu_read` found in the slot that a person is to know: its kind, and
  * how its first line begins. */
 enum {
-    NOTE_JOINED /* a line without an end that a block's first command joined */
+    NOTE_JOINED, /* a line without an end that a block's first command joined */
+    NOTE_PIECE,  /* the rest of a block without its first line */
+    NOTE_ENTRY,  /* a whole entry before it, a person's perhaps, which stays */
+    NOTE_LOOSE   /* what is started at every start, a person's perhaps too */
 };
 #define NOTES_MAX 4
 static struct {
@@ -1301,6 +1298,7 @@ static struct {
     char text[64];
 } notes[NOTES_MAX];
 static int note_count;
+static int mend_count; /* how many things were left out that GRUB runs so */
 
 /** Note the line at `at` in `menu` as one of `kind`, a NOTE_ value. */
 static void menu_note(int kind, uint32_t at)
@@ -1318,20 +1316,270 @@ static void menu_note(int kind, uint32_t at)
     }
     notes[note_count].text[n] = '\0';
     notes[note_count++].kind = kind;
+    mend_count += kind == NOTE_JOINED || kind == NOTE_PIECE;
 }
 
 /** Print what `menu_read` noted to `out`. `mended` says that the slot has been
- *  written without it, as the next command that writes does. */
+ *  written without what is taken out, as the next command that writes does. */
 static void print_notes(FILE *out, int mended)
 {
-    const char *goes = mended ? "it is taken out" : "the next command that writes takes it out";
+    static const char *const says[] = {
+        "the line \"%s\" has no end, and GRUB takes the start of the block behind it for a part of "
+        "it and runs the rest at every start; ",
+        "from the line \"%s\" on there is the rest of a block that a loss of power cut; ",
+        "the entry \"%s\" before it may be of that block or a person's own; it stays",
+        "\"%s\" is started at every start with no menu shown; it may be the rest of an entry that "
+        "a "
+        "loss of power cut, or a person's own, and stays until bootctl config puts a menu in",
+    };
     int i;
 
     for (i = 0; i < note_count; i++) {
-        fprintf(out,
-                "bootctl: boot.cfg: the line \"%s\" has no end, and GRUB takes the start of the "
-                "block behind it for a part of it and runs the rest at every start; %s\n",
-                notes[i].text, goes);
+        fprintf(out, "bootctl: boot.cfg: ");
+        fprintf(out, says[notes[i].kind], notes[i].text);
+        fprintf(out, "%s\n",
+                notes[i].kind > NOTE_PIECE ? ""
+                : mended                   ? "it is taken out"
+                                           : "the next command that writes takes it out");
+    }
+}
+
+/* The lines of each block from the one before its last back to its first, as
+ * every version of `bootctl` has written them. A `*` stands for any text. */
+#define LINE_SEARCH "    search --no-floppy --fs-uuid --set=root *"
+#define LINE_GFX    "    if [ \"$grub_platform\" = pc ]; then set gfxpayload=auto; fi"
+#define LINE_ROOT   "    multiboot2 /boot/kernel rach2.rootimage=* rach2.slot=trialroot*"
+static const char *const trial_lines[] = {
+    "fi",
+    "    boot",
+    LINE_GFX,
+    LINE_ROOT,
+    LINE_SEARCH,
+    "    save_env next_entry",
+    "    set next_entry=",
+    "if [ \"${next_entry}\" = \"trialroot\" ]; then",
+    "}",
+    "    boot",
+    LINE_GFX,
+    LINE_ROOT,
+    LINE_SEARCH,
+    "menuentry \"*Rach2 once from the root image *\" --id trialroot {",
+    "# bootctl rootimage: one boot of a root image",
+    NULL,
+};
+#define TRIAL_IF_LINES 8  /* how many of them are the block's `if`, */
+#define TRIAL_COMMANDS 14 /* and how many that and its entry */
+static const char *const fsck_lines[] = {
+    "fi",
+    "    boot",
+    LINE_GFX,
+    "    module2 /boot/recovery.krffs",
+    "    multiboot2 /boot/recovery rach2.root=ram rach2.slot=recovery rach2.fsck=*",
+    LINE_SEARCH,
+    "    save_env *",
+    "    set *=*",
+    "if [ \"${*}\" = \"*\"* ]; then",
+    "# bootctl fsck: armed at *",
+    NULL,
+};
+
+/** Whether the `len` bytes at `p` are `form`, one of a block's lines. */
+static int line_is(const uint8_t *p, uint32_t len, const char *form)
+{
+    uint32_t i;
+
+    for (; *form != '\0' && *form != '*'; form++, p++, len--) {
+        if (len == 0 || *p != (uint8_t)*form) {
+            return 0;
+        }
+    }
+    if (*form == '\0' || form[1] == '\0') {
+        return *form != '\0' || len == 0;
+    }
+    for (i = 0; i <= len; i++) {
+        if (line_is(p + i, len - i, form + 1)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/**
+ * Whether the `len` bytes at `p` are the end of `form`, one of a block's lines.
+ * They begin in its own words, or in the text that a `*` stands for when enough
+ * of its own words come behind that to know them by, or always with `any`; but
+ * not in the last text of a line, which may be anything.
+ */
+static int line_ends(const uint8_t *p, uint32_t len, const char *form, int any)
+{
+    for (; *form != '\0' && strcmp(form, "*") != 0; form++) {
+        if ((any || *form != '*' || strlen(form) > 8) && line_is(p, len, form)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/** Where the line of `menu` begins that the byte before `at` is in. */
+static uint32_t line_start(uint32_t at)
+{
+    for (at--; at > 0 && menu[at - 1] != '\n'; at--) {
+    }
+    return at;
+}
+
+/** Where the text of the line of `menu` ends that ends before `at`. */
+static uint32_t line_stop(uint32_t line, uint32_t at)
+{
+    return at - 1 > line && menu[at - 2] == '\r' ? at - 2 : at - 1;
+}
+
+/** Whether `menu` has from `line` to `to` the start of one of `lines`, behind
+ *  the line that comes before it in the block. */
+static int line_begins(uint32_t line, uint32_t to, const char *const *lines)
+{
+    uint32_t before = line > 0 ? line_start(line) : 0, i;
+    int n;
+
+    for (n = 0; line > 0 && lines[n + 1] != NULL; n++) {
+        for (i = 0; line + i < to && lines[n][i] != '*'; i++) {
+            if (menu[line + i] != (uint8_t)lines[n][i]) {
+                break;
+            }
+        }
+        if ((line + i == to || lines[n][i] == '*') &&
+            line_is(menu + before, line_stop(before, line) - before, lines[n + 1])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/**
+ * Where in the line of `menu` from `line` to `end` the rest of `form` begins,
+ * one of a block's lines that a cut write left the end of, at a sector's start.
+ * What stands before it on the line goes with it when it is the `#` that filled
+ * the slot or bootctl's own. Returns `end` when there is no such rest.
+ */
+static uint32_t line_rest(uint32_t line, uint32_t end, const char *form)
+{
+    static const char own[] = "# bootctl ";
+    uint32_t pad = line, sector = end / BOOTSLOT_SECTOR * BOOTSLOT_SECTOR;
+    int ours;
+
+    if (sector < line) {
+        return end;
+    }
+    while (pad < sector && menu[pad] == '#') {
+        pad++;
+    }
+    ours = sector > line &&
+           (pad == sector || line_begins(line, sector, trial_lines) ||
+            line_begins(line, sector, fsck_lines) ||
+            (sector - line >= sizeof(own) - 1 && memcmp(menu + line, own, sizeof(own) - 1) == 0));
+    if (!line_ends(menu + sector, end - sector, form, ours)) {
+        return end;
+    }
+    return ours ? line : sector;
+}
+
+/**
+ * Take the rest of a block out of `menu` whose last line is at `end` and which
+ * has lost its first: the line, those of `lines` that stand before it in their
+ * order, and the end of one more. A `fi` or a `}` among them that ends a
+ * command before them has cut that command short, which goes too. Only the
+ * entry of a trial root whose first line alone is gone may be a person's, kept
+ * for good: it stays and is noted. With `begun` a first line stands somewhere
+ * before `end`, and only the end of a line that a write cut shows that it is
+ * another block's. Returns whether it took anything.
+ */
+static int menu_piece(uint32_t end, const char *const *lines, int begun)
+{
+    uint32_t at = end, line, stop, condition = end, open, len = menu_len;
+    int n, cut = 0;
+
+    for (n = 0; at > 0 && lines[n] != NULL; n++, at = line) {
+        condition = n == TRIAL_IF_LINES ? at : condition;
+        line = line_start(at);
+        stop = line_stop(line, at);
+        if (!line_is(menu + line, stop - line, lines[n])) {
+            open = line_rest(line, stop, lines[n]);
+            cut = open < stop;
+            at = cut ? open : at;
+            break;
+        }
+    }
+    if (begun && !cut) {
+        return 0;
+    }
+    if (lines == trial_lines && n == TRIAL_COMMANDS && !cut) {
+        line = at;
+        at = condition;
+    } else {
+        line = menu_len;
+        menu_len = at;
+        open = script_read(0, 0);
+        menu_len = len;
+        at = open < at ? open : at;
+    }
+    if (n > 0 || cut) {
+        menu_note(NOTE_PIECE, at);
+    }
+    if (line < at) {
+        menu_note(NOTE_ENTRY, line);
+    }
+    menu_take(at, menu_next(end));
+    return 1;
+}
+
+/** Take the rest of each block that has lost its first line out of `menu`
+ *  (`menu_piece`). An older `bootctl` wrote a menu over the one before it, and
+ *  a cut there left the end of the older one behind the start of the other. */
+static void menu_unpiece(void)
+{
+    uint32_t at = 0, end;
+    int trial;
+
+    while ((end = menu_mark(at, TRIAL_END, FSCK_END)) < menu_len) {
+        trial = menu_at(end, TRIAL_END);
+        if (!menu_piece(end, trial ? trial_lines : fsck_lines,
+                        menu_line(at, trial ? TRIAL_BEGIN : FSCK_BEGIN) < end)) {
+            at = menu_next(end);
+        }
+    }
+}
+
+/**
+ * Note the kernel that a `boot` in no command starts, when a `}`, `fi` or
+ * `done` that ends nothing comes behind it: all of it may be the rest of an
+ * entry whose start a loss of power took. GRUB starts that kernel at every
+ * start, while a `boot` with no kernel before it is only an error to it.
+ */
+static void menu_loose(void)
+{
+    static const char *const loads[] = {"multiboot", "linux", "chainloader"};
+    uint32_t at, next, p, load = menu_len, i;
+    int boot = 0;
+
+    (void)script_read(0, 0);
+    if (script_strays == 0) {
+        return;
+    }
+    for (at = 0; at < menu_len && (next = script_read(at, 1)) > at; at = next) {
+        if (script_strays > 0 && boot) {
+            menu_note(NOTE_LOOSE, load);
+            return;
+        }
+        for (p = at; p < next && (menu[p] == '#' || isspace(menu[p]));) {
+            p = menu[p] == '#' ? menu_next(p) : p + 1;
+        }
+        for (i = 0; i < sizeof(loads) / sizeof(loads[0]); i++) {
+            if (next - p > strlen(loads[i]) && memcmp(menu + p, loads[i], strlen(loads[i])) == 0) {
+                load = p;
+            }
+        }
+        boot |= load < menu_len && next - p > 4 && memcmp(menu + p, "boot", 4) == 0 &&
+                (isspace(menu[p + 4]) || menu[p + 4] == ';');
     }
 }
 
@@ -1368,13 +1616,15 @@ static void menu_unjoin(void)
  * no end, the user's or a block's, goes with all that was written behind it
  * since (`script_read`): GRUB takes that for a part of the open command and
  * runs none of it, as it would run no block put there now. A block that has
- * lost its last line, there or before, goes alone (`menu_uncut`). What makes
- * GRUB run a part of a block at every start is left out too, and noted
- * (`menu_unjoin`). Returns 0, or -1 with the reason in `errbuf`: the disk has
- * no slot, or it does not read.
+ * lost its last line, there or before, goes alone (`menu_uncut`), and so does
+ * one that has lost its first (`menu_unpiece`), and a line joined to a block
+ * (`menu_unjoin`); GRUB would run a part of the block at every start, and both
+ * are noted. Returns 0, or -1 with the reason in `errbuf`: the disk has no
+ * slot, or it does not read.
  */
 static int menu_read(void)
 {
+    unsigned int before;
     uint32_t len;
 
     if (!bs.have_menu) {
@@ -1391,16 +1641,20 @@ static int menu_read(void)
     }
     taken_count = 0;
     note_count = 0;
+    mend_count = 0;
     menu_len = bs.menu.size;
     while (menu_len > 0 && menu[menu_len - 1] == '#') {
         menu_len--;
     }
     do {
         len = menu_len;
+        before = takes;
+        menu_unpiece();
         menu_len = script_read(0, 0);
         menu_uncut();
-    } while (menu_len < len);
+    } while (menu_len < len || takes != before);
     menu_unjoin();
+    menu_loose();
     return 0;
 }
 
@@ -1431,7 +1685,7 @@ static int menu_load(void)
 
 /**
  * Find what to write at `at` in `menu`, a sector's start, so that GRUB is
- * through there with the command that begins at `from`: a token that no
+ * through there with what begins at `from`, a line's start: a token that no
  * command takes, behind the quote that is open, for which GRUB drops the
  * command, open parts and all. Behind a `#` on the same line it is a part of
  * the comment. Puts it in `stop` and returns its length, or 0 when a quoted
@@ -1493,17 +1747,18 @@ static int slot_comment(uint32_t from, uint32_t to, const uint8_t *want)
 {
     static uint8_t sector[BOOTSLOT_SECTOR];
     uint32_t first = from / BOOTSLOT_SECTOR, last = (to - 1) / BOOTSLOT_SECTOR, n, at, size, len;
+    uint32_t line = from > 0 && menu[from - 1] != '\n' ? line_start(from) : from;
     uint8_t stop[4];
 
     for (n = last; n > first; n--) {
-        if (script_stop(from, n * BOOTSLOT_SECTOR, stop) == 0) {
+        if (script_stop(line, n * BOOTSLOT_SECTOR, stop) == 0) {
             return 0;
         }
     }
     for (n = last; n > first; n--) {
         at = n * BOOTSLOT_SECTOR;
         size = to - at < BOOTSLOT_SECTOR ? to - at : BOOTSLOT_SECTOR;
-        len = script_stop(from, at, stop);
+        len = script_stop(line, at, stop);
         if (len > size) {
             continue;
         }
@@ -1576,7 +1831,7 @@ static int open_slot(void)
         return -1;
     }
     if (bs.have_menu && menu_read() == 0 && note_count > 0) {
-        print_notes(stderr, menu_store() == 0);
+        print_notes(stderr, mend_count == 0 || menu_store() == 0);
     }
     return 0;
 }
