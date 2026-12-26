@@ -13,6 +13,7 @@
 
 #include "fat32.h"
 
+#include "../io/inotify.h"
 #include "../mm/kheap.h"
 
 #include "../klog.h"
@@ -134,7 +135,7 @@ struct fat_mount {
     struct sleep_lock names;
     struct spinlock lock;
     struct fat_node *nodes;          /* the nodes in memory, from the heap */
-    uint32_t gone;                   /* the files removed while a node was in memory */
+    uint32_t gone;                   /* the files removed, modulo 2^32 */
     struct new_name nn;              /* the name a create, mkdir or rename is writing */
     uint8_t kept[BLOCK_SECTOR_SIZE]; /* the entries a rename in place replaces */
     struct fat_change change;        /* the entries a change of names writes */
@@ -423,17 +424,31 @@ static struct fat_node *node_find(struct fat_mount *fm, int is_dir, uint32_t dir
     return n;
 }
 
+/** Tell inotify that the file whose place was the entry `index` of the
+ * directory at `dir_cluster` has the place `to_index` of `to_cluster`, and with
+ * `swap` the file of that place the first one (`inotify_renumber`). Under
+ * `lock`, in the hold that moves the node. */
+static void file_renumbered(struct fat_mount *fm, uint32_t dir_cluster, uint32_t index,
+                            uint32_t to_cluster, uint32_t to_index, int swap)
+{
+    inotify_renumber(fm->mnt, fat_inode(0, 0, dir_cluster, index),
+                     fat_inode(0, 0, to_cluster, to_index), swap);
+}
+
 /** Whether a node is in memory for the entry that has just been freed, of a
  * directory at `first` or of a file at `index` of `dir_cluster`: 1 with the
  * node unlinked, whose last put frees the chain, and with a directory's parent
  * `up` held by it; or 0, for the caller to free the chain. A file takes another
  * `index`, since its inode number would else be that of the next file with the
- * entry. Under `names`, which keeps a lookup from making the node anew. */
+ * entry, and its watches go with it, also with no node, so that they hear
+ * nothing of that file. Under `names`, which keeps a lookup from making the
+ * node anew. */
 static int node_unlinks(struct fat_mount *fm, int is_dir, uint32_t dir_cluster, uint32_t index,
                         uint32_t first, struct fat_node *up)
 {
     uint32_t flags = spin_lock_irqsave(&fm->lock);
     struct fat_node *n = find_locked(fm, is_dir, dir_cluster, index, first);
+    uint32_t gone = INDEX_GONE | (fm->gone & ~INDEX_GONE);
 
     if (n) {
         n->unlinked = 1;
@@ -441,8 +456,12 @@ static int node_unlinks(struct fat_mount *fm, int is_dir, uint32_t dir_cluster, 
             ref_get(&up->refs);
             n->up = up;
         } else {
-            n->index = INDEX_GONE | (fm->gone++ & ~INDEX_GONE);
+            n->index = gone;
         }
+    }
+    if (!is_dir) {
+        fm->gone++;
+        file_renumbered(fm, dir_cluster, index, dir_cluster, gone, 0);
     }
     spin_unlock_irqrestore(&fm->lock, flags);
     return n != 0;
@@ -489,7 +508,9 @@ static int free_chain(struct fat_mount *fm, uint32_t first);
 /**
  * The `put` operation: drop a reference, and at the last one free the
  * node, with its chain when it is unlinked, and give back the hold a removed
- * directory has on its parent, which may be the last of that one too.
+ * directory has on its parent, which may be the last of that one too. The
+ * watches added since the removal end then, before the chain, whose first
+ * cluster is a directory's number, can be another's.
  *
  * The entry of an unlinked file went at the unlink, so a crash before the
  * chain is freed here leaks its clusters. Takes the mount's namespace lock
@@ -507,6 +528,9 @@ static void fat_put(struct vfs_mount *mnt, void *node)
             return;
         }
         up = n->up; /* a removal could set it until the node left */
+        if (n->unlinked && inotify_mount_watched(mnt)) {
+            inotify_gone(mnt, fat_inode(n->is_dir, n->first, n->dir_cluster, n->index));
+        }
         if (n->unlinked && n->first != 0) {
             vfs_ns_lock(mnt);
             free_chain(fm, n->first);
@@ -2853,21 +2877,17 @@ static int is_under(struct fat_mount *fm, uint32_t dir, uint32_t anc)
 
 /** Give the node `n`, held by the caller or NULL, the name `name11` with the
  * case bits `lower` in the entry `index` of the directory at `dir_cluster`,
- * once its file's entry is there. */
-static void node_moves(struct fat_mount *fm, struct fat_node *n, const uint8_t *name11,
-                       uint8_t lower, uint32_t dir_cluster, uint32_t index)
+ * once its file's entry is there. Under `lock`. */
+static void node_moves(struct fat_node *n, const uint8_t *name11, uint8_t lower,
+                       uint32_t dir_cluster, uint32_t index)
 {
-    uint32_t flags;
-
     if (!n) {
         return;
     }
-    flags = spin_lock_irqsave(&fm->lock);
     k_memcpy(n->name11, name11, 11);
     n->lower = lower;
     n->dir_cluster = dir_cluster;
     n->index = index;
-    spin_unlock_irqrestore(&fm->lock, flags);
 }
 
 /** The node in memory, held, of the file or directory of the short entry `sc`
@@ -2900,7 +2920,7 @@ static int rename_here(struct fat_mount *fm, struct fat_node *d, const struct fa
     const struct new_name *nn = &fm->nn;
     uint8_t raw[BLOCK_SECTOR_SIZE];
     uint8_t sum = fat32_short_sum(nn->name11);
-    uint32_t ord, n = 0;
+    uint32_t ord, flags, n = 0;
     int rc;
 
     for (ord = nn->entries; ord >= 1; ord--, n += 32) {
@@ -2918,7 +2938,9 @@ static int rename_here(struct fat_mount *fm, struct fat_node *d, const struct fa
         (void)fat_put_back(fm->dev, "vfat", off, fm->kept, n + 32);
         return rc;
     }
-    node_moves(fm, moved, nn->name11, nn->lower, dir_named(fm, d->first), src->index);
+    flags = spin_lock_irqsave(&fm->lock);
+    node_moves(moved, nn->name11, nn->lower, dir_named(fm, d->first), src->index);
+    spin_unlock_irqrestore(&fm->lock, flags);
     return 0;
 }
 
@@ -2959,6 +2981,21 @@ static int move_place(struct fat_mount *fm, const struct fat_move *m, uint32_t *
         (void)free_long_entries(fm, m->nd->first, start, *index);
     }
     return rc;
+}
+
+/** Move the source's node to the short entry `index` of `nd` that the rename
+ * `m` gave its file, whose name is in `fm->nn`, and a file's watches with it,
+ * also with no node. */
+static void source_moves(struct fat_mount *fm, const struct fat_move *m, uint32_t index)
+{
+    uint32_t to = dir_named(fm, m->nd->first);
+    uint32_t flags = spin_lock_irqsave(&fm->lock);
+
+    node_moves(m->node, fm->nn.name11, fm->nn.lower, to, index);
+    if (!(m->src->ent.raw[11] & ATTR_DIRECTORY)) {
+        file_renumbered(fm, dir_named(fm, m->od->first), m->src->index, to, index, 0);
+    }
+    spin_unlock_irqrestore(&fm->lock, flags);
 }
 
 /**
@@ -3012,7 +3049,7 @@ static int rename_moves(struct fat_mount *fm, const struct fat_move *m)
     if (m->dst) {
         rc = named_goes(fm, m->nd, m->dst);
     }
-    node_moves(fm, m->node, nn->name11, nn->lower, dir_named(fm, m->nd->first), index);
+    source_moves(fm, m, index);
     late = free_long_entries(fm, m->od->first, m->src->start, m->src->index);
     return rc != 0 ? rc : late;
 }
@@ -3218,10 +3255,27 @@ static int exchange_write(struct fat_mount *fm, const struct fat_side *a, const 
 }
 
 /** Move the node in memory of `from`'s file, if any, to the entry of `to`,
- * whose name it takes. */
-static void side_move(struct fat_mount *fm, const struct fat_side *from, const struct fat_side *to)
+ * whose name it takes. Under `lock`. */
+static void side_move(const struct fat_side *from, const struct fat_side *to)
 {
-    node_moves(fm, from->node, to->sc.ent.raw, to->sc.ent.raw[12], to->cluster, to->sc.index);
+    node_moves(from->node, to->sc.ent.raw, to->sc.ent.raw[12], to->cluster, to->sc.index);
+}
+
+/** Move the nodes of the exchanged `a` and `b` in one step, and each file's
+ * watches with it. A directory keeps its number, and leaves the one of its
+ * entry to the file that takes it. */
+static void sides_move(struct fat_mount *fm, const struct fat_side *a, const struct fat_side *b)
+{
+    uint32_t flags = spin_lock_irqsave(&fm->lock);
+
+    side_move(a, b);
+    side_move(b, a);
+    if (!side_is_dir(a)) {
+        file_renumbered(fm, a->cluster, a->sc.index, b->cluster, b->sc.index, !side_is_dir(b));
+    } else if (!side_is_dir(b)) {
+        file_renumbered(fm, b->cluster, b->sc.index, a->cluster, a->sc.index, 0);
+    }
+    spin_unlock_irqrestore(&fm->lock, flags);
 }
 
 /** Find the name `name` in the directory `dir` for an exchange, into `s`: 0,
@@ -3255,8 +3309,7 @@ static int exchange_sides(struct vfs_mount *mnt, struct fat_side *a, struct fat_
     b->node = scan_node(fm, b->cluster, &b->sc);
     rc = exchange_write(fm, a, b);
     if (rc == 0) {
-        side_move(fm, a, b);
-        side_move(fm, b, a);
+        sides_move(fm, a, b);
     }
     if (a->node) {
         fat_put(mnt, a->node);

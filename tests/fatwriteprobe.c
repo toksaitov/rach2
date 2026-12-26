@@ -3,8 +3,9 @@
  *
  * `fatwriteprobe write` mounts /dev/disk0p2 on /fw for writing and puts on
  * it a 64 KiB file of a pattern, a long-named file, a directory with a
- * file inside, a renamed file, a removed file, and a file that is fsynced;
- * then it unmounts cleanly. `fatwriteprobe readback`, on the next boot,
+ * file inside, a renamed file, a removed file, and a file that is fsynced,
+ * has an inotify watch follow a file through a rename (`watch_follows`), and
+ * unmounts cleanly. `fatwriteprobe readback`, on the next boot,
  * mounts the volume and requires every byte and name; the host reads the
  * same volume with mtools and the check. `fatwriteprobe crash` rewrites
  * two hundred files until the machine is killed, and says so once the first
@@ -55,6 +56,24 @@
 #define ENAMETOOLONG 36
 
 #define STATFS_MAGIC_VFAT 0x4d44
+
+/* inotify(7)'s numbers, asm-x86/unistd_32.h and unistd_64.h. */
+#if defined(__x86_64__)
+#define SYS_INOTIFY_ADD_WATCH 254
+#define SYS_INOTIFY_INIT1     294
+#else
+#define SYS_INOTIFY_ADD_WATCH 292
+#define SYS_INOTIFY_INIT1     332
+#endif
+
+#define IN_MODIFY      0x002
+#define IN_DELETE_SELF 0x400
+#define IN_NONBLOCK    04000
+
+/* The words of an event of a file, which no name follows, and which of them is
+ * the mask. */
+#define EVENT_WORDS 4
+#define EVENT_MASK  1
 
 /** exit(2) with `status`; does not return. */
 static void sys_exit(int status) __attribute__((noreturn));
@@ -177,6 +196,56 @@ static int read_file(const char *path, void *dst, int cap)
     return n < 0 ? n : total;
 }
 
+/** Read the events that the inotify instance `in` has queued: their masks in
+ * one, or 0 for none. */
+static unsigned events(int in)
+{
+    static unsigned queued[64 * EVENT_WORDS];
+    unsigned mask = 0;
+    int i, n;
+
+    n = syscall3(SYS_READ, in, (long)queued, sizeof(queued));
+    for (i = EVENT_MASK; i < n / (int)sizeof(queued[0]); i += EVENT_WORDS) {
+        mask |= queued[i];
+    }
+    return mask;
+}
+
+/** Require that a watch of a file hears of that file alone once a rename has
+ * given its directory entry to the next file, whose number is then the one that
+ * the first file had, and that its removal ends it. Both files are removed. */
+static void watch_follows(void)
+{
+    int in = syscall1(SYS_INOTIFY_INIT1, IN_NONBLOCK);
+    int fd;
+
+    if (write_file(FW "/watched.txt", "w", 1) != 0 ||
+        (fd = syscall3(SYS_OPEN, (long)FW "/watched.txt", O_WRONLY, 0)) < 0 ||
+        syscall3(SYS_INOTIFY_ADD_WATCH, in, (long)FW "/watched.txt", IN_MODIFY | IN_DELETE_SELF) <
+            0) {
+        fail("the watched file");
+    }
+    if (syscall2(SYS_RENAME, (long)FW "/watched.txt", (long)FW "/Sub Dir/moved.txt") != 0 ||
+        write_file(FW "/watched.txt", "other", 5) != 0) {
+        fail("the file in the place of the watched one");
+    }
+    if (events(in) != 0) {
+        fail("a watch told of the file that took its file's place");
+    }
+    if (syscall3(SYS_WRITE, fd, (long)"x", 1) != 1 || events(in) != IN_MODIFY) {
+        fail("a watch not told of a write to its file after a rename");
+    }
+    syscall1(SYS_CLOSE, fd);
+    if (syscall1(SYS_UNLINK, (long)FW "/watched.txt") != 0 || events(in) != 0) {
+        fail("a watch told of the removal of another file");
+    }
+    if (syscall1(SYS_UNLINK, (long)FW "/Sub Dir/moved.txt") != 0 ||
+        !(events(in) & IN_DELETE_SELF)) {
+        fail("a watch not told of its file's removal");
+    }
+    syscall1(SYS_CLOSE, in);
+}
+
 /** The `write` mode: mount the volume writable, make each file of the set,
  * and unmount it. */
 static void mode_write(void)
@@ -206,6 +275,7 @@ static void mode_write(void)
         syscall1(SYS_UNLINK, (long)FW "/gone.txt") != 0) {
         fail("the removed file");
     }
+    watch_follows();
     fd = syscall3(SYS_OPEN, (long)FW "/synced.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0 || syscall3(SYS_WRITE, fd, (long)"synced", 6) != 6 || syscall1(SYS_FSYNC, fd) != 0) {
         fail("the fsynced file");

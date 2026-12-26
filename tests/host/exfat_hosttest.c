@@ -2157,6 +2157,7 @@ static void undo_check(const char *what)
 }
 
 #include "fat_undo_rows.h"
+#include "fat_number_rows.h"
 
 /** Whether the file `name` of the root is on the mount with `size` bytes. */
 static int sized(const char *name, uint64_t size)
@@ -3312,6 +3313,14 @@ int main(int argc, char **argv)
         printf("exfat_hosttest: %s\n", fails == 0 ? "OK" : "failed");
         return fails != 0;
     }
+    if (argc > 1 && strcmp(argv[1], "--numbers-only") == 0) {
+        number_rows();
+        printf("exfat_hosttest: %s\n", fails == 0 ? "OK" : "failed");
+        if (fails == 0) {
+            fix_passed();
+        }
+        return fails != 0;
+    }
     if (argc > 1 && strcmp(argv[1], "--undo-only") == 0) {
         undo_rows();
         replace_rows();
@@ -3343,6 +3352,7 @@ int main(int argc, char **argv)
     mkdir_fail_row(0);
     mkdir_fail_row(1);
     undo_rows();
+    number_rows();
     replace_rows();
     full_set_rows();
     scan_cost_rows();

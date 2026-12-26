@@ -118,6 +118,7 @@ static volatile uint16_t file_wants[WATCH_SLOTS];
 static struct watch *by_wd[WATCH_SLOTS];
 static struct inotify *instances;
 static uint32_t cookies;
+static volatile uint32_t renumbers; /* `inotify_renumbers` */
 
 /** The slot of `by_file` for the file `ino` of the base mount `mnt`. */
 static uint32_t file_slot(const struct vfs_mount *mnt, uint64_t ino)
@@ -163,10 +164,8 @@ static void count_wants(const struct vfs_mount *mnt, uint64_t ino)
     file_wants[slot] = (uint16_t)(wants & IN_ALL_EVENTS);
 }
 
-/** Put `w`, whose owner, file, descriptor and mask are set, at the head of
- * its file's chain, its descriptor's chain and its instance's list, and
- * count it. */
-static void link_watch(struct watch *w)
+/** Put `w` at the head of its file's chain. */
+static void file_link(struct watch *w)
 {
     struct watch **head = &by_file[file_slot(w->mnt, w->ino)];
 
@@ -176,6 +175,25 @@ static void link_watch(struct watch *w)
         (*head)->fprev = &w->fnext;
     }
     *head = w;
+}
+
+/** Take `w` off its file's chain. */
+static void file_unlink(struct watch *w)
+{
+    *w->fprev = w->fnext;
+    if (w->fnext) {
+        w->fnext->fprev = w->fprev;
+    }
+}
+
+/** Put `w`, whose owner, file, descriptor and mask are set, at the head of
+ * its file's chain, its descriptor's chain and its instance's list, and
+ * count it. */
+static void link_watch(struct watch *w)
+{
+    struct watch **head;
+
+    file_link(w);
     head = &by_wd[wd_slot(w->owner, w->wd)];
     w->wnext = *head;
     w->wprev = head;
@@ -201,10 +219,7 @@ static void link_watch(struct watch *w)
  * `w`'s successor goes on. */
 static void free_watch(struct watch *w)
 {
-    *w->fprev = w->fnext;
-    if (w->fnext) {
-        w->fnext->fprev = w->fprev;
-    }
+    file_unlink(w);
     *w->wprev = w->wnext;
     if (w->wnext) {
         w->wnext->wprev = w->wprev;
@@ -324,17 +339,109 @@ static int deliver(struct watch *w, uint32_t mask, uint32_t cookie, const char *
     return 0;
 }
 
-void inotify_file(struct vfs_mount *mnt, uint64_t ino, uint32_t mask)
+/** Tell the watches of the file `ino` of `mnt` of `mask`. Under
+ * `watch_lock`. */
+static void file_told(struct vfs_mount *mnt, uint64_t ino, uint32_t mask)
 {
     const struct vfs_mount *base = vfs_mount_base(mnt);
     struct watch *w, *next;
-    uint32_t flags = spin_lock_irqsave(&watch_lock);
 
     for (w = by_file[file_slot(base, ino)]; w; w = next) {
         next = w->fnext;
         if (w->mnt == base && w->ino == ino) {
             (void)deliver(w, mask | (w->isdir ? IN_ISDIR : 0u), 0, NULL);
         }
+    }
+}
+
+void inotify_file(struct vfs_mount *mnt, uint64_t ino, uint32_t mask)
+{
+    uint32_t flags = spin_lock_irqsave(&watch_lock);
+
+    file_told(mnt, ino, mask);
+    spin_unlock_irqrestore(&watch_lock, flags);
+}
+
+/** `inotify_file` for a number that was read after `inotify_renumbers` gave
+ * `seen`: 1, or 0 with nobody told when a file has taken another number since,
+ * and the caller reads it again. */
+static int file_told_since(struct vfs_mount *mnt, uint64_t ino, uint32_t mask, uint32_t seen)
+{
+    uint32_t flags = spin_lock_irqsave(&watch_lock);
+    int still = seen == renumbers;
+
+    if (still) {
+        file_told(mnt, ino, mask);
+    }
+    spin_unlock_irqrestore(&watch_lock, flags);
+    return still;
+}
+
+void inotify_node(struct vfs_mount *mnt, void *node, uint32_t mask)
+{
+    struct vfs_stat st;
+    uint32_t seen;
+
+    do {
+        seen = inotify_renumbers();
+        if (vfs_getattr(mnt, node, &st) != 0) {
+            return;
+        }
+    } while (!file_told_since(mnt, st.ino, mask, seen));
+}
+
+uint32_t inotify_renumbers(void)
+{
+    return renumbers;
+}
+
+/** Take the watches of the file `ino` of the base mount `mnt` off their chain:
+ * a list by `fnext`, the last of them first. Under `watch_lock`. */
+static struct watch *file_take(const struct vfs_mount *mnt, uint64_t ino)
+{
+    struct watch *w, *next, *taken = NULL;
+
+    for (w = by_file[file_slot(mnt, ino)]; w; w = next) {
+        next = w->fnext;
+        if (w->mnt == mnt && w->ino == ino) {
+            file_unlink(w);
+            w->fnext = taken;
+            taken = w;
+        }
+    }
+    count_wants(mnt, ino);
+    return taken;
+}
+
+/** Give the watches `w` that `file_take` took from `mnt` the number `ino`, in
+ * the order they had. Under `watch_lock`. */
+static void file_give(const struct vfs_mount *mnt, struct watch *w, uint64_t ino)
+{
+    struct watch *next;
+
+    for (; w; w = next) {
+        next = w->fnext;
+        w->ino = ino;
+        file_link(w);
+    }
+    count_wants(mnt, ino);
+}
+
+/** The count moves first, so that who reads it after may read only the new
+ * number, whose lock the caller holds, and who reads `file_wants` meanwhile
+ * finds it moved. */
+void inotify_renumber(struct vfs_mount *mnt, uint64_t was, uint64_t now, int swap)
+{
+    const struct vfs_mount *base = vfs_mount_base(mnt);
+    struct watch *out, *back;
+    uint32_t flags = spin_lock_irqsave(&watch_lock);
+
+    renumbers++;
+    if (inotify_mount_watched(base)) {
+        out = file_take(base, was);
+        back = swap ? file_take(base, now) : NULL;
+        file_give(base, out, now);
+        file_give(base, back, was);
     }
     spin_unlock_irqrestore(&watch_lock, flags);
 }
@@ -360,10 +467,21 @@ int inotify_mount_watched(const struct vfs_mount *mnt)
     return mnt && *(volatile const int *)&vfs_mount_base(mnt)->inotify_watched != 0;
 }
 
+/** The number of the file of a mount that `ofd` is open on: the one it had at
+ * the open, or on a type where that is its place (`vfs_numbers_move`) the one
+ * it has now. */
+static uint64_t desc_ino(const struct open_file *ofd)
+{
+    struct vfs_stat st;
+
+    return vfs_numbers_move(ofd->vmnt) && vfs_getattr(ofd->vmnt, ofd->vnode, &st) == 0 ? st.ino
+                                                                                       : ofd->ino;
+}
+
 int inotify_desc_wanted(const struct open_file *ofd, uint32_t mask)
 {
     const struct vfs_mount *mnt = ofd->vmnt;
-    uint32_t wants;
+    uint32_t wants, seen;
 
     if (!mnt) {
         return inotify_mount_watched(ofd->dev_mnt ? ofd->dev_mnt : ofd->synth_mnt);
@@ -372,7 +490,10 @@ int inotify_desc_wanted(const struct open_file *ofd, uint32_t mask)
         return 0;
     }
     mnt = vfs_mount_base(mnt);
-    wants = file_wants[file_slot(mnt, ofd->ino)];
+    do {
+        seen = inotify_renumbers();
+        wants = file_wants[file_slot(mnt, desc_ino(ofd))];
+    } while (seen != inotify_renumbers());
     if (ofd->leaf) {
         wants |= file_wants[file_slot(mnt, ofd->parent_ino)];
     }
@@ -386,7 +507,7 @@ struct vfs_mount *inotify_desc_file(const struct open_file *ofd, uint64_t *ino)
     struct vfs_stat st;
 
     if (ofd->vmnt) {
-        *ino = ofd->ino;
+        *ino = desc_ino(ofd);
         return ofd->vmnt;
     }
     if (!inotify_mount_watched(mnt) || vfs_getattr(mnt, node, &st) != 0 ||
@@ -401,15 +522,18 @@ void inotify_desc(struct open_file *ofd, uint32_t mask)
 {
     struct vfs_mount *mnt;
     uint64_t ino;
+    uint32_t seen;
 
     if (!ofd || !inotify_watches) {
         return;
     }
-    mnt = inotify_desc_file(ofd, &ino);
-    if (!inotify_mount_watched(mnt)) {
-        return;
-    }
-    inotify_file(mnt, ino, mask);
+    do {
+        seen = inotify_renumbers();
+        mnt = inotify_desc_file(ofd, &ino);
+        if (!inotify_mount_watched(mnt)) {
+            return;
+        }
+    } while (!file_told_since(mnt, ino, mask, seen));
     if (ofd->leaf) {
         inotify_child(mnt, ofd->parent_ino, ofd->leaf,
                       mask | ((ofd->watch_flags & OFD_WATCH_DIR) ? IN_ISDIR : 0u), 0);
@@ -720,7 +844,8 @@ static int32_t add_watch(struct inotify *in, struct watch *made, uint32_t mask, 
     return made->wd;
 }
 
-int32_t inotify_watch(int fd, struct vfs_mount *mnt, uint64_t ino, int isdir, uint32_t mask)
+int32_t inotify_watch(int fd, struct vfs_mount *mnt, uint64_t ino, int isdir, uint32_t mask,
+                      uint32_t seen)
 {
     fd_entry_t *e = fd_get(current_proc->fds, fd);
     struct watch *w;
@@ -740,7 +865,7 @@ int32_t inotify_watch(int fd, struct vfs_mount *mnt, uint64_t ino, int isdir, ui
     w->isdir = isdir;
     w->mask = mask & (IN_ALL_EVENTS | IN_ONESHOT | IN_EXCL_UNLINK);
     flags = spin_lock_irqsave(&watch_lock);
-    rc = add_watch((struct inotify *)e->priv, w, mask, &used);
+    rc = seen == renumbers ? add_watch((struct inotify *)e->priv, w, mask, &used) : -EAGAIN;
     spin_unlock_irqrestore(&watch_lock, flags);
     if (!used) {
         kfree(w);

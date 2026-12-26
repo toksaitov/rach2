@@ -81,10 +81,12 @@ or one that
 made reports of itself.
 .It Dv IN_MOVE_SELF
 A rename of it.
+A rename to the name it has, or to another link of the same file, changes
+nothing and reports nothing.
 .It Dv IN_DELETE_SELF
 The removal of its last link, or of the directory.
-On ext2 a watch added after that, through a descriptor still open on the
-file, reports it at the last close.
+On ext2, FAT32 and exFAT a watch added after that, through a descriptor
+still open on the file, reports it at the last close.
 .El
 .Pp
 A watch of a directory reports the same of the directory, and these of
@@ -161,9 +163,9 @@ reach the watch of its directory through the name a call gave, and
 through a descriptor only when it was opened while a watch existed, so a
 file opened before any watch existed, and one whose attributes a call
 changes through a symbolic link, are reported to the file's own
-watches alone; and a watch is found by the
-file's inode number, which a rename changes on a FAT volume, so a watch
-of a file there does not follow it.
+watches alone; and after a rename the events through a descriptor opened
+before it reach the watch of the directory that the file was in, under
+the name that it had there.
 .Sh RETURN VALUES
 .Fn inotify_init ,
 .Fn inotify_init1

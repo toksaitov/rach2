@@ -3407,6 +3407,7 @@ static void undo_check(const char *what)
 }
 
 #include "fat_undo_rows.h"
+#include "fat_number_rows.h"
 
 /* The neighbour of `neighbour_rows`: a file of this many cache blocks. */
 #define NEIGHBOUR_BLOCKS 64u
@@ -3706,6 +3707,14 @@ int main(int argc, char **argv)
         printf("fat32_hosttest: %s\n", fails == 0 ? "OK" : "failed");
         return fails != 0;
     }
+    if (argc > 1 && streq(argv[1], "--numbers-only")) {
+        number_rows();
+        printf("fat32_hosttest: %s\n", fails == 0 ? "OK" : "failed");
+        if (fails == 0) {
+            fix_passed();
+        }
+        return fails != 0;
+    }
     if (argc > 1 && streq(argv[1], "--undo-only")) {
         undo_rows();
         printf("fat32_hosttest: %s\n", fails == 0 ? "OK" : "failed");
@@ -3739,6 +3748,7 @@ int main(int argc, char **argv)
     mkdir_fail_row(0);
     mkdir_fail_row(1);
     undo_rows();
+    number_rows();
     check(sleep_locks_held == 0, "every lock is given back");
     if (fails == 0) {
         printf("fat32_hosttest: OK\n");

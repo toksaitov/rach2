@@ -1706,13 +1706,15 @@ int inotify_is(int fd)
 }
 
 /** Add no watch: EINVAL. */
-int32_t inotify_watch(int fd, struct vfs_mount *mnt, uint64_t ino, int isdir, uint32_t mask)
+int32_t inotify_watch(int fd, struct vfs_mount *mnt, uint64_t ino, int isdir, uint32_t mask,
+                      uint32_t seen)
 {
     (void)fd;
     (void)mnt;
     (void)ino;
     (void)isdir;
     (void)mask;
+    (void)seen;
     return -EINVAL;
 }
 
@@ -6476,6 +6478,20 @@ void inotify_file(struct vfs_mount *mnt, uint64_t ino, uint32_t mask)
     (void)mnt;
     (void)ino;
     (void)mask;
+}
+
+/** No row's file is watched. */
+void inotify_node(struct vfs_mount *mnt, void *node, uint32_t mask)
+{
+    (void)mnt;
+    (void)node;
+    (void)mask;
+}
+
+/** No file changes its number: 0. */
+uint32_t inotify_renumbers(void)
+{
+    return 0;
 }
 
 /** The file model has no parent watches to notify. */

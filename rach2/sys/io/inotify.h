@@ -89,6 +89,25 @@ extern int inotify_max_queued_events;
  * is added for a watch of a directory. */
 void inotify_file(struct vfs_mount *mnt, uint64_t ino, uint32_t mask);
 
+/** `inotify_file` for the file `node` of `mnt`, which the caller holds, by the
+ * number it has at that moment, on a type where a rename changes it too
+ * (`inotify_renumber`). Reads the node's attributes, which may sleep. */
+void inotify_node(struct vfs_mount *mnt, void *node, uint32_t mask);
+
+/**
+ * The file of `mnt` that had the number `was` has `now` from here on, and with
+ * `swap` the file that had `now` has `was`: their watches go with them. Without
+ * `swap` no file has `now` any more. A type whose numbers are its files' places
+ * (`vfs_numbers_move`) calls it in the hold of the spinlock its `getattr` reads
+ * the number under in which the number changes, so that an event of either file
+ * meanwhile finds its own watches. Takes inotify's lock alone.
+ */
+void inotify_renumber(struct vfs_mount *mnt, uint64_t was, uint64_t now, int swap);
+
+/** The calls of `inotify_renumber` so far, modulo 2^32: a file's number read
+ * after it is the file's still while the count stands. */
+uint32_t inotify_renumbers(void);
+
 /** An event of the entry `name` of the directory `dir_ino` of `mnt`, to the
  * directory's watches, with `cookie` pairing the two events of a move. */
 void inotify_child(struct vfs_mount *mnt, uint64_t dir_ino, const char *name, uint32_t mask,
@@ -129,11 +148,14 @@ int inotify_is(int fd);
  * Add the watch the caller's `inotify_add_watch` resolved to the instance
  * at `fd`: the file `ino` of `mnt`, a directory when `isdir`, for the events
  * of `mask`. A second watch of the same file by the same instance changes
- * the first, whose descriptor it returns. Returns the watch descriptor,
- * -EINVAL when `fd` is not an instance, -EEXIST under IN_MASK_CREATE for a
- * file already watched, -ENOSPC past the user's watches, or -ENOMEM.
+ * the first, whose descriptor it returns. `ino` was read after
+ * `inotify_renumbers` gave `seen`. Returns the watch descriptor, -EINVAL when
+ * `fd` is not an instance, -EEXIST under IN_MASK_CREATE for a file already
+ * watched, -ENOSPC past the user's watches, -ENOMEM, or -EAGAIN when a file has
+ * taken another number since `seen`, and the caller reads it again.
  */
-int32_t inotify_watch(int fd, struct vfs_mount *mnt, uint64_t ino, int isdir, uint32_t mask);
+int32_t inotify_watch(int fd, struct vfs_mount *mnt, uint64_t ino, int isdir, uint32_t mask,
+                      uint32_t seen);
 
 /** inotify_init1(2) takes the flags IN_NONBLOCK and IN_CLOEXEC, and
  * inotify_init(2) none. Returns the descriptor of a new instance, -EINVAL

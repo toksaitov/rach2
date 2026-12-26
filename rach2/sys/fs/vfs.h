@@ -1540,6 +1540,11 @@ struct vfs_mount *vfs_root_mount(void);
  * lock. */
 void vfs_root_forget_names(void);
 
+/** Whether the inode number of a file of `m` is its place in a directory,
+ * which a rename and a removal change: on FAT32 and exFAT, whose drivers tell
+ * inotify of each change (`inotify_renumber`). A directory's number stays. */
+int vfs_numbers_move(const struct vfs_mount *m);
+
 /** Add `delta` to the count of inotify watches on the base mount `m`
  * (`inotify_watched`), whose record the table holds. Takes
  * `mount_table_lock`. */

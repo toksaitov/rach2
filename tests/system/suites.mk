@@ -877,10 +877,11 @@ $(LOAD_DISK): $(MKMBR)
 # case of tests/cases/machine.conload.json, which etude runs on a copy of the
 # load suite's disk, and has no target here.
 
-# `tests/run fatwrite`: FAT32 written from a program, read back after a
-# reboot, judged by the host's walk, mtools and fsck.fat where the host has
-# it, taken through a crash and its repair, written from BusyBox, and written
-# by two processes under the lag. They are the machine cases of
+# `tests/run fatwrite`: FAT32 written from a program, with an inotify watch
+# that follows a file through a rename, read back after a reboot, judged by
+# the host's walk, mtools and fsck.fat where the host has it, taken through a
+# crash and its repair, written from BusyBox, and written by two processes
+# under the lag. They are the machine cases of
 # tests/cases/machine.fatwrite.json, which etude runs, and have no target
 # here. Each case boots a private copy of this disk: the test disk with an
 # empty FAT32 volume of 14 MiB in its second partition, at sector 100352.

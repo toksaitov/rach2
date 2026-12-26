@@ -96,6 +96,29 @@ int vfs_ns_held_by_caller(void)
     return 0;
 }
 
+/** No file is watched: the change of a file's number tells nobody. */
+void inotify_renumber(struct vfs_mount *mnt, uint64_t was, uint64_t now, int swap)
+{
+    (void)mnt;
+    (void)was;
+    (void)now;
+    (void)swap;
+}
+
+/** No file is watched. */
+int inotify_mount_watched(const struct vfs_mount *mnt)
+{
+    (void)mnt;
+    return 0;
+}
+
+/** No file is watched: the end of one tells nobody. */
+void inotify_gone(struct vfs_mount *mnt, uint64_t ino)
+{
+    (void)mnt;
+    (void)ino;
+}
+
 /** A failed device request: ignored. */
 void vfs_device_failed(block_device_t *d, uint64_t lba, int rc)
 {

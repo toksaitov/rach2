@@ -15797,8 +15797,9 @@ static int32_t watch_synth(const struct vpath *vp, const struct synth_owner *own
  * Add a watch of the file `ref`, which the caller holds, for the events of
  * `mask` to the inotify instance at `fd`: the watch's descriptor or a negative
  * errno. The path named a directory by its end with `dir`. The hold on the file
- * keeps its number, so that the last name that goes meanwhile ends the watch
- * once the hold is given back (`inotify_gone`). May sleep.
+ * keeps its number, or on a type where a rename changes it has the watch
+ * follow (`inotify_renumber`), so that the last name that goes meanwhile ends
+ * the watch once the hold is given back (`inotify_gone`). May sleep.
  */
 static int32_t watch_node(int fd, const struct vfs_ref *ref, int dir, uint32_t mask)
 {
@@ -15806,19 +15807,27 @@ static int32_t watch_node(int fd, const struct vfs_ref *ref, int dir, uint32_t m
     int follow = dir || !(mask & IN_DONT_FOLLOW);
     struct vfs_stat st;
     uint64_t ino = 0;
+    uint32_t seen;
     int isdir = 0;
     int32_t rc;
 
     dir = dir || (mask & IN_ONLYDIR);
-    if (vp) {
-        rc = watch_synth(vp, vfs_proc_dir_owner(ref), follow, dir, &ino, &isdir);
-    } else {
-        rc = vfs_getattr(ref->mnt, ref->node, &st);
-        ino = st.ino;
-        isdir = (st.mode & S_IFMT) == S_IFDIR;
-        rc = rc != 0 ? rc : dir && !isdir ? -ENOTDIR : cred_access_attrs(ref, &st, CRED_R, 0);
-    }
-    return rc != 0 ? rc : inotify_watch(fd, ref->mnt, ino, isdir, mask);
+    do {
+        seen = inotify_renumbers();
+        if (vp) {
+            rc = watch_synth(vp, vfs_proc_dir_owner(ref), follow, dir, &ino, &isdir);
+        } else {
+            rc = vfs_getattr(ref->mnt, ref->node, &st);
+            ino = st.ino;
+            isdir = (st.mode & S_IFMT) == S_IFDIR;
+            rc = rc != 0 ? rc : dir && !isdir ? -ENOTDIR : cred_access_attrs(ref, &st, CRED_R, 0);
+        }
+        if (rc != 0) {
+            return rc;
+        }
+        rc = inotify_watch(fd, ref->mnt, ino, isdir, mask, seen);
+    } while (rc == -EAGAIN);
+    return rc;
 }
 
 /** `watch_node`, into `*rc`, of the file or directory that the descriptor of
@@ -17308,7 +17317,7 @@ static int32_t truncate_ref(struct vfs_ref *ref, long long length, const struct 
     if ((rc == 0 || own) && vfs_getattr(desc->vmnt, desc->vnode, &now) == 0) {
         truncate_pages(desc, now.ino, (uint64_t)length, rc);
         if (rc == 0 && inotify_watches) {
-            inotify_file(desc->vmnt, now.ino, IN_MODIFY);
+            inotify_node(desc->vmnt, desc->vnode, IN_MODIFY);
         }
     }
     file_unlock(&file, own);
