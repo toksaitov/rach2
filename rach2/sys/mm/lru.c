@@ -174,16 +174,18 @@ static uint32_t lru_shrinker_scan(struct mem_shrinker *s, struct mem_shrink_cont
 
 static struct mem_shrinker _shrinker = MEM_SHRINKER_INIT("lru", NULL, lru_shrinker_scan, NULL);
 
-/** Make the shadow table, two slots for each frame, since a page evicted
- * later takes the slot of any it hashes with, in a power of two of slots
- * within LRU_SHADOWS_SHARE of the heap's region, or none when the heap has
- * no room for it. A refault is recent only within as many evictions as
- * memory holds pages (`shadow_recent`), so a table for fewer forgets the
- * evictions of a working set larger than it, whose faults then count as no
- * stall and no read back, where Linux, whose shadows the page cache and the
- * swap cache keep, finds them. */
-static void shadows_init(size_t frames)
+/** Make the shadow table, two slots for each frame the allocator manages, since
+ * a page evicted later takes the slot of any it hashes with, in a power of two
+ * of slots within LRU_SHADOWS_SHARE of the heap's region, or none when the heap
+ * has no room for it. The kernel's own frames and the holes between the ranges
+ * of memory hold no page that is evicted. A refault is recent only within as
+ * many evictions as memory holds pages (`shadow_recent`), so a table for fewer
+ * forgets the evictions of a working set larger than it, whose faults then
+ * count as no stall and no read back, where Linux, whose shadows the page cache
+ * and the swap cache keep, finds them. */
+static void shadows_init(void)
 {
+    size_t frames = frame_total_count();
     uint32_t n = 1, pages;
     uint32_t most =
         kheap_region_pages() / LRU_SHADOWS_SHARE * (PAGE_SIZE / sizeof(struct lru_shadow));
@@ -235,7 +237,7 @@ void lru_init(size_t frames)
     k_memset(links, 0, (size_t)link_pages * PAGE_SIZE);
     k_memset(state, 0, (size_t)state_pages * PAGE_SIZE);
     k_memset(held, 0, (size_t)state_pages * PAGE_SIZE);
-    shadows_init(frames);
+    shadows_init();
     for (i = 0; i < NR_CPUS; i++) {
         spin_lock_init(&_batches[i].lock, "lru_batch");
     }
