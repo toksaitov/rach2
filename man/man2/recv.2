@@ -1,4 +1,4 @@
-.Dd December 25, 2026
+.Dd December 27, 2026
 .Dt RECV 2
 .Os
 .Sh NAME
@@ -610,6 +610,11 @@ exceeds 1024, or a buffer's length is negative as a signed size; or
 found no urgent byte to read.
 .It Er ENETUNREACH
 A stream connection timed out while its local address was gone.
+.It Er ENOMEM
+.Dv MSG_PEEK
+found no memory free for the descriptors of a message, after a wait of four
+seconds at most.
+The message is still queued.
 .It Er ENOTSOCK
 .Fa fd
 does not refer to a socket.

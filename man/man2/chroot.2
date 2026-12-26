@@ -1,4 +1,4 @@
-.Dd November 10, 2026
+.Dd December 27, 2026
 .Dt CHROOT 2
 .Os
 .Sh NAME
@@ -163,7 +163,10 @@ does not exist, or
 .Fa path
 is empty.
 .It Bq Er ENOMEM
-The kernel had no memory for the path.
+No memory was free for the path of the new root or of the working directory,
+after a wait of four seconds at most for what the kernel can take back from
+its caches.
+Neither directory has changed.
 .It Bq Er ENOTDIR
 .Fa path ,
 or a component of it, is not a directory.

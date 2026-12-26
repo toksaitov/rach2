@@ -132,6 +132,10 @@ While the machine or the writer's memory group is short of memory, a write
 below the limit and a store into a mapping wait until there is some, as on
 Linux, and only a write that can get none fails, with
 .Er ENOMEM .
+The making of a file, a directory, a link or a node waits so too, for four
+seconds at most, and then fails with
+.Er ENOSPC
+when it was the file's own record that had no room, as on Linux.
 A page that
 .Pa vm/overcommit_memory
 refuses

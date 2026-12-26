@@ -1,4 +1,4 @@
-.Dd December 23, 2026
+.Dd December 27, 2026
 .Dt UNIX 7
 .Os
 .Sh NAME
@@ -183,7 +183,8 @@ Descriptors for which the receiver's control buffer has no room are
 closed, and
 .Dv MSG_CTRUNC
 is set; so are the rest once the receiver has no free descriptor below
-its limit or the kernel heap has no room for one, and the receive still
+its limit, or no memory is free for one after a wait of four seconds at most
+for what the kernel can take back from its caches, and the receive still
 succeeds, as on Linux.
 Sockets whose last descriptors are in messages on each other's queues, as
 those of two that were sent over each other and then closed, can no longer

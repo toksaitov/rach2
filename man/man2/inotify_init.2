@@ -1,4 +1,4 @@
-.Dd December 26, 2026
+.Dd December 27, 2026
 .Dt INOTIFY_INIT 2
 .Os
 .Sh NAME
@@ -139,6 +139,8 @@ again, so a file written many times between two reads is one
 An instance queues 16384 events at most; the next is lost, and one
 .Dv IN_Q_OVERFLOW
 event with descriptor \-1 says so.
+An event for which no memory is free takes one of 64 places that the kernel
+keeps for this, and is lost in the same way once these are used.
 .Xr poll 2
 and
 .Xr epoll 2
