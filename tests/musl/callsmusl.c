@@ -80,14 +80,15 @@
  * as Linux's pipe_read answers before its copy. A pty master
  * reads the slave's last output and then EIO once the slave has closed.
  * posix_fallocate gives a file in /dev/shm its pages, the size and the blocks
- * of the range, and answers EOPNOTSUPP for a file of KRFFS or of /proc open for
- * writing, after which glibc's writes the range itself, EBADF for one open only
- * for reading, EINVAL for a length of 0, ESPIPE for a pipe, and EOPNOTSUPP for
- * a mode Linux does not take before the check that the descriptor is open for
- * writing. adjtimex reads an unsynchronized clock with its 10 ms tick, and
- * clock_adjtime of CLOCK_MONOTONIC is EOPNOTSUPP. The extended attribute calls
- * find the file: an empty list, EOPNOTSUPP for an unsupported file system or
- * ENODATA on ext2 for a missing user value, and ENOENT for a missing file.
+ * of the range, which are a hole to lseek until they are written, and answers
+ * EOPNOTSUPP for a file of KRFFS or of /proc open for writing, after which
+ * glibc's writes the range itself, EBADF for one open only for reading, EINVAL
+ * for a length of 0, ESPIPE for a pipe, and EOPNOTSUPP for a mode Linux does
+ * not take before the check that the descriptor is open for writing. adjtimex
+ * reads an unsynchronized clock with its 10 ms tick, and clock_adjtime of
+ * CLOCK_MONOTONIC is EOPNOTSUPP. The extended attribute calls find the file:
+ * an empty list, EOPNOTSUPP for an unsupported file system or ENODATA on ext2
+ * for a missing user value, and ENOENT for a missing file.
  * readahead and posix_fadvise accept a regular file, and posix_fadvise fails on
  * a pipe with ESPIPE. setitimer's ITIMER_VIRTUAL and ITIMER_PROF post SIGVTALRM
  * and SIGPROF as the process spins, and getitimer reports the interval; so do
@@ -137,9 +138,10 @@
  * `vmsplice-nonblock`, `vmsplice-ebadf`, `vmsplice-einval`,
  * `pipe-read-null-eagain`, `pipe-read-null-eof`, `pty-hangup-eio`,
  * `fallocate-krffs`, `fallocate-ebadf`, `fallocate-einval`, `fallocate-espipe`,
- * `fallocate-mode`, `fallocate-proc`, `fallocate-shm`, `adjtimex`,
- * `clock-adjtime`, `listxattr`, `getxattr-absent`, `lsetxattr-enoent`,
- * `readahead-fadvise`, `fadvise-espipe`, `noctty-session`, `maxrss-self`,
+ * `fallocate-mode`, `fallocate-proc`, `fallocate-shm`, `fallocate-hole`,
+ * `adjtimex`, `clock-adjtime`, `listxattr`, `getxattr-absent`,
+ * `lsetxattr-enoent`, `readahead-fadvise`, `fadvise-espipe`,
+ * `noctty-session`, `maxrss-self`,
  * `maxrss-child`, `udp-refused`, `setgid-file`, `setgid-dir`,
  * `privacy-other-root`, `privacy-own-maps`, `privacy-kept-dirs`,
  * `privacy-kept-opens`, `privacy-dumpable`, `privacy-kept-files`,
@@ -2359,10 +2361,53 @@ static int reserves_shm(void)
     return 0;
 }
 
+/** Whether the file `fd` has its first data at or after `from` at `data`, or
+ * none for -1, and the hole behind it at `hole`. */
+static int data_lies(int fd, off_t from, off_t data, off_t hole)
+{
+    off_t at = lseek(fd, from, SEEK_DATA);
+
+    return data < 0 ? at == -1 && errno == ENXIO : at == data && lseek(fd, at, SEEK_HOLE) == hole;
+}
+
+/**
+ * Check that the pages posix_fallocate gives a file in /dev/shm are a hole to
+ * lseek until each is written or stored into through a mapping, that a read
+ * leaves them one, and that they read as zeros. Returns 0, or 1 after the
+ * failure is printed.
+ */
+static int reserves_hole(void)
+{
+    static char zeros[4 * 4096], got[4 * 4096];
+    int fd = open("/dev/shm/callsmusl.aside", O_CREAT | O_RDWR | O_TRUNC, 0600), bad;
+    char *map = MAP_FAILED;
+
+    bad = fd < 0 || posix_fallocate(fd, 0, 4 * 4096) != 0 || !data_lies(fd, 0, -1, 0) ||
+          pread(fd, got, sizeof(got), 0) != (ssize_t)sizeof(got) ||
+          memcmp(got, zeros, sizeof(got)) != 0 || !data_lies(fd, 0, -1, 0) ||
+          lseek(fd, 5, SEEK_HOLE) != 5 || pwrite(fd, "x", 1, 4096 + 9) != 1 ||
+          !data_lies(fd, 0, 4096, 2 * 4096);
+    if (!bad) {
+        map = mmap(NULL, 4 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    }
+    if (map != MAP_FAILED) {
+        map[2 * 4096] = 0; /* the store of a zero is data too */
+        bad = !data_lies(fd, 0, 4096, 3 * 4096) || !data_lies(fd, 3 * 4096, -1, 0);
+        munmap(map, 4 * 4096);
+    }
+    if (bad || map == MAP_FAILED) {
+        return fail("pages set aside in /dev/shm are not a hole until they are written");
+    }
+    held();
+    close(fd);
+    unlink("/dev/shm/callsmusl.aside");
+    return 0;
+}
+
 /**
  * Check posix_fallocate and fallocate on a KRFFS file in /tmp, a pipe and a
- * /proc file, then the rows of `reserves_shm`. Returns 0, or 1 after the
- * failure is printed.
+ * /proc file, then the rows of `reserves_shm` and `reserves_hole`. Returns 0,
+ * or 1 after the failure is printed.
  */
 static int reserves(void)
 {
@@ -2404,7 +2449,7 @@ static int reserves(void)
     close(ro);
     close(p[0]);
     close(p[1]);
-    return reserves_shm();
+    return reserves_shm() || reserves_hole();
 }
 
 /* The counts of SIGVTALRM and SIGPROF that on_vtalrm and on_prof took. */
@@ -3772,7 +3817,8 @@ static void plan(void)
                                          "fallocate-espipe",
                                          "fallocate-mode",
                                          "fallocate-proc",
-                                         "fallocate-shm"};
+                                         "fallocate-shm",
+                                         "fallocate-hole"};
 
     report_begin(report_case(environ, "guest.default.callsmusl"));
 #if defined __x86_64__

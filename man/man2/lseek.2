@@ -1,4 +1,4 @@
-.Dd December 26, 2026
+.Dd December 27, 2026
 .Dt LSEEK 2
 .Os
 .Sh NAME
@@ -47,10 +47,10 @@ A hole reads as zeros and has no block of its own, and the end of a file
 is always one, so that a copy need not store what lies in the holes.
 Files of ext2, ext3, ext4 and tmpfs have holes, and a file of an overlay
 those of the file that it shows.
-On ext4 a block that
+On ext4 and tmpfs a block that
 .Xr fallocate 2
-set aside is a hole until it is written; on ext2, ext3 and tmpfs it is
-data.
+set aside is a hole until it is written, and on tmpfs data also once a mapping
+has read it or it went to swap; on ext2 and ext3 it is data.
 What was stored through a shared mapping is data at once.
 On the KRFFS root and every other type the whole of a file is data and its
 one hole is its end, as Linux answers for a file system that keeps no map

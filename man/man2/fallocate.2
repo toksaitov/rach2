@@ -1,4 +1,4 @@
-.Dd December 25, 2026
+.Dd December 27, 2026
 .Dt FALLOCATE 2
 .Os
 .Sh NAME
@@ -22,7 +22,11 @@ has
 On a tmpfs the range's pages are made, zeroed, counted against the
 mount's
 .Ql size= ,
-as on Linux, and
+as on Linux.
+Each stays a hole to
+.Xr lseek 2 ,
+so that a copy need not store it, until it is written.
+There
 .Dv FALLOC_FL_PUNCH_HOLE
 with
 .Dv FALLOC_FL_KEEP_SIZE
@@ -95,6 +99,7 @@ The default suite's
 .Pa tests/musl/callsmusl.c
 requires the range's pages and blocks of a file in
 .Pa /dev/shm ,
+which are a hole until they are written,
 .Er EOPNOTSUPP
 of a KRFFS file open for writing,
 .Er EBADF
@@ -182,5 +187,6 @@ is one its file system does not take.
 .El
 .Sh SEE ALSO
 .Xr ftruncate 2 ,
+.Xr lseek 2 ,
 .Xr write 2 ,
 .Xr proc 5

@@ -8143,6 +8143,7 @@
         {"assertion_id": "fallocate-mode", "checks": "fallocate with a mode Linux does not take is EOPNOTSUPP before the check that the descriptor is open for writing.", "source": "program"},
         {"assertion_id": "fallocate-proc", "checks": "posix_fallocate of a /proc file open for writing is EOPNOTSUPP.", "source": "program"},
         {"assertion_id": "fallocate-shm", "checks": "posix_fallocate in /dev/shm gives the file the range's pages, its size and its blocks.", "source": "program"},
+        {"assertion_id": "fallocate-hole", "checks": "The pages posix_fallocate gives a file in /dev/shm are a hole to lseek, before and after a read, until each is written or stored into through a mapping.", "source": "program"},
         {"assertion_id": "adjtimex", "checks": "adjtimex reads an unsynchronized clock with its 10 ms tick.", "source": "program"},
         {"assertion_id": "clock-adjtime", "checks": "clock_adjtime of CLOCK_MONOTONIC is EOPNOTSUPP.", "source": "program"},
         {"assertion_id": "listxattr", "checks": "listxattr of a regular file gives an empty list.", "source": "program"},

@@ -2595,8 +2595,9 @@ static void tmpfs_cachestat(struct vfs_mount *mnt, void *node, uint64_t first, u
     cs->evicted = shmem_swapped_in(&n->data, (uint32_t)first, (uint32_t)last);
 }
 
-/** The `seek_extent` of tmpfs: a page the file has is data (`shmem_seek`). The
- * file's lock keeps its writes out from the first look to the last, as Linux's
+/** The `seek_extent` of tmpfs: a page the file has is data, unless fallocate
+ * set it aside and nobody has written it (`shmem_seek`). The file's lock keeps
+ * its writes out from the first look to the last, as Linux's
  * `shmem_file_llseek` holds the inode's. */
 static int tmpfs_seek_extent(struct vfs_mount *mnt, void *handle, int hole, uint64_t from,
                              uint64_t *at)
