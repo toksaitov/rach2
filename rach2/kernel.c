@@ -1597,9 +1597,9 @@ static bool test_isolation(void)
     return ok;
 }
 
-/* The program the boot or the debug shell runs, read through the root's
- * mount: the node held from the resolution and opened once for the load. One
- * such exec runs at a time. */
+/* The file of the program the boot or the debug shell runs, or of its dynamic
+ * linker, read through the root's mount: the node held from the resolution and
+ * opened once for the load. One such exec runs at a time. */
 static struct boot_exec_ctx {
     struct vfs_ref ref;
     void *handle;
@@ -1632,6 +1632,37 @@ static int32_t boot_map_exe(struct vm_file **map)
     return exec_map_file(&boot_ctx.ref, &vst, map);
 }
 
+/* The image `exec_program` builds in a new address space. */
+struct boot_image {
+    elf_image_t prog;       /* the program, as loaded */
+    elf_image_t linker;     /* its dynamic linker; `nsegs` 0 for none */
+    uintptr_t base;         /* how far the linker was moved, AT_BASE, or 0 */
+    uintptr_t vdso;         /* the vDSO's ELF header, AT_SYSINFO_EHDR, or 0 */
+    uintptr_t mmap_base;    /* anonymous mappings go below it */
+    uintptr_t stack_base;   /* the initial stack's top page */
+    uintptr_t stack_bottom; /* the lowest page the strings and vectors took */
+    uintptr_t entry;        /* where the image starts */
+    uintptr_t sp;           /* and its stack pointer there */
+};
+
+/** Hold and open the file at `path` in `boot_ctx`, which holds none: 0, or the
+ * negative errno of the walk or the open, with nothing held. */
+static int boot_exec_open(const char *path)
+{
+    int rc = vfs_resolve(0, path, 0, &boot_ctx.ref, 0, 0);
+
+    if (rc != 0) {
+        boot_ctx.ref.mnt = 0;
+        return rc;
+    }
+    rc = vfs_open_node(boot_ctx.ref.mnt, boot_ctx.ref.node, 0, &boot_ctx.handle);
+    if (rc != 0) {
+        vfs_ref_release(&boot_ctx.ref);
+        boot_ctx.ref.mnt = 0;
+    }
+    return rc;
+}
+
 /** Close and release the node `exec_program` read through the root's mount,
  * if it opened one. */
 static void boot_exec_done(void)
@@ -1645,18 +1676,75 @@ static void boot_exec_done(void)
 }
 
 /**
+ * Load the file held in `boot_ctx` into `mm` at `bias` above its own addresses,
+ * as `*img` then says, and keep it with the address space as its program, or as
+ * its interpreter when it has a program (`mm_exe_open`). The caller puts
+ * `img->file` once the regions are made. 0, or a negative errno, with
+ * `img->file` NULL.
+ */
+static int boot_load(struct mm *mm, uintptr_t bias, elf_image_t *img)
+{
+    struct vm_file *map;
+    int rc = boot_map_exe(&map);
+
+    if (rc == 0) {
+        rc = elf_load_image_at(boot_vfs_read, &boot_ctx, mm->dir, bias, map, img);
+    }
+    if (rc == 0) {
+        rc = mm_exe_open(mm, &boot_ctx.ref);
+    }
+    if (rc != 0) {
+        vm_file_put(map);
+        img->file = NULL;
+    }
+    return rc;
+}
+
+/**
+ * Load the dynamic linker at `path`, which the PT_INTERP of the program of `b`
+ * names, into `mm`, as execve loads one (`exec_interp`): a position-independent
+ * one just below `b->mmap_base`, and one with fixed addresses at those. 0 with
+ * `b->linker` and `b->base` set, -ELIBBAD for a file that is no dynamic linker
+ * or one of another class than the program's, -ENOMEM for one that would cover
+ * the program, or another negative errno.
+ */
+static int boot_interp(struct mm *mm, const char *path, struct boot_image *b)
+{
+    static elf_layout_t layout;
+    uintptr_t bias;
+    int rc = boot_exec_open(path);
+
+    if (rc != 0) {
+        return rc;
+    }
+    rc = elf_read_layout(boot_vfs_read, &boot_ctx, 0, &layout);
+    if (rc == -ENOEXEC || (rc == 0 && layout.cls != b->prog.cls)) {
+        rc = -ELIBBAD;
+    }
+    if (rc == 0) {
+        bias = layout.type == ET_DYN ? b->mmap_base - layout.hi : 0;
+        rc = layout.lo + bias < b->prog.image_end && layout.hi + bias > b->prog.segs[0].start
+                 ? -ENOMEM
+                 : boot_load(mm, bias, &b->linker);
+        b->base = bias;
+    }
+    boot_exec_done();
+    return rc;
+}
+
+/**
  * Build the initial stack of the program `exec_program` starts, in `mm`:
  * its path, the environment `envp` and the `argc` strings of `argv`, laid
  * down as execve lays them (`proc/uimage.c`) under the default stack limit,
  * and keep in `mm` where the strings are and the auxiliary vector, for
- * /proc. `ehdr` is where the vDSO's image goes, AT_SYSINFO_EHDR, or 0.
+ * /proc. The vector has the program, `base` and `vdso` of `b`.
  *
  * @return the entry stack pointer, with the lowest page the stack took in
- *         `*bottom`; 0 when the strings do not fit or the pages or their
- *         mappings could not be had.
+ *         `b->stack_bottom`; 0 when the strings do not fit or the pages or
+ *         their mappings could not be had.
  */
 static uintptr_t boot_stack(struct mm *mm, int argc, char *argv[], char *envp[],
-                            const elf_image_t *img, uintptr_t ehdr, uintptr_t *bottom)
+                            struct boot_image *b)
 {
     struct uimage u;
     struct uimage_aux root = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
@@ -1670,11 +1758,12 @@ static uintptr_t boot_stack(struct mm *mm, int argc, char *argv[], char *envp[],
     while (envp[envc] != 0) {
         envc++;
     }
+    root.base = b->base;
     root.hwcap = arch_hwcap();
 #if ELF_IA32
     if (mm->compat) {
         top = IA32_TASK_SIZE;
-        root.sysinfo = ehdr ? vdso32_vsyscall_at(ehdr) : 0;
+        root.sysinfo = b->vdso ? vdso32_vsyscall_at(b->vdso) : 0;
     }
 #endif
     rc = uimage_start(&u, top, RLIM_STACK_DEFAULT, (uint32_t)argc, envc);
@@ -1696,17 +1785,17 @@ static uintptr_t boot_stack(struct mm *mm, int argc, char *argv[], char *envp[],
         rc = uimage_place(&u, (uint32_t)argc, envc);
     }
     krandom_bytes(random16, 16);
-    root.sysinfo_ehdr = ehdr;
-    if (rc == 0 && uimage_write(&u, (uint32_t)argc, envc, img, random16, &root) == 0 &&
+    root.sysinfo_ehdr = b->vdso;
+    if (rc == 0 && uimage_write(&u, (uint32_t)argc, envc, &b->prog, random16, &root) == 0 &&
         uimage_map(&u, mm->dir) == 0) {
         sp = u.sp;
-        *bottom = uimage_bottom(&u);
+        b->stack_bottom = uimage_bottom(&u);
         mm->arg_start = u.arg_start;
         mm->arg_end = u.env_start;
         mm->env_start = u.env_start;
         mm->env_end = u.env_end;
         k_memcpy(mm->auxv, u.auxv, sizeof(mm->auxv));
-        mm->vdso = ehdr;
+        mm->vdso = b->vdso;
     }
     uimage_release(&u);
     return sp;
@@ -1807,25 +1896,86 @@ static void enter_program(struct mm *mm, const char *name, uintptr_t entry, uint
 }
 
 /**
- * Make the regions of `mm`, whose program `img` is loaded and whose initial
- * stack's top page is at `stack_base`, its strings down to `stack_bottom`:
- * the program's segments, the heap after them, and the stack's region as
- * execve makes it (`exec_stack_span`), in a window of the default
- * RLIMIT_STACK, which init has on Linux, and reaching 128 KiB below the
- * strings, with anonymous mappings placed below `mmap_base`. 0, or -1 for
- * no memory.
+ * Make the regions of `mm`, in which the images and the initial stack of `b`
+ * are: the segments of the program and of its dynamic linker, the heap after
+ * the program's, and the stack's region as execve makes it
+ * (`exec_stack_span`), in a window of the default RLIMIT_STACK, which init has
+ * on Linux, and reaching 128 KiB below the strings, with anonymous mappings
+ * placed below `b->mmap_base`. 0, or -1 for no memory.
  */
-static int boot_regions(struct mm *mm, const elf_image_t *img, uintptr_t stack_base,
-                        uintptr_t stack_bottom, uintptr_t mmap_base)
+static int boot_regions(struct mm *mm, const struct boot_image *b)
 {
     uintptr_t region;
-    uintptr_t window = exec_stack_span(stack_base + PAGE_SIZE, mmap_base, stack_bottom,
+    uintptr_t window = exec_stack_span(b->stack_base + PAGE_SIZE, b->mmap_base, b->stack_bottom,
                                        RLIM_STACK_DEFAULT, &region);
 
-    if (elf_setup_vmas(&mm->vm, img, img->image_end, stack_base, window, mmap_base) != 0) {
+    if (elf_setup_vmas(&mm->vm, &b->prog, b->prog.image_end, b->stack_base, window, b->mmap_base) !=
+            0 ||
+        (b->linker.nsegs != 0 && elf_add_vmas(&mm->vm, &b->linker) != 0)) {
         return -1;
     }
-    return region < stack_base && !vm_grow_stack(&mm->vm, region, RLIM_INFINITY) ? -1 : 0;
+    return region < b->stack_base && !vm_grow_stack(&mm->vm, region, RLIM_INFINITY) ? -1 : 0;
+}
+
+/**
+ * Load the program held in `boot_ctx`, whose path is `argv[0]`, into the new
+ * address space `mm`, with the dynamic linker it names, the `argc` strings of
+ * `argv` and the environment `envp`, as execve builds an image (`exec_build`
+ * in sys/syscall_proc.c) but at the addresses it takes without randomization:
+ * a position-independent program linked below the architecture's base for one
+ * goes there. `b`, all zeros before, says what was built, also after a
+ * failure, and the caller puts the files of its two images. The program's file
+ * in `boot_ctx` is let go once it is loaded. NULL, or what failed.
+ */
+static const char *boot_build(struct mm *mm, int argc, char *argv[], char *envp[],
+                              struct boot_image *b)
+{
+    static elf_layout_t layout;
+    uintptr_t vdso_at, bias;
+    uintptr_t dyn_base = ELF_ET_DYN_BASE;
+    int abi = VDSO_NATIVE;
+
+    if (elf_read_layout(boot_vfs_read, &boot_ctx, 1, &layout) != 0) {
+        return "Failed to load ELF segments";
+    }
+    mm->compat = layout.cls != ELF_CLASS;
+    b->mmap_base = USER_MMAP_BASE;
+    b->stack_base = USER_STACK_BASE;
+#if ELF_IA32
+    if (mm->compat) {
+        b->stack_base = IA32_TASK_SIZE - PAGE_SIZE;
+        b->mmap_base = IA32_MMAP_BASE;
+        dyn_base = IA32_ET_DYN_BASE;
+        abi = VDSO_IA32;
+    }
+#endif
+    vdso_at = b->mmap_base + PAGE_SIZE;
+    b->vdso = vdso_span(abi) ? vdso_at + VDSO_VVAR_PAGES * PAGE_SIZE : 0;
+    b->stack_bottom = b->stack_base;
+    bias = layout.type == ET_DYN && layout.lo < dyn_base ? dyn_base - layout.lo : 0;
+    if (boot_load(mm, bias, &b->prog) != 0) {
+        return "Failed to load ELF segments";
+    }
+    boot_exec_done();
+    b->entry = b->prog.entry;
+    if (layout.interp[0] != '\0') {
+        int rc = boot_interp(mm, layout.interp, b);
+
+        if (rc != 0) {
+            console_printf("exec: %s: error %d\n", layout.interp, -rc);
+            return "Failed to load the dynamic linker";
+        }
+        b->entry = b->linker.entry;
+        mm_set_interp(mm, layout.interp);
+    }
+    b->sp = boot_stack(mm, argc, argv, envp, b);
+    if (b->sp == 0) {
+        return "the initial stack could not be built";
+    }
+    if (boot_regions(mm, b) != 0 || vdso_map(&mm->vm, vdso_at, abi) < 0) {
+        return "no memory for the program's regions";
+    }
+    return NULL;
 }
 
 /**
@@ -1838,11 +1988,14 @@ static int boot_regions(struct mm *mm, const elf_image_t *img, uintptr_t stack_b
  * page maps the file, as execve maps it (`boot_map_exe`), and another is read
  * from the file straight into a new address space, so no buffer bounds the
  * program's size; the file is kept with the address space (`mm_exe_open`), as
- * an execve's image keeps its file. The initial stack is the one execve builds
- * (`boot_stack`), with the auxiliary vector and its 16 random bytes, and its
- * region the one execve gives it (`boot_regions`). The regions made after the
- * segments let the fault handler serve the heap, the stack, the vDSO a free
- * page above the mmap range, as execve places it, and later mappings.
+ * an execve's image keeps its file. A program that needs shared libraries
+ * starts in the dynamic linker its PT_INTERP names, loaded the same way
+ * (`boot_interp`), which finds the libraries itself. The initial stack is the
+ * one execve builds (`boot_stack`), with the auxiliary vector and its 16 random
+ * bytes, and its region the one execve gives it (`boot_regions`). The regions
+ * made after the segments let the fault handler serve the heap, the stack, the
+ * vDSO a free page above the mmap range, as execve places it, and later
+ * mappings.
  *
  * Enters user mode through `enter_program` and does not return. A setup
  * failure prints a diagnostic and returns to the caller.
@@ -1850,20 +2003,14 @@ static int boot_regions(struct mm *mm, const elf_image_t *img, uintptr_t stack_b
 static void exec_program(int argc, char *argv[])
 {
     const char *path;
-    uintptr_t entry_point;
-    elf_image_t img;
+    const char *failed;
+    static struct boot_image image;
     struct mm *mm;
-    uintptr_t user_sp;
-    uintptr_t stack_bottom = USER_STACK_BASE;
-    uintptr_t vdso_at = USER_MMAP_BASE + PAGE_SIZE;
-    uintptr_t mmap_base = USER_MMAP_BASE;
-    uintptr_t stack_base = USER_STACK_BASE;
-    int abi = VDSO_NATIVE;
-    struct vm_file *map = NULL;
     static char env_path[] = "PATH=/bin:/usr/bin:/";
     static char env_home[] = "HOME=/";
     static char env_term[] = "TERM=rach2";
     static char *default_envp[] = {env_path, env_home, env_term, 0};
+    int rc;
 
     if (argc < 1 || !argv || !argv[0]) {
         console_puts("exec: No program specified");
@@ -1877,15 +2024,9 @@ static void exec_program(int argc, char *argv[])
         return;
     }
 
-    if (vfs_resolve(0, path, 0, &boot_ctx.ref, 0, 0) != 0) {
-        boot_ctx.ref.mnt = 0;
-        console_printf("exec: File not found: %s\n", path);
-        return;
-    }
-    if (vfs_open_node(boot_ctx.ref.mnt, boot_ctx.ref.node, 0, &boot_ctx.handle) != 0) {
-        vfs_ref_release(&boot_ctx.ref);
-        boot_ctx.ref.mnt = 0;
-        console_printf("exec: File did not open: %s\n", path);
+    rc = boot_exec_open(path);
+    if (rc != 0) {
+        console_printf("exec: File %s: %s\n", rc == -ENOENT ? "not found" : "did not open", path);
         return;
     }
 
@@ -1896,50 +2037,19 @@ static void exec_program(int argc, char *argv[])
         return;
     }
 
-    if (boot_map_exe(&map) != 0 ||
-        elf_load_image_at(boot_vfs_read, &boot_ctx, mm->dir, 0, map, &img) != 0 ||
-        mm_exe_open(mm, &boot_ctx.ref) != 0) {
-        boot_exec_done();
-        vm_file_put(map);
-        mm_put(mm);
-        mm_reap();
-        console_puts("exec: Failed to load ELF segments");
-        return;
-    }
+    k_memset(&image, 0, sizeof(image));
+    failed = boot_build(mm, argc, argv, default_envp, &image);
     boot_exec_done();
-    entry_point = img.entry;
-    mm->compat = img.cls != ELF_CLASS;
-#if ELF_IA32
-    if (mm->compat) {
-        stack_base = IA32_TASK_SIZE - PAGE_SIZE;
-        mmap_base = IA32_MMAP_BASE;
-        vdso_at = mmap_base + PAGE_SIZE;
-        abi = VDSO_IA32;
-    }
-#endif
-    stack_bottom = stack_base;
-
-    user_sp = boot_stack(mm, argc, argv, default_envp, &img,
-                         vdso_span(abi) ? vdso_at + VDSO_VVAR_PAGES * PAGE_SIZE : 0, &stack_bottom);
-    if (user_sp == 0) {
-        vm_file_put(map);
+    vm_file_put(image.prog.file);
+    vm_file_put(image.linker.file);
+    if (failed) {
         mm_put(mm);
         mm_reap();
-        console_puts("exec: the initial stack could not be built");
+        console_printf("exec: %s\n", failed);
         return;
     }
-
-    if (boot_regions(mm, &img, stack_base, stack_bottom, mmap_base) != 0 ||
-        vdso_map(&mm->vm, vdso_at, abi) < 0) {
-        vm_file_put(map);
-        mm_put(mm);
-        mm_reap();
-        console_puts("exec: no memory for the program's regions");
-        return;
-    }
-    vm_file_put(map);
     mm_set_exe(mm, path);
-    enter_program(mm, path, entry_point, user_sp);
+    enter_program(mm, path, image.entry, image.sp);
 }
 
 /**

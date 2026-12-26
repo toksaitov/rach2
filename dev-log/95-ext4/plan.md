@@ -623,10 +623,6 @@ KVM:
 
 * When Rach2 is itself a guest on a PC whose processors' time counters disagree, as the testing PC's do by half a microsecond, and its start finds them in step by chance, its KVM calls the clock stable, and the clock of a guest of its own can run back by as much between two processors. Linux does the same. Where its start finds them out of step, a guest is no longer told so. The installed system has both, but it is no guest.
 
-The debug shell:
-
-* `exec` of the debug shell loads a program without its dynamic linker, so a dynamically linked one ends at once with a fault at address 0; a static one, as `/sbin/init` and BusyBox are, runs, and starts any other. The installed system has it.
-
 Calls and `/proc`:
 
 * `getdents64` looks at the whole of the memory it is given first, and answers `EFAULT` when the later part cannot be written, where Linux gives the names before that part. The installed system has it.

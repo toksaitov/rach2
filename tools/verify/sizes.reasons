@@ -39,7 +39,6 @@ rach2/kernel.c:process_command complexity 122 a dispatcher, one arm per command,
 rach2/kernel.c:process_command lines 408 a dispatcher, one arm per command, read as a table
 rach2/kernel.c:process_command nesting 6 a dispatcher, one arm per command, read as a table
 rach2/kernel.c:root_spec_matches complexity 31 a parser over an external format, one check per field in the format's order
-rach2/kernel.c:boot_stack params 7 the parameters are the parts of one new image's stack: its space, arguments, environment, image and auxiliary vector
 
 rach2/sys/arch/i686/systab.c:arch_syscall_init lines 342 a table, one entry per system call number
 
