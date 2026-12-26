@@ -1,4 +1,4 @@
-.Dd November 23, 2026
+.Dd December 27, 2026
 .Dt NAME_TO_HANDLE_AT 2
 .Os
 .Sh NAME
@@ -125,6 +125,13 @@ truncation is never reached through another file.
 When a rename came between the search and the open, the file is searched for
 again, up to eight times; a file that is gone is
 .Er ESTALE .
+A search or an open that finds no memory is made again whole once the
+kernel has taken some back from its caches, for four seconds at most, and
+then fails with
+.Er ENOMEM ,
+never with
+.Er ESTALE ,
+which says that the file is gone.
 .Dv O_TRUNC
 cuts the file as
 .Xr open 2
@@ -191,7 +198,8 @@ A component of
 .Fa path
 does not exist.
 .It Bq Er ENOMEM
-The kernel could not allocate a path page.
+No memory was free for the walk, the search or the open, after a wait of
+four seconds at most for what the kernel can take back from its caches.
 .It Bq Er EOPNOTSUPP
 The file's type reopens nothing and
 .Dv AT_HANDLE_FID

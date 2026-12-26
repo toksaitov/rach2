@@ -1,4 +1,4 @@
-.Dd December 23, 2026
+.Dd December 27, 2026
 .Dt SYSFS 5
 .Os
 .Sh NAME
@@ -1782,6 +1782,10 @@ Another word, a UUID of another length or a word without
 .Ql =
 is
 .Er EINVAL .
+A write that finds no memory for the message has sent nothing: it is made
+again once the kernel has taken some back from its caches, for four
+seconds at most, and then is
+.Er ENOMEM .
 .Pp
 The files under
 .Pa /sys/kernel/mm/transparent_hugepage
