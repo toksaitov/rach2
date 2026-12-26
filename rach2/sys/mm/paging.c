@@ -5648,6 +5648,16 @@ int paging_user_backed(page_dir_t *dir, uintptr_t va)
     return PTE_MAPPED(e) || PTE_IS_SWAP(e);
 }
 
+int paging_user_incore(page_dir_t *dir, uintptr_t va)
+{
+    pte_t e = user_entry(dir, va);
+
+    if (PTE_IS_SWAP(e)) {
+        return swap_cache_ready(swap_slot_of(e));
+    }
+    return PTE_MAPPED(e) ? 1 : -1;
+}
+
 /**
  * The leaf table of `dir` for the user address `va`, with the end of the span
  * it covers in `*next`; or NULL, with the end of the span around `va` whose

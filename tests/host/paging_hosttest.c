@@ -1463,7 +1463,8 @@ static void slot_taken_again(struct mm *mm)
  * A swap entry's fault whose slot is given to another page while the fault
  * holds the frame it found: the entry reads the same, and the fault maps
  * nothing, gives the frame back without the anonymous mark and resolves
- * again. With the cache's frame unchanged it maps the frame.
+ * again. With the cache's frame unchanged it maps the frame. Before it, what
+ * the page's entry tells mincore at each stage (`paging_user_incore`).
  */
 static void slot_again_rows(void)
 {
@@ -1493,9 +1494,17 @@ static void slot_again_rows(void)
     host_swap_get = slot_frame_get;
     mmap_read_lock(&mm);
 
+    *e = 0;
+    check(paging_user_incore(dir, addr) == -1, "a page never touched has no entry for mincore");
+    *e = entry;
+    check(paging_user_incore(dir, addr) == 0, "one in swap alone is not in memory");
+    host_swap_frame = RACE_FRAME;
+    check(paging_user_incore(dir, addr) == 1, "and one the swap cache has is");
+    *e = RACE_FRAME | PTE_NONE;
+    check(paging_user_incore(dir, addr) == 1, "as is one mapped with no access");
+
     RACE_REFS = 1;
     race_frames[RACE_FRAME / PAGE_SIZE - 1u] = 1;
-    host_swap_frame = RACE_FRAME;
     host_ptl_hook = slot_taken_again;
     *e = entry;
     check(swap_fault(&mm, &vma, addr, 0, entry) == -1 && *e == entry && !host_ptl_hook,

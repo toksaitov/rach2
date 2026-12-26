@@ -1834,7 +1834,7 @@ uint32_t filemap_incore(const struct vm_file *f, uint32_t first, uint32_t count)
         return 0;
     }
     for (i = 0; m->sh && i < count; i++) {
-        in |= (uint32_t)(shmem_resident(m->sh, first + i) != 0) << i;
+        in |= (uint32_t)shmem_incore(m->sh, first + i) << i;
     }
     if (m->sh && !m->ds) {
         return in;

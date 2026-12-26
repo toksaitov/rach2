@@ -11892,8 +11892,8 @@ long sys_munlockall(isr_params_t *params)
 }
 
 /* What mincore finds of a page in the page tables: no page in memory, whether
- * it is in swap or was never brought in; a page; or none in a region of a
- * file, which is then asked. */
+ * it is in swap alone or was never brought in; a page, mapped or in the swap
+ * cache; or none in a region of a file, which is then asked. */
 #define INCORE_OUT 0u
 #define INCORE_IN  1u
 #define INCORE_ASK 2u
@@ -11962,12 +11962,12 @@ static uint32_t mincore_chunk(uintptr_t addr, uint8_t *in, uint32_t count)
         count = (uint32_t)((r->end - addr) / PAGE_SIZE);
     }
     for (i = 0; i < count; i++) {
-        uintptr_t at = addr + (uintptr_t)i * PAGE_SIZE;
+        int have = paging_user_incore(mm->dir, addr + (uintptr_t)i * PAGE_SIZE);
 
-        if (paging_user_phys(mm->dir, at) != 0) {
+        if (have > 0) {
             in[i] = INCORE_IN;
         } else {
-            in[i] = r->file && !paging_user_backed(mm->dir, at) ? INCORE_ASK : INCORE_OUT;
+            in[i] = r->file && have < 0 ? INCORE_ASK : INCORE_OUT;
             asked = 1;
         }
     }

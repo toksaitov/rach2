@@ -1289,9 +1289,15 @@ static void allocation(void)
     CHECK(frames_in_use() == frames);
 }
 
+/* The slot every entry names and the frame the swap cache has for it
+ * (swap_none.c). */
+extern swap_slot_t host_swap_slot;
+extern uintptr_t host_swap_frame;
+
 /**
- * A page in swap that cannot be read back, as every entry is here, since
- * swap_none.c names no slot: a truncation that would zero its part past a
+ * A page in swap is in memory for mincore while the swap cache has it, and
+ * not in swap alone. One that cannot be read back, as every entry is here,
+ * since swap_none.c names no slot: a truncation that would zero its part past a
  * smaller end, and a hole that ends inside it, fail with EIO and leave the
  * page and the size as they were, so that no growth later reads its old
  * bytes past the end. A growth and a hole that covers the page whole read
@@ -1309,6 +1315,7 @@ static void unreadable_tail(void)
     CHECK(sh != NULL && tmpfs_write(&mnt, f, "abcdefgh", 8, PAGE_SIZE + 100) == 8);
     e = slot(sh, 1);
     CHECK(e != NULL && *e != 0 && !IS_SWAP(*e) && frames_in_use() == frames + 1);
+    CHECK(shmem_incore(sh, 1) && !shmem_incore(sh, 0));
     phys = *e;
     *e = (uintptr_t)PTE_SWAPMARK;
     sh->held--;
@@ -1316,6 +1323,13 @@ static void unreadable_tail(void)
     _swapped++;
     disown(sh, phys);
     free_frame(phys);
+    CHECK(!shmem_incore(sh, 1));
+    host_swap_slot = 1;
+    CHECK(!shmem_incore(sh, 1));
+    host_swap_frame = phys;
+    CHECK(shmem_incore(sh, 1) && !shmem_resident(sh, 1));
+    host_swap_slot = 0;
+    host_swap_frame = 0;
     CHECK(tmpfs_truncate(&mnt, f, PAGE_SIZE + 102, 1) == -EIO && sh->size == PAGE_SIZE + 108 &&
           IS_SWAP(*slot(sh, 1)));
     CHECK(tmpfs_fallocate(&mnt, f, 0x03, PAGE_SIZE + 102, 2) == -EIO && IS_SWAP(*slot(sh, 1)));

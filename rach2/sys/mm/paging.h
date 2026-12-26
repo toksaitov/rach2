@@ -840,6 +840,12 @@ uintptr_t paging_user_phys(page_dir_t *dir, uintptr_t va);
  * swap. The caller holds the regions' lock, so that the tables stay. */
 int paging_user_backed(page_dir_t *dir, uintptr_t va);
 
+/** What the entry of `dir` at `va` tells mincore(2): 1 for a page in memory,
+ * mapped or, for an entry that names a slot of swap, in the swap cache; 0 for
+ * one in swap alone; and -1 where there is no page. The caller holds the
+ * regions' lock, so that the tables stay. */
+int paging_user_incore(page_dir_t *dir, uintptr_t va);
+
 /* What `paging_user_page` finds at an address. */
 #define PAGING_PAGE_NONE   0 /* no page */
 #define PAGING_PAGE_ZERO   1 /* a page a read brought in zeroed, never stored into */

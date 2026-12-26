@@ -295,6 +295,7 @@ int main(void)
           "a page that nothing touches meanwhile is freed");
     check(!swap_cache_has(PHYS) && out != 0 && swap_areas[0].inuse == 1,
           "with its slot in use, which its entry names");
+    check(!swap_cache_ready(out), "and mincore finds it in swap alone");
     entry_free();
     check(swap_areas[0].inuse == 0, "until the entry goes");
 
@@ -341,8 +342,10 @@ int main(void)
     batched = kept = 1;
     refs[PAGE] = 2;
     (void)swap_reclaim(PHYS, &freed);
+    check(!swap_cache_ready(out), "which mincore does not count before the flush");
     check(swap_unmap_flushed(PHYS, 0) == 0 && refs[PAGE] == 2 && swap_cache_has(PHYS),
           "and stays in the cache while the second program still maps it");
+    check(swap_cache_ready(out), "where mincore finds it in memory");
 
     if (failures) {
         dprintf(2, "swap-hosttest: result: fail: %d rows\n", failures);

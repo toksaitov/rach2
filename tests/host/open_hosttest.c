@@ -1725,6 +1725,12 @@ uintptr_t shmem_resident(struct shmem *sh, uint32_t pgoff)
     return 0;
 }
 
+/** Whether page `pgoff` of the file has a frame. */
+int shmem_incore(struct shmem *sh, uint32_t pgoff)
+{
+    return shmem_resident(sh, pgoff) != 0;
+}
+
 /** `shmem_resident` of each page, with a reference for the mapping. */
 uint32_t shmem_lend_run(struct shmem *sh, uint32_t first, uint32_t count, int sized,
                         uintptr_t *phys)

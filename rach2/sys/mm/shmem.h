@@ -259,6 +259,10 @@ int shmem_get_page(struct shmem *sh, uint32_t pgoff, int sized, uintptr_t *phys)
  * the caller's keeps the page there. */
 uintptr_t shmem_resident(struct shmem *sh, uint32_t pgoff);
 
+/** Whether page `pgoff` of the memory is in memory, for mincore(2): in a frame
+ * of its own, or in swap with its page in the swap cache still or again. */
+int shmem_incore(struct shmem *sh, uint32_t pgoff);
+
 /** The entries of the inclusive range [first, last] that name a slot of
  * swap, without visiting absent leaves, for a mapping's Swap in smaps. */
 uint64_t shmem_swapped_in(struct shmem *sh, uint32_t first, uint32_t last);
