@@ -141,9 +141,10 @@ static int set_opaque(const struct ovl_fs *fs, void *node)
     return upper_xattr(fs, node, &arg);
 }
 
-/** Make an entry in an upper directory that already exists. */
+/** Make an entry in an upper directory that already exists, with its node held
+ * in `*made`, NULL for a directory and a link, unless `made` is NULL. */
 static int make_upper(const struct vfs_ref *dir, const char *name, uint32_t mode, uint32_t rdev,
-                      const char *target)
+                      const char *target, void **made)
 {
     void *node = NULL;
     uint32_t type = mode & OVL_TYPE;
@@ -160,7 +161,11 @@ static int make_upper(const struct vfs_ref *dir, const char *name, uint32_t mode
         rc = vfs_mknod(dir->mnt, dir->node, name, mode, rdev, &node);
     }
     vfs_node_unlock(dir);
-    ovl_put_real(dir->mnt, node);
+    if (made) {
+        *made = node;
+    } else {
+        ovl_put_real(dir->mnt, node);
+    }
     return rc;
 }
 
@@ -196,7 +201,7 @@ static int settle_pending(const struct ovl_fs *fs, void *dir)
     upper.node = dir;
     rc = ovl_child(upper.mnt, dir, name, &node, NULL);
     if (rc == -ENOENT) {
-        rc = make_upper(&upper, name, OVL_CHR, 0, NULL);
+        rc = make_upper(&upper, name, OVL_CHR, 0, NULL, NULL);
     } else if (!rc) {
         ovl_put_real(upper.mnt, node);
     }
@@ -381,9 +386,11 @@ static int stage_inherit(struct ovl_fs *fs, void *dir, void *stage, uint32_t mod
 }
 
 /** Make the entry `make` in the upper directory of `dir`, in place where the
- * name has nothing there, and otherwise over its whiteout, staged first.
+ * name has nothing there, and otherwise over its whiteout, staged first. Its
+ * node there is held in `*made`, NULL for a directory and a link made in place.
  * Under `fs->tree`, held to write. */
-static int make_over(struct ovl_fs *fs, struct ovl_node *dir, const struct ovl_create *make)
+static int make_over(struct ovl_fs *fs, struct ovl_node *dir, const struct ovl_create *make,
+                     void **made)
 {
     struct vfs_ref upper;
     void *whiteout = NULL, *stage = NULL;
@@ -406,7 +413,7 @@ static int make_over(struct ovl_fs *fs, struct ovl_node *dir, const struct ovl_c
             }
         }
         if (rc == 0) {
-            rc = make_upper(&upper, name, mode, make->rdev, make->target);
+            rc = make_upper(&upper, name, mode, make->rdev, make->target, made);
         }
     }
     if (rc == 1) {
@@ -421,21 +428,35 @@ static int make_over(struct ovl_fs *fs, struct ovl_node *dir, const struct ovl_c
             }
         }
         if (!rc) {
+            struct vfs_ref staged;
+
+            staged.mnt = fs->work.mnt;
+            staged.node = stage;
+            vfs_ref_hold(&staged);
             rc = replace_whiteout(fs, &upper, name, temp, mode, stage);
+            if (rc) {
+                ovl_put_real(staged.mnt, stage);
+            } else {
+                *made = stage;
+            }
         }
         ovl_put_real(fs->work.mnt, whiteout);
     }
     return rc;
 }
 
-/** Create an entry, preserving a lower name's suppression on failure. */
+/** Create an entry, preserving a lower name's suppression on failure. The node
+ * that `result` gets is made before the entry, whose own node stays in memory
+ * until it is found, so that no want of memory follows the creation: the call
+ * would run again and find the name there. */
 static int make_entry(struct vfs_mount *mnt, void *parent, const struct ovl_create *make,
                       void **result)
 {
     struct ovl_fs *fs = mnt->priv;
     struct ovl_node *dir = parent ? parent : mnt->root;
+    struct ovl_node *fresh = NULL;
     struct vfs_ref upper;
-    void *found;
+    void *found, *made = NULL;
     int rc;
 
     rc = ovl_lookup(mnt, dir, make->name, &found);
@@ -446,21 +467,30 @@ static int make_entry(struct vfs_mount *mnt, void *parent, const struct ovl_crea
     if (rc != -ENOENT) {
         return rc;
     }
+    if (result) {
+        *result = NULL;
+        if ((make->mode & OVL_TYPE) != OVL_CHR || make->rdev != 0) { /* no whiteout */
+            fresh = ovl_node_new(fs, dir, make->name);
+            if (!fresh) {
+                return -ENOMEM;
+            }
+        }
+    }
     rc = ovl_copy_up(mnt, dir, &upper);
     if (rc) {
+        ovl_put(mnt, fresh);
         return rc;
     }
     down_write(&fs->tree);
-    rc = make_over(fs, dir, make);
+    rc = make_over(fs, dir, make, &made);
     up_write(&fs->tree);
-    ovl_change_end(&upper);
-    if (!rc && result) {
-        if ((make->mode & OVL_TYPE) == OVL_CHR && make->rdev == 0) {
-            *result = NULL;
-        } else {
-            rc = ovl_lookup(mnt, dir, make->name, result);
-        }
+    if (!rc && fresh) {
+        rc = ovl_lookup_into(mnt, fresh, result);
+    } else {
+        ovl_put(mnt, fresh);
     }
+    ovl_put_real(upper.mnt, made);
+    ovl_change_end(&upper);
     return rc;
 }
 

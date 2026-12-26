@@ -169,6 +169,10 @@ int overlay_put_writes_nothing(const void *node);
 /** Look up one visible child, returning a held node on success. */
 int ovl_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **result);
 
+/** `ovl_lookup` of the name and the directory that `fresh` was made with
+ * (`ovl_node_new`), which becomes the child's node or is put. */
+int ovl_lookup_into(struct vfs_mount *mnt, struct ovl_node *fresh, void **result);
+
 /** Look up one backing child, returning its held node and stat if requested. */
 int ovl_child(struct vfs_mount *layer, void *dir, const char *name, void **node,
               struct vfs_stat *st);

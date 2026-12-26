@@ -157,10 +157,8 @@ static int gather(struct ovl_fs *fs, const struct ovl_node *dir, struct ovl_node
  * put the name there. */
 int ovl_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **result)
 {
-    struct ovl_fs *fs = mnt->priv;
     struct ovl_node *parent = dir ? dir : mnt->root;
-    struct ovl_node *n, *fresh;
-    int rc = 0;
+    struct ovl_node *n;
 
     if (ovl_dots(name)) {
         if (name[1]) {
@@ -176,12 +174,18 @@ int ovl_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **result
         *result = n;
         return 0;
     }
-    fresh = ovl_node_new(fs, parent, name);
-    if (!fresh) {
-        return -ENOMEM;
-    }
+    n = ovl_node_new(mnt->priv, parent, name);
+    return n ? ovl_lookup_into(mnt, n, result) : -ENOMEM;
+}
+
+int ovl_lookup_into(struct vfs_mount *mnt, struct ovl_node *fresh, void **result)
+{
+    struct ovl_fs *fs = mnt->priv;
+    struct ovl_node *parent = fresh->parent, *n;
+    int rc = 0;
+
     down_read(&fs->tree);
-    n = ovl_node_find(parent, name);
+    n = ovl_node_find(parent, fresh->name);
     if (!n) {
         rc = gather(fs, parent, fresh);
         n = rc ? NULL : ovl_node_add(fresh);
