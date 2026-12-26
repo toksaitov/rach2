@@ -5590,7 +5590,7 @@ static void sig_post_process(process_t *target, int signo, const struct k_siginf
     if (target->state != PROC_UNUSED && !proc_is_kthread(target) && tg->live != 0 &&
         sig_prepare(target, signo, info) && !(tg->pending & KSIG_BIT(signo))) {
         taker = sig_fatal_taker(target, signo, 1);
-        tg->info[signo] = *info;
+        tg->info[signo - 1] = *info;
         tg->pending |= KSIG_BIT(signo);
         if (multi) {
             sig_fork_pending(tg, signo);
@@ -6900,7 +6900,7 @@ static int sig_dequeue(uint64_t wanted, struct k_siginfo *info)
         *info = current_proc->sig_info[signo];
     } else {
         current_proc->tg->pending &= ~KSIG_BIT(signo);
-        *info = current_proc->tg->info[signo];
+        *info = current_proc->tg->info[signo - 1];
         if (signo == SIGALRM) {
             proc_alarm_taken(current_proc->tg->leader);
         }
