@@ -10,7 +10,7 @@ for count do
     case $count in ''|*[!0-9]*) exit 2 ;; esac
 done
 required=$1 inodes=$2
-grep -q ' /data ext2 ' /proc/mounts
+grep -q ' /data ext[234] ' /proc/mounts
 LC_ALL=C df -Pk /data
 LC_ALL=C df -Pi /data
 blocks=$(LC_ALL=C df -Pk /data | awk 'NR == 2 {print $2, $4}')
