@@ -1087,8 +1087,9 @@ static int share_unlocked(struct mm *mm, const struct share_ask *ask, uintptr_t 
 /**
  * Mark the fault whose share of a file page gave `got` for the handler. Out
  * of memory for -ENOMEM, and for any error but -ENXIO while the free count
- * is under the min watermark, since the buffer cache reports its shortage as
- * -EIO: the handler then makes room and the access runs again
+ * is under the min watermark or once the kernel heap refused this fault a
+ * request, since the buffer cache reports its shortage as -EIO: the handler
+ * then makes room and the access runs again
  * (`mem_oom_fault`), as Linux's filemap_fault answers a failed allocation
  * with VM_FAULT_OOM. SIGBUS for every other error, a page past EOF (-ENXIO)
  * and one the file system could not read among them, as filemap_fault
@@ -1101,7 +1102,8 @@ static void share_failed(int got)
         return;
     }
     if (got == -ENOMEM ||
-        (got != -ENXIO && (frame_free_count() < mem_wmark_min() || paging_frames_exhausted()))) {
+        (got != -ENXIO && (current_proc->heap_refused != 0 ||
+                           frame_free_count() < mem_wmark_min() || paging_frames_exhausted()))) {
         table_refused();
     } else {
         current_proc->bus_fault = 1;
@@ -2607,6 +2609,18 @@ static void swap_fault_drop(uintptr_t phys, int cached)
     frame_unref(phys);
 }
 
+/** Mark the fault whose page could not be read from its slot: out of memory
+ * when the kernel heap had no page for the request, so that it runs again once
+ * room is made (`mem_oom_fault`), and SIGBUS for every other failure. */
+static void swap_read_failed(void)
+{
+    if (current_proc && current_proc->heap_refused != 0) {
+        table_refused();
+    } else if (current_proc) {
+        current_proc->bus_fault = 1;
+    }
+}
+
 /**
  * Bring back the page at `addr` of `mm`, whose entry is the swap entry
  * `pte`, from the swap cache or from its slot (swap.h), and map it with the
@@ -2631,8 +2645,8 @@ static void swap_fault_drop(uintptr_t phys, int cached)
  * is mapped and allows the access; -1 to resolve again: the entry or the
  * slot's frame changed, a read was waited for, or a write found the page
  * shared, whose copy the next try makes; 0 when no frame could be had, or
- * the read failed, which sets `bus_fault`, as Linux answers a page it could
- * not read with VM_FAULT_SIGBUS: a page is never zeroed in its place.
+ * the read failed (`swap_read_failed`), as Linux answers a page it could not
+ * read with VM_FAULT_SIGBUS: a page is never zeroed in its place.
  */
 static int swap_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int write, pte_t pte)
 {
@@ -2684,9 +2698,7 @@ static int swap_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int write
         }
         if (rc != 0) {
             free_frame(phys);
-            if (current_proc) {
-                current_proc->bus_fault = 1;
-            }
+            swap_read_failed();
             return 0;
         }
         major = 1;
@@ -2984,6 +2996,7 @@ static int prefault_page(struct mm *mm, uintptr_t page, int write, int cut, uint
 
     do {
         current_proc->frame_refused = 0;
+        current_proc->heap_refused = 0;
         ok = vm_resolve(page, write);
         if (!ok && current_proc->frame_refused && cut) {
             return -1;
@@ -4152,6 +4165,7 @@ static int fault_resolve(isr_params_t *params, uintptr_t addr, int write, int *k
 
     current_proc->access_mm = NULL; /* a fault takes no lock killably */
     current_proc->frame_refused = 0;
+    current_proc->heap_refused = 0;
     current_proc->bus_fault = 0;
     current_proc->fault_retry = 0;
     if (FRAME_IRQ_ON(params)) {
@@ -4243,6 +4257,7 @@ static int user_fault_done(isr_params_t *params, uintptr_t addr, int write, int 
 {
     int user = FAULT_USER(params), done;
     int waits = user || (FRAME_IRQ_ON(params) && current_proc->irq_depth == 0);
+    uint32_t call_heap = current_proc->heap_refused; /* the call's that this may interrupt */
 
     if (!user && current_proc->user_nofault) {
         return arch_user_fixup(params);
@@ -4257,6 +4272,7 @@ static int user_fault_done(isr_params_t *params, uintptr_t addr, int write, int 
     do {
         done = fault_resolve(params, addr, write, key, mapped);
     } while (!done && waits && current_proc->frame_refused && fault_oom(params));
+    current_proc->heap_refused = call_heap;
     if (current_proc->reads_alone != 0) {
         current_proc->refused_regs = frame_sum(params);
         mem_fault_end();
@@ -5956,6 +5972,7 @@ int paging_swap_unuse(struct mm *mm, int area)
     while (rc == 0 && (va = swap_next_of(mm, va, area)) != 0) {
         if (current_proc) {
             current_proc->frame_refused = 0;
+            current_proc->heap_refused = 0;
             current_proc->bus_fault = 0;
         }
         if (!swap_unuse_page(mm, va, area)) {

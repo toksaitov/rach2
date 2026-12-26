@@ -4047,14 +4047,14 @@ static void syscall_call_end(process_t *p)
 
 /**
  * Whether the call of thread `p`, the current one, which returned `ret`,
- * runs again: one that failed with ENOMEM after a frame was refused it
- * (`call_refused`) waits for reclaim first, as a refused fault does
- * (`mem_call_wait`), so that a shortage that reclaim or the OOM killer
- * ends fails no fork, exec or read, as Linux's allocator waits in reclaim
- * where it would fail a small allocation. The call has unwound; what it
- * kept for its length is let go before the wait, and it runs again with
- * the restart state of a new call. A tracer sees one call, as on Linux.
- * Not once SIGKILL is pending.
+ * runs again: one that failed with ENOMEM after a frame, or a run of the
+ * kernel heap's pages, was refused it (`call_refused`) waits for reclaim first,
+ * as a refused fault does (`mem_call_wait`), so that a shortage that reclaim or
+ * the OOM killer ends fails no fork, exec or read, as Linux's allocator waits
+ * in reclaim where it would fail a small allocation. The call has unwound; what
+ * it kept for its length is let go before the wait, and it runs again with the
+ * restart state of a new call. A tracer sees one call, as on Linux. Not once
+ * SIGKILL is pending.
  */
 static int syscall_refused_wait(process_t *p, long ret)
 {
@@ -4192,8 +4192,10 @@ static void _syscall_handler(isr_params_t *params)
     if (skip) {
         ret = (long)SC_RET(params);
     } else {
+        p->heap_tries = 0;
         do {
             p->call_refused = 0;
+            p->heap_refused = 0;
             if (syscall_num < size && table[syscall_num]) {
                 fn = table[syscall_num];
                 ret = fn(params);

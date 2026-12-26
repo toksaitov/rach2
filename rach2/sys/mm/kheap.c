@@ -61,6 +61,9 @@ static const uint32_t class_size[KHEAP_CLASSES] = {16, 32, 64, 128, 256, 512, 10
 #define KHEAP_RUN_PAGES 256u
 #define KHEAP_RUNS      16u
 #define KHEAP_RUN_LEAST 64u
+/* The runs of the reserve that `kheap_open_run` leaves for the large
+ * allocations. */
+#define KHEAP_RUNS_KEPT (KHEAP_RUNS / 2u)
 /* The heap's lock: the region's pages, its runs, the pages' free lists and
  * the counts, against an allocation or a free on any processor and in any
  * interrupt. It is taken with interrupts off, before the frame allocator's,
@@ -69,7 +72,10 @@ static const uint32_t class_size[KHEAP_CLASSES] = {16, 32, 64, 128, 256, 512, 10
 static struct spinlock heap_lock = SPINLOCK_INIT_NAMED("heap_lock");
 static uint32_t heap_pages;    /* the region's pages, from kheap_init */
 static uint32_t reserve_first; /* the reserve's first page */
-static uint32_t run_bits;      /* set where a reserve run is taken */
+static uint32_t run_bits;      /* set where a reserve run is taken or open */
+/* Set where a reserve run is open to the ordinary search (`kheap_open_run`),
+ * its pages the ordinary region's until all of them are free again. */
+static uint32_t open_bits;
 /* The spill: the pages from `heap_pages` to `spill_end`, which serve what
  * the region has no run for. `spill_end` is `heap_pages` where the layout has
  * no addresses past the region. Every page of it below `spill_free` is taken,
@@ -310,10 +316,20 @@ static uintptr_t heap_end(void)
     return KVA_HEAP + (uintptr_t)spill_end * PAGE_SIZE;
 }
 
-/** Whether `page` is the reserve's. */
+/** The bit of `run_bits` and `open_bits` for the reserve run that holds `page`,
+ * or 0 for a page outside the reserve. */
+static uint32_t run_bit(uint32_t page)
+{
+    if (page < reserve_first || page >= heap_pages) {
+        return 0;
+    }
+    return 1u << ((page - reserve_first) / KHEAP_RUN_PAGES);
+}
+
+/** Whether `page` is the reserve's, in a run that is not open. */
 static int in_reserve(uint32_t page)
 {
-    return page >= reserve_first && page < heap_pages;
+    return (run_bit(page) & ~open_bits) != 0;
 }
 
 /** `count` free pages in a row below `end`, the lowest such run from `*low`
@@ -427,6 +443,20 @@ static void run_refused(void)
         refused = 1;
         mem_watch_low();
     }
+}
+
+/** Whether a request refused `count` pages in a row found no such run, and not
+ * a run with no frames for it, which is then noted for kswapd (`run_refused`)
+ * when `note` says so. `heap_lock` is held. */
+static int run_lacked(uint32_t count, int note)
+{
+    if (find_any(count) != NO_PAGE) {
+        return 0;
+    }
+    if (note) {
+        run_refused();
+    }
+    return 1;
 }
 
 /** Make the page tables of the spill up to the page `end`, KHEAP_GRAIN at a
@@ -576,6 +606,7 @@ void kheap_init(size_t bytes)
         page_set(i, 1);
     }
     run_bits = 0;
+    open_bits = 0;
     k_memset(kept, 0, sizeof(kept));
     k_memset(kept_runs, 0, sizeof(kept_runs));
     lazy_runs = 0;
@@ -645,13 +676,33 @@ static void reserve_close(uint32_t page, uint32_t count, int release)
         page_set(page + i, 1);
     }
     if (release) {
-        run_bits &= ~(1u << ((page - reserve_first) / KHEAP_RUN_PAGES));
+        run_bits &= ~run_bit(page);
     }
 }
 
-/** Pages `first` through `last`, below the reserve or in the spill, are free
- * again: the spill's search, or the region's from both ends, start at them if
- * they lie beyond where each would start. `heap_lock` is held. */
+/** Close the open reserve run that holds `page` once none of its pages is in
+ * use, and give it back to the reserve. `heap_lock` is held. */
+static void run_close(uint32_t page)
+{
+    uint32_t bit = run_bit(page) & open_bits, first, i;
+
+    if (bit == 0) {
+        return;
+    }
+    first = page - (page - reserve_first) % KHEAP_RUN_PAGES;
+    for (i = 0; i < KHEAP_RUN_PAGES; i += 32u) {
+        if (page_bits[(first + i) / 32u] != 0) {
+            return;
+        }
+    }
+    open_bits &= ~bit;
+    reserve_close(first, KHEAP_RUN_PAGES, 1);
+}
+
+/** Pages `first` through `last`, below the reserve, in an open run of it or in
+ * the spill, are free again: the spill's search, or the region's from both
+ * ends, start at them if they lie beyond where each would start, the cache's
+ * from the top below the reserve alone. `heap_lock` is held. */
 static void ends_widen(uint32_t first, uint32_t last)
 {
     if (first >= heap_pages) {
@@ -664,21 +715,35 @@ static void ends_widen(uint32_t first, uint32_t last)
     if (first < low_free) {
         low_free = first;
     }
-    if (last > high_free) {
+    if (last > high_free && last < reserve_first) {
         high_free = last;
     }
 }
 
 /** The run of `count` pages at `page`, unmapped everywhere with its frames
  * back and its pages marked free, joins the searches, and when it lies in
- * the reserve the run is given back. `heap_lock` is held. */
+ * the reserve the run is given back, and so is each open run that it lies in,
+ * once all of that is free. `heap_lock` is held. */
 static void run_free(uint32_t page, uint32_t count)
 {
+    uint32_t i;
+
     if (in_reserve(page)) {
         reserve_close(page, count, 1);
-    } else {
-        ends_widen(page, page + count - 1u);
+        return;
     }
+    ends_widen(page, page + count - 1u);
+    for (i = 0; i < count; i += KHEAP_RUN_PAGES) {
+        run_close(page + i);
+    }
+    run_close(page + count - 1u);
+}
+
+/** The guard at `page`, whose run is free, is free too. `heap_lock` is held. */
+static void guard_free(uint32_t page)
+{
+    page_set(page, 0);
+    run_free(page, 1);
 }
 
 /**
@@ -718,8 +783,7 @@ static uint32_t lazy_purge(void)
         let_pages(lazy[r].page, lazy[r].count);
         run_free(lazy[r].page, lazy[r].count);
         if (lazy[r].guarded) {
-            page_set(lazy[r].page - 1u, 0);
-            ends_widen(lazy[r].page - 1u, lazy[r].page - 1u);
+            guard_free(lazy[r].page - 1u);
         }
     }
     lazy_runs = 0;
@@ -733,19 +797,21 @@ static uint32_t lazy_purge(void)
  * as a slab's object comes back with no new page: the one given back last
  * of those on the allocation's side of `high_free`. The buffer cache's
  * pages are taken down from the region's top, and every page from
- * `high_free` up is taken, so a page there is the cache's (`high`,
- * `kalloc_cache_page`) and one below it the rest's, and neither takes the
- * other's; a run of the spill is anybody's. A `guarded` request takes only a
- * guarded run, which comes with its guard, and any other request only a run
+ * `high_free` up to the reserve is taken, so a page there is the cache's
+ * (`high`, `kalloc_cache_page`) and any other the rest's, and neither takes
+ * the other's; a run of the spill is anybody's. A `guarded` request takes only
+ * a guarded run, which comes with its guard, and any other request only a run
  * with none. NO_PAGE when there is none. `heap_lock` is held.
  */
 static uint32_t lazy_take(uint32_t count, int high, int guarded)
 {
     uint32_t r, page;
+    int cached;
 
     for (r = lazy_runs; r-- > 0;) {
+        cached = lazy[r].page >= high_free && lazy[r].page < reserve_first;
         if (lazy[r].count == count && lazy[r].guarded == guarded &&
-            (guarded || lazy[r].page >= heap_pages || (lazy[r].page >= high_free) == (high != 0))) {
+            (guarded || lazy[r].page >= heap_pages || cached == (high != 0))) {
             break;
         }
     }
@@ -769,8 +835,7 @@ static void release_run(uint32_t page, uint32_t count, int guarded)
         unmap_run(page, count);
         run_free(page, count);
         if (guarded) {
-            page_set(page - 1u, 0);
-            ends_widen(page - 1u, page - 1u);
+            guard_free(page - 1u);
         }
         return;
     }
@@ -907,14 +972,68 @@ static uint32_t take_pages(uint32_t count)
     return page;
 }
 
+/** The free pages of the region, those of the reserve's closed runs not among
+ * them, by the map. `heap_lock` is held. */
+static uint32_t region_free(void)
+{
+    uint32_t i, bits, n = 0;
+
+    for (i = 0; i < heap_pages / 32u; i++) {
+        for (bits = ~page_bits[i]; bits != 0; bits &= bits - 1u) {
+            n++;
+        }
+    }
+    return n;
+}
+
+int kheap_finds(uint32_t count, uint32_t *room)
+{
+    uint32_t flags = spin_lock_irqsave(&heap_lock);
+    int found;
+
+    (void)kept_drain();
+    *room = region_free();
+    found = find_any(count) != NO_PAGE || (count >= KHEAP_RUN_LEAST && count <= KHEAP_RUN_PAGES &&
+                                           run_bits != (1u << KHEAP_RUNS) - 1u);
+    spin_unlock_irqrestore(&heap_lock, flags);
+    return found;
+}
+
+int kheap_open_run(void)
+{
+    uint32_t flags = spin_lock_irqsave(&heap_lock);
+    uint32_t r, i, page, closed = 0, last = 0;
+
+    for (r = 0; r < KHEAP_RUNS; r++) {
+        if (!(run_bits & (1u << r))) {
+            closed++;
+            last = r;
+        }
+    }
+    if (closed <= KHEAP_RUNS_KEPT || region_free() < KHEAP_RUN_PAGES) {
+        spin_unlock_irqrestore(&heap_lock, flags);
+        return 0;
+    }
+    page = reserve_first + last * KHEAP_RUN_PAGES;
+    run_bits |= 1u << last;
+    open_bits |= 1u << last;
+    for (i = 0; i < KHEAP_RUN_PAGES; i++) {
+        page_set(page + i, 0);
+    }
+    ends_widen(page, page + KHEAP_RUN_PAGES - 1u);
+    spin_unlock_irqrestore(&heap_lock, flags);
+    return 1;
+}
+
 /** `count` pages as kalloc_pages gives them; `quiet` leaves a refusal out
- * of the log, for a caller that has a smaller size or a static buffer to go
- * on with. */
+ * of the log and the thread unmarked, for a caller that has a smaller size or
+ * a static buffer to go on with. */
 static void *pages_or_null(uint32_t count, uintptr_t *phys, int quiet)
 {
     struct heap_state st;
     uint32_t flags = spin_lock_irqsave(&heap_lock);
     uint32_t page;
+    int lacked;
     void *va;
 
     if (count == 0 || count > heap_pages) {
@@ -923,10 +1042,11 @@ static void *pages_or_null(uint32_t count, uintptr_t *phys, int quiet)
     }
     page = take_pages(count);
     if (page == NO_PAGE) {
-        if (!quiet && find_any(count) == NO_PAGE) {
-            run_refused();
-        }
+        lacked = !quiet && run_lacked(count, 1);
         spin_unlock_irqrestore(&heap_lock, flags);
+        if (lacked) {
+            mem_heap_refused(count);
+        }
         if (!quiet && short_may_log(&st)) {
             klog(KLOG_ERR, "kheap", "%d pages: no room or no frame" HEAP_STATE_FMT, (int)count,
                  HEAP_STATE_ARGS(st));
@@ -1105,15 +1225,17 @@ void *kalloc_guarded(uint32_t count)
     struct heap_state st;
     uint32_t flags = spin_lock_irqsave(&heap_lock);
     uint32_t guard = guarded_take(count);
+    int lacked;
 
     if (guard == NO_PAGE && kept_drain()) {
         guard = guarded_take(count);
     }
     if (guard == NO_PAGE) {
-        if (find_any(count + 1u) == NO_PAGE) {
-            run_refused();
-        }
+        lacked = run_lacked(count + 1u, 1);
         spin_unlock_irqrestore(&heap_lock, flags);
+        if (lacked) {
+            mem_heap_refused(count + 1u);
+        }
         if (short_may_log(&st)) {
             klog(KLOG_ERR, "kheap", "%d pages and a guard: no room or no frame" HEAP_STATE_FMT,
                  (int)count, HEAP_STATE_ARGS(st));
@@ -1139,18 +1261,21 @@ static int lazy_holds(uint32_t page)
 }
 
 /** Whether a guarded run can have been the `count` pages at `page`, with its
- * guard below it: below the reserve, or in the spill past its first page. */
+ * guard below it: in the region outside the reserve's closed runs, or in the
+ * spill past its first page. */
 static int guarded_place(uint32_t page, uint32_t count)
 {
-    uint32_t end = page < heap_pages ? reserve_first : spill_end;
+    uint32_t end = page < heap_pages ? heap_pages : spill_end;
 
-    return count != 0 && page != 0 && page != heap_pages && page < end && count <= end - page;
+    return count != 0 && count < KHEAP_RUN_LEAST && page != 0 && page != heap_pages && page < end &&
+           count <= end - page && !in_reserve(page - 1u) && !in_reserve(page) &&
+           !in_reserve(page + count - 1u);
 }
 
-/** A guard is a page below the reserve, or in the spill, that is taken and has
- * no mapping. Below the first page of any other run is a mapped page, a free
- * page, the region's start or the reserve's end: every taken page outside the
- * reserve is mapped except a guard, and the page above a guard begins the
+/** A guard is a page outside the reserve's closed runs that is taken and has no
+ * mapping. Below the first page of any other run is a mapped page, a free
+ * page, the region's start or a closed run's end: every taken page outside
+ * those is mapped except a guard, and the page above a guard begins the
  * guard's own run.
  * A run that waits in `lazy` keeps its guard, so a second free of it is
  * found there and refused. */
@@ -1458,6 +1583,19 @@ static int large_give(struct large_page *large)
     return 0;
 }
 
+/** Mark the thread whose request for a block was refused when no page is free
+ * for one (`mem_heap_refused`). */
+static void block_refused(void)
+{
+    uint32_t flags = spin_lock_irqsave(&heap_lock);
+    int lacked = run_lacked(1, 0);
+
+    spin_unlock_irqrestore(&heap_lock, flags);
+    if (lacked) {
+        mem_heap_refused(1);
+    }
+}
+
 /** A size above the largest class takes whole pages, and the header's
  * `used` has 32 bits for the size. */
 void *kmalloc(size_t size)
@@ -1475,6 +1613,9 @@ void *kmalloc(size_t size)
     for (cls = 0; class_size[cls] < size; cls++) {
     }
     block = block_take(cls);
+    if (!block) {
+        block_refused();
+    }
     if (!block && short_may_log(&st)) {
         klog(KLOG_ERR, "kheap", "%d bytes: no room or no frame" HEAP_STATE_FMT, (int)size,
              HEAP_STATE_ARGS(st));

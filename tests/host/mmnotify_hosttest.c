@@ -56,8 +56,14 @@
  * private pages are freed and its memfd's region removed, the memfd's pages
  * freed with it, while a disk file's shared region stays; a choice made during
  * the reap waits, as one does for a second when the regions' lock refuses the
- * reap, and the choice after waits for the space no more. `--lock-only` runs
- * the rows of faults that let the regions' lock go, and the walk, alone.
+ * reap, and the choice after waits for the space no more. For a kernel heap
+ * with no addresses left the process whose end gives the heap the most is
+ * ended, whatever memory another has, and the next only once it has given its
+ * page tables back or a second is over; clean buffers and a run of the heap's
+ * reserve spare it; and a call waits for the run it was refused, fails when
+ * nobody can be ended, and has room made for it when it finds the run each time
+ * and is refused again. `--lock-only` runs the rows of faults that let the
+ * regions' lock go, and the walk, alone.
  *
  * Returns 0 when every row passes, 1 otherwise.
  */
@@ -96,7 +102,15 @@ static int irq_on, in_call;
  * once. */
 static uint32_t cached_buffers, buffers_asked;
 
-/** Nothing, from buffers that may give a frame at the next pass. */
+/* The kernel heap: the pages free in it, whether a run is among them, the runs
+ * of its reserve that may be opened, and the clean buffers that make one. */
+static struct {
+    uint32_t room, opens, buffers;
+    int run;
+} heap;
+
+/** The buffers of a row on the heap, which make a run there; or nothing, from
+ * buffers that may give a frame at the next pass. */
 uint32_t bcache_scan(uint32_t want, uint32_t scan, int can_write, uint32_t *written,
                      uint32_t *scanned, int *same)
 {
@@ -106,6 +120,12 @@ uint32_t bcache_scan(uint32_t want, uint32_t scan, int can_write, uint32_t *writ
     (void)scanned;
     buffers_asked = want > buffers_asked ? want : buffers_asked;
     *same = 0;
+    if (heap.buffers != 0) {
+        want = want < heap.buffers ? want : heap.buffers;
+        heap.buffers -= want;
+        heap.run = heap.buffers == 0;
+        return want;
+    }
     return 0;
 }
 
@@ -129,10 +149,35 @@ uint32_t bcache_resident(void)
     return cached_buffers;
 }
 
-/** No buffer to spare. */
+/** Those a row has. */
 uint32_t bcache_heap_spare(void)
 {
-    return 0;
+    return heap.buffers;
+}
+
+/** i686's 256 MiB, on both architectures. */
+uint32_t kheap_region_pages(void)
+{
+    return 65536u;
+}
+
+/** As the row says, whatever the run's length. */
+int kheap_finds(uint32_t count, uint32_t *room)
+{
+    (void)count;
+    *room = heap.room;
+    return heap.run;
+}
+
+/** Open one of the runs a row has left. */
+int kheap_open_run(void)
+{
+    if (heap.opens == 0) {
+        return 0;
+    }
+    heap.opens--;
+    heap.run = 1;
+    return 1;
 }
 
 /** No run of the heap's kept or waiting to be unmapped. */
@@ -388,13 +433,29 @@ void wait_queue_init_key(wait_queue_t *wq, const char *name, const struct lockde
     (void)key;
 }
 
-/** No wait: the model runs one thread, so a throttle's wait ends at once. */
+/* The processes of the heap's rows, NULL in the others, the throttle's waits so
+ * far, and the one in which the heap's victim ends. */
+static process_t *heapers;
+static uint32_t throttled, ends_at;
+static struct mm *ending;
+
+/** No wait: the model runs one thread, so a throttle's wait ends at once; in a
+ * row on the heap its victim may end meanwhile and leave its tables' room. */
 int wq_wait_event_killable(wait_queue_t *wq, wq_cond_fn cond, void *arg, const char *name)
 {
     (void)wq;
     (void)cond;
     (void)arg;
     (void)name;
+    throttled++;
+    if (heapers && throttled > 1000u) {
+        __builtin_trap(); /* a wait for the heap without end */
+    }
+    if (ending && throttled == ends_at) {
+        ending->oom_victim = MM_OOM_ENDED;
+        mem_oom_freed(ending);
+        heap.run = 1;
+    }
     return 0;
 }
 
@@ -465,11 +526,17 @@ int ns_capable(const process_t *p, const struct userns *ns, uint32_t cap)
     return 0;
 }
 
-/** 0: the score counts no page-table frames here. */
+/* The processes of the heap's rows, with a space each, whose directories no
+ * translation goes through, and the page tables each has. */
+#define HEAPERS 5
+static page_dir_t heaper_dir[HEAPERS];
+static uint32_t heaper_tables[HEAPERS];
+
+/** What a row gave a process of the heap's; for any other 0, so that the score
+ * counts no page tables. */
 unsigned long mmu_user_table_pages(const page_dir_t *dir)
 {
-    (void)dir;
-    return 0;
+    return dir >= heaper_dir && dir < heaper_dir + HEAPERS ? heaper_tables[dir - heaper_dir] : 0;
 }
 
 /* The time in ticks, which the reap's rows move. */
@@ -529,14 +596,16 @@ void procfs_put_u64(struct procfs_text *t, uint64_t v)
 }
 
 /* The process the killer may end, which the reap's rows name, and the
- * SIGKILLs it was sent. */
+ * SIGKILLs it was sent; and which of `heapers`, any of which it may end, it
+ * ended last. */
 static process_t *oom_target;
 static uint32_t oom_signals;
+static int heap_ended = -1;
 
 /** `p` when it is the row's target, NULL for every other process. */
 process_t *signal_process_target(process_t *p)
 {
-    return p == oom_target ? p : NULL;
+    return p == oom_target || (heapers && p >= heapers && p < heapers + HEAPERS) ? p : NULL;
 }
 
 /** Count a SIGKILL to the row's target. */
@@ -544,6 +613,10 @@ void signal_post_multi(process_t *target, int signo, const struct k_siginfo *inf
 {
     (void)info;
     oom_signals += target == oom_target && signo == SIGKILL;
+    if (target != oom_target && signo == SIGKILL) {
+        heap_ended = (int)(target - heapers);
+        ending = target->mm;
+    }
 }
 
 /** None: the model's thread, which no row ends, waits for no frame in a
@@ -1609,6 +1682,133 @@ static void reap_rows(void)
     model_shmem = NULL;
 }
 
+/** A fault of A's that the heap refused a page table: the process ended for it,
+ * or -1. */
+static int heap_fault(void)
+{
+    heap_ended = -1;
+    mem_heap_refused(1);
+    (void)mem_oom_fault();
+    return heap_ended;
+}
+
+/** A call of A's that the heap refused a stack: `mem_call_wait`'s answer, with
+ * the process ended for it in `heap_ended`, or -1, and the ticks waited in
+ * `throttled`. The victim ends in the tick `ends` of them. */
+static int heap_call(uint32_t ends)
+{
+    heap_ended = -1;
+    throttled = 0;
+    ends_at = ends;
+    mem_heap_refused(5);
+    return mem_call_wait();
+}
+
+/* The processes the heap's rows may end, and what they are. */
+static process_t heap_procs[HEAPERS];
+static struct tgroup heap_tg[HEAPERS];
+static struct mm heap_mm[HEAPERS];
+
+/** Which refusals are waited for, and whom a fault ends: the process with the
+ * most page tables, then, a second later, the one with the most threads. */
+static void heap_fault_rows(void)
+{
+    mem_heap_refused(10);
+    check(proc_a.heap_refused == 0 && !proc_a.call_refused,
+          "a refused run of ten pages is waited for by nobody");
+    mem_heap_refused(9);
+    check(proc_a.heap_refused == 9 && proc_a.call_refused, "one of nine is");
+
+    heap.buffers = 200;
+    check(heap_fault() == -1 && heap.buffers == 0,
+          "a fault takes clean buffers back and ends nobody while they make room");
+    heap.run = 0;
+    check(heap_fault() == 1 && heap_mm[1].oom_victim,
+          "with none the process with the most page tables is ended, not the largest");
+    check(heap_fault() == -1, "the next fault waits for it");
+    heap_mm[1].reaped = heap_mm[1].reap_over = 1;
+    check(heap_fault() == -1, "once its pages are back too, since its tables are not");
+    model_ticks += TICK_HZ;
+    check(heap_fault() == 2, "a second later the one whose threads' stacks take the most is ended");
+    heap_mm[2].oom_victim = MM_OOM_ENDED;
+    mem_oom_freed(&heap_mm[2]);
+}
+
+/** A call that the heap refused a stack: whom it ends, when it goes on and when
+ * it fails. */
+static void heap_call_rows(void)
+{
+    uint32_t tries;
+
+    heap.room = 3;
+    heap.opens = 1;
+    check(heap_call(0) == 1 && heap_ended == -1 && heap.opens == 0,
+          "a call that finds the free pages scattered opens a run of the reserve");
+    heap.run = 0;
+    check(heap_call(3) == 1 && heap_ended == 3 && throttled == 3,
+          "with none to open it ends the next process, by the adjustment, and waits for its end");
+    heap.room = 100;
+    proc_a.heap_tries = 0;
+    for (tries = 0; tries < 16; tries++) {
+        if (heap_call(0) != 1 || heap_ended != -1 || throttled != (tries != 0)) {
+            break;
+        }
+    }
+    check(tries == 16, "a call that finds its run each time asks again, a tick later, 16 times");
+    heap.room = 65536u / 16u;
+    check(heap_call(0) == 0 && heap_ended == -1,
+          "and then fails when a sixteenth of the heap is free, more than a call needs");
+    heap.room = 100;
+    check(heap_call(2) == 1 && heap_ended == 0 && throttled == 2,
+          "but has room made for it when less is");
+    heap.run = 0;
+    proc_a.heap_tries = 0;
+    check(heap_call(0) == 0 && heap_ended == -1, "with nobody left to end a call fails");
+    check(heap_fault() == -1 && !heap_mm[4].oom_victim,
+          "and a fault goes on, and the spared one stays");
+}
+
+/**
+ * The kernel heap with no addresses left. The first process has the most
+ * memory, the second the most page tables, the third the most threads, whose
+ * stacks count, and the fourth few of each but an adjustment that weighs by the
+ * heap; the fifth is spared.
+ */
+static void heap_rows(void)
+{
+    static const uint32_t tables[HEAPERS] = {20, 700, 10, 5, 900};
+    uint32_t i;
+
+    for (i = 0; i < HEAPERS; i++) {
+        heaper_tables[i] = tables[i];
+        heap_mm[i].dir = &heaper_dir[i];
+        heap_mm[i].users = 1;
+        heap_procs[i].mm = &heap_mm[i];
+        heap_procs[i].tg = &heap_tg[i];
+        heap_procs[i].tgid = 10 + (int)i;
+        heap_procs[i].state = PROC_READY;
+        heap_procs[i].next = i + 1 < HEAPERS ? &heap_procs[i + 1] : NULL;
+        heap_tg[i].threads = &heap_procs[i];
+    }
+    heaper_dir[0].resident = 100000;
+    heap_mm[2].users = 60;
+    heap_tg[3].oom_score_adj = 5;
+    heap_tg[4].oom_score_adj = OOM_SCORE_ADJ_MIN;
+    proc_b.next = heap_procs;
+    heapers = heap_procs;
+    irq_on = 1;
+    proc_a.call_refused = 0;
+    heap_fault_rows();
+    heap_call_rows();
+    proc_b.next = NULL;
+    heapers = NULL;
+    ending = NULL;
+    irq_on = 0;
+    proc_a.call_refused = 0;
+    heaper_dir[0].resident = 0;
+    k_memset(&heap, 0, sizeof(heap));
+}
+
 /** A page of a file counts once in what programs can still have, whether the
  * file page cache has it, a mapped file's table, both, or a mapping alone. */
 static void file_frames_rows(void)
@@ -1656,5 +1856,6 @@ int main(int argc, char **argv)
     whole_rows();
     walk_rows();
     reap_rows();
+    heap_rows();
     return model_end();
 }

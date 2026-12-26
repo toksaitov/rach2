@@ -5572,7 +5572,7 @@ static void gen_workingset(struct procfs_text *t, const struct lru_counts *lru)
 /** Append /proc/vmstat's lines of reclaim, pgsteal_kswapd to oom_kill, from
  * `mem_pressure_counts` and the scans of the page lists in `lru`, in
  * Linux's order; then, which Linux does not have, the victims of each
- * reason (pressure.h, OOM_STALL to OOM_SWAP) and the allocations
+ * reason (pressure.h, OOM_STALL to OOM_HEAP) and the allocations
  * refused with no victim to end. */
 static void gen_reclaim(struct procfs_text *t, const struct lru_counts *lru)
 {
@@ -5592,9 +5592,10 @@ static void gen_reclaim(struct procfs_text *t, const struct lru_counts *lru)
                                         "oom_kill_out_of_memory",
                                         "oom_kill_memory_max",
                                         "oom_kill_swap",
+                                        "oom_kill_heap",
                                         "oom_refused"};
     struct mem_pressure_counts pressure;
-    uint64_t n[17];
+    uint64_t n[18];
     int i;
 
     mem_pressure_counts(&pressure);
@@ -5614,8 +5615,9 @@ static void gen_reclaim(struct procfs_text *t, const struct lru_counts *lru)
     n[13] = pressure.oom_kills_by[OOM_EXHAUSTED];
     n[14] = pressure.oom_kills_by[OOM_MEMORY_MAX];
     n[15] = pressure.oom_kills_by[OOM_SWAP];
-    n[16] = pressure.oom_refused;
-    for (i = 0; i < 17; i++) {
+    n[16] = pressure.oom_kills_by[OOM_HEAP];
+    n[17] = pressure.oom_refused;
+    for (i = 0; i < 18; i++) {
         ap_ch(t, '\n');
         ap_str(t, names[i]);
         ap_ch(t, ' ');

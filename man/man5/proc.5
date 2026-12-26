@@ -578,10 +578,11 @@ pgsteal_anon and pgsteal_file, the pages the scans of the inactive lists
 looked at and freed, of each kind; pageoutrun, the background thread's
 turns; oom_kill, the processes the kernel has chosen to end when memory
 ran out; oom_kill_stall, oom_kill_no_progress, oom_kill_out_of_memory,
-oom_kill_memory_max and oom_kill_swap, which Linux does not have, those of
-them chosen for a sustained stall, for reclaim that made no progress, for a
-fault that found no memory left, for a group's memory.max and for swap 90%
-used while memory was short; oom_refused, the allocations
+oom_kill_memory_max, oom_kill_swap and oom_kill_heap, which Linux does not
+have, those of them chosen for a sustained stall, for reclaim that made no
+progress, for a fault that found no memory left, for a group's memory.max, for
+swap 90% used while memory was short and for a kernel heap with no addresses
+left, which only i686's can be; oom_refused, the allocations
 refused when no process could be ended; and unevictable_pgs_culled and unevictable_pgs_rescued, the pages
 put on the unevictable list and taken back off it, since boot; then the
 events of transparent huge pages the kernel counts:

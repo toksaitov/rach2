@@ -34,7 +34,9 @@
  * with interrupts masked, so it may be called from any context that may
  * allocate at all. A request the heap has no room or no frame for answers
  * NULL with a record, and the caller answers its own caller with ENOMEM or
- * the error its contract names.
+ * the error its contract names. One it has no run of pages for marks the
+ * thread as well (`mem_heap_refused`), whose page fault or system call then
+ * waits for the heap with every lock let go and asks again.
  *
  * The top 16 MiB of the region is a reserve of sixteen runs of 256 pages
  * that allocations under 64 pages never enter. A run of 64 pages or more
@@ -42,6 +44,8 @@
  * returns pages one at a time has scattered its free pages, comes from
  * there, so that a raw batch or a request of the largest size is had
  * beside a full cache. The reserve costs no frame until a run is taken.
+ * Half of its runs may be opened to shorter requests, when a thread waits for
+ * one that the scattered pages cannot give (`kheap_open_run`).
  */
 #ifndef _KHEAP_H_
 #define _KHEAP_H_
@@ -97,6 +101,26 @@ uint32_t kheap_lacks(uint32_t share);
  * be many and none beside another. A reading without the heap's lock, from any
  * context. */
 int kheap_refused(int clear);
+
+/**
+ * Whether the heap has a run of `count` free pages, once what it keeps for
+ * later requests is given back, for a caller that waits for the run it was
+ * refused (`mem_heap_refused`): 1 when it has. `*room` is the count of the
+ * region's free pages, wherever they lie, the reserve's not among them. Reads
+ * the region's map with the heap's lock held, any context.
+ */
+int kheap_finds(uint32_t count, uint32_t *room);
+
+/**
+ * Open a run of the reserve to requests of any length, for a caller refused a
+ * few pages in a row while as many as the run has are free one by one, as a
+ * program's end leaves them where the page tables of several were made in turn:
+ * 1, or 0 when fewer are free or only half of the reserve is left. A single
+ * page is taken there only once none is free below it, and the buffer cache's
+ * never. The run is the reserve's again once none of its pages is in use. Any
+ * context.
+ */
+int kheap_open_run(void);
 
 /** Give back what `kmalloc` or `kzalloc` returned; NULL is accepted and
  * ignored. A pointer outside the region, in a page without the header or

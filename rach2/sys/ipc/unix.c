@@ -833,12 +833,14 @@ static void msg_drop(struct unix_msg *m)
 }
 
 /** Whether a send whose request for memory was just refused asks again: once
- * it has waited for frames, when it was a frame that the reserve or a memory
- * group's limit refused (`mem_call_wait`), or has taken clean buffers back for
- * a heap that has no room (`mem_heap_room`). 0 when no buffer is left to take
- * or the process is ending. It waits in a send that may not wait for room in a
- * queue too, as Linux's sock_alloc_send_pskb allocates with GFP_KERNEL
- * whatever the call's flags. With no spinlock held. May sleep. */
+ * it has waited for memory, when it was a frame that the reserve or a memory
+ * group's limit refused or a run of pages that the heap did not have
+ * (`mem_call_wait`), or has taken clean buffers back for a longer run than that
+ * wait is for (`mem_heap_room`). 0 when no buffer is left to take, when no
+ * process may be ended for the heap or when this one is ending. It waits in a
+ * send that may not wait for room in a queue too, as Linux's
+ * sock_alloc_send_pskb allocates with GFP_KERNEL whatever the call's flags.
+ * With no spinlock held. May sleep. */
 static int memory_wait(void)
 {
     if (current_proc->call_refused || current_proc->frame_refused) {
@@ -847,6 +849,16 @@ static int memory_wait(void)
         return mem_call_wait() != 0;
     }
     return mem_heap_room() != 0;
+}
+
+/** Forget what the running thread was refused so far, so that `memory_wait`
+ * goes by the next request alone. */
+static void refusals_forget(void)
+{
+    current_proc->call_refused = 0;
+    current_proc->frame_refused = 0;
+    current_proc->heap_refused = 0;
+    current_proc->heap_tries = 0;
 }
 
 /** A message with room for `len` bytes in frames of their own and nothing
@@ -894,8 +906,7 @@ static struct unix_msg *msg_alloc(uint32_t len)
     int small = sizeof(*m) + len <= UNIX_BLOCK;
 
     mem_balance();
-    current_proc->call_refused = 0;
-    current_proc->frame_refused = 0;
+    refusals_forget();
     if (small || kheap_lacks(UNIX_HEAP_SHARE) == 0) {
         do {
             m = kmalloc(sizeof(*m) + len);
@@ -907,7 +918,11 @@ static struct unix_msg *msg_alloc(uint32_t len)
         m->data = (uint8_t *)(m + 1);
         return m;
     }
-    return small ? NULL : msg_in_frames(len);
+    if (small) {
+        return NULL;
+    }
+    refusals_forget(); /* of the run that the frames stand in for */
+    return msg_in_frames(len);
 }
 
 /** Whether every descriptor of the socket `s` is on a queue, by the count

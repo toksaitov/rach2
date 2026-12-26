@@ -75,7 +75,8 @@
 #define OOM_EXHAUSTED   2 /* "out of memory": a fault found no frame left */
 #define OOM_MEMORY_MAX  3 /* "memory.max": a group's limit (`mem_charge_ops`) */
 #define OOM_SWAP        4 /* "swap": swap and memory nearly full (pressure.c) */
-#define OOM_REASONS     5
+#define OOM_HEAP        5 /* "kernel heap": the heap's addresses are used up */
+#define OOM_REASONS     6
 
 struct process;
 struct mm;
@@ -114,14 +115,17 @@ void mem_start(void);
  * that gave nothing, and ends a victim anywhere when the stall has lasted
  * (`mem_watch_low`), or once reclaim has made no progress for a second with no
  * frame left and no pages being written to swap (`swap_writeback_wait`), whose
- * writes free frames. Returns 1 when the group made room: the frames the fault
- * needs are charged, one more than at its last refusal, FAULT_NEEDS at the
- * most, and the caller resolves it again at once, which takes them
- * (`mem_charge`), and `refused_row` in its record has counted the refusal. With
- * the row at STAND_REFUSALS a victim is ended whatever the group could give. 0
- * otherwise, after which the instruction retries, after reclaim, while the
- * writes go on, or while a victim exits. The caller ends the fault with
- * `mem_fault_end`. */
+ * writes free frames. A fault that the kernel heap had no run of pages for, as
+ * a page table (`mem_heap_refused`), has clean buffers taken back, and when
+ * there are none ends the process whose end gives the heap the most, which is
+ * waited for before another is ended. Returns 1 when the group made room: the
+ * frames the fault needs are charged, one more than at its last refusal,
+ * FAULT_NEEDS at the most, and the caller resolves it again at once, which
+ * takes them (`mem_charge`), and `refused_row` in its record has counted the
+ * refusal. With the row at STAND_REFUSALS a victim is ended whatever the group
+ * could give. 0 otherwise, after which the instruction retries, after reclaim,
+ * while the writes go on, or while a victim exits. The caller ends the fault
+ * with `mem_fault_end`. */
 int mem_oom_fault(void);
 
 /** Give back the frames charged ahead for the current thread's fault that it
@@ -130,15 +134,17 @@ int mem_oom_fault(void);
 void mem_fault_end(void);
 
 /**
- * Wait for frames for a system call of the current process that failed with
- * ENOMEM after a frame was refused it (`call_refused` in its record), as
- * `mem_oom_fault` waits for a refused fault: reclaim, the end of a victim when
- * reclaim makes no progress, and a wait of a tick for kswapd, until the reserve
- * no longer refuses the process a frame. Returns 1 when the call should run
- * again, as Linux's allocator waits in reclaim and fails no small allocation; 0
- * once the process is a victim or on its way out or SIGKILL is pending, and at
- * once for one reading pages back for swapoff, whose shortage fails the
- * swapoff. With interrupts on and no regions' lock or spinlock. May sleep.
+ * Wait for memory for a system call of the current process that failed with
+ * ENOMEM after a frame or a run of the kernel heap's pages was refused it
+ * (`call_refused` in its record), as `mem_oom_fault` waits for a refused fault:
+ * reclaim, the end of a victim when reclaim makes no progress, and a wait of a
+ * tick for kswapd, until the reserve no longer refuses the process a frame or
+ * the heap has the run. Returns 1 when the call should run again, as Linux's
+ * allocator waits in reclaim and fails no small allocation; 0 once the process
+ * is a victim or on its way out or SIGKILL is pending, when the heap is short
+ * and no process may be ended for it or none would help, and at once for one
+ * reading pages back for swapoff, whose shortage fails the swapoff. With
+ * interrupts on and no regions' lock or spinlock. May sleep.
  */
 int mem_call_wait(void);
 
@@ -153,6 +159,20 @@ int mem_limit_room(void);
  * for (`vm_prefault_range`), whose next resolution takes the frames that a
  * group at its memory.max has charged for it, as `mem_oom_fault` says. */
 int mem_page_wait(void);
+
+/**
+ * Mark the current thread as refused a run of `count` pages by the kernel
+ * heap, which has no such run though frames may be free: i686's heap has 256
+ * MiB of addresses whatever the memory. Its page fault (`mem_oom_fault`), or
+ * its system call when that fails with ENOMEM (`mem_call_wait`), then waits for
+ * the heap: clean buffers are taken back for it (`mem_heap_room`), and once
+ * that gives nothing the process whose end gives the heap the most is ended. A
+ * run of more than HEAP_WAIT_RUN pages marks nothing, since nobody is ended for
+ * one, as Linux's allocator fails a request past PAGE_ALLOC_COSTLY_ORDER, and
+ * nor does a request of an interrupt handler. The request itself is refused all
+ * the same, since it may come under any lock. Any context.
+ */
+void mem_heap_refused(uint32_t count);
 
 /** Frames the caches together aim to hold at most while memory is short, a
  * quarter of what the frame allocator manages. The buffer cache is given

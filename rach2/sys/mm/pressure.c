@@ -72,8 +72,8 @@ static uint64_t oom_kills_by[OOM_REASONS], oom_refused;
 
 /* The reasons as the kernel log names them, in the order of their OOM_
  * values. */
-static const char *const oom_reason_names[OOM_REASONS] = {"stall", "no progress", "out of memory",
-                                                          "memory.max", "swap"};
+static const char *const oom_reason_names[OOM_REASONS] = {
+    "stall", "no progress", "out of memory", "memory.max", "swap", "kernel heap"};
 
 /* The choice of a victim, one at a time, as Linux's oom_lock (mm/oom_kill.c):
  * only ever tried for (`mem_oom_begin`), since the caller may hold locks that
@@ -82,6 +82,13 @@ static const char *const oom_reason_names[OOM_REASONS] = {"stall", "no progress"
  * it ends none beside one chosen meanwhile. */
 static struct mutex oom_lock;
 static volatile uint32_t oom_chosen;
+
+/* The space of the last victim ended for the kernel heap, its record held, or
+ * NULL, and the tick of its kill, under `oom_lock`. What it gives the heap, its
+ * page tables above all, comes back as its last user frees it and not at a
+ * reap, after which `mem_oom_begin` waits for it no more. */
+static struct mm *heap_victim;
+static uint64_t heap_victim_at;
 
 /* The spaces of the victims whose pages a choice waits for, the newest
  * first, under `oom_spaces_lock`: each from its kill until its last user has
@@ -687,6 +694,19 @@ static void call_refused(void)
 {
     if (current_proc && !in_interrupt() && !current_proc->swapoff) {
         current_proc->call_refused = 1;
+    }
+}
+
+/* The longest run of the kernel heap's pages that a fault or a system call
+ * waits for: the eight of Linux's PAGE_ALLOC_COSTLY_ORDER, and a stack's
+ * guard. */
+#define HEAP_WAIT_RUN 9u
+
+void mem_heap_refused(uint32_t count)
+{
+    if (current_proc && !in_interrupt() && count <= HEAP_WAIT_RUN) {
+        current_proc->heap_refused = count;
+        call_refused();
     }
 }
 
@@ -2998,6 +3018,22 @@ static int64_t oom_badness(const process_t *p, size_t total)
     return (int64_t)pages + (int64_t)p->tg->oom_score_adj * (int64_t)(total / 1000u);
 }
 
+/** The pages of the kernel heap that the end of `p`'s process gives back, as
+ * far as its space tells: the page tables and the directory, a stack with its
+ * guard and a record for each thread, and the regions. What its descriptors
+ * hold is not counted, as Linux's badness does not count it either. The
+ * adjustment weighs as in `oom_badness`, by the heap's region in place of
+ * memory. The caller holds the record's lock. */
+static int64_t oom_heap_pages(const process_t *p)
+{
+    const struct mm *mm = p->mm;
+    unsigned long pages = mmu_user_table_pages(mm->dir) + 2u;
+
+    pages += (unsigned long)mm->users * (KERNEL_STACK_SIZE / PAGE_SIZE + 2u);
+    pages += (unsigned long)mm->vm.cap * sizeof(vma_t) / PAGE_SIZE;
+    return (int64_t)pages + (int64_t)p->tg->oom_score_adj * (int64_t)(kheap_region_pages() / 1000u);
+}
+
 unsigned long mem_oom_score(const struct process *p)
 {
     uint32_t flags, list = tasklist_read_lock();
@@ -3197,8 +3233,8 @@ static void oom_choice_drop(struct oom_choice *c)
 
 /** Make the process that the record `p` stands for the choice `c` if it may be
  * ended for `reason` among `member`'s (`mem_oom_kill_in`), for OOM_STALL among
- * those of the unit `stall_unit`, and scores above the choice so far. The
- * caller holds the list lock. */
+ * those of the unit `stall_unit`, and scores above the choice so far, for
+ * OOM_HEAP by what the heap gets back. The caller holds the list lock. */
 static void oom_consider(process_t *p, int reason, int (*member)(int group, const void *arg),
                          const void *arg, struct oom_choice *c)
 {
@@ -3216,7 +3252,7 @@ static void oom_consider(process_t *p, int reason, int (*member)(int group, cons
     }
     if (!t->mm->oom_victim &&
         (reason != OOM_SWAP || mm_swapents(t->mm) * 20u > swap_total_pages())) {
-        score = oom_badness(t, frame_total_count());
+        score = reason == OOM_HEAP ? oom_heap_pages(t) : oom_badness(t, frame_total_count());
         if ((!c->thread || score > c->score) && oom_may_kill_space(t->mm)) {
             oom_choice_drop(c);
             c->thread = (process_t *)(unsigned long)t;
@@ -3259,6 +3295,12 @@ static void oom_kill(const struct oom_choice *c, int reason)
     count_one(&oom_kills_by[reason]);
     if (reason != OOM_MEMORY_MAX) {
         stall_restart();
+    }
+    if (reason == OOM_HEAP) {
+        mm_hold(mm);
+        mm_unhold(heap_victim);
+        heap_victim = mm;
+        heap_victim_at = tick_count();
     }
     info.code = SI_KERNEL;
     klog(KLOG_WARN, "memory",
@@ -3662,6 +3704,117 @@ void mem_uncharge(int id, uint32_t pages)
     }
 }
 
+/** Whether the current thread's wait for memory is over without it: its
+ * process is a victim or on its way out, or SIGKILL is pending for it. */
+static int call_wait_ended(void)
+{
+    const process_t *p = current_proc;
+
+    return p->tg->exiting || (p->mm && p->mm->oom_victim) || signal_kill_pending();
+}
+
+/** Whether what the last victim ended for the kernel heap holds of it is still
+ * to come back, for which a choice waits OOM_REAP_WAIT at most. The caller has
+ * the choice. */
+static int heap_victim_left(void)
+{
+    if (heap_victim && (heap_victim->oom_victim == MM_OOM_ENDED ||
+                        tick_count() - heap_victim_at >= OOM_REAP_WAIT)) {
+        mm_unhold(heap_victim);
+        heap_victim = NULL;
+    }
+    return heap_victim != NULL;
+}
+
+/** End the process whose end gives the kernel heap the most (`oom_heap_pages`),
+ * unless an earlier victim is waited for, another thread chooses, or the heap
+ * has a run of `want` pages by now, which spares nobody for a call that
+ * `stands`: 1 when it has, 0 when the caller is to wait and look again, and -1
+ * when no process may be ended. */
+static int heap_kill(uint32_t want, int stands)
+{
+    uint32_t room;
+    int rc = 0;
+
+    if (!mem_oom_begin(NULL, NULL)) {
+        return 0;
+    }
+    if (!heap_victim_left()) {
+        if (!stands && kheap_finds(want, &room)) {
+            rc = 1;
+        } else if (!mem_oom_kill_in(OOM_HEAP, NULL, NULL, NULL)) {
+            rc = -1;
+        }
+    }
+    mem_oom_end();
+    return rc;
+}
+
+/**
+ * Make room in the kernel heap for a run of `want` pages that it refused a
+ * fault or a call: clean buffers are taken back until the heap has one, or all
+ * of them for a call that `stands` (`heap_wait`). Once there are none to take,
+ * a run of the heap's reserve is opened when the free pages lie scattered
+ * (`kheap_open_run`), and otherwise a victim is ended, whose stack is a run, as
+ * Linux's __alloc_pages_may_oom ends one when a 32-bit kernel's low memory is
+ * used up, whatever is free above it.
+ * Returns 1 when the heap has the run, 0 when the caller is to wait a tick and
+ * look again, and -1 when a call is to fail: no process may be ended, or it
+ * stands with one page in KHEAP_LOW_SHARE free, more than any call needs.
+ */
+static int heap_reclaim(uint32_t want, int stands)
+{
+    uint32_t room;
+
+    do {
+        if (kheap_finds(want, &room) && !stands) {
+            return 1;
+        }
+    } while (mem_heap_room() != 0);
+    if (!stands && want > 1u && kheap_open_run()) {
+        return 1;
+    }
+    if (stands && room >= kheap_region_pages() / KHEAP_LOW_SHARE) {
+        return -1;
+    }
+    return heap_kill(want, stands);
+}
+
+/**
+ * The wait of `frames_wait` for a run of pages that the kernel heap refused
+ * (`heap_reclaim`): 1 when the caller is to ask again, 0 when a call is to fail
+ * or the process ends.
+ *
+ * A call gives back what it had as it fails, so that one which needs more than
+ * is free, as the fork of a process with many page tables, finds the run it was
+ * refused here each time and is refused again. After RECLAIM_RETRIES such waits
+ * it stands, and room is made for it all the same. Linux's fork keeps what it
+ * has while its allocator waits.
+ */
+static int heap_wait(int fault)
+{
+    process_t *p = current_proc;
+    uint32_t want = p->heap_refused, room;
+    int stands = 0, got;
+
+    p->heap_refused = 0;
+    if (!fault && kheap_finds(want, &room)) {
+        stands = ++p->heap_tries > RECLAIM_RETRIES;
+        if (p->heap_tries > 1u) {
+            reclaim_throttle(THROTTLE_TICKS, 1);
+        }
+    }
+    while (!call_wait_ended()) {
+        got = heap_reclaim(want, stands);
+        if (got > 0 || (got < 0 && !fault)) {
+            return got > 0;
+        }
+        stands = 0;
+        reclaim_throttle(THROTTLE_TICKS, 1);
+    }
+    return 0;
+}
+
 /** The reclaim of a refused fault, `fault`, or call: a victim of a sustained
  * stall first when one is due, then the group's own path for a refusal of
  * memory.max (`mem_charge_ops`), or else, while the caller may take no frame, a
@@ -3677,10 +3830,15 @@ static int refused_reclaim(int fault)
 {
     process_t *p = current_proc;
     int limit = MEM_LIMIT_NONE, id = 0;
-    uint32_t needs = 1;
+    uint32_t needs = 1, want;
 
     if (stall_due) {
         stall_act();
+    }
+    if (p->heap_refused != 0) {
+        want = p->heap_refused;
+        p->heap_refused = 0;
+        return heap_reclaim(want, 0) > 0;
     }
     if (fault && p->limit_needs != 0) {
         needs = p->limit_needs < FAULT_NEEDS ? p->limit_needs + 1u : FAULT_NEEDS;
@@ -3739,15 +3897,6 @@ void mem_fault_end(void)
     }
 }
 
-/** Whether the current thread's wait for frames is over without them: its
- * process is a victim or on its way out, or SIGKILL is pending for it. */
-static int call_wait_ended(void)
-{
-    const process_t *p = current_proc;
-
-    return p->tg->exiting || (p->mm && p->mm->oom_victim) || signal_kill_pending();
-}
-
 int mem_limit_room(void)
 {
     return charge_ops && current_proc && !proc_is_kthread(current_proc) &&
@@ -3760,6 +3909,9 @@ static int frames_wait(int fault)
 {
     if (current_proc->swapoff) {
         return 0;
+    }
+    if (current_proc->heap_refused != 0) {
+        return heap_wait(fault);
     }
     do {
         if (call_wait_ended()) {
