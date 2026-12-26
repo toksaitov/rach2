@@ -628,7 +628,7 @@ static int admit_bmap(struct vfs_mount *mnt, void *node, uint32_t index, uint64_
     rc = rc == 0 ? ext2_map_find(em, node, index, 1, &run) : rc;
     *block = rc == 0 ? run.phys : 0;
     if (*block != 0) {
-        uint64_t blk = (*block << em->block_shift) >> BCACHE_BLOCK_SHIFT;
+        uint64_t blk = (*block << em->block_shift) >> em->cache_shift;
 
         rc = bcache_state(em->dev, blk) == 2 ? bcache_sync_block(em->dev, blk) : 0;
     }

@@ -781,7 +781,7 @@ static int table_names(void *arg, uint64_t blk, uint64_t owner)
     if (owner == 0) {
         return BCACHE_NAMES_NEW;
     }
-    if (owner > em->inodes || ext2_inode_offset(em, (uint32_t)owner) >> BCACHE_BLOCK_SHIFT != blk) {
+    if (owner > em->inodes || ext2_inode_offset(em, (uint32_t)owner) >> em->cache_shift != blk) {
         return 0;
     }
     flags = ext2_table_lock(em);
@@ -799,13 +799,13 @@ static int table_names(void *arg, uint64_t blk, uint64_t owner)
  * from `*first` on, `*count` of them: the only owners `table_names` may say
  * the block names, which bound the cache's look for what it waits for
  * (`bcache_sync_owners`). 1, or 0 for a block outside every table. The
- * cache asks only on a volume of 4 KiB blocks, where its block is the
- * volume's, and the call reads only what the mount fixed.
+ * cache asks only on a volume without a journal, where its block is the
+ * volume's (`cache_fit`), and the call reads only what the mount fixed.
  */
 static int table_owners(void *arg, uint64_t blk, uint64_t *first, uint64_t *count)
 {
     const struct ext2_mount *em = arg;
-    uint64_t per = BCACHE_BLOCK_BYTES / em->inode_size, at;
+    uint64_t per = em->cache_bytes / em->inode_size, at;
     uint32_t g, bit;
 
     if (!block_in_table(arg, blk)) {
@@ -860,20 +860,15 @@ void ext2_unmount(struct vfs_mount *mnt)
  * the superblock's state are flushed there, as Linux's ext2 flushes none of
  * these writes (`sync_dirty_buffer`).
  *
- * Strict too is a mount without a journal whose blocks are smaller than the
- * cache's: a write of a buffer takes every block in it along, and two of them
- * may each have to come before the other, so the cache could keep no order
- * between them. Any other mount writes back as Linux's ext2 does: what an
- * operation changes stays dirty in the buffer cache, and reaches the disk, in
- * no promised order, at `sync`, `fsync`, `syncfs`, unmount, the periodic sync
- * of `update` and the cache's eviction; a stop of the kernel or of the power
- * before then can leave the volume in a state the order does not promise,
- * which `e2fsck` repairs.
+ * Any other mount writes back as Linux's ext2 does: what an operation changes
+ * stays dirty in the buffer cache, and reaches the disk, in no promised order,
+ * at `sync`, `fsync`, `syncfs`, unmount, the periodic sync of `update` and the
+ * cache's eviction; a stop of the kernel or of the power before then can leave
+ * the volume in a state the order does not promise, which `e2fsck` repairs.
  */
 int ext2_em_strict(const struct ext2_mount *em)
 {
-    return em->mnt && ((em->mnt->flags & (VFS_MS_SYNCHRONOUS | VFS_MS_DIRSYNC)) != 0 ||
-                       (em->block_size < BCACHE_BLOCK_BYTES && !em->log.used));
+    return em->mnt && (em->mnt->flags & (VFS_MS_SYNCHRONOUS | VFS_MS_DIRSYNC)) != 0;
 }
 
 /** A barrier of the order: `bcache_sync` of the mount's device on a strict
@@ -1723,6 +1718,30 @@ static int zones_inodes(struct ext2_mount *em, const char **why)
 }
 
 /**
+ * Have the cache keep a volume without a journal in the volume's own blocks, as
+ * Linux's ext2 does with every volume (`sb_set_blocksize`): a buffer then has
+ * one block, and the order the cache keeps between buffers is one between
+ * blocks. A volume with a journal, which orders its writes itself, has the
+ * buffers of 4 KiB it was read in. 0, or -errno, logged.
+ */
+static int cache_fit(struct ext2_mount *em)
+{
+    int rc;
+
+    if (em->log.used || em->block_size == em->cache_bytes) {
+        return 0;
+    }
+    rc = bcache_set_block(em->dev, em->block_size);
+    if (rc != 0) {
+        klog(KLOG_WARN, "ext2", "refused: the cache of the device is in use (%d)", rc);
+        return rc;
+    }
+    em->cache_bytes = em->block_size;
+    em->cache_shift = em->block_shift;
+    return 0;
+}
+
+/**
  * Read the superblock and the group descriptors into `em`, for a mount asked
  * for with `flags`, each field checked before anything uses it. It may be asked
  * again, after a replay. 0, with a reason for which the volume is only read in
@@ -1732,8 +1751,11 @@ static int zones_inodes(struct ext2_mount *em, const char **why)
 static int volume_read(struct ext2_mount *em, uint32_t flags, const char **why)
 {
     uint8_t sb[1024];
-    int rc = ext2_read_bytes(em, READ_QUIET, 0, 1024, sb, sizeof(sb));
+    int rc;
 
+    em->cache_bytes = BCACHE_BLOCK_BYTES;
+    em->cache_shift = 9 + BCACHE_BLOCK_PLACES; /* sectors of 512 bytes */
+    rc = ext2_read_bytes(em, READ_QUIET, 0, 1024, sb, sizeof(sb));
     *why = 0;
     if (rc == 0) {
         rc = geometry_take(em, sb);
@@ -1741,6 +1763,9 @@ static int volume_read(struct ext2_mount *em, uint32_t flags, const char **why)
     if (rc == 0) {
         state_take(em, sb);
         rc = features_judge(em, sb, flags, why);
+    }
+    if (rc == 0) {
+        rc = cache_fit(em);
     }
     if (rc == 0) {
         extra_take(em, sb, why);
@@ -2097,9 +2122,7 @@ static int ext2_mount_on(struct ext2_mount *em, struct vfs_mount *mnt, block_dev
     mnt->sb_renames = em->log.used ? VFS_RENAMES_WHOLE : VFS_RENAMES_PLAIN;
     klog(KLOG_INFO, "ext2", "mounted: %lu blocks of %d, %d inodes, %d groups%s",
          (unsigned long)em->blocks, (int)em->block_size, (int)em->inodes, (int)em->groups,
-         em->mode != EXT2_MODE_RW                               ? ", read-only"
-         : em->block_size < BCACHE_BLOCK_BYTES && !em->log.used ? ", each change written through"
-                                                                : "");
+         em->mode != EXT2_MODE_RW ? ", read-only" : "");
     return 0;
 }
 
@@ -2154,7 +2177,7 @@ int ext2_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags, const
         /* A rename's or a removal's write of its directory waits for the
          * disk with the directories locked; no other walk waits for it. */
         mnt->names_after_call = 1;
-        if (em->block_size == BCACHE_BLOCK_BYTES && !em->log.used) {
+        if (!em->log.used) {
             bcache_sync_last(dev, block_in_table, table_names, em);
             bcache_sync_owners(dev, table_owners);
             bcache_sync_slots(dev, em->inode_size);

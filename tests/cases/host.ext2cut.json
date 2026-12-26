@@ -707,7 +707,7 @@
     },
     {
       "case_id": "host.ext2cut.ops-1k",
-      "behavior": "on a volume with blocks of 1 KiB, where each change goes to the disk before the next, four processes draw 20 operations each from those of the case ops, by the seed 6315, with 60 and 120 names more in two of its directories, and one adds files at the end through a remount read-only and back and a fill of the volume to ENOSPC; a power cut at any point of the log, and a stop after any write, leaves a volume e2fsck repairs with what the case ops asks of it",
+      "behavior": "on a volume with blocks of 1 KiB, each in a buffer of the cache by itself, four processes draw 20 operations each from those of the case ops, by the seed 6315, with 60 and 120 names more in two of its directories, and one adds files at the end through a remount read-only and back and a fill of the volume to ENOSPC; a power cut at any point of the log, and a stop after any write, leaves a volume e2fsck repairs with what the case ops asks of it",
       "units": ["ext2", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_batch.c", "rach2/sys/fs/ext2_dir.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_admit.c", "rach2/sys/fs/ext2_inode.c", "rach2/sys/fs/ext2_map.c", "rach2/sys/fs/ext2_meta.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_order.c", "rach2/sys/fs/ext2_path.c", "rach2/sys/fs/ext2_super.c", "rach2/sys/fs/ext2_sync.c", "rach2/sys/fs/ext2_xattr_ops.c", "tests/system/ext2cut/check.py", "tests/system/ext2cut/replay.py", "tests/system/ext2cut/load.c", "tests/system/ext2cut/ops.c", "tests/system/ext2cut/cut.h"],
       "domain": "host",
       "architectures": ["x86_64"],
@@ -734,7 +734,7 @@
     },
     {
       "case_id": "host.ext2cut.ops-2k",
-      "behavior": "on a volume with blocks of 2 KiB, where each change goes to the disk before the next, four processes draw 20 operations each from those of the case ops, by the seed 6315, with 60 and 120 names more in two of its directories, and one adds files at the end through a remount read-only and back and a fill of the volume to ENOSPC; a power cut at any point of the log, and a stop after any write, leaves a volume e2fsck repairs with what the case ops asks of it",
+      "behavior": "on a volume with blocks of 2 KiB, each in a buffer of the cache by itself, four processes draw 20 operations each from those of the case ops, by the seed 6315, with 60 and 120 names more in two of its directories, and one adds files at the end through a remount read-only and back and a fill of the volume to ENOSPC; a power cut at any point of the log, and a stop after any write, leaves a volume e2fsck repairs with what the case ops asks of it",
       "units": ["ext2", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_batch.c", "rach2/sys/fs/ext2_dir.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_admit.c", "rach2/sys/fs/ext2_inode.c", "rach2/sys/fs/ext2_map.c", "rach2/sys/fs/ext2_meta.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_order.c", "rach2/sys/fs/ext2_path.c", "rach2/sys/fs/ext2_super.c", "rach2/sys/fs/ext2_sync.c", "rach2/sys/fs/ext2_xattr_ops.c", "tests/system/ext2cut/check.py", "tests/system/ext2cut/replay.py", "tests/system/ext2cut/load.c", "tests/system/ext2cut/ops.c", "tests/system/ext2cut/cut.h"],
       "domain": "host",
       "architectures": ["x86_64"],
@@ -761,7 +761,7 @@
     },
     {
       "case_id": "host.ext2cut.closed-1k",
-      "behavior": "on a volume with blocks of 1 KiB, where each change goes to the disk before the next, 48 files are written and closed with no sync as in the case closed, twelve at a time, and then opened again and synced alone; a power cut at any point of the log, and a stop after any write, leaves a volume e2fsck repairs with what the case closed asks of it",
+      "behavior": "on a volume with blocks of 1 KiB, each in a buffer of the cache by itself, 48 files are written and closed with no sync as in the case closed, twelve at a time, and then opened again and synced alone; a power cut at any point of the log, and a stop after any write, leaves a volume e2fsck repairs with what the case closed asks of it",
       "units": ["ext2", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_batch.c", "rach2/sys/fs/ext2_dir.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_admit.c", "rach2/sys/fs/ext2_inode.c", "rach2/sys/fs/ext2_map.c", "rach2/sys/fs/ext2_meta.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_order.c", "rach2/sys/fs/ext2_path.c", "rach2/sys/fs/ext2_super.c", "rach2/sys/fs/ext2_sync.c", "rach2/sys/fs/ext2_xattr_ops.c", "tests/system/ext2cut/check.py", "tests/system/ext2cut/replay.py", "tests/system/ext2cut/load.c"],
       "domain": "host",
       "architectures": ["x86_64"],
@@ -788,7 +788,7 @@
     },
     {
       "case_id": "host.ext2cut.commits-1k",
-      "behavior": "on a volume with blocks of 1 KiB, where each change goes to the disk before the next, the host's git, which syncs nothing, makes three commits as in the case commits; a power cut at any point of the log, and a stop after any write, leaves a volume e2fsck repairs with what the case commits asks of it",
+      "behavior": "on a volume with blocks of 1 KiB, each in a buffer of the cache by itself, the host's git, which syncs nothing, makes three commits as in the case commits; a power cut at any point of the log, and a stop after any write, leaves a volume e2fsck repairs with what the case commits asks of it",
       "units": ["ext2", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_batch.c", "rach2/sys/fs/ext2_dir.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_admit.c", "rach2/sys/fs/ext2_inode.c", "rach2/sys/fs/ext2_map.c", "rach2/sys/fs/ext2_meta.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_order.c", "rach2/sys/fs/ext2_path.c", "rach2/sys/fs/ext2_super.c", "rach2/sys/fs/ext2_sync.c", "rach2/sys/fs/ext2_xattr_ops.c", "tests/system/ext2cut/check.py", "tests/system/ext2cut/replay.py", "tests/system/ext2cut/load.c"],
       "domain": "host",
       "architectures": ["x86_64"],
@@ -815,7 +815,7 @@
     },
     {
       "case_id": "host.ext2cut.again-1k",
-      "behavior": "on a volume with blocks of 1 KiB, where each change goes to the disk before the next, names of synced files and of directories are removed and given again in another block of the directory as in the case again, four of them; a power cut at any write, with any one of the writes since the last flush lost, leaves a volume the kernel's check repairs with what the case again asks of it",
+      "behavior": "on a volume with blocks of 1 KiB, each in a buffer of the cache by itself, names of synced files and of directories are removed and given again in another block of the directory as in the case again, four of them; a power cut at any write, with any one of the writes since the last flush lost, leaves a volume the kernel's check repairs with what the case again asks of it",
       "units": ["ext2", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_batch.c", "rach2/sys/fs/ext2_check.c", "rach2/sys/fs/ext2_dir.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_admit.c", "rach2/sys/fs/ext2_inode.c", "rach2/sys/fs/ext2_map.c", "rach2/sys/fs/ext2_meta.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_order.c", "rach2/sys/fs/ext2_path.c", "rach2/sys/fs/ext2_super.c", "rach2/sys/fs/ext2_sync.c", "rach2/sys/fs/ext2_xattr_ops.c", "tests/system/ext2cut/check.py", "tests/system/ext2cut/replay.py", "tests/system/ext2cut/load.c"],
       "domain": "host",
       "architectures": ["x86_64"],
@@ -842,7 +842,7 @@
     },
     {
       "case_id": "host.ext2cut.truncs-1k",
-      "behavior": "on a volume with blocks of 1 KiB, where each change goes to the disk before the next, files of 1 to 64 blocks are cut or removed beside new directories in one block group as in the case truncs, one in each of its phases; a power cut at any point of the log, and a stop after any write, leaves a volume e2fsck repairs with what the case truncs asks of it",
+      "behavior": "on a volume with blocks of 1 KiB, each in a buffer of the cache by itself, files of 1 to 64 blocks are cut or removed beside new directories in one block group as in the case truncs, one in each of its phases; a power cut at any point of the log, and a stop after any write, leaves a volume e2fsck repairs with what the case truncs asks of it",
       "units": ["ext2", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_batch.c", "rach2/sys/fs/ext2_check.c", "rach2/sys/fs/ext2_dir.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_admit.c", "rach2/sys/fs/ext2_inode.c", "rach2/sys/fs/ext2_map.c", "rach2/sys/fs/ext2_meta.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_order.c", "rach2/sys/fs/ext2_path.c", "rach2/sys/fs/ext2_super.c", "rach2/sys/fs/ext2_sync.c", "rach2/sys/fs/ext2_xattr_ops.c", "tests/system/ext2cut/check.py", "tests/system/ext2cut/replay.py", "tests/system/ext2cut/load.c", "tests/system/ext2cut/ops.c", "tests/system/ext2cut/cut.h"],
       "domain": "host",
       "architectures": ["x86_64"],
@@ -869,7 +869,7 @@
     },
     {
       "case_id": "host.ext2cut.mapped-1k",
-      "behavior": "on a volume with blocks of 1 KiB, where each change goes to the disk before the next, eight processes store through shared mappings of one file beside its syncs, its unmaps, a moving end and the reclaim of its pages as in the case mapped, for two rounds; a power cut at any point of the log, and a stop after any write, leaves a volume e2fsck repairs with what the case mapped asks of it",
+      "behavior": "on a volume with blocks of 1 KiB, each in a buffer of the cache by itself, eight processes store through shared mappings of one file beside its syncs, its unmaps, a moving end and the reclaim of its pages as in the case mapped, for two rounds; a power cut at any point of the log, and a stop after any write, leaves a volume e2fsck repairs with what the case mapped asks of it",
       "units": ["ext2", "rach2/sys/mm/filemap.c", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_batch.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_admit.c", "rach2/sys/fs/ext2_inode.c", "rach2/sys/fs/ext2_map.c", "rach2/sys/fs/ext2_meta.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_order.c", "rach2/sys/fs/ext2_path.c", "rach2/sys/fs/ext2_super.c", "rach2/sys/fs/ext2_sync.c", "rach2/sys/fs/ext2_xattr_ops.c", "tests/system/ext2cut/check.py", "tests/system/ext2cut/replay.py", "tests/system/ext2cut/load.c", "tests/system/ext2cut/maps.c", "tests/system/ext2cut/cut.h"],
       "domain": "host",
       "architectures": ["x86_64"],

@@ -50,7 +50,7 @@ static int order_after(struct ext2_mount *em, uint64_t blk)
  */
 static int inode_order(struct ext2_mount *em, uint32_t ino)
 {
-    uint64_t blk = ext2_inode_offset(em, ino) >> BCACHE_BLOCK_SHIFT;
+    uint64_t blk = ext2_inode_offset(em, ino) >> em->cache_shift;
     int rc = bcache_order_slot(em->dev, blk, ino);
 
     if (rc == 0) {
@@ -101,8 +101,8 @@ static int inode_order(struct ext2_mount *em, uint32_t ino)
  */
 int ext2_dir_commit(struct ext2_mount *em, uint64_t off, uint32_t len, int how)
 {
-    uint64_t blk = off >> BCACHE_BLOCK_SHIFT;
-    uint64_t end = (off + len - 1) >> BCACHE_BLOCK_SHIFT;
+    uint64_t blk = off >> em->cache_shift;
+    uint64_t end = (off + len - 1) >> em->cache_shift;
     int rc = 0;
 
     if (!cache_orders(em)) {
@@ -445,7 +445,7 @@ int ext2_removals_commit(struct ext2_mount *em)
  */
 int ext2_removal_order(struct ext2_mount *em, const struct ext2_node *d, uint64_t off)
 {
-    uint64_t own = off >> BCACHE_BLOCK_SHIFT;
+    uint64_t own = off >> em->cache_shift;
     uint32_t blk = removal_block(em, d->ino);
     uint64_t at;
     int rc;
@@ -594,7 +594,7 @@ static int name_keeps_bytes(struct ext2_mount *em, const struct ext2_node *n)
     }
     return n->size != 0 || n->data_changes > 1 ||
            (!n->made_here &&
-            bcache_dirtied(em->dev, ext2_inode_offset(em, n->ino) >> BCACHE_BLOCK_SHIFT) != 0);
+            bcache_dirtied(em->dev, ext2_inode_offset(em, n->ino) >> em->cache_shift) != 0);
 }
 
 /**
@@ -764,7 +764,7 @@ static void closed_forget(struct ext2_mount *em, const struct ext2_closed *list,
  */
 static int closed_write(struct ext2_mount *em, uint32_t ino)
 {
-    int rc = bcache_sync_slot(em->dev, ext2_inode_offset(em, ino) >> BCACHE_BLOCK_SHIFT, ino);
+    int rc = bcache_sync_slot(em->dev, ext2_inode_offset(em, ino) >> em->cache_shift, ino);
 
     return rc != 0 ? rc : bcache_sync_owned(em->dev, ino);
 }
@@ -864,7 +864,7 @@ int ext2_give(struct vfs_mount *mnt)
 static void name_note(struct ext2_mount *em, struct ext2_node *d, const struct ext2_node *n,
                       uint64_t off, uint32_t len, int how)
 {
-    uint64_t blk = off >> BCACHE_BLOCK_SHIFT;
+    uint64_t blk = off >> em->cache_shift;
     uint64_t dirtied;
     int i;
 
@@ -872,7 +872,7 @@ static void name_note(struct ext2_mount *em, struct ext2_node *d, const struct e
         return;
     }
     if (how != DIR_BACK || n->nlink != 1 || ext2_em_strict(em) ||
-        em->block_size != BCACHE_BLOCK_BYTES || (off + len - 1) >> BCACHE_BLOCK_SHIFT != blk) {
+        em->block_size != em->cache_bytes || (off + len - 1) >> em->cache_shift != blk) {
         d->named_dirtied = 0;
         return;
     }
@@ -918,7 +918,7 @@ int ext2_name_unwritten(struct ext2_mount *em, struct ext2_node *d, const struct
         return 0;
     }
     d->named_ino[i] = 0;
-    return d->named_blk == off >> BCACHE_BLOCK_SHIFT &&
+    return d->named_blk == off >> em->cache_shift &&
            bcache_dirtied(em->dev, d->named_blk) == dirtied;
 }
 
@@ -983,8 +983,8 @@ int ext2_free_follows(const struct ext2_mount *em, const struct ext2_node *n)
 int ext2_name_commit(struct ext2_mount *em, struct ext2_node *d, struct ext2_node *n, uint64_t off,
                      uint32_t len, int how)
 {
-    uint64_t blk = off >> BCACHE_BLOCK_SHIFT;
-    uint64_t end = (off + len - 1) >> BCACHE_BLOCK_SHIFT;
+    uint64_t blk = off >> em->cache_shift;
+    uint64_t end = (off + len - 1) >> em->cache_shift;
     int rc;
 
     if (em->journal) {
@@ -1005,10 +1005,10 @@ int ext2_name_commit(struct ext2_mount *em, struct ext2_node *d, struct ext2_nod
     }
     name_note(em, d, n, off, len, rc == 0 ? how : DIR_NOW);
     if (!ext2_em_strict(em)) {
-        name_only(em, d, n, off >> BCACHE_BLOCK_SHIFT, end);
+        name_only(em, d, n, off >> em->cache_shift, end);
     }
     if (rc == 0 && (n->mode & S_IFMT_) == S_IFDIR_) {
-        ext2_newdir_named(em, n->ino, d->ino, off >> BCACHE_BLOCK_SHIFT);
+        ext2_newdir_named(em, n->ino, d->ino, off >> em->cache_shift);
     }
     return rc;
 }
@@ -1125,7 +1125,7 @@ static int removal_first(struct ext2_mount *em, const struct ext2_node *gone,
     if (!gone || gone->nlink != 1 || !name_keeps_bytes(em, gone)) {
         return 0;
     }
-    return names_commit(em, r->off >> BCACHE_BLOCK_SHIFT, gone->ino);
+    return names_commit(em, r->off >> em->cache_shift, gone->ino);
 }
 
 /**
@@ -1179,7 +1179,7 @@ int ext2_dir_remove_kept(struct ext2_mount *em, struct ext2_node *d, uint32_t at
     int kept;
 
     rc = rc == 0 ? removal_first(em, gone, &r) : rc;
-    kept = rc == 0 ? removal_keep(em, d, r.off >> BCACHE_BLOCK_SHIFT) : rc;
+    kept = rc == 0 ? removal_keep(em, d, r.off >> em->cache_shift) : rc;
     if (kept < 0) {
         return kept;
     }
@@ -1264,7 +1264,7 @@ int ext2_dir_replace(struct ext2_mount *em, struct ext2_node *d, uint32_t at,
     rc = ext2_dir_write(em, d, off, raw, 8);
     rc = rc == 0 ? ext2_dir_commit(em, off, 8, DIR_NOW) : rc;
     if (rc == 0 && !ext2_em_strict(em)) {
-        name_only(em, d, n, off >> BCACHE_BLOCK_SHIFT, off >> BCACHE_BLOCK_SHIFT);
+        name_only(em, d, n, off >> em->cache_shift, off >> em->cache_shift);
     }
     return rc;
 }

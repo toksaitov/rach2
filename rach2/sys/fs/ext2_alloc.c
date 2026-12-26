@@ -63,7 +63,7 @@ static int gd_ready(struct ext2_mount *em, uint32_t g)
 /** The block of the cache that holds group `g`'s descriptor. */
 static uint32_t gd_cache_block(const struct ext2_mount *em, uint32_t g)
 {
-    return (uint32_t)(ext2_gd_at(em, g) >> BCACHE_BLOCK_SHIFT);
+    return (uint32_t)(ext2_gd_at(em, g) >> em->cache_shift);
 }
 
 /**
@@ -721,7 +721,7 @@ static uint32_t bitmap_cache_block(struct ext2_mount *em, uint32_t g, int which,
 {
     uint64_t at = ext2_gd_place(em, g, which) * em->block_size;
 
-    return (uint32_t)((at + index / 8) >> BCACHE_BLOCK_SHIFT);
+    return (uint32_t)((at + index / 8) >> em->cache_shift);
 }
 
 /**
@@ -1329,7 +1329,7 @@ static void turn_note(struct ext2_mount *em, uint32_t g, uint32_t ino, int fresh
     uint64_t dirtied = bcache_dirtied(em->dev, blk);
     uint32_t flags, k;
 
-    if (em->block_size != BCACHE_BLOCK_BYTES) {
+    if (em->block_size != em->cache_bytes) {
         return;
     }
     flags = spin_lock_irqsave(&em->count_lock);
@@ -1750,11 +1750,11 @@ int ext2_attr_release(struct ext2_mount *em, uint32_t ino, ext2_blk_t b)
         }
         rc = ext2_read_reclaim(em, READ_ATTR_FREE, ino, at, raw, sizeof(raw));
         if (rc != 0 || ext2_le32(raw + 4) > 1 ||
-            bcache_order(em->dev, at >> BCACHE_BLOCK_SHIFT) != BCACHE_ORDER_AFTER) {
+            bcache_order(em->dev, at >> em->cache_shift) != BCACHE_ORDER_AFTER) {
             break;
         }
         ext2_group_unlock(em, g);
-        rc = bcache_sync_block(em->dev, at >> BCACHE_BLOCK_SHIFT);
+        rc = bcache_sync_block(em->dev, at >> em->cache_shift);
         if (rc != 0) {
             return rc;
         }

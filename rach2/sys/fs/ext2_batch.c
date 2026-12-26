@@ -26,13 +26,13 @@ void ext2_writeback_free(struct ext2_writeback *wb)
 /** The cache's block that holds block `block` of the volume. */
 static uint64_t cache_block(const struct ext2_mount *em, uint32_t block)
 {
-    return ((uint64_t)block << em->block_shift) >> BCACHE_BLOCK_SHIFT;
+    return ((uint64_t)block << em->block_shift) >> em->cache_shift;
 }
 
 /** Where block `block` of the volume begins in its block of the cache. */
 static uint32_t cache_at(const struct ext2_mount *em, uint32_t block)
 {
-    return (uint32_t)((uint64_t)block << em->block_shift) & (BCACHE_BLOCK_BYTES - 1);
+    return (uint32_t)((uint64_t)block << em->block_shift) & (em->cache_bytes - 1);
 }
 
 /** The batch's image of the volume's block `block`, metadata or data, or NULL;
@@ -727,9 +727,9 @@ static void writeback_fetch(struct ext2_mount *em, struct ext2_node *n, uint64_t
 {
     ext2_blk_t block = 0;
 
-    ext2_volume_fetch(em, ext2_inode_offset(em, n->ino) >> BCACHE_BLOCK_SHIFT);
+    ext2_volume_fetch(em, ext2_inode_offset(em, n->ino) >> em->cache_shift);
     if (ext2_block_at(em, n, (uint32_t)(offset >> em->block_shift), &block) == 0 && block != 0 &&
-        len != BCACHE_BLOCK_BYTES) {
+        len != em->cache_bytes) {
         ext2_volume_fetch(em, cache_block(em, (uint32_t)block));
     }
     ext2_group_fetch(em, ext2_alloc_hint(em));
@@ -853,11 +853,11 @@ static uint32_t writeback_dirty(const struct ext2_writeback *wb)
 /** Mark dirty the held buffer `b` that a drain copied image `im` into: a
  * pointer block at the level its stage is for, a block of its file, or a
  * shared block, which clears a tag a freed block kept. A buffer of several
- * blocks has no level, since the others' bytes are no pointers: such a mount is
- * strict, and what the block names is on the medium already. */
+ * blocks has no level, since the others' bytes are no pointers: a journal
+ * orders the writes of such a volume. */
 static void drain_mark(const struct ext2_mount *em, struct bbuf *b, const struct ext2_image *im)
 {
-    if (em->block_size == BCACHE_BLOCK_BYTES && im->stage >= WB_LEAF && im->stage < WB_FEATURE) {
+    if (em->block_size == em->cache_bytes && im->stage >= WB_LEAF && im->stage < WB_FEATURE) {
         bcache_dirty_pointer(b, im->owner, im->stage - WB_LEAF + 1);
     } else if (im->owner || b->owner) {
         bcache_dirty_owned(b, im->owner);
@@ -1004,7 +1004,7 @@ static void drain_inode_marks(struct ext2_mount *em, const struct ext2_image *im
 static struct bbuf *drain_buffer(struct ext2_mount *em, uint32_t block, int *rc)
 {
     struct bbuf *b =
-        ext2_cache_get(em, cache_block(em, block), em->block_size == BCACHE_BLOCK_BYTES, rc);
+        ext2_cache_get(em, cache_block(em, block), em->block_size == em->cache_bytes, rc);
 
     if (b && cache_at(em, block) + em->block_size > b->bytes) {
         bcache_release(b);

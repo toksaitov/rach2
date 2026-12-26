@@ -62,7 +62,8 @@
  * the same. The most is half the caches' target, or what
  * `bcache_set_limit` says. */
 #define BCACHE_MIN_BUFFERS   16
-#define BCACHE_BLOCK_SECTORS 8u
+#define BCACHE_BLOCK_PLACES  3u
+#define BCACHE_BLOCK_SECTORS (1u << BCACHE_BLOCK_PLACES)
 #define BCACHE_BLOCK_BYTES   (BCACHE_BLOCK_SECTORS * BLOCK_SECTOR_SIZE)
 #define BCACHE_HOLD_MAX      4
 /* A dirty buffer's place in its device's writeback: a `first` buffer reaches
@@ -79,7 +80,8 @@ struct bbuf {
     struct bbuf *prev;   /* the buffer before it on that list, or NULL */
     struct bbuf *hnext;  /* the next buffer in its hash bucket */
     block_device_t *dev; /* NULL: the buffer is empty */
-    uint64_t blk;        /* block index on dev, in 8-sector units */
+    uint64_t blk;        /* block index on dev, in blocks of 8 sectors, or of
+                          * fewer after `bcache_set_block` */
     uint8_t *data;       /* BCACHE_BLOCK_BYTES, only the tail sectors valid
                           * on a short last block */
     uint32_t bytes;      /* valid bytes: a whole block, or the short tail */
@@ -620,8 +622,8 @@ void bcache_sync_owners(block_device_t *dev,
  * its own, `bytes` long, the owners `bcache_sync_owners` gives one after
  * another from the block's first byte, as the inodes of a table block are:
  * what `bcache_order_slot` and `bcache_sync_slot` need. 0, as
- * `bcache_sync_last` leaves it, gives none. `bytes` divides
- * BCACHE_BLOCK_BYTES and is at least BCACHE_SLOT_LEAST.
+ * `bcache_sync_last` leaves it, gives none. `bytes` divides the device's
+ * block in the cache and is at least BCACHE_SLOT_LEAST.
  */
 #define BCACHE_SLOT_LEAST 128
 void bcache_sync_slots(block_device_t *dev, uint32_t bytes);
@@ -929,8 +931,9 @@ void bcache_journal_check(block_device_t *dev, uint64_t lba, uint64_t count);
  * of one is out; 0 otherwise. Both walks let the cache's lock go between
  * batches, so a buffer of `dev` taken behind the first walk may be held or
  * dirty when the second reaches it: a held one is dropped at its release, and a
- * dirty one is left for its write. The caller has stopped every use of `dev`,
- * so that neither comes but by a race.
+ * dirty one is left for its write. With 0 the device's blocks in the cache are
+ * BCACHE_BLOCK_BYTES long again. The caller has stopped every use of `dev`, so
+ * that neither comes but by a race.
  */
 int bcache_invalidate(block_device_t *dev);
 
@@ -943,11 +946,26 @@ int bcache_invalidate(block_device_t *dev);
  * as Linux's `kill_block_super` goes on past a failed `sync_blockdev` and
  * `invalidate_bdev` passes over a busy page (fs/super.c:1722). The count of
  * dirty buffers given up. The device is not marked failed or gone, so it
- * can be mounted again. The caller has stopped every use of `dev` and
+ * can be mounted again, and its blocks in the cache are BCACHE_BLOCK_BYTES
+ * long again. The caller has stopped every use of `dev` and
  * written what could be written; a buffer still dirty is one whose write
  * failed, or one held back behind it by the cache's order.
  */
 int bcache_drop(block_device_t *dev);
+
+/**
+ * Have the cache keep `dev` in blocks of `bytes` bytes, 1024, 2048 or
+ * BCACHE_BLOCK_BYTES, until its buffers are dropped (`bcache_drop`,
+ * `bcache_invalidate`): every `blk` counts such blocks then, and a buffer has
+ * as many bytes, though it takes a page of memory still. A file system without
+ * a journal asks for its volume's own block at the mount, before it writes, as
+ * Linux's `sb_set_blocksize` drops the device's buffers and sets their size
+ * (block/bdev.c): the cache orders writes by the buffer, and of two blocks in
+ * one buffer each may have to come before the other. 0; -EINVAL for another
+ * size; or -EBUSY, as `bcache_invalidate` gives it. The caller has stopped
+ * every use of `dev`.
+ */
+int bcache_set_block(block_device_t *dev, uint32_t bytes);
 
 /**
  * A file system on `dev` halted after an error: choose none of the device's

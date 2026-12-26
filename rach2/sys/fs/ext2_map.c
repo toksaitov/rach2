@@ -633,8 +633,8 @@ static int map_zero(struct ext2_mount *em, const struct ext2_node *n, uint32_t b
     } else {
         rc = ext2_write_headed(em, off, head, sizeof(head), 0);
     }
-    for (blk = off >> BCACHE_BLOCK_SHIFT;
-         rc == 0 && blk <= (off + em->block_size - 1) >> BCACHE_BLOCK_SHIFT; blk++) {
+    for (blk = off >> em->cache_shift;
+         rc == 0 && blk <= (off + em->block_size - 1) >> em->cache_shift; blk++) {
         rc = bcache_sync_block(em->dev, blk);
     }
     return rc;
@@ -1111,11 +1111,11 @@ int ext2_tail_clear(struct ext2_mount *em, struct ext2_node *n)
         return rc == -EFBIG ? 0 : rc;
     }
     off = (run.phys << em->block_shift) + in;
-    b = ext2_cache_get(em, off >> BCACHE_BLOCK_SHIFT, 0, &rc);
+    b = ext2_cache_get(em, off >> em->cache_shift, 0, &rc);
     if (!b) {
         return rc;
     }
-    at = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
+    at = (uint32_t)off & (em->cache_bytes - 1);
     while (left > 0 && b->data[at] == 0) {
         at++;
         left--;
@@ -1130,7 +1130,7 @@ int ext2_tail_clear(struct ext2_mount *em, struct ext2_node *n)
         ext2_tx_end(&tx);
     }
     if (rc == 0 && !em->journal) {
-        ext2_node_share(em, n, (uint32_t)(off >> BCACHE_BLOCK_SHIFT));
+        ext2_node_share(em, n, (uint32_t)(off >> em->cache_shift));
     }
     return rc;
 }

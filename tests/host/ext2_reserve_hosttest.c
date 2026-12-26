@@ -620,6 +620,15 @@ int bcache_drop(block_device_t *dev)
     return 0;
 }
 
+/** No row mounts a volume, which alone sets the cache's block. */
+int bcache_set_block(block_device_t *dev, uint32_t bytes)
+{
+    (void)dev;
+    (void)bytes;
+    check(0, "no mount sets the cache's block");
+    return -EBUSY;
+}
+
 /** Nothing is dirty: only a replay asks, and no row has a journal. */
 uint32_t bcache_dirty_count(void)
 {
@@ -1142,6 +1151,8 @@ static void reset(uint32_t available)
     volume.mnt = &mount;
     volume.block_size = 4096;
     volume.block_shift = 12;
+    volume.cache_bytes = BCACHE_BLOCK_BYTES;
+    volume.cache_shift = 12;
     volume.file_limit = (uint64_t)1 << 41;
     volume.blocks = volume.bpg = TEST_BLOCKS;
     volume.ipg = volume.inodes = 32;

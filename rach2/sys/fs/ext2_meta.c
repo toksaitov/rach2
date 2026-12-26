@@ -114,7 +114,7 @@ static struct bbuf *volume_get(struct ext2_mount *em, uint64_t blk, int *rc)
  * are smaller it may have a part, and the rest is still to be read. */
 static int batch_has(struct ext2_mount *em, uint64_t blk)
 {
-    return em->block_size == BCACHE_BLOCK_BYTES && ext2_writeback_has(em, (uint32_t)blk);
+    return em->block_size == em->cache_bytes && ext2_writeback_has(em, (uint32_t)blk);
 }
 
 /** Whether a plan may go on to write a block it read none of: -EAGAIN with
@@ -239,8 +239,8 @@ struct bbuf *ext2_block_get(struct ext2_mount *em, int kind, uint32_t ino, ext2_
     if (*rc != 0) {
         return 0;
     }
-    buf = volume_get(em, off >> BCACHE_BLOCK_SHIFT, rc);
-    if (buf && ((uint32_t)off & (BCACHE_BLOCK_BYTES - 1)) + em->block_size > buf->bytes) {
+    buf = volume_get(em, off >> em->cache_shift, rc);
+    if (buf && ((uint32_t)off & (em->cache_bytes - 1)) + em->block_size > buf->bytes) {
         bcache_release(buf);
         buf = 0;
         *rc = -EIO;
@@ -281,13 +281,13 @@ static struct bbuf *cache_share(struct ext2_mount *em, int kind, uint64_t blk)
 struct bbuf *ext2_block_share(struct ext2_mount *em, int kind, ext2_blk_t b, const uint8_t **data)
 {
     uint64_t off = (uint64_t)b * em->block_size;
-    uint32_t in = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
+    uint32_t in = (uint32_t)off & (em->cache_bytes - 1);
     struct bbuf *buf;
 
     if (ext2_writeback_has(em, (uint32_t)b)) {
         return 0;
     }
-    buf = cache_share(em, kind, off >> BCACHE_BLOCK_SHIFT);
+    buf = cache_share(em, kind, off >> em->cache_shift);
     if (buf && in + em->block_size > buf->bytes) {
         bcache_unshare(buf);
         return 0;
@@ -320,8 +320,8 @@ int ext2_read_bytes(struct ext2_mount *em, int kind, uint32_t ino, uint64_t off,
         return rc;
     }
     while (len > 0) {
-        uint64_t blk = off >> BCACHE_BLOCK_SHIFT;
-        uint32_t in = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
+        uint64_t blk = off >> em->cache_shift;
+        uint32_t in = (uint32_t)off & (em->cache_bytes - 1);
         uint32_t take = em->block_size - ((uint32_t)off & (em->block_size - 1));
         struct bbuf *b;
 
@@ -805,18 +805,18 @@ static int write_run(struct ext2_mount *em, uint32_t owner, uint64_t off, struct
     }
     sync &= WRITE_WAY;
     while (rc == 0 && len > 0) {
-        uint64_t blk = off >> BCACHE_BLOCK_SHIFT;
-        uint32_t at = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
-        uint32_t take = BCACHE_BLOCK_BYTES - at;
+        uint64_t blk = off >> em->cache_shift;
+        uint32_t at = (uint32_t)off & (em->cache_bytes - 1);
+        uint32_t take = em->cache_bytes - at;
         struct bbuf *b;
         int later;
 
         if (take > len) {
             take = len;
         }
-        b = ext2_cache_get(em, blk, take == BCACHE_BLOCK_BYTES, &rc);
+        b = ext2_cache_get(em, blk, take == em->cache_bytes, &rc);
         if (!b) {
-            if (take < BCACHE_BLOCK_BYTES) {
+            if (take < em->cache_bytes) {
                 (void)read_failed(em, kind, 0, off >> em->block_shift, rc);
             }
             break;
@@ -886,8 +886,8 @@ static int name_unhad(const struct bbuf *b, uint64_t dirtied)
 int ext2_write_unnamed(struct ext2_mount *em, uint64_t off, const void *src, uint32_t len,
                        uint64_t dirtied)
 {
-    uint64_t blk = off >> BCACHE_BLOCK_SHIFT;
-    uint32_t at = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
+    uint64_t blk = off >> em->cache_shift;
+    uint32_t at = (uint32_t)off & (em->cache_bytes - 1);
     struct bbuf *b;
     int rc = 0;
 
@@ -1045,7 +1045,7 @@ static int meta_hold(struct ext2_mount *em, int kind, ext2_blk_t blk, int use, s
 {
     uint32_t ino = m->ino;
     uint64_t off = (uint64_t)blk << em->block_shift;
-    uint64_t cached = off >> BCACHE_BLOCK_SHIFT;
+    uint64_t cached = off >> em->cache_shift;
     int read = meta_rules[kind].read, rc = 0;
 
     m->b = 0;
@@ -1062,9 +1062,9 @@ static int meta_hold(struct ext2_mount *em, int kind, ext2_blk_t blk, int use, s
     m->kind = kind;
     m->use = use;
     m->blk = blk;
-    m->at = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
+    m->at = (uint32_t)off & (em->cache_bytes - 1);
     if (use == META_NEW) {
-        m->b = ext2_cache_get(em, cached, em->block_size == BCACHE_BLOCK_BYTES, &rc);
+        m->b = ext2_cache_get(em, cached, em->block_size == em->cache_bytes, &rc);
     } else {
         rc = read_before(em, read, ino, blk);
         if (rc == 0) {

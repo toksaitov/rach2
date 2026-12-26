@@ -1447,8 +1447,8 @@ void ext2_dir_blank(const struct ext2_mount *em, uint8_t head[8])
  */
 void ext2_dir_block_note(struct ext2_mount *em, uint64_t off)
 {
-    if (em->block_size == BCACHE_BLOCK_BYTES) {
-        bcache_entry_new(em->dev, off >> BCACHE_BLOCK_SHIFT);
+    if (em->block_size == em->cache_bytes) {
+        bcache_entry_new(em->dev, off >> em->cache_shift);
     }
 }
 
@@ -1787,7 +1787,7 @@ int ext2_dir_remove_new(struct ext2_mount *em, struct ext2_node *d, uint32_t at,
     int rc;
 
     if (em->journal || ext2_dir_block_at(em, d, first ? at : prev_at, &off) != 0 ||
-        !bcache_entry_noted(em->dev, off >> BCACHE_BLOCK_SHIFT)) {
+        !bcache_entry_noted(em->dev, off >> em->cache_shift)) {
         return 1;
     }
     if (!first) {

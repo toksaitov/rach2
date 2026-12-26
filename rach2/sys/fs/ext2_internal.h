@@ -152,8 +152,7 @@
 /* Directories climbed by `ext2_path` and by the rename check that a directory
  * is not moved below itself: a directory deeper than this has no path of
  * VFS_PATH_MAX bytes, since each level is a slash and at least one byte. */
-#define PATH_DEPTH         (VFS_PATH_MAX / 2)
-#define BCACHE_BLOCK_SHIFT 12 /* log2 of BCACHE_BLOCK_BYTES */
+#define PATH_DEPTH (VFS_PATH_MAX / 2)
 
 /*
  * The fields of a large inode past its first 128 bytes, as offsets from the
@@ -776,8 +775,12 @@ struct ext2_mount {
 #endif
     uint32_t block_size;
     uint32_t block_shift; /* log2 of the block size: the kernel has no 64-bit division */
-    uint64_t file_limit;  /* the largest regular file with pointers (`ext2_file_limit`) */
-    ext2_blk_t blocks;    /* the superblock's count */
+    /* The bytes of a block of the cache on the volume's device, and their log2:
+     * the volume's own block, or 4 KiB with a journal (`cache_fit`). */
+    uint32_t cache_bytes;
+    uint32_t cache_shift;
+    uint64_t file_limit; /* the largest regular file with pointers (`ext2_file_limit`) */
+    ext2_blk_t blocks;   /* the superblock's count */
     /* Its inode count, first data block, blocks and inodes per group, inode
      * size and first unreserved inode; the groups. */
     uint32_t inodes, first_data, bpg, ipg, groups, inode_size, first_ino;

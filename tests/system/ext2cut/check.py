@@ -111,11 +111,10 @@ the last flush lost in turn, and each volume a cut leaves that e2fsck -fn
 passes is then mounted, as the installed system mounts it, so that the kernel's
 check repairs it, and judged again. The cases whose names end in -1k or -2k
 run shorter loads of the same kinds on a volume with blocks of 1 or 2 KiB,
-which ext2 writes as on a mount with `sync`, each change on the medium before
-the next, since a buffer of its cache has several of their blocks. Each case
-has a shape of the machine and the volume (SHAPE): the guest's memory and
-processors, the disk's bus and queue, and the volume's features, size, blocks,
-groups and inodes.
+which the cache keeps in buffers of that size, so that ext2 orders their writes
+as it does those of 4 KiB. Each case has a shape of the machine and the volume
+(SHAPE): the guest's memory and processors, the disk's bus and queue, and the
+volume's features, size, blocks, groups and inodes.
 
 Each time the guest names a synced file, with its size and the digest of its
 bytes, and before it changes one or moves it to another name, which waits for
@@ -322,8 +321,8 @@ CASES = {
                {"mib": 16, "memory": 96, "cpus": 4}, True),
     "renames-beside": ("cut.load=renames cut.rounds=4 cut.beside=2", {"mib": 16, "cpus": 4},
                        "every"),
-    # On blocks smaller than a buffer of the cache, where each change goes to
-    # the medium by itself: loads made shorter, since each has a flush.
+    # On blocks smaller than a page, which the cache keeps in buffers of their
+    # size: shorter loads, since the order is the one of the cases above.
     "ops-1k": (FEW_OPS, {"volume": "data", "share": 4, "block": 1024}, True),
     "ops-2k": (FEW_OPS, {"volume": "data", "share": 4, "block": 2048}, True),
     "closed-1k": ("cut.closed=48", {"mib": 16, "block": 1024}, True),

@@ -1626,8 +1626,8 @@ static void read_rows(const char *img, uint64_t bytes, const char *what, int on_
 
 /**
  * Read the 1 KiB volume: a byte through each pointer level and a hole. The
- * volume is written as a mount with `sync` is, since a buffer has several of
- * its blocks and the cache could keep no order between them.
+ * mount writes back, as one of 4 KiB blocks does, with a buffer of the cache
+ * for each block, so that the cache can keep an order between them.
  */
 static void levels_rows(const char *img, uint64_t bytes)
 {
@@ -1636,11 +1636,12 @@ static void levels_rows(const char *img, uint64_t bytes)
 
     use_image(img, bytes);
     check(mount_image() == 0, "the 1 KiB volume mounts");
-    check((mnt.flags & VFS_MS_RDONLY) == 0 && ext2_em_strict(mnt.priv),
-          "and is written in the strict way");
     if (!mnt.root) {
         return;
     }
+    check((mnt.flags & VFS_MS_RDONLY) == 0 && !ext2_em_strict(mnt.priv) &&
+              ((struct ext2_mount *)mnt.priv)->cache_bytes == 1024,
+          "and writes back, in buffers of a block each");
     n = walk("/levels", &err);
     if (n) {
         unsigned char b[1];
@@ -3708,17 +3709,18 @@ static void default_mount_row(void)
 }
 
 /** Whether the last captured write of the superblock's block, on a volume of
- * 16 MiB and in a buffer of 4 KiB, has the valid bit as `valid` and is
+ * 16 MiB and `block` bytes to a block, has the valid bit as `valid` and is
  * followed by a flush, with none of the captured writes after it. */
-static int state_flushed(int valid)
+static int state_flushed(int block, int valid)
 {
     int at = last_write_of(0);
     const unsigned char *sb;
 
-    if (at < 0 || at != wlog_n - 1 || wlog_lba[at] != 0 || !wlog_data[at] || wlog_overflow) {
+    if (at < 0 || at != wlog_n - 1 || wlog_lba[at] != (uint64_t)(1024 / block) * 2 ||
+        !wlog_data[at] || wlog_overflow) {
         return 0;
     }
-    sb = wlog_data[at] + 1024;
+    sb = wlog_data[at] + 1024 % block;
     return (sb[58] & 1) == valid && flush_n > 0 && flush_log[flush_n - 1] == wlog_n;
 }
 
@@ -3727,29 +3729,27 @@ static int state_flushed(int valid)
  * its own cache and is not write-through, as a USB stick: the valid bit is off
  * the medium before the mount takes its first change, so that a stick pulled
  * after one is checked at its next mount, and the bit set again at the unmount
- * is on it when the unmount's first step returns. On a volume of 4 KiB blocks
- * with `sync` and on one of 1 KiB blocks, which is strict without it.
+ * is on it when the unmount's first step returns. On volumes of 4 KiB and of
+ * 1 KiB blocks.
  */
 static void strict_state_row(void)
 {
-    static const struct {
-        int block;
-        uint32_t flags;
-    } vols[] = {{4096, VFS_MS_SYNCHRONOUS}, {1024, 0}};
+    static const int blocks[] = {4096, 1024};
     unsigned i;
     int rc;
 
-    for (i = 0; i < sizeof(vols) / sizeof(vols[0]); i++) {
-        wbytes = build_image(wimg, vols[i].block, 128, PROFILE, 16, "tree");
+    for (i = 0; i < sizeof(blocks) / sizeof(blocks[0]); i++) {
+        wbytes = build_image(wimg, blocks[i], 128, PROFILE, 16, "tree");
         use_image(wimg, wbytes);
         wlog_reset();
         wlog_capture = 1;
-        rc = mount_flags(vols[i].flags);
+        rc = mount_flags(VFS_MS_SYNCHRONOUS);
         check(rc == 0 && ext2_em_strict(mnt.priv), "the strict volume mounts");
         if (rc == 0) {
-            check(state_flushed(0), "the cleared valid bit is flushed before the mount returns");
+            check(state_flushed(blocks[i], 0),
+                  "the cleared valid bit is flushed before the mount returns");
             wlog_reset();
-            check(OPS->prepare_unmount(&mnt) == 0 && state_flushed(1),
+            check(OPS->prepare_unmount(&mnt) == 0 && state_flushed(blocks[i], 1),
                   "and the bit set at the unmount is flushed when its first step returns");
         }
         wlog_capture = 0;
@@ -4411,7 +4411,7 @@ static void cache_partial_row(void)
     check(ext2_fixture_debugfs(wimg, cmd, 1, 0), "debugfs writes the file on the 1 KiB volume");
     check(debugfs_numbers("stat /partial-cache", "(IND):", ind, 1) == 1,
           "debugfs names the file's indirect block");
-    partial_pointer = (ind[0] << 10) / BCACHE_BLOCK_BYTES;
+    partial_pointer = ind[0];
     use_image(wimg, wbytes);
     check(mount_image() == 0, "the partial-page cache volume mounts");
     node = walk("/partial-cache", &rc);

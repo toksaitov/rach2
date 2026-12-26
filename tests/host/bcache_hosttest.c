@@ -3688,6 +3688,96 @@ static void drop_rows(void)
           "which drops it, leaving the device nothing");
 }
 
+/** Dirty the whole of block `blk` of `d` with `byte`, in the place `order`. */
+static void block_mark(block_device_t *d, uint64_t blk, int byte, int order)
+{
+    struct bbuf *b = bcache_get(d, blk);
+
+    __builtin_memset(b->data, byte, b->bytes);
+    bcache_dirty_ordered(b, order);
+    bcache_release(b);
+}
+
+/**
+ * The size a mount gives the blocks of its device (`bcache_set_block`): none
+ * but 1, 2 and 4 KiB, and not with a buffer held; and each block at its own
+ * place on the device, in a read of one and in a run of reads, with a short
+ * last one. Leaves the device with blocks of `bytes`.
+ */
+static void block_size_reads(uint32_t bytes)
+{
+    uint32_t n = bytes / 512, sectors = (uint32_t)wide.sector_count, i;
+    unsigned char *image = wide.drvdata;
+    struct bbuf *b;
+    int right = 1;
+
+    check(bcache_invalidate(&wide) == 0, "a device with small blocks starts empty");
+    for (i = 0; i < sectors; i++) {
+        __builtin_memset(image + i * 512, (int)(i % 251), 512);
+    }
+    b = bcache_get(&wide, 3);
+    check(bcache_set_block(&wide, 512) == -EINVAL && bcache_set_block(&wide, 3000) == -EINVAL &&
+              bcache_set_block(&wide, 8192) == -EINVAL,
+          "a block is of 1, 2 or 4 KiB");
+    check(bcache_set_block(&wide, bytes) == -EBUSY && b->bytes == 4096,
+          "and stays as it is while a buffer is held");
+    bcache_release(b);
+    check(bcache_set_block(&wide, bytes) == 0 && !bcache_cached(&wide, 3),
+          "the new size leaves no buffer of the old one");
+    for (i = 0; i < 40; i++) {
+        b = bcache_get(&wide, i);
+        right &= b && b->bytes == bytes && b->data[0] == i * n % 251 &&
+                 b->data[bytes - 1] == (i * n + n - 1) % 251;
+        if (b) {
+            bcache_release(b);
+        }
+    }
+    check(right, "each block has its own sectors, read alone and in a run");
+    wide.sector_count = sectors - 1;
+    b = bcache_get(&wide, sectors / n - 1);
+    check(b && b->bytes == bytes - 512 && bcache_get(&wide, sectors / n) == 0,
+          "the last block ends with the device");
+    if (b) {
+        bcache_release(b);
+    }
+    wide.sector_count = sectors;
+}
+
+/**
+ * The writes of a device with blocks of `bytes`: two blocks of one page in the
+ * order they were given, the later before the earlier, and neighbours of no
+ * order in one run; and 4 KiB again after either way to drop its buffers.
+ */
+static void block_size_writes(uint32_t bytes)
+{
+    uint32_t n = bytes / 512, i;
+    unsigned char *image = wide.drvdata;
+    struct bbuf *b;
+
+    writes_made = 0;
+    block_mark(&wide, 9, 0xB9, BCACHE_ORDER_FIRST);
+    block_mark(&wide, 8, 0xB8, BCACHE_ORDER_AFTER);
+    check(bcache_sync(&wide) == 0 && writes_made == 2 && writes_lba[0] == 9u * n &&
+              writes_lba[1] == 8u * n && writes_counts[0] == n && writes_counts[1] == n,
+          "two blocks of one page are written each by itself, in their order");
+    writes_made = 0;
+    for (i = 20; i < 25; i++) {
+        block_mark(&wide, i, (int)(0xC0 + i), 0);
+    }
+    check(bcache_sync(&wide) == 0 && writes_made == 1 && writes_lba[0] == 20u * n &&
+              writes_counts[0] == 5u * n && image[20 * bytes] == 0xC0 + 20 &&
+              image[25 * bytes - 1] == 0xC0 + 24 && image[25 * bytes] == 25 * n % 251,
+          "and neighbours of no order in one run");
+    check(bcache_invalidate(&wide) == 0 && (b = bcache_get(&wide, 1)) != 0 && b->bytes == 4096,
+          "the drop of the buffers gives the block its 4 KiB again");
+    bcache_release(b);
+    check(bcache_invalidate(&wide) == 0 && bcache_set_block(&wide, bytes) == 0 &&
+              bcache_drop(&wide) == 0 && (b = bcache_get(&wide, 1)) != 0 && b->bytes == 4096,
+          "and so does the unmount's");
+    bcache_release(b);
+    check(bcache_invalidate(&wide) == 0, "the device with small blocks is left empty");
+}
+
 /** Run the rows of the pauses. */
 static void pause_rows(void)
 {
@@ -4355,6 +4445,10 @@ int main(int argc, char **argv)
     release_wake_rows();
     pause_rows();
     drop_rows();
+    block_size_reads(1024);
+    block_size_writes(1024);
+    block_size_reads(2048);
+    block_size_writes(2048);
     share_rows();
     check(wb_depth == 0, "every call gives the write lock back");
 

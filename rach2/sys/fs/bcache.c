@@ -126,6 +126,25 @@ static void wb_back(int held)
     }
 }
 
+/** The binary places a count of `dev`'s sectors has more than one of its
+ * blocks in the cache: 3 for 4 KiB, or fewer (`bcache_set_block`). */
+static uint32_t block_places(const block_device_t *dev)
+{
+    return BCACHE_BLOCK_PLACES - dev->cache_halved;
+}
+
+/** The bytes of a whole block of `dev` in the cache. */
+static uint32_t block_whole(const block_device_t *dev)
+{
+    return BCACHE_BLOCK_BYTES >> dev->cache_halved;
+}
+
+/** The first sector of block `blk` of `dev`. */
+static uint64_t block_lba(const block_device_t *dev, uint64_t blk)
+{
+    return blk << block_places(dev);
+}
+
 static struct bbuf *bufs;     /* every buffer, newest first, linked both ways */
 static uint32_t nbufs;        /* how many */
 static struct bbuf *lru_head; /* the keyed buffers, least recently released first */
@@ -777,7 +796,8 @@ static void set_clean(struct bbuf *b)
 /* The sectors of a mark or a write of the whole buffer, however many it has. */
 #define WHOLE_BUFFER 0xFFFFFFFFu
 
-/** The sectors `b` has bytes for: eight, or fewer in a device's last block. */
+/** The sectors `b` has bytes for: a whole block's, or fewer in a device's last
+ * one. */
 static uint32_t valid_sectors(const struct bbuf *b)
 {
     return (1u << (b->bytes / BLOCK_SECTOR_SIZE)) - 1u;
@@ -2898,7 +2918,7 @@ static uint32_t stretch_take(uint32_t *left, uint32_t *at)
 static int write_owed(struct bbuf *b, uint32_t flags)
 {
     uint32_t sectors = b->owed, left = sectors;
-    uint64_t version = b->touched, lba = b->blk * BCACHE_BLOCK_SECTORS;
+    uint64_t version = b->touched, lba = block_lba(b->dev, b->blk);
     int held = wb_out(), rc = 0;
 
     while (rc == 0 && left) {
@@ -2945,7 +2965,7 @@ static int write_buffer_flags(struct bbuf *b, uint32_t flags)
     }
     t = newest_ready(b, &took);
     held = wb_out();
-    rc = block_request_flags(b->dev, 1, b->blk * BCACHE_BLOCK_SECTORS, b->bytes / BLOCK_SECTOR_SIZE,
+    rc = block_request_flags(b->dev, 1, block_lba(b->dev, b->blk), b->bytes / BLOCK_SECTOR_SIZE,
                              t->data, flags);
 
     wb_back(held);
@@ -2955,10 +2975,10 @@ static int write_buffer_flags(struct bbuf *b, uint32_t flags)
         written_clean(&t, 1);
     } else {
         klog(KLOG_WARN, "bcache", "write: sector %d failed (%d), kept dirty",
-             (int)(b->blk * BCACHE_BLOCK_SECTORS), rc);
+             (int)block_lba(b->dev, b->blk), rc);
         write_failed_mark(b->dev, t);
         write_failed_mark(b->dev, b);
-        vfs_device_failed(b->dev, b->blk * BCACHE_BLOCK_SECTORS, rc);
+        vfs_device_failed(b->dev, block_lba(b->dev, b->blk), rc);
     }
     if (took) {
         let_go(t);
@@ -3355,7 +3375,7 @@ static void stage_free(void)
 /* The longest run a read fills: Linux's default readahead window of 128 KiB
  * (VM_READAHEAD_PAGES, include/linux/pagemap.h:1375, which bdi_init gives
  * every device, mm/backing-dev.c:1037). */
-#define READ_RUN_BLOCKS (131072u / BCACHE_BLOCK_BYTES)
+#define READ_RUN_BYTES 131072u
 
 /** Whether a write of the dirty `b` leaves out sectors of it, since a journal
  * keeps them or they are not changed: it then goes alone. */
@@ -3397,7 +3417,7 @@ static int run_takes(struct bbuf *first, struct bbuf *b, const struct sync_scope
 static int run_gather(struct bbuf *first, const struct sync_scope *scope)
 {
     block_device_t *dev = first->dev;
-    uint32_t most = block_max_sectors(dev) / BCACHE_BLOCK_SECTORS;
+    uint32_t most = block_max_sectors(dev) >> block_places(dev);
     const struct bbuf *last = first;
     uint32_t flags;
     int n = 1, i;
@@ -3416,7 +3436,7 @@ static int run_gather(struct bbuf *first, const struct sync_scope *scope)
         (follows(first) && way_to(first))) {
         most = 1;
     }
-    while ((uint32_t)n < most && run_stage && last->bytes == BCACHE_BLOCK_BYTES) {
+    while ((uint32_t)n < most && run_stage && last->bytes == block_whole(dev)) {
         struct bbuf *b = index_find(dev, first->blk + (uint64_t)n);
 
         if (!b || !run_takes(first, b, scope)) {
@@ -3500,19 +3520,19 @@ static int write_run_met(struct bbuf *first, uint64_t *last, uint32_t flags,
         run_versions[i] = run[i]->touched;
     }
     held = wb_out();
-    rc = block_request_flags(dev, 1, first->blk * BCACHE_BLOCK_SECTORS, bytes / BLOCK_SECTOR_SIZE,
+    rc = block_request_flags(dev, 1, block_lba(dev, first->blk), bytes / BLOCK_SECTOR_SIZE,
                              run_stage, flags);
     wb_back(held);
     if (rc != 0) {
         klog(KLOG_WARN, "bcache", "write: sector %d failed (%d), %d blocks kept dirty",
-             (int)(first->blk * BCACHE_BLOCK_SECTORS), rc, n);
+             (int)block_lba(dev, first->blk), rc, n);
         lf = cache_lock();
         for (i = 0; i < n; i++) {
             run[i]->nameless = 0; /* the device may have any of them */
         }
         cache_unlock(lf);
         write_failed_mark(dev, first);
-        vfs_device_failed(dev, first->blk * BCACHE_BLOCK_SECTORS, rc);
+        vfs_device_failed(dev, block_lba(dev, first->blk), rc);
     }
     if (rc == 0) {
         count_written(dev, run, n, flags);
@@ -3606,7 +3626,7 @@ struct sync_several {
 static void several_open(struct sync_several *out, block_device_t *dev,
                          const struct sync_scope *scope)
 {
-    uint32_t most = block_max_sectors(dev) / BCACHE_BLOCK_SECTORS, quarter = bcache_limit() / 4u;
+    uint32_t most = block_max_sectors(dev) >> block_places(dev), quarter = bcache_limit() / 4u;
 
     k_memset(out, 0, sizeof(*out));
     out->flags = scope->flags;
@@ -3800,7 +3820,7 @@ static int several_parts(struct sync_several *out, struct bbuf *b)
         uint32_t at;
 
         w.count = stretch_take(&left, &at);
-        w.lba = b->blk * BCACHE_BLOCK_SECTORS + at;
+        w.lba = block_lba(b->dev, b->blk) + at;
         w.sectors = ((1u << w.count) - 1u) << at;
         rc = several_send(out, &w, at * BLOCK_SECTOR_SIZE);
     }
@@ -3838,7 +3858,7 @@ static struct bbuf *several_states(struct sync_write *w, struct bbuf *end, struc
 static struct bbuf *several_after(struct bbuf *first, const struct bbuf *b,
                                   const struct sync_scope *scope)
 {
-    struct bbuf *next = b->bytes == BCACHE_BLOCK_BYTES ? index_find(b->dev, b->blk + 1) : 0;
+    struct bbuf *next = b->bytes == block_whole(b->dev) ? index_find(b->dev, b->blk + 1) : 0;
 
     while (next && next->older) {
         next = next->older;
@@ -3872,7 +3892,7 @@ static int several_run(struct sync_several *out, struct bbuf *first, uint64_t *l
         cache_unlock(flags);
         return 1;
     }
-    w.lba = first->blk * BCACHE_BLOCK_SECTORS;
+    w.lba = block_lba(first->dev, first->blk);
     w.count = 0;
     w.sectors = WHOLE_BUFFER;
     for (n = 0; b && held < most; n++) {
@@ -4037,11 +4057,10 @@ static int several_next(struct sync_several *out, struct bbuf *b, uint32_t most,
 /** The valid byte count of block `blk`: whole, or the device's short tail. */
 static uint32_t block_bytes(block_device_t *dev, uint64_t blk)
 {
-    uint64_t first = blk * BCACHE_BLOCK_SECTORS;
-    uint64_t left = dev->sector_count - first;
+    uint64_t left = dev->sector_count - block_lba(dev, blk);
 
-    if (left >= BCACHE_BLOCK_SECTORS) {
-        return BCACHE_BLOCK_BYTES;
+    if (left >= 1u << block_places(dev)) {
+        return block_whole(dev);
     }
     return (uint32_t)left * BLOCK_SECTOR_SIZE;
 }
@@ -4785,7 +4804,7 @@ static struct bbuf *fill_victim(block_device_t *dev, uint64_t blk, struct bbuf *
         return b;
     }
     if ((read_check && read_check() != 0) ||
-        device_read(dev, blk * BCACHE_BLOCK_SECTORS, b->bytes / BLOCK_SECTOR_SIZE, b->data) != 0) {
+        device_read(dev, block_lba(dev, blk), b->bytes / BLOCK_SECTOR_SIZE, b->data) != 0) {
         flags = cache_lock();
         unhold_wake(b, &cpus);
         make_empty(b);
@@ -4899,7 +4918,7 @@ static struct bbuf *get(block_device_t *dev, uint64_t blk, int blank, int *fresh
     if (fresh) {
         *fresh = 0;
     }
-    if (!dev || blk >= (dev->sector_count + BCACHE_BLOCK_SECTORS - 1) / BCACHE_BLOCK_SECTORS) {
+    if (!dev || blk >= (dev->sector_count + (1u << block_places(dev)) - 1) >> block_places(dev)) {
         return 0;
     }
     check_hold_rules(dev, blk);
@@ -5004,13 +5023,13 @@ done:
  */
 static int fill_run(block_device_t *dev, uint64_t blk)
 {
-    uint32_t most = block_max_sectors(dev) / BCACHE_BLOCK_SECTORS;
-    uint64_t whole = dev->sector_count / BCACHE_BLOCK_SECTORS;
+    uint32_t most = block_max_sectors(dev) >> block_places(dev);
+    uint64_t whole = dev->sector_count >> block_places(dev);
     uint32_t n, i, gen, flags;
     struct bbuf *was, *kept;
 
-    if (most > READ_RUN_BLOCKS) {
-        most = READ_RUN_BLOCKS;
+    if (most > READ_RUN_BYTES / block_whole(dev)) {
+        most = READ_RUN_BYTES / block_whole(dev);
     }
     if (most > bcache_limit() / 2u) {
         most = bcache_limit() / 2u;
@@ -5033,7 +5052,7 @@ static int fill_run(block_device_t *dev, uint64_t blk)
     run_stage_busy = 1;
     gen = write_gen;
     cache_unlock(flags);
-    if (device_read(dev, blk * BCACHE_BLOCK_SECTORS, n * BCACHE_BLOCK_SECTORS, run_stage) != 0) {
+    if (device_read(dev, block_lba(dev, blk), n << block_places(dev), run_stage) != 0) {
         stage_free();
         return 0;
     }
@@ -5066,7 +5085,7 @@ static int fill_run(block_device_t *dev, uint64_t blk)
         }
         cache_unlock(flags);
         if (fresh) {
-            k_memcpy(b->data, run_stage + i * BCACHE_BLOCK_BYTES, BCACHE_BLOCK_BYTES);
+            k_memcpy(b->data, run_stage + i * block_whole(dev), block_whole(dev));
         }
         bcache_release(b);
     }
@@ -6819,19 +6838,19 @@ int bcache_journal_room(block_device_t *dev, uint32_t largest, uint32_t *share)
 
 void bcache_journal_check(block_device_t *dev, uint64_t lba, uint64_t count)
 {
-    uint64_t blk = lba / BCACHE_BLOCK_SECTORS, end = lba + count;
+    uint64_t blk = lba >> block_places(dev), end = lba + count;
     uint32_t flags;
 
     if (!dev->journal_wrote) {
         return;
     }
     flags = cache_lock();
-    for (; blk * BCACHE_BLOCK_SECTORS < end; blk++) {
+    for (; block_lba(dev, blk) < end; blk++) {
         const struct bbuf *b = index_find(dev, blk);
-        uint64_t first = blk * BCACHE_BLOCK_SECTORS;
+        uint64_t first = block_lba(dev, blk);
         uint32_t i;
 
-        for (i = 0; b && i < BCACHE_BLOCK_SECTORS; i++) {
+        for (i = 0; b && i < 1u << block_places(dev); i++) {
             if ((b->kept & (1u << i)) && first + i >= lba && first + i < end) {
                 klog(KLOG_CRIT, "bcache", "journal: sector %lu of %lu written before its commit",
                      (unsigned long)(first + i), (unsigned long)dev->sector_count);
@@ -7275,14 +7294,14 @@ static int slot_put(struct bbuf *t, uint8_t *page, uint32_t flags, const struct 
         return -EIO;
     }
     held = wb_out();
-    rc = block_request_flags(dev, 1, t->blk * BCACHE_BLOCK_SECTORS, t->bytes / BLOCK_SECTOR_SIZE,
-                             page, flags);
+    rc = block_request_flags(dev, 1, block_lba(dev, t->blk), t->bytes / BLOCK_SECTOR_SIZE, page,
+                             flags);
     wb_back(held);
     if (rc != 0) {
         klog(KLOG_WARN, "bcache", "write: sector %d failed (%d), kept dirty",
-             (int)(t->blk * BCACHE_BLOCK_SECTORS), rc);
+             (int)block_lba(dev, t->blk), rc);
         write_failed_mark(dev, t);
-        vfs_device_failed(dev, t->blk * BCACHE_BLOCK_SECTORS, rc);
+        vfs_device_failed(dev, block_lba(dev, t->blk), rc);
         return rc;
     }
     count_written(dev, &t, 1, flags);
@@ -7389,7 +7408,7 @@ static int slot_held(struct bbuf *t, uint64_t keep, uint8_t *page, struct sync_t
     }
     if (rc == 0) {
         held = wb_out();
-        rc = device_read(dev, t->blk * BCACHE_BLOCK_SECTORS, t->bytes / BLOCK_SECTOR_SIZE, page);
+        rc = device_read(dev, block_lba(dev, t->blk), t->bytes / BLOCK_SECTOR_SIZE, page);
         wb_back(held);
         if (rc != 0) {
             let_go(t);
@@ -7478,7 +7497,7 @@ void bcache_sync_slots(block_device_t *dev, uint32_t bytes)
 {
     uint32_t flags;
 
-    if (bytes != 0 && (bytes < BCACHE_SLOT_LEAST || BCACHE_BLOCK_BYTES % bytes != 0)) {
+    if (bytes != 0 && (bytes < BCACHE_SLOT_LEAST || block_whole(dev) % bytes != 0)) {
         bytes = 0;
     }
     wb_take();
@@ -8139,6 +8158,7 @@ int bcache_drop(block_device_t *dev)
         make_empty(b);
     }
     dev->flags &= ~(BLOCK_WRITE_FAILED | BLOCK_WRITES_HALTED);
+    dev->cache_halved = 0;
     cache_unlock(flags);
     wb_give();
     buffers_reap(&reap);
@@ -8185,6 +8205,38 @@ int bcache_invalidate(block_device_t *dev)
         }
     }
     dev->flags &= ~(BLOCK_WRITE_FAILED | BLOCK_WRITES_HALTED);
+    dev->cache_halved = 0;
+    cache_unlock(flags);
+    return 0;
+}
+
+/* No buffer of `dev` is left when the size changes: one that a race left keyed
+ * would answer for a block of the new size with another's bytes. */
+int bcache_set_block(block_device_t *dev, uint32_t bytes)
+{
+    uint32_t flags, halved = 0, n = 0;
+    struct bbuf *b;
+    int rc;
+
+    while (halved < 2 && BCACHE_BLOCK_BYTES >> halved != bytes) {
+        halved++;
+    }
+    if (BCACHE_BLOCK_BYTES >> halved != bytes) {
+        return -EINVAL;
+    }
+    rc = bcache_invalidate(dev);
+    if (rc != 0) {
+        return rc;
+    }
+    flags = cache_lock();
+    for (b = bufs; b; b = bufs_next(b, &n, &flags)) {
+        stat_visits++;
+        if (b->dev == dev) {
+            cache_unlock(flags);
+            return -EBUSY;
+        }
+    }
+    dev->cache_halved = halved;
     cache_unlock(flags);
     return 0;
 }

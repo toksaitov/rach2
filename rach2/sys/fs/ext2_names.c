@@ -1479,7 +1479,7 @@ static void rename_dir_back(const struct ext2_rename_names *r, struct ext2_node 
     uint32_t at, prev;
     int rc;
 
-    ext2_newdir_named(em, n->ino, r->od->ino, was >> BCACHE_BLOCK_SHIFT);
+    ext2_newdir_named(em, n->ino, r->od->ino, was >> em->cache_shift);
     rc = ext2_path_commit(em, n);
     if (rc == 0 && pointed) {
         rc = ext2_dir_set_dotdot(em, n, r->od->ino);

@@ -2122,7 +2122,7 @@ $(IMAGES_DIR)/cgroup2-reclaim.disk: $(MKMBR)
 # file beside its syncs, its unmaps, a moving end and the reclaim of its pages,
 # after which every sector must be whole and as new as the last sync that
 # returned; shorter loads of these kinds on volumes with blocks of 1 and 2 KiB,
-# where each change is on the disk before the next; and the next mount and a
+# each block in a buffer of the cache by itself; and the next mount and a
 # fill of a volume one such cut left, which the kernel's check must repair; and
 # on both architectures the next mount of volumes that a stop in a directory's
 # rename left with both its names, or with the new name and the old `..`, also

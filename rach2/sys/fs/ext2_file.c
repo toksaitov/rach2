@@ -133,7 +133,7 @@ static int read_missing(struct ext2_mount *em, const struct ext2_node *n, uint64
     if (rc != 0 || b == 0) {
         return rc;
     }
-    *blk = (b << em->block_shift) >> BCACHE_BLOCK_SHIFT;
+    *blk = (b << em->block_shift) >> em->cache_shift;
     return !ext2_writeback_has(em, (uint32_t)b) && !bcache_cached(em->dev, *blk);
 }
 
@@ -192,11 +192,11 @@ static int32_t read_piece(struct ext2_mount *em, const struct ext2_node *n, uint
         return got > 0 ? (int32_t)got : -EFAULT;
     }
     off = (b << em->block_shift) + ((uint32_t)at & (em->block_size - 1));
-    in = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
+    in = (uint32_t)off & (em->cache_bytes - 1);
     if (ext2_writeback_give(em, (uint32_t)b, (uint32_t)at & (em->block_size - 1), dst, &got)) {
         return got > 0 ? (int32_t)got : -EFAULT;
     }
-    buf = ext2_cache_get(em, off >> BCACHE_BLOCK_SHIFT, 0, &rc);
+    buf = ext2_cache_get(em, off >> em->cache_shift, 0, &rc);
     if (!buf) {
         return rc;
     }
@@ -354,7 +354,7 @@ static int frame_plan(struct ext2_mount *em, const struct ext2_node *n, uint32_t
     off = b << em->block_shift;
     for (k = 0; k < (uint32_t)PAGE_SIZE >> em->block_shift; k++) {
         if (ext2_writeback_has(em, (uint32_t)(b + k)) ||
-            bcache_cached(em->dev, ((b + k) << em->block_shift) >> BCACHE_BLOCK_SHIFT)) {
+            bcache_cached(em->dev, ((b + k) << em->block_shift) >> em->cache_shift)) {
             *plan = EXT2_PAGE_COPY;
             return 0;
         }
@@ -881,7 +881,7 @@ int ext2_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_
                 rc = ext2_write_owned(em, n->ino, at + in, 0, em->block_size - in,
                                       WRITE_KIND(READ_DATA));
                 /* After the zeros: who takes the list writes them. */
-                ext2_node_share(em, n, (uint32_t)(at >> BCACHE_BLOCK_SHIFT));
+                ext2_node_share(em, n, (uint32_t)(at >> em->cache_shift));
             }
         }
         if (rc == 0 && keep < 0xFFFFFFFFu) {
@@ -956,18 +956,18 @@ static uint32_t user_present(const uint8_t *src, uint32_t len)
 static int32_t piece_buffer(struct ext2_piece *p, uint64_t off, uint32_t head, uint32_t len,
                             uint32_t tail, int fresh)
 {
-    uint64_t blk = off >> BCACHE_BLOCK_SHIFT;
-    uint32_t in = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1), from = in, got;
-    int blank = fresh && head + len + tail == BCACHE_BLOCK_BYTES, rc;
+    uint32_t whole = p->em->cache_bytes, in = (uint32_t)off & (whole - 1), from = in, got;
+    uint64_t blk = off >> p->em->cache_shift;
+    int blank = fresh && head + len + tail == whole, rc;
     const uint8_t *src = p->src + p->done;
     struct bbuf *b;
 
-    if (!fresh && len == BCACHE_BLOCK_BYTES && !bcache_cached(p->em->dev, blk)) {
-        p->spare = p->spare ? p->spare : kmalloc(BCACHE_BLOCK_BYTES);
+    if (!fresh && len == whole && !bcache_cached(p->em->dev, blk)) {
+        p->spare = p->spare ? p->spare : kmalloc(whole);
         if (p->spare) {
             len -= (uint32_t)copy_from_buffer(p->spare, src, len, BUFFER_NOFAULT);
             src = p->spare;
-            blank = len == BCACHE_BLOCK_BYTES;
+            blank = len == whole;
         }
     }
     b = ext2_cache_get(p->em, blk, blank, &rc);
@@ -1034,7 +1034,7 @@ static int piece_run(struct ext2_piece *p, const struct ext2_run *run)
     left = left < p->len - p->done ? left : p->len - p->done;
     tail = fresh ? (0u - (in + left)) & (bs - 1) : 0;
     while (rc == 0 && left > 0) {
-        uint32_t take = BCACHE_BLOCK_BYTES - ((uint32_t)off & (BCACHE_BLOCK_BYTES - 1)) - head;
+        uint32_t whole = p->em->cache_bytes, take = whole - ((uint32_t)off & (whole - 1)) - head;
         int32_t got;
 
         take = take < left ? take : left;
@@ -1219,13 +1219,13 @@ static void piece_fetch(struct ext2_mount *em, struct ext2_node *n, uint64_t at,
     uint64_t end = at + len;
     ext2_blk_t b;
 
-    if (((uint32_t)at & (BCACHE_BLOCK_BYTES - 1)) != 0 &&
+    if (((uint32_t)at & (em->cache_bytes - 1)) != 0 &&
         data_block(em, n, (uint32_t)(at >> em->block_shift), &b) == 0 && b != 0) {
-        ext2_volume_fetch(em, (b << em->block_shift) >> BCACHE_BLOCK_SHIFT);
+        ext2_volume_fetch(em, (b << em->block_shift) >> em->cache_shift);
     }
-    if (((uint32_t)end & (BCACHE_BLOCK_BYTES - 1)) != 0 && end < n->size &&
+    if (((uint32_t)end & (em->cache_bytes - 1)) != 0 && end < n->size &&
         data_block(em, n, (uint32_t)((end - 1) >> em->block_shift), &b) == 0 && b != 0) {
-        ext2_volume_fetch(em, (b << em->block_shift) >> BCACHE_BLOCK_SHIFT);
+        ext2_volume_fetch(em, (b << em->block_shift) >> em->cache_shift);
     }
 }
 
@@ -1601,7 +1601,7 @@ void ext2_uncache(struct vfs_mount *mnt, void *node, uint64_t offset, uint64_t l
             break;
         }
         if (b != 0) {
-            bcache_forget(em->dev, (b << em->block_shift) >> BCACHE_BLOCK_SHIFT);
+            bcache_forget(em->dev, (b << em->block_shift) >> em->cache_shift);
         }
     }
     ext2_node_unlock(n);
@@ -1696,7 +1696,7 @@ static void cache_lost(struct ext2_cache_walk *walk, uint32_t index, uint32_t co
 static void cache_data(struct ext2_cache_walk *walk, ext2_blk_t block, uint32_t index)
 {
     struct ext2_mount *em = walk->em;
-    uint64_t key = (block << em->block_shift) >> BCACHE_BLOCK_SHIFT;
+    uint64_t key = (block << em->block_shift) >> em->cache_shift;
     int pending = ext2_writeback_has(em, (uint32_t)block);
     int state = pending ? pending : bcache_state(em->dev, key);
 

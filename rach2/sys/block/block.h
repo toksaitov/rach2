@@ -219,6 +219,10 @@ struct block_device {
     uint64_t writes_unflushed;
     uint64_t writes_flushed;
     uint64_t writes_lost;
+    /* How often the cache's block, BCACHE_BLOCK_BYTES, is halved on this
+     * device: 0, or 1 or 2 while a volume of smaller blocks is mounted
+     * (`bcache_set_block`). Under the cache's lock. */
+    uint32_t cache_halved;
     /* The buffers that a write of the cache's holds, from before its request
      * until after the answer, under the cache's lock too. An older image of a
      * block that a write had when the device went is counted here alone. */

@@ -636,7 +636,7 @@ void ext2_node_share(struct ext2_mount *em, struct ext2_node *n, uint32_t block)
 void ext2_node_share_group(struct ext2_mount *em, struct ext2_node *n, uint32_t g, uint32_t bitmap)
 {
     ext2_node_share(em, n, (uint32_t)ext2_gd_place(em, g, (int)bitmap));
-    ext2_node_share(em, n, (uint32_t)(ext2_gd_at(em, g) >> BCACHE_BLOCK_SHIFT));
+    ext2_node_share(em, n, (uint32_t)(ext2_gd_at(em, g) >> em->cache_shift));
 }
 
 /* The rounds an `fsync` makes before it writes the whole device instead,
@@ -721,8 +721,8 @@ static void node_writes_wait(struct ext2_mount *em, struct ext2_node *n)
  */
 static struct ext2_node *table_unsynced(struct ext2_mount *em, uint32_t ino)
 {
-    uint64_t table = ext2_inode_offset(em, ino) >> BCACHE_BLOCK_SHIFT;
-    uint32_t reach = BCACHE_BLOCK_BYTES / em->inode_size - 1;
+    uint64_t table = ext2_inode_offset(em, ino) >> em->cache_shift;
+    uint32_t reach = em->cache_bytes / em->inode_size - 1;
     uint32_t first = (ino - 1) / em->ipg * em->ipg + 1;
     uint32_t last = first + em->ipg - 1;
     struct ext2_node *found = 0;
@@ -737,7 +737,7 @@ static struct ext2_node *table_unsynced(struct ext2_mount *em, uint32_t ino)
         int listed;
 
         if (!m || (m->state != N_LIVE && m->state != N_LOADING) ||
-            ext2_inode_offset(em, i) >> BCACHE_BLOCK_SHIFT != table) {
+            ext2_inode_offset(em, i) >> em->cache_shift != table) {
             continue;
         }
         spin_lock(&em->share_lock);
@@ -944,7 +944,7 @@ static int node_wants_device(const struct ext2_mount *em, const struct ext2_node
 static int node_write_out(struct vfs_mount *mnt, struct ext2_node *n, int data_only)
 {
     struct ext2_mount *em = ext2_em_of(mnt);
-    uint64_t table = ext2_inode_offset(em, n->ino) >> BCACHE_BLOCK_SHIFT;
+    uint64_t table = ext2_inode_offset(em, n->ino) >> em->cache_shift;
     int whole = 0, with_table, device, rc;
     uint32_t flags;
 

@@ -1879,8 +1879,8 @@ static int growth_write(struct ext2_mount *em, uint32_t b)
     uint64_t off = (uint64_t)b * em->block_size, blk;
     int rc = 0;
 
-    for (blk = off >> BCACHE_BLOCK_SHIFT;
-         rc == 0 && blk <= (off + em->block_size - 1) >> BCACHE_BLOCK_SHIFT; blk++) {
+    for (blk = off >> em->cache_shift;
+         rc == 0 && blk <= (off + em->block_size - 1) >> em->cache_shift; blk++) {
         rc = bcache_sync_block(em->dev, blk);
     }
     return rc == 0 ? bcache_flush(em->dev) : rc;
@@ -2160,7 +2160,7 @@ int ext2_inode_times_later(struct ext2_mount *em, struct ext2_node *d)
  * that read. */
 void ext2_block_fetch(struct ext2_mount *em, uint64_t at)
 {
-    ext2_volume_fetch(em, at >> BCACHE_BLOCK_SHIFT);
+    ext2_volume_fetch(em, at >> em->cache_shift);
 }
 
 /** Fetch what freeing the inode of `n` reads under its groups' locks: its inode
