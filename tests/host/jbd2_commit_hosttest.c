@@ -1122,7 +1122,7 @@ static void ops_aborted(void *arg, int error)
     v->aborted = error;
 }
 
-static const struct jbd2_ops ops = {ops_data, ops_stopped, ops_committed, ops_aborted};
+static const struct jbd2_ops ops = {ops_data, ops_stopped, ops_committed, ops_aborted, 0};
 
 /* ---- its volumes ---- */
 

@@ -227,6 +227,19 @@ static void sum_group(struct logging *l, uint32_t part, uint32_t count)
     l->sum ^= part;
 }
 
+/** Copy the bytes of `jb` for the log into `data`, as the file system has them
+ * there (`image` of the ops), and note in the record when they differ from the
+ * buffer's. 0 or -errno. */
+static int log_bytes(const struct jbd2 *j, struct jbd2_block *jb, uint8_t *data)
+{
+    int rc;
+
+    jbd2_tx_bytes(jb, data);
+    rc = j->ops->image ? j->ops->image(j->arg, jb->blk, data) : 0;
+    jb->kept = rc > 0;
+    return rc < 0 ? rc : 0;
+}
+
 /**
  * Log one descriptor and the blocks it names, from `*from` on, and move `*from`
  * to the first block after them. The descriptor is complete only when all of
@@ -258,10 +271,10 @@ static int log_group(struct logging *l, struct jbd2_block **from)
             return -EFBIG;
         }
         rc = run_next(l, &data);
+        rc = rc != 0 ? rc : log_bytes(j, jb, data);
         if (rc != 0) {
             return rc;
         }
-        jbd2_tx_bytes(jb, data);
         flags = count == 0 ? 0 : JBD2_TAG_SAME_UUID;
         if (be32(data) == JBD2_MAGIC) {
             be32_put(data, 0);
@@ -598,7 +611,9 @@ static void error_note(struct jbd2 *j)
 }
 
 /** Free the `room` blocks of the log a start has asked for. What a running
- * transaction keeps from its place needs that one's commit first. */
+ * transaction keeps from its place needs that one's commit first. What the file
+ * system is to log again needs a start itself, so a log that is full behind
+ * that alone never has room. */
 static void room_make(struct jbd2 *j)
 {
     uint32_t room = j->asked_room, flags;
@@ -606,8 +621,9 @@ static void room_make(struct jbd2 *j)
 
     if (jbd2_checkpoint(j, room) == 0 && j->free < room) {
         commit(j);
-        if (j->error == 0) {
-            (void)jbd2_checkpoint(j, room);
+        if (j->error == 0 && jbd2_checkpoint(j, room) == 0 && j->free < room && jbd2_held_up(j)) {
+            klog(KLOG_ERR, "jbd2", "checkpoint: the log is full behind blocks that name lost data");
+            jbd2_abort(j, -EIO);
         }
     }
     flags = spin_lock_irqsave(&j->lock);
