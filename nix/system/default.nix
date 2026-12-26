@@ -76,6 +76,7 @@ let
       ../../utils
       ../../vendor/gnu/desktop
       ../../vendor/gnu/desktops/xfce
+      ../../vendor/gnu/etc/gitconfig
       ../../vendor/gnu/games/rach2-game.sh
       ../../vendor/gnu/proton/dinput-shutdown.patch
       ../../vendor/gnu/proton/prepare_dinput.py

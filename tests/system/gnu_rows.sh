@@ -297,7 +297,7 @@ row_curl() {
 }
 
 # git makes a repository with one commit, clones it, and finds a Perl
-# pattern with git grep -P.
+# pattern with git grep -P. The root's configuration has it sync its objects.
 row_git() {
     local git=(git -c user.name=rach2 -c user.email=root@rach2)
 
@@ -309,6 +309,7 @@ row_git() {
     runs "git clone" "${git[@]}" clone -q "$WORK/repo" "$WORK/clone"
     same "the clone's file" "$(cat "$WORK/clone/file" 2>&1)" "git row"
     same "git grep -P" "$(git -C "$WORK/repo" grep -oP 'g\w+(?= row)')" "file:git"
+    same "git config core.fsync" "$(git config --system core.fsync)" "committed"
 }
 
 # coreutils: its version, a pipeline, a digest, dates in the zones of the

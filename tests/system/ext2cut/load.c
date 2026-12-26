@@ -1152,19 +1152,22 @@ static void closed(long n)
 }
 
 /** Run git in the repository of `commits` with the arguments `a`, `b` and `c`,
- * and wait until it has ended well. */
+ * and wait until it has ended well. Git has its own defaults, or with
+ * `cut.shipped` the configuration that our systems give it, which check.py
+ * puts beside it. */
 static void git(const char *a, const char *b, const char *c)
 {
-    static char *const env[] = {"HOME=/",
-                                "PATH=" GIT_TOOL,
-                                "GIT_EXEC_PATH=" GIT_TOOL,
-                                "LD_LIBRARY_PATH=" GIT_TOOL,
-                                "GIT_CONFIG_NOSYSTEM=1",
-                                "GIT_AUTHOR_NAME=cut",
-                                "GIT_AUTHOR_EMAIL=cut@localhost",
-                                "GIT_COMMITTER_NAME=cut",
-                                "GIT_COMMITTER_EMAIL=cut@localhost",
-                                NULL};
+    char *const env[] = {"HOME=/",
+                         "PATH=" GIT_TOOL,
+                         "GIT_EXEC_PATH=" GIT_TOOL,
+                         "LD_LIBRARY_PATH=" GIT_TOOL,
+                         strstr(cmdline, "cut.shipped") ? "GIT_CONFIG_SYSTEM=" GIT_TOOL "/gitconfig"
+                                                        : "GIT_CONFIG_NOSYSTEM=1",
+                         "GIT_AUTHOR_NAME=cut",
+                         "GIT_AUTHOR_EMAIL=cut@localhost",
+                         "GIT_COMMITTER_NAME=cut",
+                         "GIT_COMMITTER_EMAIL=cut@localhost",
+                         NULL};
     char *argv[] = {"git", "-C", GIT_TREE, (char *)a, (char *)b, (char *)c, NULL};
     int status = -1;
     pid_t pid = fork();
@@ -1215,11 +1218,13 @@ static void behind_commit(long i)
  * must leave a repository whose branch and index name only what is there. The
  * host is told each commit that a sync has covered. With `cut.packed` git has
  * packed the branch before each commit, by `git gc` or `git pack-refs`, so that
- * the commit makes the branch's name anew.
+ * the commit makes the branch's name anew; with `cut.tags` by `pack-refs`
+ * alone, and each commit gets a tag, whose object and name are new too.
  */
 static void commits(long n)
 {
-    char path[64], subject[32];
+    char path[64], subject[32], tag[32];
+    int tags = strstr(cmdline, "cut.tags") != NULL;
     long i, k;
 
     require(mkdir(GIT_TOOL, 0755) == 0 &&
@@ -1243,7 +1248,13 @@ static void commits(long n)
         git("add", "-A", ".");
         if (i > 1 && strstr(cmdline, "cut.packed") != NULL)
             git(i % 3 == 0 ? "gc" : "pack-refs", i % 3 == 0 ? "-q" : "--all", NULL);
+        if (i > 1 && tags)
+            git("pack-refs", "--all", NULL);
         git("commit", "-q", subject);
+        if (tags) {
+            snprintf(tag, sizeof(tag), "t%ld", i);
+            git("tag", subject, tag);
+        }
         if (i == 1) {
             sync();
             put(VOLUME "/ready", 'r', 0, 0, 1);

@@ -433,7 +433,7 @@
     },
     {
       "case_id": "machine.gnu.git",
-      "behavior": "init, add and commit; the log shows the subject; a clone has the file; grep -P with a lookahead finds file:git.",
+      "behavior": "init, add and commit; the log shows the subject; a clone has the file; grep -P with a lookahead finds file:git. The root's configuration sets core.fsync to committed.",
       "units": ["gnu_rows.sh row_git"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],

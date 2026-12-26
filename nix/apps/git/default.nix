@@ -15,6 +15,10 @@ in
     desktop = null;
   });
 
+  # A git from nixpkgs, which a program may bring or an account add, reads the
+  # system's own file; the root's reads the root's, which is the same.
+  environment.etc.gitconfig.source = lib.mkDefault ../../../vendor/gnu/etc/gitconfig;
+
   # A clone, fetch or push over SSH, and `git archive --remote`, run these by
   # name in the account's shell.
   environment.systemPackages = map (name: gnu name "/usr/bin/${name}") [

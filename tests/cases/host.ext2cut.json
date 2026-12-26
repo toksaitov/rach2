@@ -247,6 +247,33 @@
       "native": {"plan": "host"}
     },
     {
+      "case_id": "host.ext2cut.tags",
+      "behavior": "the host's git makes twelve commits as in host.ext2cut.commits, with the configuration that our systems give git, vendor/gnu/etc/gitconfig, by which it syncs each object before the name that leads to it; it packs the branch before each commit, so that the commit makes the branch's name anew, and gives each commit a tag; a power cut at any point of the log, and a stop after any write, leaves a volume e2fsck repairs where, once the first commit is synced, the branch and each tag name objects git fsck finds whole, with every commit before the branch's; with git's own defaults the branch names a commit that is not there at some of these cuts",
+      "units": ["ext2", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_batch.c", "rach2/sys/fs/ext2_dir.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_admit.c", "rach2/sys/fs/ext2_inode.c", "rach2/sys/fs/ext2_map.c", "rach2/sys/fs/ext2_meta.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_order.c", "rach2/sys/fs/ext2_path.c", "rach2/sys/fs/ext2_super.c", "rach2/sys/fs/ext2_sync.c", "rach2/sys/fs/ext2_xattr_ops.c", "tests/system/ext2cut/check.py", "tests/system/ext2cut/replay.py", "tests/system/ext2cut/load.c", "vendor/gnu/etc/gitconfig"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext2cut", "tags"], "inputs": {}, "repetitions": 1, "seed": 6315},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "git"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the replay's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: the run's log replays onto the volume it started from to the volume it left, which e2fsck -fn finds clean after the load's unmount; and at each cut, up to 8000 of them at points before and after the flushes drawn by the seed 6315, each keeping every write before the last flush and a part of those after it, and at a cut after each write that keeps every write before it, e2fsck -fn finds only what ext2.Readme.md lets a stop leave: free and directory counts, bits marked used that nothing uses, link counts above the names, inodes and empty directories no name reaches, but no directory that a flush named before the guest's note of its removal and no file that flushes named before and after the cut, and what e2fsck says of their entries, and files whose size or i_blocks is behind their blocks; and at every cut behind the note of the first commit's sync, the repository copied out of the repaired volume passes git fsck --full, which reads every object the branch, the tags and the index reach, and git log lists the commits from the branch's down to the first with none missing; the log of the branch's moves, to which git appends with no order, is not read", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2348810240, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
       "case_id": "host.ext2cut.runtime",
       "behavior": "a volume of the data partition's features takes 480 synced files, and a runtime is set up four times as Steam's container does at each start: the last copy's names and directories are removed, 120 of the files are linked into a new copy, files and a directory are made in it and removed, and names of it are removed, renamed out of it, left as the file's last, or replaced by one outside, while in three of the four rounds another process syncs the volume beside the links, beside the removals or between the two; a power cut at any point of the log, and a stop after any write, leaves a volume e2fsck repairs where each file is under a name it had since its sync, with its bytes, and no name leads to another file's",
       "units": ["ext2", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_batch.c", "rach2/sys/fs/ext2_dir.c", "rach2/sys/fs/ext2_file.c", "rach2/sys/fs/ext2_fresh.c", "rach2/sys/fs/ext2_admit.c", "rach2/sys/fs/ext2_inode.c", "rach2/sys/fs/ext2_map.c", "rach2/sys/fs/ext2_meta.c", "rach2/sys/fs/ext2_names.c", "rach2/sys/fs/ext2_order.c", "rach2/sys/fs/ext2_path.c", "rach2/sys/fs/ext2_super.c", "rach2/sys/fs/ext2_sync.c", "rach2/sys/fs/ext2_xattr_ops.c", "tests/system/ext2cut/check.py", "tests/system/ext2cut/replay.py", "tests/system/ext2cut/load.c"],

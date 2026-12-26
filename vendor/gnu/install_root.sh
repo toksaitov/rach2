@@ -721,16 +721,17 @@ ln -s /etc/ssl/private "$TREE/usr/lib/ssl/private"
 
 # The service, protocol and network names glibc's getservbyname,
 # getprotobyname and getnetbyname read, which Debian's netbase gives, from
-# IANA's numbers in vendor/gnu/etc; and the zone the clocks show, Etc/UTC, as
-# /etc/localtime and /etc/timezone name it on Debian, which rach2-install and
-# tools/image/mkdisk_grub.sh replace with a machine's own.
-for f in services protocols networks timezone localtime; do
+# IANA's numbers in vendor/gnu/etc; Git's configuration from there; and the
+# zone the clocks show, Etc/UTC, as /etc/localtime and /etc/timezone name it on
+# Debian, which rach2-install and tools/image/mkdisk_grub.sh replace with a
+# machine's own.
+for f in services protocols networks gitconfig timezone localtime; do
     if [ -e "$TREE/etc/$f" ] || [ -L "$TREE/etc/$f" ]; then
         echo "gnu: install: refused: /etc/$f is already in the tree" >&2
         exit 1
     fi
 done
-for f in services protocols networks; do
+for f in services protocols networks gitconfig; do
     cp "$DIR/etc/$f" "$TREE/etc/$f"
     chmod 0644 "$TREE/etc/$f"
 done
