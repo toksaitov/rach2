@@ -128,7 +128,14 @@ Two rules of `pressure.c` stand for `systemd-oomd`, which Rach2 does not run: a 
 * **The clock of the refault history stood still at an activation.** Linux moves it when a scan makes a page active. Without that an eviction seems more recent than it is: 71% of the pages a thrasher read back joined the active list, where Linux has 35 to 40%.
 * **Every page that came back soon was a stall.** Linux marks only one that was active before it went (`PG_workingset`).
 * **A thread asleep in a stall was taken for one of the ready threads,** so that a stall beside a working thread counted as `full`, 2% of the time on a machine where nothing stood.
-* **A victim that was due was put off** for a second whenever the free count stood at the high mark at that moment, up to nine times. kswapd brings it there all the time for a program that takes the frames again at once. It is put off now only when memory was short at no look of the last second.
+* **A victim that was due was put off** for a second whenever the free count stood at the high mark at that moment, up to nine times. kswapd brings it there all the time for a program that takes the frames again at once. It is put off now only when memory was short at no look of the last second, or with twice the mark free.
+
+Two more faults ended a second program beside the right one, both on several processors, in the milliseconds in which a victim's pages come back:
+
+* **A victim counted as given back when the taking back began.** Another processor found memory as short as before, with no victim to wait for, and chose the next program. This is older than the work here. Linux has two marks, `MMF_UNSTABLE` before its reaper and `MMF_OOM_SKIP` after it; `reaped` and `reap_over` in the space's record are ours. No wait for a victim lasts longer than a second, so that one whose pages cannot come back lets another be chosen.
+* **A victim due for full swap stood after the shortage had ended,** by the repair of the put-off above: the reading that made it due fell between the choice of the runaway and the return of its pages, and a program was ended with 430 MiB free. Swap and memory are now read again before the kill.
+
+The first came once in 32 guests. Eight small programs that map, touch and give back 2 MiB all the time beside a runaway bring it once in some 24 rounds of half a second, and with the taking back stretched by 50 ms in most rounds.
 
 **The figure beside Linux's.** One program of four threads that thrashes its own memory, alone in a group, 128 MB (Linux 150), 2 processors, x86_64; the mean `full` from 28 to 36 s of three runs each, by turns, one guest at a time:
 
@@ -157,8 +164,12 @@ On the testing PC, on 2026-12-26, in guests with everything in memory. Each row 
 | `stallkillmusl` whole, both architectures | 4e38a9e163 | pass, ended 21 and 22 s after the limit |
 | `psimusl` whole, both architectures | 42f2bab4ae | pass; its last row had failed since before this work |
 | the kernel that checks the order of locks: the thrasher on the slow disk, and a runaway with swap, both architectures | 44e44e1c70 | on, no report |
+| the LENOVO's settings with one, four and eight readers, in a group and in the root group; 32 MB of swap beside programs that fit | f4ae89a638 | nothing ended in 14 guests |
+| `machine.large.mapped`, both architectures | f4ae89a638 with #7171's tests | pass |
+| eight loads of a runaway, both architectures, 1 and 4 processors; the LENOVO's settings; 32 MB of swap | cd550cbec2 | 32 of 32 ended, and only it; nothing ended in the other 8 |
+| eight small programs and an idle one beside a runaway with swap, 60 rounds, both architectures; 40 more on the kernel that checks the order of locks | cd550cbec2 | only the runaway ended; no report |
 
-44e44e1c70 is 4e38a9e163 rebased onto the milestone's branch, on `later/fault-unlocked-2`.
+44e44e1c70 is 4e38a9e163 rebased onto the milestone's branch, on `later/fault-unlocked-2`. f4ae89a638 adds #7196's repairs of reclaim, and cd550cbec2, on `later/fault-unlocked-3`, is all of it on the milestone's branch with the two repairs above.
 
 One order of locks was wrong on the way and was found by reading, not by a run: the rule of full swap woke kswapd under the rules' lock, while a unit is judged with that lock taken under the groups' lock, which a wake takes too (c37521857b).
 
