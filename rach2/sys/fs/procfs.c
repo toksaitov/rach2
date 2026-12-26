@@ -4146,9 +4146,13 @@ static const char *path_seen(const char *path, const char *prefix);
 static void table_path_target(struct procfs_text *t, const char *path)
 {
     char *prefix = mount_root_path(current_proc);
-    const char *seen = path_seen(path, prefix ? prefix : "");
+    const char *seen = prefix ? path_seen(path, prefix) : NULL;
 
-    ap_str(t, seen ? seen : path);
+    if (prefix) {
+        ap_str(t, seen ? seen : path);
+    } else {
+        t->nomem = 1;
+    }
     kfree(prefix);
 }
 
@@ -5852,8 +5856,8 @@ static int procfs_mount_listed(int i, const struct vfs_mount *m, const struct mn
 
 /** The path of the root of `p` from the root of the mount table, from the
  * heap, as an empty string for the root of the mount table, or when the path
- * cannot be had, so that a table is shown whole; NULL when the heap has no
- * room. May sleep. */
+ * cannot be had, so that a table is shown whole; NULL without memory. May
+ * sleep. */
 static char *mount_root_path(const process_t *p)
 {
     char *prefix = kmalloc(VFS_COVERED_PATH_MAX);
@@ -5877,6 +5881,10 @@ static char *mount_root_path(const process_t *p)
         rc = root_path_of(&root, 0, prefix, VFS_COVERED_PATH_MAX, &gone);
     }
     dir_let_go(&root);
+    if (rc == -ENOMEM) {
+        kfree(prefix);
+        return NULL;
+    }
     if (rc != 0 || (prefix[0] == '/' && prefix[1] == '\0')) {
         prefix[0] = '\0';
     }

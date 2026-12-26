@@ -6732,11 +6732,11 @@ static void dir_unnamed(struct vfs_mount *mnt, void *dir, const char *name, void
     node_put(mnt, node);
 }
 
-/** The immutable and append-only flags of the entry `name` of `dir`, whose
- * names the caller's lock keeps; 0 for no such entry. On a type whose names a
- * walk reads under RCU, the name's node is read where that walk would find it,
- * with no hold taken. */
-static uint32_t guard_entry(struct vfs_mount *mnt, void *dir, const char *name)
+/** -EPERM when the entry `name` of `dir`, whose names the caller's lock keeps,
+ * has the immutable or the append-only flag; 0 when it has neither, and for no
+ * such entry; or -ENOMEM. On a type whose names a walk reads under RCU, the
+ * name's node is read where that walk would find it, with no hold taken. */
+static int guard_entry(struct vfs_mount *mnt, void *dir, const char *name)
 {
     const struct vfs_ops *ops = mnt->type->ops;
     struct vfs_stat st;
@@ -6754,7 +6754,10 @@ static uint32_t guard_entry(struct vfs_mount *mnt, void *dir, const char *name)
     if (rc == -EAGAIN) {
         rc = watched_entry(mnt, dir, name, &st, NULL);
     }
-    return rc == 0 ? guard_flags(&st) : 0u;
+    if (rc != 0) {
+        return rc == -ENOMEM ? rc : 0;
+    }
+    return guard_flags(&st) ? -EPERM : 0;
 }
 
 /** IN_ISDIR for the attributes `st` of a directory, else 0. */
@@ -7179,8 +7182,9 @@ static int unlink_change(struct vfs_mount *mnt, void *dir, const char *name, int
     if (!mnt->type->ops->unlink) {
         return -EROFS;
     }
-    if (guard_node(mnt, dir) || (!missing && guard_entry(mnt, dir, name))) {
-        return -EPERM; /* may_delete's rule */
+    rc = missing ? 0 : guard_entry(mnt, dir, name);
+    if (rc != 0 || guard_node(mnt, dir)) {
+        return rc != 0 ? rc : -EPERM; /* may_delete's rule */
     }
     if (missing && mnt->type->ops->unlink_absent) {
         return mnt->type->ops->unlink_absent(mount_base(mnt));
@@ -7276,8 +7280,9 @@ static int rmdir_change(struct vfs_mount *mnt, void *dir, const char *name, stru
     if (!mnt->type->ops->rmdir) {
         return -EROFS;
     }
-    if (guard_node(mnt, dir) || guard_entry(mnt, dir, name)) {
-        return -EPERM; /* may_delete's rule */
+    rc = guard_entry(mnt, dir, name);
+    if (rc != 0 || guard_node(mnt, dir)) {
+        return rc != 0 ? rc : -EPERM; /* may_delete's rule */
     }
     watched = removal_watched(mnt, dir, name, &was, NULL, &parent);
     if (watched < 0) {
@@ -7318,24 +7323,28 @@ int vfs_rmdir(struct vfs_mount *mnt, void *dir, const char *name, struct vfs_ref
 }
 
 /**
- * Whether a rename may not take `oldname` out of `olddir` into `newname` of
+ * -EPERM when a rename may not take `oldname` out of `olddir` into `newname` of
  * `newdir`, Linux's may_delete and may_create: a flag on the old directory
  * or the name moved, an immutable new directory, or, when the new name has
- * a file, a flag on that file or an append-only new directory.
+ * a file, a flag on that file or an append-only new directory. 0 when it may,
+ * or -ENOMEM.
  */
 static int rename_guarded(struct vfs_mount *mnt, void *olddir, const char *oldname, void *newdir,
                           const char *newname)
 {
     struct vfs_stat st;
     uint32_t to = guard_node(mnt, newdir);
+    int rc;
 
-    if (guard_node(mnt, olddir) || guard_entry(mnt, olddir, oldname) || (to & VFS_FL_IMMUTABLE)) {
-        return 1;
+    rc = guard_entry(mnt, olddir, oldname);
+    if (rc != 0 || guard_node(mnt, olddir) || (to & VFS_FL_IMMUTABLE)) {
+        return rc != 0 ? rc : -EPERM;
     }
-    if (watched_entry(mnt, newdir, newname, &st, NULL) != 0) {
-        return 0;
+    rc = watched_entry(mnt, newdir, newname, &st, NULL);
+    if (rc != 0) {
+        return rc == -ENOMEM ? rc : 0;
     }
-    return (to & VFS_FL_APPEND) || guard_entry(mnt, newdir, newname);
+    return (to & VFS_FL_APPEND) ? -EPERM : guard_entry(mnt, newdir, newname);
 }
 
 /** Whether `c`, a slot of the table, is a mount over a node of the file
@@ -7774,8 +7783,9 @@ static int rename_change(const struct vfs_ref *opar, const char *oldname,
     if (!mnt->type->ops->rename) {
         return -EROFS;
     }
-    if (rename_guarded(mnt, olddir, oldname, newdir, newname)) {
-        return -EPERM;
+    rc = rename_guarded(mnt, olddir, oldname, newdir, newname);
+    if (rc != 0) {
+        return rc;
     }
     if (flags && !vfs_renames_flags(mnt)) {
         return -EINVAL;
@@ -11369,10 +11379,10 @@ int vfs_fs_make(const char *type, const char *source, uint32_t flags, const char
 int vfs_pts_beside(const struct vfs_ref *dir)
 {
     struct vfs_ref at;
-    int id = 0;
+    int id = 0, rc = vfs_resolve(dir, "pts", VFS_WALK_NOFOLLOW, &at, NULL, 0);
 
-    if (vfs_resolve(dir, "pts", VFS_WALK_NOFOLLOW, &at, NULL, 0) != 0) {
-        return 0;
+    if (rc != 0) {
+        return rc == -ENOENT || rc == -ENOTDIR ? 0 : rc;
     }
     if (mount_base(at.mnt)->type == &vfs_devpts_type && at.node == at.mnt->root) {
         id = vfs_synth_view(at.mnt)->pts;

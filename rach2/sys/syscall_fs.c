@@ -5312,6 +5312,9 @@ static int32_t open_device(int block, uint32_t rdev, int flags, const struct vfs
         vfs_name_dir(entry, &dir);
         pts = vfs_pts_beside(&dir);
         vfs_desc_close(dir.mnt, dir.node, NULL);
+        if (pts < 0) {
+            return pts;
+        }
         if (pts != 0) {
             int32_t rc = ptmx_open(pts, flags);
 
@@ -5795,6 +5798,9 @@ static int32_t open_synth_node(const struct vfs_ref *ref, const struct vpath *vp
         dir.node = ref->mnt->root;
         ptmx = *vp;
         beside = dir.node == ref->node ? 0 : vfs_pts_beside(&dir);
+        if (beside < 0) {
+            return beside;
+        }
         ptmx.view.pts = beside;
         vp = &ptmx;
     }
@@ -11141,19 +11147,23 @@ static int synth_name_fixed(const char *path);
  * has checked the write permission of both. 0; -EROFS for a name that is no
  * such entry, a device among them, or a new name that another kind of entry
  * of /dev has; -EINVAL for RENAME_EXCHANGE and RENAME_WHITEOUT, which the
- * tree of /dev does not take; -ENOTDIR for a link under RENAME_SLASH; or
- * `devtree_rename`'s.
+ * tree of /dev does not take; -ENOTDIR for a link under RENAME_SLASH; -ENOMEM;
+ * or `devtree_rename`'s.
  */
 static int32_t synth_dev_rename(const struct vfs_ref *opar, const char *oleaf,
                                 const struct vfs_ref *npar, const char *nleaf, const char *new_path,
                                 uint32_t flags)
 {
     int from = synth_dev_parent(opar), to = synth_dev_parent(npar);
+    int fixed;
 
     if (from == DEVTREE_NONE || to == DEVTREE_NONE ||
-        !devtree_child(from, oleaf, (uint32_t)k_strlen(oleaf)) ||
-        (!devtree_child(to, nleaf, (uint32_t)k_strlen(nleaf)) && synth_name_fixed(new_path))) {
+        !devtree_child(from, oleaf, (uint32_t)k_strlen(oleaf))) {
         return -EROFS;
+    }
+    fixed = devtree_child(to, nleaf, (uint32_t)k_strlen(nleaf)) ? 0 : synth_name_fixed(new_path);
+    if (fixed != 0) {
+        return fixed < 0 ? fixed : -EROFS;
     }
     if (flags & (RENAME_EXCHANGE | RENAME_WHITEOUT)) {
         return -EINVAL;
@@ -17779,21 +17789,23 @@ static int32_t synth_name_exists(const char *path)
 }
 
 /** Whether the path `path`, a name in a directory of /dev, leads to anything
- * but an entry root made there, which a rename may replace. */
+ * but an entry root made there, which a rename may replace; or -ENOMEM. */
 static int synth_name_fixed(const char *path)
 {
     const struct vpath *vp;
     struct kstat kst;
     struct vfs_ref ref;
-    int fixed;
+    int rc = vfs_resolve(0, path, VFS_WALK_NOFOLLOW, &ref, 0, 0);
 
-    if (vfs_resolve(0, path, VFS_WALK_NOFOLLOW, &ref, 0, 0) != 0) {
-        return 0;
+    if (rc != 0) {
+        return rc == -ENOMEM ? rc : 0;
     }
     vp = vfs_synth_vpath(ref.mnt, ref.node);
-    fixed = !vp || (vp->kind != VNODE_DEV_MADE && synth_stat(vp, &kst, 0) != -ENOENT);
+    if (vp) {
+        rc = vp->kind == VNODE_DEV_MADE ? -ENOENT : synth_stat(vp, &kst, 0);
+    }
     vfs_ref_release(&ref);
-    return fixed;
+    return rc == -ENOMEM ? rc : rc != -ENOENT;
 }
 
 /**
