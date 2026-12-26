@@ -4184,12 +4184,13 @@ static void table_path_target(struct procfs_text *t, const char *path)
 
 /** Append to `t` the path the reader has for the synthetic directory that `e`
  * holds with its mount (`dpath_dir`): 1, or 0 with nothing appended for one
- * that holds none or whose path cannot be had. */
+ * that holds none or that has no path. Without memory for the path the text
+ * fails (`nomem`), and the answer is 1. */
 static int synth_held_target(struct procfs_text *t, const fd_entry_t *e)
 {
     struct vfs_ref at;
     char *path;
-    int had;
+    int rc;
 
     if (!e->ofd || !e->ofd->synth_mnt || !e->ofd->synth_node) {
         return 0;
@@ -4197,12 +4198,14 @@ static int synth_held_target(struct procfs_text *t, const fd_entry_t *e)
     at.mnt = e->ofd->synth_mnt;
     at.node = e->ofd->synth_node;
     path = kmalloc(VFS_PATH_MAX);
-    had = path && dpath_dir(&at, path) >= 0;
-    if (had) {
+    rc = path ? dpath_dir(&at, path) : -ENOMEM;
+    if (rc == -ENOMEM) {
+        t->nomem = 1;
+    } else if (rc >= 0) {
         ap_str(t, path);
     }
     kfree(path);
-    return had;
+    return rc >= 0 || rc == -ENOMEM;
 }
 
 /**
