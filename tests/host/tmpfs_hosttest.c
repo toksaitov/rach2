@@ -989,7 +989,7 @@ static void last_put_ends_watches(void)
 }
 
 /**
- * A rename the heap cannot serve is ENOSPC and changes nothing, whether the
+ * A rename the heap cannot serve is ENOMEM and changes nothing, whether the
  * allocation of its entry or of its name fails: a directory with a file in
  * it keeps its old name and the file, and the new name is not made.
  */
@@ -1001,9 +1001,9 @@ static void rename_refused(void)
     d = look(NULL, "old");
     f = make(d, "inside", 0644);
     heap_fails_in = 1;
-    CHECK(tmpfs_rename(&mnt, NULL, "old", NULL, "a-longer-name") == -ENOSPC);
+    CHECK(tmpfs_rename(&mnt, NULL, "old", NULL, "a-longer-name") == -ENOMEM);
     heap_fails_in = 2;
-    CHECK(tmpfs_rename(&mnt, NULL, "old", NULL, "a-longer-name") == -ENOSPC);
+    CHECK(tmpfs_rename(&mnt, NULL, "old", NULL, "a-longer-name") == -ENOMEM);
     heap_fails_in = 0;
     CHECK(look(NULL, "a-longer-name") == NULL);
     again = look(NULL, "old");
@@ -1502,7 +1502,8 @@ static void rename_exchange(void)
 /**
  * renameat2's RENAME_WHITEOUT. "wf" moves to "wg", and "wf" is then a
  * character device 0:0 of mode 0 with one link. A rename the heap cannot
- * serve, at each of its allocations, is ENOSPC with both names as they
+ * serve is ENOSPC at the whiteout's node, the first of its allocations, and
+ * ENOMEM at each of the four for the two entries, with both names as they
  * were. A rename of a file over a directory is EISDIR, and of a directory
  * over one that is not empty ENOTEMPTY, each with no whiteout made.
  */
@@ -1522,7 +1523,8 @@ static void rename_whiteout(void)
           st.rdev == 0 && st.nlink == 1);
     for (n = 1; n <= 5; n++) {
         heap_fails_in = n;
-        CHECK(tmpfs_rename_flags(&mnt, d, "wg", d, "wh", VFS_RENAME_WHITEOUT) == -ENOSPC);
+        CHECK(tmpfs_rename_flags(&mnt, d, "wg", d, "wh", VFS_RENAME_WHITEOUT) ==
+              (n == 1 ? -ENOSPC : -ENOMEM));
         heap_fails_in = 0;
         CHECK(put_is(look(d, "wg"), w) && put_is(look(d, "wh"), NULL));
     }
@@ -1660,6 +1662,74 @@ static void acls(void)
     tmpfs_put(&mnt, d);
     CHECK(tmpfs_rmdir(&mnt, NULL, "acld") == 0);
     process_fs.umask = 0;
+}
+
+/* The ways a name is made, of a new node but for the link. */
+enum { BY_CREATE, BY_MKNOD, BY_MKDIR, BY_SYMLINK, BY_LINK, MAKERS };
+
+/** Make the name "made" in `d` in the way `how`, a link to `f`. */
+static int make_by(int how, void *d, void *f)
+{
+    void *n = NULL;
+    int rc;
+
+    switch (how) {
+    case BY_MKDIR:
+        return tmpfs_mkdir(&mnt, d, "made", 0755);
+    case BY_SYMLINK:
+        return tmpfs_symlink(&mnt, d, "made", "target");
+    case BY_LINK:
+        return tmpfs_link(&mnt, d, "made", f);
+    case BY_MKNOD:
+        rc = tmpfs_mknod(&mnt, d, "made", T_IFIFO | 0644u, 0, &n);
+        break;
+    default:
+        rc = tmpfs_create(&mnt, d, "made", 0644, &n);
+        break;
+    }
+    if (rc == 0) {
+        tmpfs_put(&mnt, n);
+    }
+    return rc;
+}
+
+/**
+ * A name the heap cannot serve, each allocation of each way to make one failed
+ * in turn, in a directory whose default ACL the new nodes take: ENOSPC when it
+ * was the node, as Linux's shmem_get_inode answers, and ENOMEM when it was the
+ * ACLs, a link's text, the entry or its name. Nothing is left behind.
+ */
+static void names_refused(void)
+{
+    static const int most[MAKERS] = {5, 5, 5, 4, 2};
+    unsigned char v[44];
+    void *d, *f;
+    int how, n, rc, blocks;
+
+    CHECK(tmpfs_mkdir(&mnt, NULL, "nr", 0755) == 0);
+    d = look(NULL, "nr");
+    f = make(d, "f", 0644);
+    CHECK(xattr(d, VFS_XATTR_SET, POSIX_ACL_DEFAULT_NAME, v, acl_of(v, 6, 6), 0) == 0);
+    for (how = 0; how < MAKERS; how++) {
+        blocks = heap_blocks;
+        for (n = 1; n < 10; n++) {
+            heap_fails_in = n;
+            rc = make_by(how, d, f);
+            if (heap_fails_in != 0) {
+                break;
+            }
+            CHECK(rc == (n == 1 && how != BY_LINK ? -ENOSPC : -ENOMEM));
+            CHECK(heap_blocks == blocks && look(d, "made") == NULL);
+        }
+        heap_fails_in = 0;
+        CHECK(rc == 0 && n - 1 == most[how]);
+        CHECK((how == BY_MKDIR ? tmpfs_rmdir : tmpfs_unlink)(&mnt, d, "made") == 0);
+        CHECK(heap_blocks == blocks);
+    }
+    CHECK(tmpfs_unlink(&mnt, d, "f") == 0);
+    tmpfs_put(&mnt, f);
+    tmpfs_put(&mnt, d);
+    CHECK(tmpfs_rmdir(&mnt, NULL, "nr") == 0);
 }
 
 /** A name as a cached walk takes it: `tmpfs_lookup_rcu`, then
@@ -2216,6 +2286,7 @@ int main(void)
     flags();
     attributes();
     acls();
+    names_refused();
     walk_permission();
     inodes();
     limit_options();
