@@ -610,6 +610,7 @@ Memory and FUSE:
 * The rule that ends a program once swap is nearly full, at 90% of its slots, takes the free count under a watermark in the same second as the sign that memory is short, where `systemd-oomd`, whose limit it follows, asks for 90% of the memory used as well. The installed system has it.
 * The page lists' table of evictions has two slots for each frame up to the last address, the kernel's own frames and the holes among them, and not for each frame the allocator manages. By the managed ones it takes 64 KiB in place of 128 on a machine of 32 MiB, and by the arithmetic half of what it takes at 4 GiB, 16 MiB of 32: `later/shadow-by-frames`, ab7876d3bf, which waits for a measure of what reclaim does with it on a usual machine.
 * On the x86-64 kernel an i386 program's `X86_IOC_RDMSR_REGS` and `X86_IOC_WRMSR_REGS` on `/dev/cpu/N/msr` are ENOTTY, since the compat table (`rach2/sys/arch/x86_64/ia32_ioctl.c`) has no family for their type, 0x63, where Linux's `msr_ioctl` answers both kinds of program. `BLKFRAGET` is ENOTTY to every program, where Linux gives the read-ahead, as for `BLKRAGET`.
+* A grow that is cut while `resize2fs` writes the resize inode anew leaves a volume that mounts and loses nothing, and that `growroot` does not grow when it is run again: its `e2fsck -f -p` ends with 4 at the resize inode, which `e2fsck -fy` by hand makes again ([upstream.md](upstream.md#e2fsck--n-ends-with-status-0-on-a-resize-inode-it-found-not-valid)). Linux's tools do the same. The installed system has it.
 
 Paths and other programs:
 
