@@ -1082,7 +1082,7 @@ static void disk_reads_void(struct dshare *ds, uint64_t from, uint64_t end)
  * `bits` for each word it reads, under the file's lock. */
 static uint32_t dshare_next(struct dshare *ds, uint32_t i, uint32_t end)
 {
-    uint32_t w, flags;
+    uint32_t w, skip, flags;
     void **at;
 
     while (i < end) {
@@ -1096,10 +1096,11 @@ static uint32_t dshare_next(struct dshare *ds, uint32_t i, uint32_t end)
             }
             return i < end ? i : end;
         }
-        i = (i | 31u) + 1u;
-        if (!at || i == 0) {
-            return end; /* i is 0 past the last page a 32-bit index names */
+        skip = (i | 31u) + 1u;
+        if (!at || skip <= i) {
+            return end; /* past the last page a 32-bit index names */
         }
+        i = skip;
     }
     return end;
 }
