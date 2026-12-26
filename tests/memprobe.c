@@ -37,7 +37,9 @@
  * counts the runs the kernel heap keeps mapped for reuse (KReclaimable),
  * and not MemFree, which falls as those fill with the lengths a failed
  * fork or exec freed. It is read once RcuPending is 0, since an exited
- * child's records go only after a grace period.
+ * child's records go only after a grace period. Last it stacks mounts on
+ * /proc, the first frame of each refused, and every one is made: the VFS asks
+ * again for its memory, which the kernel heap refused with no frame to be had.
  *
  * `memprobe total` prints the MemTotal `/proc/meminfo` reports, in KiB, as
  * `MEMPROBE MemTotal N kB`, for a suite to judge against the machine's size.
@@ -84,11 +86,16 @@
 
 #define PAGE 4096u
 
-/* madvise(2), by its number on the architecture, and its MADV_DONTNEED. */
+/* madvise(2), mount(2) and umount2(2), by their numbers on the architecture,
+ * and MADV_DONTNEED. */
 #if defined __x86_64__
 #define SYS_MADVISE 28
+#define SYS_MOUNT   165
+#define SYS_UMOUNT2 166
 #else
 #define SYS_MADVISE 219
+#define SYS_MOUNT   21
+#define SYS_UMOUNT2 52
 #endif
 #define MADV_DONTNEED 4
 
@@ -383,6 +390,32 @@ static void survivors(unsigned long base, unsigned pages, unsigned round)
     }
 }
 
+/* The mounts `mounts_refused` stacks: a page of the heap holds three of their
+ * records at most, so that many of them take a new one. */
+#define MOUNTS 96
+
+/** Stack MOUNTS mounts of mqueue on /proc, each with the first frame it asks
+ * for refused, and take them off again. Every one is to be made. */
+static void mounts_refused(void)
+{
+    int i, rc = 0;
+
+    for (i = 0; rc == 0 && i < MOUNTS; i++) {
+        arm(1);
+        rc = (int)syscall5(SYS_MOUNT, (long)"none", (long)"/proc", (long)"mqueue", 0, 0);
+        arm(0);
+    }
+    i -= rc != 0;
+    while (i-- > 0) {
+        if (syscall3(SYS_UMOUNT2, (long)"/proc", 0, 0) != 0) {
+            fail("a mount made with a frame refused did not come off");
+        }
+    }
+    if (rc != 0) {
+        fail("a mount that a frame was refused was not made");
+    }
+}
+
 /** `memprobe fail`, the rows of the opening comment; exits with MEMPROBE OK,
  * or fails the probe. */
 static void run_fail(void)
@@ -463,6 +496,7 @@ static void run_fail(void)
             fail("memory leaked or was freed twice around an exec");
         }
     }
+    mounts_refused();
     puts("MEMPROBE OK");
     sys_exit(0);
 }

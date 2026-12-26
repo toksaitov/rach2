@@ -1809,6 +1809,43 @@ static void heap_rows(void)
     k_memset(&heap, 0, sizeof(heap));
 }
 
+/** A call that was refused memory and not marked asks again after a turn of
+ * reclaim and a tick, for four seconds; one that a refusal marked does not,
+ * since it waits as it returns (`mem_call_wait`). The caller has no claim on
+ * the reserve, so that its reclaim begins at the min mark. */
+static void ask_rows(void)
+{
+    static uintptr_t taken[FRAMES];
+    uint32_t n = drain(taken, FRAMES), i;
+    uint64_t since = 0;
+
+    proc_a_cred.euid = 1000;
+    irq_on = in_call = 1;
+    proc_a.call_refused = 0;
+    model_ticks++;
+    throttled = cache_asked = 0;
+    cached_files = file_frames = held_files = listed_files = 2048;
+    check(mem_ask_again(&since) == 1 && since == model_ticks && throttled != 0 && cache_asked != 0,
+          "a refused call that is not marked asks again after reclaim and a tick");
+    model_ticks += 4u * TICK_HZ - 1u;
+    check(mem_ask_again(&since) == 1, "until four seconds are over");
+    model_ticks++;
+    throttled = cache_asked = 0;
+    check(mem_ask_again(&since) == 0 && throttled == 0 && cache_asked == 0,
+          "and then fails at once");
+    since = 0;
+    proc_a.call_refused = 1;
+    check(mem_ask_again(&since) == 0 && since == 0 && throttled == 0,
+          "a call that a refusal marked waits as it returns");
+    proc_a.call_refused = 0;
+    cached_files = file_frames = held_files = listed_files = 0;
+    irq_on = in_call = 0;
+    proc_a_cred.euid = 0;
+    for (i = 0; i < n; i++) {
+        free_frame(taken[i]);
+    }
+}
+
 /** A page of a file counts once in what programs can still have, whether the
  * file page cache has it, a mapped file's table, both, or a mapping alone. */
 static void file_frames_rows(void)
@@ -1849,6 +1886,7 @@ int main(int argc, char **argv)
     shrinker_rows();
     unmapped_rows();
     share_rows();
+    ask_rows();
     file_frames_rows();
     kswapd_rows();
     buffer_rows();
