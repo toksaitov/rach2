@@ -108,7 +108,6 @@ Block numbers have 64 bits (`ext2_blk_t`), and an i686 `long`, `size_t` and `%lu
 * A file that was being written at a cut has what the flusher had told by the last commit.
 * A failed write of a file's data costs that file those bytes and nothing else, as on Linux, and never shows it another file's, which Linux's ext2 and ext3 do ([refused-data.md](refused-data.md)). On ext3 a stop between the commit that names the block and the next one still can, since a pointer has no unwritten state. A failed write or flush of the log, of metadata or of a checkpoint aborts the journal.
 * There is no `FIEMAP`.
-* On i686 a message names a block past 2^32 by its low 32 bits.
 * On ext3 an `fsync` beside a large copy waits for the copy's blocks, some 98 ms ([write-cost.md](write-cost.md)).
 * The faults of e2fsprogs, Linux, QEMU, GLib and Thunar that were met are in [upstream.md](upstream.md), none reported yet.
 * The list on #7007 has the rest, each with its place and what a repair takes.

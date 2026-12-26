@@ -468,7 +468,7 @@ They run side by side, in memory, on volumes of 64 to 512 MiB, and each fault is
 ## Left out
 
 * Writing ext4 without a journal, `data=writeback`, `data=journal`.
-* `FIEMAP`, and `SEEK_HOLE` that knows of holes. Today's answer, the whole file is data, stays right.
+* `FIEMAP`. `SEEK_HOLE` stood here too, and came with the milestone all the same, in `cb27ce5b93`.
 * Fast commits, a journal on another device, quotas, encryption, verity, case folding, inline data, clusters of blocks.
 * Growing a mounted volume, and defragmentation.
 * Taking out today's order for volumes without a journal. It is as safe as what would replace it, and the way to ext4 does not need it.
@@ -570,7 +570,7 @@ No finding stays open. What was known before the review is in [its brief](review
 
 Files and volumes:
 
-* On ext4, a directory whose blocks lie in more than four pieces, and whose move to another directory fails, can be left with a `..` that leads there, when the block that lists its pieces cannot be read any more. It has its old name, and the volume asks for `e2fsck`, which mends it. The installed system has no ext4.
+* On ext4, a move that fails, and whose undoing the disk refuses too, leaves the file or the directory with both names. Both lead to it, and the volume asks for `e2fsck`, which mends it. The installed system has no ext4.
 
 Disks:
 
@@ -587,7 +587,6 @@ The boot menu:
 Memory:
 
 * On i686 the kernel's heap has 256 MiB of addresses whatever the memory, where Linux's i386 kernel has up to 896 MiB for the same. When they are used up, a process is ended with memory free, the one whose end gives the most of them back, as Linux ends one when that memory is used up, and a request that the kernel makes for itself or under a lock is refused. Another place for the heap needs another layout of i686's addresses. The installed system is x86-64 and has the whole fault that is in the table below.
-* The rule that ends a program once swap is nearly full, at 90% of its slots, takes the free count under a watermark in the same second as the sign that memory is short, where `systemd-oomd`, whose limit it follows, asks for 90% of the memory used as well. The installed system has it.
 
 KVM:
 
@@ -776,8 +775,9 @@ Waits, and calls that answered wrong:
 | A program that listed a directory into memory of which it may not write the later part got an error in place of the names before that part | It gets those names, and the next listing goes on behind them | `0af4c3c649` |
 | After the window of a terminal was closed, a program that read from it got the end of its input, as from a person's Ctrl-D, could still read what had been typed before and set the terminal's modes, and the shell of the session was told only when it was in the foreground | A read under way fails with `EIO`, later ones give the end, what was typed is dropped, the modes cannot be set, and the shell gets `SIGHUP` | `5b74e1f1f1` |
 | A program that waits with `poll` on the terminal of a program that had ended was told that there was more to read, where each read failed | It is told of the hang-up alone once the output is read | `c2b10cfef3` |
-| A program that asks for a signal when a file has input (`O_ASYNC`, `F_SETSIG`, `FIOASYNC`) got none, and the calls failed or passed over the wish | The owner gets the signal from a pipe, a socket, a terminal, an event device, an `inotify` descriptor and a virtio port | `80c53958a1` |
+| A program that asks for a signal when a file has input (`O_ASYNC`, `F_SETSIG`, `FIOASYNC`) got none, and the calls failed or passed over the wish | The owner gets the signal from a pipe, a socket, a terminal, an event device, an `inotify` descriptor, a virtio port, the `/dev/fuse` of a mount and a tap device | `80c53958a1`, `e5a548253d` |
 | `sync_file_range`, with which `git` and databases have a file's data written before they ask for it to be safe, was an `fdatasync` of the whole file: 1,000 small files with one `fsync` behind them took 1.6 seconds on ext2, in a guest whose disk answers at once | It writes the data and leaves the journal and the disk's cache to the next `fsync`. The same files take 0.15 seconds on ext2, and 0.2 on ext4, where they took 0.8 | `57453e8d17` |
+| `sync_file_range` on a FUSE mount had the program that serves it save the whole file | That program is sent the bytes of the range alone, as on Linux | `6bf055adeb` |
 | `getcwd` in a `/proc`, a `/sys`, a `/dev` or a `/dev/pts` that is mounted at no path gave a path that leads elsewhere | It begins with `(unreachable)`, as on Linux | `3b0f728ef5` |
 | `/proc/net/tcp` named the socket of a connection whose program had closed it, until the connection ended | It has 0 there | `55d664a432` |
 | A 32-bit program could not read or write a processor's registers by the group calls of `/dev/cpu/N/msr`, and no program got a disk's read-ahead from `BLKFRAGET` | Both answer | `bb65bd9912`, `20f374caaa` |
@@ -790,6 +790,7 @@ Waits, and calls that answered wrong:
 | No `inotify` watch was told that a directory was listed, nor a directory's that an extended attribute of a file in it was changed, nor one with `IN_EXCL_UNLINK` that a removed file was cut by `ftruncate` | Each is told, as on Linux | `f85575d416` |
 | What was done through a device that a program had opened before the watch was told to no directory's watch, and the same of a directory on KRFFS, FAT32, exFAT and FUSE | It is told to the watch of the directory that the device or the directory is in | `707723689e` |
 | Nobody that watched a device or a FIFO with `inotify` was told of its reads and writes | Its own watches are told, and its directory's are not, as on Linux; of 17 kinds of read, write and seek that were counted on both architectures, none runs an instruction more than before while there is no watch | `8dc66d2924`, `7b1dbf61a1` |
+| A program could watch a file or a directory of `/proc` or `/sys` with `inotify` and was told nothing; and the link in `/proc/PID/fd` of an open `fdinfo` file named `/proc/PID/stat`, and that of an attribute of a PCI device its `uevent` | Its opens, its reads and writes, the listings of a directory and the closes are told, to the directory as well, as on Linux, and each link names its file. With no watch a read of such a file runs some 15 instructions more, and one of any other file none | `5be41b387e` |
 | A `truncate` of a path, and a change of attributes through a symbolic link, were told to the `inotify` watch of the file and not to that of the directory it is in | Both are told, the directory first, as on Linux | `c92e8d0396` |
 | The close of a program that `execve` had run was told to no `inotify` watch, nor the open and the reads of a program | Each is told, the close when the last process that runs the program ends, as on Linux | `2ed8066b2e` |
 | The `inotify` watches of a removed file that nobody had open ended after its directory had heard of the removal, and those of a file with two removed names, open by both, at the last close by either | They end before the directory hears of the removal, and with the first of the two names to be let go of, as on Linux | `036db23aa7` |
@@ -818,8 +819,9 @@ Nor did it find these twenty-seven, which were repaired on 26 December:
 | A program that went through a mapped file larger than the memory was slow, since its pages were read one at a time: 12,000 to 17,000 pages a second in 128 MB with two processors | A fault reads up to 32 pages with one request, the next 32 are asked for before the program comes to them, and the disk's buffers give back their part of the memory: 157,000 to 258,000 pages a second on a quiet host, as Linux with the window it takes on an SSD. With four such programs it is over half of Linux's rate ([figures](fault-unlocked.md#the-next-window)) | `4c18eb0d96`, `17848d20df`, `7b66d39239`, `f495ed33ef`, `cfcdf57c5b` |
 | A program that went through a file it had mapped for writing was half as fast, 109,000 to 163,000 pages a second, since none of the file was read before the program came to it | It is read ahead as any other file, 286,000 to 371,000 pages a second, as on Linux ([figures](fault-unlocked.md#a-disk-that-turns)) | `1dd3347619` |
 | On a hard disk, SATA or USB, several programs that read large files at once spent most of the disk's time on moving its head, since it was read 128 KiB at a time | 2 MiB at a time, 1 MiB on USB, as Linux's rule has it: four readers get two to four times as much, one up to twice as much. An SSD and a stick are read as before | `7cca8c0f6e`, `beed71b7f2` |
-| A program that read a large mapped file from a USB disk stood still for each piece that was read ahead, and got a fifth less than on Linux | The next piece is read while the program goes on: 25,000 pages a second from a hard disk of 150 MB/s where it was 21,000, as on Linux ([figures](fault-unlocked.md#a-usb-disk)) | #7216 |
+| A program that read a large mapped file from a USB disk stood still for each piece that was read ahead, and got a fifth less than on Linux | The next piece is read while the program goes on: 25,000 pages a second from a hard disk of 150 MB/s where it was 21,000, as on Linux ([figures](fault-unlocked.md#a-usb-disk)) | `e7fe4c4a51` |
 | Beside programs that read mapped files larger than the memory, the memory of another program went to swap again and again while it was in use, and the program ran at a quarter of its speed | Its memory stays, as on Linux, and the readers are no slower | `095a160a06`, `d95c5d8f38`, `6792b5168f` |
+| Beside a program that read a large file, another program was ended when swap was 90% full, though half of the memory held pages of that file, which the kernel could have dropped | A program is ended for full swap only when more than 90% of the memory is used too, as `systemd-oomd` has it | `5edf1c7c08` |
 | When memory was short, an unmount just after a program had let go of a mapped file could say that the volume was busy | The program goes on, or ends, only once the kernel has let go of the file too | `4fe7f4efa2` |
 | When memory was short, a store far out in a mapped file of several TiB could wait without end | The kernel takes at most five small blocks of memory for it, where it took one of up to 32 MiB | `8082c1555c` |
 | A program that filled the memory could stand at its end for a minute and more without being ended, on a busy machine or beside a group with `memory.low` | Reclaim goes on behind the disk's dirty blocks where the batch before it ended, and takes the protected pages when nothing else is left, so that the program is ended | `4e3c658072`, `ee3091be2d` |
