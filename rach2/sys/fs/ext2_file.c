@@ -1460,16 +1460,31 @@ static int write_limits(struct ext2_mount *em, const struct ext2_node *n, uint32
     return 0;
 }
 
+/** Whether a write of `count` bytes to `n` at `offset`, on a volume without a
+ * journal, finds room to begin: 0 when the volume has the blocks for all of it,
+ * or else those for its first block; -ENOSPC; or the errors of
+ * `ext2_writeback_space`. The look at the whole makes the kept frees when the
+ * volume is that short (`ext2_blocks_fit`), before a block is refused. */
+static int write_begins(struct ext2_mount *em, struct ext2_node *n, uint64_t offset, uint32_t count)
+{
+    uint32_t first = em->block_size - ((uint32_t)offset & (em->block_size - 1));
+    int rc = ext2_writeback_space(em, n, offset, count);
+
+    return rc == -ENOSPC && first < count ? ext2_writeback_space(em, n, offset, first) : rc;
+}
+
 /**
  * The `write` of `vfs_ops`: `count` bytes from `buf` at `offset`, through
  * the file-write batch, under the node's lock, which the caller may hold
  * already.
  *
- * ENOSPC is decided first, for the whole write (`ext2_writeback_space`). An
- * overwrite inside the file's blocks or a contiguous append joins the batch
- * a block at a time; any other write drains the batch before it and after
- * each block. The batch drains too when its bytes, images or inodes run out,
- * and a piece that finds it full waits for one drain (`ext2_writeback_fit`).
+ * A write whose first block finds no room is ENOSPC with nothing changed
+ * (`write_begins`), and one that finds none for a later block ends short there,
+ * as Linux's `generic_perform_write` does (mm/filemap.c). An overwrite inside
+ * the file's blocks or a contiguous append joins the batch a block at a time;
+ * any other write drains the batch before it and after each block. The batch
+ * drains too when its bytes, images or inodes run out, and a piece that finds
+ * it full waits for one drain (`ext2_writeback_fit`).
  * A piece refused for a pending SIGKILL ends the write with the bytes
  * accepted, or -EINTR for none, as Linux's `generic_perform_write` checks
  * `fatal_signal_pending`, so that a killed writer does not wait out the
@@ -1521,7 +1536,7 @@ again:
         rc = -EROFS;
         goto out;
     }
-    rc = ext2_writeback_space(em, n, offset + done, count - done);
+    rc = write_begins(em, n, offset + done, count - done);
     if (rc != 0) {
         goto out;
     }

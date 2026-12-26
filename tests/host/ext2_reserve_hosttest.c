@@ -1,7 +1,8 @@
 /**
  * ext2_reserve_hosttest.c: the blocks a write of rach2/sys/fs/ext2.c
- * reserves: the count it needs, pointer blocks included, decided before any
- * byte is taken, and the reserved blocks kept from a caller who is not root;
+ * reserves: the count it needs, pointer blocks included, what it writes when
+ * that is not there, and the reserved blocks kept from a caller who is not
+ * root;
  * what the batch and the allocators read and write under their locks,
  * `em->batch` and the groups'; and that a
  * change of a file is admitted only once it has the file's lock; a sync
@@ -1186,41 +1187,61 @@ static void reset(uint32_t available)
     k_memset(payload, 0x6b, sizeof(payload));
 }
 
+/** Whether a write of `len` bytes at `offset` by a caller who is not root is
+ * `ENOSPC` with nothing written, counted or changed. */
+static int refused_whole(uint64_t offset, uint32_t len)
+{
+    struct ext2_node before = file;
+    uint64_t had = volume.free_blocks;
+    int pending = batch.count, rc;
+
+    writes = 0;
+    k_memcpy(saved, disk, sizeof(saved));
+    rc = ext2_write(&mount, &file, payload, len, offset);
+    before.lock = file.lock; /* its place counters move with each take */
+    return rc == -ENOSPC && writes == 0 && volume.free_blocks == had &&
+           memcmp(&before, &file, sizeof(file)) == 0 && memcmp(saved, disk, sizeof(saved)) == 0 &&
+           batch.count == pending;
+}
+
 /**
  * Write two blocks from each start in `rows`, which crosses a boundary
  * between pointer levels or between indirect blocks and needs `needed`
- * blocks, data and pointer blocks together. With one block too few above
- * the 8 reserved, a caller who is not root gets `ENOSPC` with nothing
- * written, counted or changed, and root may take a reserved block. With
- * exactly enough, the write takes them all, each missing pointer block
- * counted once, and reads back, and an overwrite needs no free block.
+ * blocks, data and pointer blocks together, `begins` of them for the first.
+ * With one too few for the first above the 8 reserved, a caller who is not
+ * root gets `ENOSPC` with nothing changed. With one too few for both, the
+ * write is of the first block, which reads back, and the rest is refused, and
+ * root may take a reserved block for it. With exactly enough, the write takes
+ * them all, each missing pointer block counted once, and reads back, and an
+ * overwrite needs no free block.
  */
 static void boundary_rows(void)
 {
     static const struct {
-        uint32_t first, needed;
-    } rows[] = {{11, 3},      {1035, 5},           {2059, 5},
-                {1049611, 7}, {1049612 + 1023, 6}, {1049612 + 1048575, 7}};
+        uint32_t first, needed, begins;
+    } rows[] = {{11, 3, 1},      {1035, 5, 2},           {2059, 5, 3},
+                {1049611, 7, 3}, {1049612 + 1023, 6, 4}, {1049612 + 1048575, 7, 4}};
     unsigned i;
 
     for (i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
         uint64_t offset = (uint64_t)rows[i].first * 4096;
-        struct ext2_node before;
-        int rc;
+        uint32_t rest = sizeof(payload) - 4096;
 
+        reset(8 + rows[i].begins - 1);
+        check(refused_whole(offset, sizeof(payload)),
+              "a write without room for its first block changes nothing");
         reset(8 + rows[i].needed - 1);
-        before = file;
-        k_memcpy(saved, disk, sizeof(saved));
-        rc = ext2_write(&mount, &file, payload, sizeof(payload), offset);
-        before.lock = file.lock; /* its place counters move with each take */
-        check(rc == -ENOSPC && writes == 0 && volume.free_blocks == 8 + rows[i].needed - 1 &&
-                  memcmp(&before, &file, sizeof(file)) == 0 &&
-                  memcmp(saved, disk, sizeof(saved)) == 0 && batch.count == 0,
-              "boundary shortage is refused before accepting bytes");
-        check(volume.free_blocks >= volume.r_blocks,
-              "unprivileged boundary write preserves reserved blocks");
+        k_memset(result, 0, sizeof(result));
+        check(ext2_write(&mount, &file, payload, sizeof(payload), offset) == 4096 &&
+                  file.size == offset + 4096 && file.blocks == rows[i].begins * 8 &&
+                  volume.free_blocks == 8 + rows[i].needed - 1 - rows[i].begins,
+              "a write without room for its second block writes the first");
+        check(ext2_read_data(&volume, &file, offset, result, 4096, 0) == 0 &&
+                  memcmp(result, payload, 4096) == 0,
+              "the block that fitted reads back");
+        check(refused_whole(offset + 4096, rest), "the rest is refused and changes nothing");
         process_cred.euid = 0;
-        check(ext2_write(&mount, &file, payload, sizeof(payload), offset) == sizeof(payload) &&
+        check(ext2_write(&mount, &file, payload + 4096, rest, offset + 4096) == (int32_t)rest &&
                   volume.free_blocks == 7,
               "root may allocate the reserved boundary block");
 

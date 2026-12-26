@@ -80,6 +80,9 @@ every write to a file ends as one through a description with
 .Dv O_DSYNC
 does, so its data is on the medium when the call returns.
 Sparse writes and hole fills drain before returning.
+A write on a full volume ends short at the first block that is not to be
+had, and one whose first block is not to be had is
+.Er ENOSPC .
 An I/O error after some bytes were accepted returns their count;
 fsync reports the delayed error even after close and reopen.
 .Pp
@@ -88,8 +91,7 @@ There a write goes in pieces of at most 1 MiB.
 After a stop of the machine the file has the whole of a piece or none of
 its new length, and a new block never has the bytes of another file.
 A write over bytes the file had may be there in part.
-A write on a full volume ends short at the first block that is not to be
-had.
+A full volume ends a write as without a journal.
 .Pp
 On FAT32, exFAT and KRFFS a write goes in pieces of at most 1 MiB.
 A piece the volume has no room for is tried again at half its length, down to
