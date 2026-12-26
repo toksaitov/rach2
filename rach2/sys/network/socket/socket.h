@@ -820,7 +820,8 @@ struct sock_dgram *socket_dgram_take(struct socket *sock, int peek);
 /*
  * The stream side. The TCP layer calls `socket_tcp_accept`,
  * `socket_tcp_connected`, `socket_tcp_writable`, `socket_tcp_deliver`,
- * `socket_tcp_hold`, `socket_tcp_release` and `socket_tcp_fin` from its
+ * `socket_tcp_hold`, `socket_tcp_release`, `socket_tcp_fin`,
+ * `socket_tcp_error` and `socket_tcp_closed` from its
  * receive path and its timers, with interrupts off; the send and the receives
  * are for system calls. The caller of each has the socket but where it says
  * otherwise. Each ignores a NULL socket, and a send returns -1 for one.
@@ -848,7 +849,8 @@ void socket_tcp_accept(struct socket *listen_sock, struct socket *conn_sock);
  * reference it was queued with; NULL when none waits or the socket no longer
  * listens. The caller need not have the listener. */
 struct socket *socket_tcp_dequeue(struct socket *listen_sock);
-/** Wake every waiter of `sock` when its connection is established or ends. */
+/** Publish `sock` and wake every waiter of it when its connection is
+ * established. The owner of an O_ASYNC hears of room, as on Linux. */
 void socket_tcp_connected(struct socket *sock);
 /** Wake a writer or a poller for output when an ACK frees send-ring room. */
 void socket_tcp_writable(struct socket *sock);
@@ -926,9 +928,18 @@ uint32_t socket_tcp_buffer(struct socket *sock, uint32_t off);
  * passed; -EINTR or the wait's error on a signal.
  */
 int socket_tcp_wait_more(struct socket *sock, uint32_t have, uint64_t deadline);
-/** Publish `sock` and wake every waiter on the peer's FIN or the
- * connection's end. */
+/** Publish `sock` and wake every waiter of it on the peer's FIN. The owner of
+ * an O_ASYNC hears of input, and first of a hangup when this side is shut for
+ * sending too. */
 void socket_tcp_fin(struct socket *sock);
+/** Publish `sock` and wake every waiter of it when its connection ends with an
+ * error, or it is disconnected. The owner of an O_ASYNC hears of an error, as
+ * from Linux's sk_error_report. */
+void socket_tcp_error(struct socket *sock);
+/** Publish `sock` and wake every waiter of it when its connection has ended
+ * after the FINs of both sides. The owner of an O_ASYNC hears nothing, as from
+ * the sk_state_change of Linux's tcp_done: the peer's FIN told it. */
+void socket_tcp_closed(struct socket *sock);
 
 /**
  * Store in the `ready` of the stream `sock` what its state now answers a

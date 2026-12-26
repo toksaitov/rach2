@@ -329,6 +329,15 @@ static uint32_t nl_queue_max(const struct netlink_state *st)
     return (st->sock->sockflags & SOCK_F_RCVBUF) ? (uint32_t)st->sock->rcvbuf : NL_NOTIFY_QUEUE_MAX;
 }
 
+/** Give `st`, which had no room for a message, the error that its next receive
+ * returns, and wake its waiters, as Linux's netlink_overrun does. The caller is
+ * in a `net_lock` bracket. */
+static void queue_overrun(struct netlink_state *st)
+{
+    st->sock->so_error = ENOBUFS;
+    wq_wake(&st->sock->waiters, WQ_DATA | WQ_HANGUP | WQ_TELL(WQ_ERROR));
+}
+
 /* An answer being built: the datagram so far, the request's sequence
  * number and the socket's port id, which every message of the answer
  * repeats, whether a datagram of it could not be queued, and whether the
@@ -772,8 +781,7 @@ int netlink_proto_multicast(int protocol, uint32_t group, const uint8_t *data, u
                        enqueue_group(st, data, len, group) != 0)) {
             rc = -ENOBUFS;
             if (!st->no_enobufs) {
-                st->sock->so_error = ENOBUFS;
-                wq_wake(&st->sock->waiters, WQ_DATA);
+                queue_overrun(st);
             }
         }
     }
@@ -808,8 +816,7 @@ int netlink_proto_unicast(int protocol, uint32_t portid, const uint8_t *data, un
             enqueue(st, data, len) != 0) {
             rc = -ENOBUFS;
             if (!st->no_enobufs) {
-                st->sock->so_error = ENOBUFS;
-                wq_wake(&st->sock->waiters, WQ_DATA);
+                queue_overrun(st);
             }
         } else {
             rc = 0;
@@ -918,8 +925,7 @@ static void notify(uint32_t group, int del, uint8_t *msg)
         if (st->queued > nl_queue_max(st) || len > nl_queue_max(st) - st->queued ||
             enqueue_group(st, msg, len, group) != 0) {
             if (!st->no_enobufs) {
-                st->sock->so_error = ENOBUFS;
-                wq_wake(&st->sock->waiters, WQ_DATA);
+                queue_overrun(st);
             }
         }
     }
@@ -4126,8 +4132,7 @@ static int32_t uevent_pass(struct netlink_state *from, const uint8_t *buf, uint3
         if (st->queued > nl_queue_max(st) || len > nl_queue_max(st) - st->queued ||
             enqueue_group(st, buf, len, unicast ? 0 : dst->group) != 0) {
             if (!st->no_enobufs) {
-                st->sock->so_error = ENOBUFS;
-                wq_wake(&st->sock->waiters, WQ_DATA);
+                queue_overrun(st);
             }
             continue;
         }
@@ -4333,8 +4338,7 @@ void netlink_uevent(const uint8_t *msg, uint32_t len)
         if (st->queued > nl_queue_max(st) || len > nl_queue_max(st) - st->queued ||
             enqueue_group(st, msg, len, NL_UEVENT_GROUP_KERNEL) != 0) {
             if (!st->no_enobufs) {
-                st->sock->so_error = ENOBUFS;
-                wq_wake(&st->sock->waiters, WQ_DATA);
+                queue_overrun(st);
             }
         }
     }

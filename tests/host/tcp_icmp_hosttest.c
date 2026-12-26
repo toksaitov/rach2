@@ -76,7 +76,7 @@ static struct {
     uint8_t opt;        /* the first option's kind, or 0 for none */
 } segs[MAX_SEGS];       /* the first MAX_SEGS segments ip_tx sent */
 static unsigned n_segs; /* the segments sent, MAX_SEGS and past it */
-static unsigned cb_connected, cb_fin, cb_accept, unrefs; /* calls of each */
+static unsigned cb_connected, cb_fin, cb_error, cb_closed, cb_accept, unrefs; /* calls of each */
 
 uint32_t read32be(const uint8_t *p);
 
@@ -116,6 +116,20 @@ void socket_tcp_fin(struct socket *sock)
 {
     (void)sock;
     cb_fin++;
+}
+
+/** Count a connection's end with an error, or a disconnection. */
+void socket_tcp_error(struct socket *sock)
+{
+    (void)sock;
+    cb_error++;
+}
+
+/** Count a connection's end after both FINs. */
+void socket_tcp_closed(struct socket *sock)
+{
+    (void)sock;
+    cb_closed++;
 }
 
 /** Note freed send-ring space: a no-op. */
@@ -336,7 +350,7 @@ static void reset_all(void)
         tcb_free(tcbs);
     }
     n_segs = 0;
-    cb_connected = cb_fin = cb_accept = unrefs = forget_queues = 0;
+    cb_connected = cb_fin = cb_error = cb_closed = cb_accept = unrefs = forget_queues = 0;
     pooled = 0;
     kernel_ticks = 1000;
 }
@@ -429,12 +443,12 @@ static void test_syn_sent(void)
     tcp_icmp_error(net_addr4(SELF), SELF_PORT + 1, net_addr4(PEER), PEER_PORT, iss, EHOSTUNREACH);
     tcp_icmp_error(net_addr4(SELF), SELF_PORT, net_addr4(PEER), PEER_PORT + 1, iss, EHOSTUNREACH);
     CHECK("an error about another sequence or another connection leaves the open",
-          conn->state == TCP_SYN_SENT && conn->so_error == 0 && cb_fin == 0);
+          conn->state == TCP_SYN_SENT && conn->so_error == 0 && cb_error == 0);
 
     tcp_icmp_error(net_addr4(SELF), SELF_PORT, net_addr4(PEER), PEER_PORT, iss, EHOSTUNREACH);
     CHECK("an error about the SYN ends the open with it",
           conn->state == TCP_CLOSED && conn->so_error == EHOSTUNREACH);
-    CHECK("and wakes the socket", cb_connected == 1 && cb_fin == 1);
+    CHECK("and wakes the socket", cb_error == 1 && cb_connected == 0 && cb_fin == 0);
     CHECK("counted in AttemptFails", net_mib.tcp_attempt_fails == fails0 + 1);
     for (i = 0; i < 4 * TICK_HZ; i++) {
         kernel_ticks++;
@@ -520,7 +534,7 @@ static void test_established(void)
     CHECK("an error about an acknowledged sequence records nothing", conn->soft_error == 0);
     tcp_icmp_error(net_addr4(SELF), SELF_PORT, net_addr4(PEER), PEER_PORT, una, ENETUNREACH);
     CHECK("an error about data in flight leaves the connection established",
-          conn->state == TCP_ESTABLISHED && conn->so_error == 0 && cb_fin == 0);
+          conn->state == TCP_ESTABLISHED && conn->so_error == 0 && cb_error == 0);
     CHECK("and records the error for a timeout to report", conn->soft_error == ENETUNREACH);
     rx(SELF_PORT, conn->rcv_nxt, una + 8, F_ACK);
     CHECK("an acknowledgement of the data clears it", conn->soft_error == 0);
@@ -552,7 +566,7 @@ static void test_ipv6(void)
           conn->state == TCP_SYN_SENT && conn->so_error == 0);
     tcp_icmp_error(self_ip, SELF_PORT, peer_ip, PEER_PORT, iss, ENETUNREACH);
     CHECK("an ICMPv6 error about the SYN ends the open with it",
-          conn->state == TCP_CLOSED && conn->so_error == ENETUNREACH && cb_fin == 1);
+          conn->state == TCP_CLOSED && conn->so_error == ENETUNREACH && cb_error == 1);
     tcp_close(&sock);
 
     reset_all();
@@ -564,7 +578,7 @@ static void test_ipv6(void)
     una = conn->snd_una;
     tcp_icmp_error(self_ip, SELF_PORT, peer_ip, PEER_PORT, una, EHOSTUNREACH);
     CHECK("an ICMPv6 error about data in flight leaves it established",
-          conn->state == TCP_ESTABLISHED && conn->so_error == 0 && cb_fin == 0);
+          conn->state == TCP_ESTABLISHED && conn->so_error == 0 && cb_error == 0);
     CHECK("and records the error for a timeout to report", conn->soft_error == EHOSTUNREACH);
     tcp_close(&sock);
     reset_all();

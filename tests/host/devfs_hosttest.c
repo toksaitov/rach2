@@ -1653,8 +1653,15 @@ int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 }
 
 /** A wake, which no row makes. */
-void wq_wake_all(wait_queue_t *wq)
+void wq_wake(wait_queue_t *wq, uint32_t kinds)
 {
     (void)wq;
+    (void)kinds;
     unexpected();
+}
+
+/** A wake of every waiter, which no row makes. */
+void wq_wake_all(wait_queue_t *wq)
+{
+    wq_wake(wq, WQ_ALL);
 }

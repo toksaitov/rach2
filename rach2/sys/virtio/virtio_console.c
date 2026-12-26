@@ -1067,7 +1067,7 @@ static void vcon_rx_done(struct virtqueue *vq, void *token, uint32_t len)
     if (kept == 1) {
         vcon_kick();
     } else if (kept == 2) {
-        wq_wake(&p->wq, WQ_DATA);
+        wq_wake(&p->wq, WQ_DATA | WQ_TELL(WQ_ROOM)); /* POLL_OUT, send_sigio_to_port's */
     }
     for (pass = 0; moved > 0 && pass < VCON_RX_PASSES; pass++) {
         uint32_t before = serial_rx_pending();
@@ -2129,7 +2129,7 @@ static void vcon_port_remove(struct vcon_port *p, const char *why)
     p->hvc = p->minor = -1;
     kfree(p->name);
     p->name = 0;
-    wq_wake(&p->wq, WQ_ALL);
+    wq_wake(&p->wq, WQ_ALL | WQ_TELL(WQ_ROOM));
 }
 
 /**
@@ -2191,7 +2191,7 @@ static void vcon_ctl_message(struct vcon *d, const struct virtio_console_control
         flags = vcon_state_lock();
         p->host_open = m->value != 0;
         vcon_state_unlock(flags);
-        wq_wake(&p->wq, WQ_ALL);
+        wq_wake(&p->wq, WQ_ALL | WQ_TELL(WQ_ROOM));
         break;
     case VIRTIO_CONSOLE_PORT_NAME:
         for (i = 0; i < extra && more[i] != '\0'; i++) {

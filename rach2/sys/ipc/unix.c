@@ -1397,7 +1397,7 @@ static void unix_release(struct unix_sock *s, int embryo)
             }
         }
         spin_unlock_irqrestore(&peer->state_lock, flags);
-        wq_wake_all(&peer->wq);
+        wq_wake(&peer->wq, WQ_ALL | WQ_TELL(s->type != SOCK_DGRAM ? WQ_HANGUP : 0));
         unix_put(peer);
     }
     wq_wake_all(&s->wq);
@@ -2025,7 +2025,7 @@ int32_t unix_listen(fd_entry_t *e, int backlog)
     }
     spin_unlock_irqrestore(&s->state_lock, flags);
     peerid_put(old);
-    wq_wake_all(&s->wq);
+    wq_wake(&s->wq, WQ_ALL | WQ_TELL(0));
     return rc;
 }
 
@@ -2077,6 +2077,7 @@ static int32_t dgram_repeer(struct unix_sock *s, struct unix_sock *target)
     struct unix_msg *head = NULL, *m;
     uint32_t flags;
     int32_t rc = 0;
+    int lost;
 
     recv_lock(s);
     flags = state_pair(s, target);
@@ -2106,11 +2107,12 @@ static int32_t dgram_repeer(struct unix_sock *s, struct unix_sock *target)
     recv_unlock(s);
     if (old) {
         flags = spin_lock_irqsave(&old->state_lock);
-        if (head && !old->closed && old->peer == s) {
+        lost = head && !old->closed && old->peer == s;
+        if (lost) {
             old->err = ECONNRESET;
         }
         spin_unlock_irqrestore(&old->state_lock, flags);
-        wq_wake_all(&old->wq);
+        wq_wake(&old->wq, WQ_ALL | WQ_TELL(lost ? WQ_ERROR : 0));
         unix_put(old);
         wq_wake(&s->wq, WQ_ROOM);
     }
@@ -2399,9 +2401,11 @@ int32_t unix_getname(fd_entry_t *e, uintptr_t addr, uintptr_t addrlen_ptr, int p
 
 /**
  * A connection's other end has the matching direction shut too. Whoever
- * waits on either socket is woken, and so are the sockets connected to
- * `s`, whose sends to it now fail and which poll therefore reports
- * writable.
+ * waits on either socket is woken, and so are the sockets connected to a
+ * datagram socket `s`, whose sends to it now fail and which poll therefore
+ * reports writable. The owner of the other end's O_ASYNC hears of a hangup when
+ * both directions end, of input when the other end can read no more, and of
+ * nothing otherwise, as from Linux's unix_shutdown.
  */
 int32_t unix_shutdown(fd_entry_t *e, int how)
 {
@@ -2424,11 +2428,15 @@ int32_t unix_shutdown(fd_entry_t *e, int how)
         flags = spin_lock_irqsave(&p->state_lock);
         p->shut |= ((mode & SHUT_RCV) << 1) | ((mode & SHUT_SEND) >> 1);
         spin_unlock_irqrestore(&p->state_lock, flags);
-        wq_wake_all(&p->wq);
+        wq_wake(&p->wq, WQ_ALL | WQ_TELL(mode == SHUT_BOTH    ? WQ_HANGUP
+                                         : (mode & SHUT_SEND) ? WQ_DATA
+                                                              : 0));
         unix_put(p);
     }
-    wq_wake_all(&s->wq);
-    wake_writers(s);
+    wq_wake(&s->wq, WQ_ALL | WQ_TELL(0));
+    if (s->type == SOCK_DGRAM) {
+        wake_writers(s);
+    }
     return 0;
 }
 

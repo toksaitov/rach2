@@ -870,7 +870,7 @@ void socket_tcp_accept(struct socket *listen_sock, struct socket *conn_sock)
     }
     spin_unlock_irqrestore(&listen_sock->accept_lock, flags);
     if (listening && !full) {
-        wq_wake_all(&listen_sock->waiters);
+        wq_wake(&listen_sock->waiters, WQ_ALL | WQ_TELL(WQ_DATA));
         return;
     }
     if (!listening) {
@@ -958,13 +958,31 @@ void socket_unlisten(struct socket *sock)
     net_unlock(flags);
 }
 
-void socket_tcp_connected(struct socket *sock)
+/** Publish the stream `sock`, unless it is NULL, and wake every waiter of it
+ * for every kind of change, with `told` for the owner of an O_ASYNC
+ * (`WQ_TELL`). */
+static void stream_wake(struct socket *sock, uint32_t told)
 {
     if (!sock)
         return;
 
     socket_publish(sock);
-    wq_wake_all(&sock->waiters);
+    wq_wake(&sock->waiters, WQ_ALL | WQ_TELL(told));
+}
+
+void socket_tcp_connected(struct socket *sock)
+{
+    stream_wake(sock, WQ_ROOM);
+}
+
+void socket_tcp_error(struct socket *sock)
+{
+    stream_wake(sock, WQ_ERROR);
+}
+
+void socket_tcp_closed(struct socket *sock)
+{
+    stream_wake(sock, 0);
 }
 
 void socket_tcp_writable(struct socket *sock)
@@ -1413,13 +1431,14 @@ int socket_tcp_wait_more(struct socket *sock, uint32_t have, uint64_t deadline)
     return sock->tcb && sock->tcb->recv_tail - sock->tcb->recv_head > have;
 }
 
+/** With this side shut for sending, both directions have ended, which Linux's
+ * tcp_fin tells as POLL_HUP before the input that its caller tells of
+ * (net/ipv4/tcp_input.c:4804-4808 in 6.18). */
 void socket_tcp_fin(struct socket *sock)
 {
-    if (!sock)
-        return;
+    int both = sock && (sock->shutdown & SOCK_SEND_SHUTDOWN);
 
-    socket_publish(sock);
-    wq_wake_all(&sock->waiters);
+    stream_wake(sock, both ? WQ_HANGUP | WQ_DATA : WQ_DATA);
 }
 
 /**

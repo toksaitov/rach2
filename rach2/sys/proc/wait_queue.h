@@ -55,6 +55,18 @@
  * freed (`wq_wake_free`), Linux's POLLFREE; it is counted as no wake. */
 #define WQ_FREE   8u
 
+/* What a wake has O_ASYNC tell the owner of a description, when that is not
+ * what the kinds of the wake say: WQ_DATA for POLL_IN, WQ_ROOM for POLL_OUT,
+ * WQ_HANGUP for POLL_HUP, WQ_ERROR for POLL_ERR, or 0 for nothing. Linux has
+ * each object send the signal beside its wake (`kill_fasync`, `sk_wake_async`);
+ * here a wake with `WQ_TELL(what)` among its kinds says it to the one record
+ * that asks (fs/fasync.c). It is no kind of change: the queue does not count
+ * it, and no poller watches for it. */
+#define WQ_ERROR      16u
+#define WQ_TOLD       32u
+#define WQ_TELL_SHIFT 6
+#define WQ_TELL(what) (WQ_TOLD | ((what) << WQ_TELL_SHIFT))
+
 /* The flag of a record (`struct wq_waiter`'s `flags`) that is one of its
  * queue's exclusive records. */
 #define WQ_EXCLUSIVE 1u

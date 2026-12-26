@@ -1646,7 +1646,8 @@ static short pts_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 /**
  * Drop one slave description. When the last one closes, the pair is hung
  * up and master readers are woken to read -EIO once the ring drains
- * (`ptm_read_in`), and the pair is freed if the master is closed too.
+ * (`ptm_read_in`), and the pair is freed if the master is closed too. The owner
+ * of the master's O_ASYNC hears nothing, as from Linux's pty_close.
  */
 static void pts_close(fd_entry_t *e)
 {
@@ -1663,7 +1664,7 @@ static void pts_close(fd_entry_t *e)
     }
     if (p->slave_opens == 0) {
         p->hung_up = 1;
-        wq_wake_all(&p->m_read_wq);
+        wq_wake(&p->m_read_wq, WQ_ALL | WQ_TELL(0));
     }
     tty_unlock(&p->slave, flags);
     pty_free_unused(p);

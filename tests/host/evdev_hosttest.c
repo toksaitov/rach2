@@ -178,6 +178,8 @@ void input_console_serve(void)
 
 /* The wakes of every queue. */
 static int wakes;
+/* What the last wake that names it has O_ASYNC tell (`WQ_TELL`). */
+static uint32_t wake_told;
 
 void wait_queue_init(wait_queue_t *wq)
 {
@@ -187,8 +189,10 @@ void wait_queue_init(wait_queue_t *wq)
 void wq_wake(wait_queue_t *wq, uint32_t kinds)
 {
     (void)wq;
-    (void)kinds;
     wakes++;
+    if (kinds & WQ_TOLD) {
+        wake_told = kinds & ~WQ_ALL;
+    }
 }
 
 void wq_wake_all(wait_queue_t *wq)
@@ -462,6 +466,8 @@ static void text_rows(void)
     CHECK("a serial is given as set",
           evdev_ioctl(&a.e, EVIOCGUNIQ(64), (uintptr_t)name) == 5 && strcmp(name, "A1B2") == 0);
     evdev_unregister(dev);
+    CHECK("a device that goes tells the owner of an O_ASYNC of a hangup",
+          wake_told == WQ_TELL(WQ_HANGUP));
     CHECK("the name of a device gone is -ENODEV",
           evdev_ioctl(&a.e, EVIOCGNAME(256), (uintptr_t)name) == -ENODEV);
     evdev_close(&a.e);
@@ -482,6 +488,7 @@ static void revoke_rows(void)
     packet(dev, EV_REL, REL_X, 1);
     CHECK("the grab's holder alone reads", take(&a) == -EAGAIN && take(&b) > 0);
     CHECK("a revoke succeeds", evdev_ioctl(&b.e, EVIOCREVOKE, 0) == 0);
+    CHECK("and tells the owner of no O_ASYNC", wake_told == WQ_TELL(0));
     packet(dev, EV_REL, REL_X, 2);
     CHECK("a revoked open reads -ENODEV", take(&b) == -ENODEV);
     CHECK("its ioctls are -ENODEV",

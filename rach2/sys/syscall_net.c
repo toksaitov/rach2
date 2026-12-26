@@ -2703,7 +2703,7 @@ static int32_t do_shutdown(fd_entry_t *entry, int how)
         net_unlock(held);
         rc = sock->connected ? 0 : -ENOTCONN;
     }
-    wq_wake_all(&sock->waiters);
+    wq_wake(&sock->waiters, WQ_ALL | WQ_TELL(0));
     return rc;
 }
 
@@ -3803,7 +3803,8 @@ static int32_t sock_value_set(struct socket *sock, int optname, uintptr_t optval
             sock->sockflags |= SOCK_F_RCVBUF;
         }
         net_unlock(flags);
-        wq_wake_all(&sock->waiters);
+        wq_wake(&sock->waiters,
+                optname == SO_SNDBUF || optname == SO_SNDBUFFORCE ? WQ_ROOM : WQ_ALL | WQ_TELL(0));
         return 0;
     case SO_PRIORITY:
         if ((val < 0 || val > 6) && !sock_net_capable(sock)) {

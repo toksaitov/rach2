@@ -3031,8 +3031,7 @@ static void tcp_giveup(struct tcb *tcb)
     tcb->fast_pending = 0;
 
     if (tcb->sock) {
-        socket_tcp_connected(tcb->sock);
-        socket_tcp_fin(tcb->sock);
+        socket_tcp_error(tcb->sock);
     } else {
         tcb_free(tcb);
     }
@@ -3976,7 +3975,7 @@ static void tcp_closed_or_free(struct tcb *tcb)
     }
     tcb->state = TCP_CLOSED;
     tcp_quiet(tcb);
-    socket_tcp_fin(tcb->sock);
+    socket_tcp_closed(tcb->sock);
 }
 
 /**
@@ -4000,7 +3999,7 @@ static void tcp_disconnect(struct socket *sock)
     tcb_free(tcb);
     sock->so_error = ECONNRESET;
     sock->shutdown = 0;
-    socket_publish(sock);
+    socket_tcp_error(sock);
 }
 
 /**
@@ -4035,6 +4034,7 @@ int tcp_shutdown(struct socket *sock, int rd, int wr)
     if (sock->listening) {
         if (rd) {
             socket_unlisten(sock);
+            socket_tcp_error(sock);
         }
         return 0;
     }
@@ -4228,7 +4228,7 @@ static void tcp_enter_time_wait(struct tcb *tcb)
     tcb->timewait_until = TCP_NOW() + TCP_2MSL_TICKS;
     tcp_time_wait_trim(tcb);
     if (tcb->sock) {
-        socket_tcp_fin(tcb->sock);
+        socket_tcp_closed(tcb->sock);
     }
     if (tw_count >= tcp_tw_max()) {
         net_mib.tcp_time_wait_overflow++;
@@ -5253,8 +5253,7 @@ static void tcp_close_error(struct tcb *tcb, uint32_t error)
     tcb->recovering = 0;
     tcb->fast_pending = 0;
     if (tcb->sock) {
-        socket_tcp_connected(tcb->sock);
-        socket_tcp_fin(tcb->sock);
+        socket_tcp_error(tcb->sock);
     } else {
         tcb_free(tcb);
     }

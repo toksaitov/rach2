@@ -1435,7 +1435,7 @@ static void tap_close(fd_entry_t *e)
         b->gone(b);
     }
     spin_unlock_irqrestore(&tap_lock, flags);
-    wq_wake_all(&file->wq);
+    wq_wake(&file->wq, WQ_ALL | WQ_TELL(0));
     call_rcu(&file->rcu, tap_file_free);
     netdev_carrier_changed(&t->nd);
     klog(KLOG_INFO, "tap", "%s: detached", t->nd.name);
@@ -1471,7 +1471,7 @@ void tap_ns_gone(const struct netns *ns)
         }
         spin_unlock_irqrestore(&tap_lock, flags);
         if (file) {
-            wq_wake_all(&file->wq);
+            wq_wake(&file->wq, WQ_ALL | WQ_TELL(0));
         }
         tap_remove(t);
         t->used = held;

@@ -64,7 +64,7 @@ static struct {
 static unsigned n_segs;            /* the segments sent, MAX_SEGS and past it */
 static const struct netns *seg_ns; /* the namespace the last was sent in */
 
-static unsigned cb_connected, cb_fin, cb_writable, cb_deliver, cb_accept;
+static unsigned cb_connected, cb_fin, cb_error, cb_closed, cb_writable, cb_deliver, cb_accept;
 static unsigned delivered_bytes; /* delivered in order or released */
 static unsigned held_bytes;      /* kept past a hole */
 
@@ -144,6 +144,20 @@ void socket_tcp_fin(struct socket *sock)
 {
     (void)sock;
     cb_fin++;
+}
+
+/** Count a connection's end with an error, or a disconnection. */
+void socket_tcp_error(struct socket *sock)
+{
+    (void)sock;
+    cb_error++;
+}
+
+/** Count a connection's end after both FINs. */
+void socket_tcp_closed(struct socket *sock)
+{
+    (void)sock;
+    cb_closed++;
 }
 
 /** Count a report of freed send-ring space. */
@@ -407,7 +421,7 @@ static void reset_all(void)
     tcp_delack = 0;
     tcp_ack_batch = 0;
     n_segs = 0;
-    cb_connected = cb_fin = cb_writable = cb_deliver = cb_accept = 0;
+    cb_connected = cb_fin = cb_error = cb_closed = cb_writable = cb_deliver = cb_accept = 0;
     delivered_bytes = 0;
     kernel_ticks = 1000;
     net_port_range = NET_PORT_RANGE_DEFAULT;
@@ -4241,7 +4255,7 @@ int main(void)
         rx((uint16_t)82, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
 
         n_segs = 0;
-        cb_fin = 0;
+        cb_error = 0;
         ip_tx_refuse = 1000000;
         CHECK("data is taken while the driver refuses for good",
               tcp_send(&sock, big, 100, TCP_SEND_PLAIN) == 100);
@@ -4250,7 +4264,7 @@ int main(void)
             svc_timers_pass();
         }
         CHECK("the connection is given up after the bound",
-              conn->state == TCP_CLOSED && cb_fin == 1 && j > TCP_REFUSE_GIVEUP_TICKS);
+              conn->state == TCP_CLOSED && cb_error == 1 && j > TCP_REFUSE_GIVEUP_TICKS);
         ip_tx_refuse = 0;
     }
 
@@ -4716,8 +4730,8 @@ int main(void)
         }
         CHECK("and given up on", conn->state == TCP_CLOSED);
         CHECK("with each SYN sent again counted", conn->retransmits >= 2);
-        CHECK("and the socket was told the attempt failed", cb_connected == 1);
-        CHECK("and that the connection is over", cb_fin == 1);
+        CHECK("and the socket was told once that the attempt failed",
+              cb_error == 1 && cb_connected == 0 && cb_fin == 0 && cb_closed == 0);
         CHECK("with the error a caller reads back", conn->so_error != 0);
     }
 

@@ -333,7 +333,7 @@ void raw_icmp_error(net_addr_t local, const struct sock_dgram *quote, const uint
             sock_dgq_put(&sock->errq, sock->rcvbuf, quote, msg, len);
         }
         sock->so_error = (int)quote->error.error;
-        wq_wake(&sock->waiters, WQ_HANGUP);
+        wq_wake(&sock->waiters, WQ_HANGUP | WQ_TELL(WQ_ERROR));
     }
 }
 

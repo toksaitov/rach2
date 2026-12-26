@@ -680,7 +680,7 @@ static void ready_rows(void)
 
     block.so_error = ECONNRESET;
     block.state = TCP_CLOSED;
-    socket_tcp_fin(sock);
+    socket_tcp_error(sock);
     CHECK(answers(sock, POLLIN | POLLRDHUP | POLLOUT | POLLHUP | POLLERR, 0),
           "a reset polls every event");
     CHECK(stream_read(sock, buf, sizeof(buf)) == -ECONNRESET &&
@@ -760,17 +760,31 @@ int main(void)
           "freed send-ring space wakes a TCP connection for room alone");
     reset();
     socket_tcp_fin(&tcp);
-    CHECK(woken == &tcp.waiters && woken_kinds == WQ_ALL,
-          "a FIN wakes a TCP connection for every kind");
+    CHECK(woken == &tcp.waiters && woken_kinds == (WQ_ALL | WQ_TELL(WQ_DATA)),
+          "a FIN wakes a TCP connection for every kind and tells of input");
+    reset();
+    tcp.shutdown = SOCK_SEND_SHUTDOWN;
+    socket_tcp_fin(&tcp);
+    tcp.shutdown = 0;
+    CHECK(woken == &tcp.waiters && woken_kinds == (WQ_ALL | WQ_TELL(WQ_HANGUP | WQ_DATA)),
+          "and of a hangup too when this side is shut for sending");
     reset();
     socket_tcp_connected(&tcp);
-    CHECK(woken == &tcp.waiters && woken_kinds == WQ_ALL,
-          "a connection that completes or ends wakes it for every kind");
+    CHECK(woken == &tcp.waiters && woken_kinds == (WQ_ALL | WQ_TELL(WQ_ROOM)),
+          "a connection that completes wakes it for every kind and tells of room");
+    reset();
+    socket_tcp_error(&tcp);
+    CHECK(woken == &tcp.waiters && woken_kinds == (WQ_ALL | WQ_TELL(WQ_ERROR)),
+          "one that fails tells of an error");
+    reset();
+    socket_tcp_closed(&tcp);
+    CHECK(woken == &tcp.waiters && woken_kinds == (WQ_ALL | WQ_TELL(0)),
+          "and one that ends after both FINs tells nothing");
     reset();
     listener.listening = 1;
     socket_tcp_accept(&listener, &conn);
-    CHECK(woken == &listener.waiters && woken_kinds == WQ_ALL,
-          "a connection queued on a listener wakes it for every kind");
+    CHECK(woken == &listener.waiters && woken_kinds == (WQ_ALL | WQ_TELL(WQ_DATA)),
+          "a connection queued on a listener wakes it for every kind and tells of input");
     gram_taken();
     shutdown_rows();
     ready_rows();

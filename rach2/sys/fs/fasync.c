@@ -23,6 +23,7 @@
  * (include/uapi/asm-generic/siginfo.h). */
 #define POLL_IN  1
 #define POLL_OUT 2
+#define POLL_ERR 4
 #define POLL_HUP 6
 
 /* The record of a description with O_ASYNC, which `ofd->fasync` names. */
@@ -32,18 +33,20 @@ struct fasync {
     struct hrtimer timer;       /* sends the signal (`fasync_send`) */
     struct open_file *ofd;      /* outlasts the record */
     struct tty *tty;            /* the terminal that `ofd` is open on, or NULL */
-    volatile unsigned int came; /* the kinds of wake (WQ_DATA and the rest) to
-                                 * tell the owner of */
+    volatile unsigned int came; /* what to tell the owner of: WQ_DATA, WQ_ROOM,
+                                 * WQ_HANGUP and WQ_ERROR */
     uint32_t want;              /* the kinds the description's rights let through */
     int each_room;              /* a pipe's, which tells of each room it makes */
     int fd;                     /* the number F_SETFL or FIOASYNC was given */
 };
 
 /**
- * The timer's function: tell the owner of what came since the last signal. Of
- * data and room together the code is the data's, and the band has both, since
- * a second signal of one number is not queued. A hangup is told alone: a wake
- * of every kind is also a connection's beginning.
+ * The timer's function: tell the owner of what came since the last signal, each
+ * with its code and the band of Linux's table (`band_table`, kernel/signal.c in
+ * 6.18). The end of a connection comes before the input a program finds with
+ * it, as Linux's tcp_fin sends it, since a second signal of one number is not
+ * queued; so data and room together are one signal, whose code is the data's
+ * and whose band has both.
  */
 static void fasync_send(struct hrtimer *timer)
 {
@@ -57,20 +60,43 @@ static void fasync_send(struct hrtimer *timer)
     if (came & WQ_ROOM) {
         band |= POLLOUT | POLLWRNORM | POLLWRBAND;
     }
+    if (came & WQ_HANGUP) {
+        fown_signal_io(fa->ofd, fa->fd, POLL_HUP, POLLHUP | POLLERR);
+    }
+    if (came & WQ_ERROR) {
+        fown_signal_io(fa->ofd, fa->fd, POLL_ERR, POLLERR);
+    }
     if (band != 0) {
         fown_signal_io(fa->ofd, fa->fd, (came & WQ_DATA) ? POLL_IN : POLL_OUT, band);
-    } else if (came != 0) {
-        fown_signal_io(fa->ofd, fa->fd, POLL_HUP, POLLHUP | POLLERR);
     }
 }
 
 /**
- * The wake of the object's queue, under its lock with interrupts off: note the
- * kinds the owner is to be told of and start the timer. Room is told of after
- * a write that found none (`fasync_no_room`), by a pipe always, and with a
- * change of every kind. A terminal's description that is hung up tells of
- * nothing, as Linux's __tty_hangup ends its fasync. Returns 0: the wake woke
- * nobody.
+ * What a wake of the kinds `kinds` tells the owner of: what it names itself
+ * (`WQ_TELL`), whatever the description's rights are, and else the data and the
+ * room among its kinds that the rights let through, or, without either, a
+ * hangup. Room is told of after a write that found none (`fasync_no_room`), and
+ * by a pipe always.
+ */
+static uint32_t told_by(struct fasync *fa, uint32_t kinds)
+{
+    if (kinds & WQ_TOLD) {
+        return kinds >> WQ_TELL_SHIFT;
+    }
+    if (kinds & (WQ_DATA | WQ_ROOM)) {
+        kinds &= ~WQ_HANGUP;
+    }
+    if ((kinds & WQ_ROOM) && !fa->each_room && arch_atomic_xchg(&fa->ofd->no_room, 0) == 0) {
+        kinds &= ~WQ_ROOM;
+    }
+    return kinds & fa->want;
+}
+
+/**
+ * The wake of the object's queue, under its lock with interrupts off: note what
+ * the owner is to be told of (`told_by`) and start the timer. A terminal's
+ * description that is hung up tells of nothing, as Linux's __tty_hangup ends
+ * its fasync. Returns 0: the wake woke nobody.
  */
 static int fasync_wake(struct wq_waiter *w, uint32_t kinds, unsigned int nest, uint64_t *cpus)
 {
@@ -83,11 +109,7 @@ static int fasync_wake(struct wq_waiter *w, uint32_t kinds, unsigned int nest, u
         (fa->tty && !fa->ofd->tty_console && tty_desc_hung(fa->tty, fa->ofd->tty_hangups))) {
         return 0;
     }
-    if ((kinds & WQ_ROOM) && !fa->each_room && arch_atomic_xchg(&fa->ofd->no_room, 0) == 0 &&
-        kinds != WQ_ALL) {
-        kinds &= ~WQ_ROOM;
-    }
-    kinds &= fa->want;
+    kinds = told_by(fa, kinds);
     if (kinds == 0) {
         return 0;
     }

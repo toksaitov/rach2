@@ -118,6 +118,13 @@ with bytes waiting,
 with a page free and the host's end open, and
 .Dv POLLHUP
 while that end is closed.
+With
+.Dv O_ASYNC
+.Pq Xr fcntl 2
+the owner is sent a signal for what the host writes, and when the host's end
+opens or closes and the port goes; its code is
+.Dv POLL_OUT
+for each, as Linux's.
 The last close tells the device the guest's end is closed.
 A port removed while open fails its descriptor's calls with
 .Er ENODEV .

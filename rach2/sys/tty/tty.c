@@ -1925,7 +1925,7 @@ static int console_deliver(void)
         return 0;
     }
     if (wq_active(&console_tty.input_wq)) {
-        wq_wake_all(&console_tty.input_wq);
+        wq_wake(&console_tty.input_wq, WQ_ALL | WQ_TELL(WQ_DATA));
     }
     return more;
 }

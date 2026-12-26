@@ -1682,7 +1682,7 @@ static void rtc_alarm_came(int how)
     rtc_wake_on = 0;
     rtc_alarms++;
     spin_unlock_irqrestore(&rtc_alarm_lock, flags);
-    wq_wake_all(&rtc_wq);
+    wq_wake(&rtc_wq, WQ_DATA);
     suspend_wake();
 }
 

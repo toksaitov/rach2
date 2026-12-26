@@ -190,6 +190,8 @@ whether there is input,
 .Dv POLL_IN ,
 room,
 .Dv POLL_OUT ,
+an error,
+.Dv POLL_ERR ,
 or a hangup,
 .Dv POLL_HUP ;
 .Va si_band
@@ -209,6 +211,30 @@ and
 .Dv SI_KERNEL ,
 with nothing else, without
 .Dv F_SETSIG .
+.Pp
+A socket tells of the end of its connection as Linux's does.
+A Unix stream or sequenced-packet socket sends
+.Dv POLL_HUP
+when its peer closes or shuts both directions down, and
+.Dv POLL_IN
+when the peer shuts down its sending alone.
+A TCP socket sends
+.Dv POLL_IN
+at the peer's end of input, or
+.Dv POLL_HUP
+first when it is shut down for sending itself.
+A reset, a refused connection and any other error a socket reports send
+.Dv POLL_ERR ,
+and so does a listener that is shut down.
+A connection made sends
+.Dv POLL_OUT
+to the socket that asked for it and
+.Dv POLL_IN
+to the listener.
+The caller's own
+.Xr shutdown 2
+of a connection, the close of a Unix datagram socket's peer, and that of a
+pseudo-terminal's other end send nothing.
 .It Dv F_GETSIG
 Return the signal
 .Dv F_SETSIG

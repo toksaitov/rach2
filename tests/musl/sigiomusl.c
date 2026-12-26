@@ -26,6 +26,14 @@
  *   pty       a master's O_ASYNC makes the caller its owner and tells of the
  *             slave's output; a slave's makes the foreground group its owner
  *             and tells of a line, but not of the terminal's own writes
+ *   ends      the end of a connection tells what ended: POLL_HUP when both
+ *             directions have, of a Unix connection or of a TCP one that is
+ *             shut for sending, POLL_IN when the peer's sending alone has,
+ *             POLL_ERR for a reset, a refusal, a listener shut down, a
+ *             datagram's closed port and lost messages of a Unix pair, and
+ *             nothing for a shutdown of one's own, a Unix datagram peer's
+ *             close and the close of a pseudo-terminal's slave; a connection
+ *             made tells POLL_OUT
  *   fuse      /dev/fuse refuses O_ASYNC with EPERM before its mount, and then
  *             sends POLL_IN for a request and for the end of the mount
  *   tap       /dev/net/tun takes O_ASYNC before TUNSETIFF, makes the caller its
@@ -59,6 +67,7 @@
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -484,6 +493,173 @@ static void pty_row(void)
     held();
 }
 
+/** Check that the owner of `fd` was told `code` first, with `band` for its
+ * events and no other, or nothing for 0, and take what else is owed. */
+static void end_told(int fd, int code, long band)
+{
+    if (code == 0) {
+        CHECK(!owed(CHOSEN));
+        return;
+    }
+    {
+        siginfo_t si = come(CHOSEN);
+
+        if (si.si_code != code || si.si_band != band || si.si_fd != fd) {
+            printf("sigiomusl: %s: code %d, band %#lx, fd %d\n", row, si.si_code, (long)si.si_band,
+                   si.si_fd);
+        }
+        CHECK(si.si_code == code);
+        CHECK(si.si_band == band);
+        CHECK(si.si_fd == fd);
+    }
+    drain();
+}
+
+/** Make a pair of Unix sockets of `type`, of which the first asks. */
+static void unix_pair(int type, int s[2])
+{
+    CHECK(socketpair(AF_UNIX, type, 0, s) == 0);
+    ask(s[0], CHOSEN);
+}
+
+/** The Unix sockets of the row `ends`: `type` is one with connections. */
+static void unix_ends(int type)
+{
+    int s[2];
+
+    unix_pair(type, s);
+    CHECK(shutdown(s[0], SHUT_WR) == 0);
+    end_told(s[0], 0, 0);
+    close(s[1]);
+    end_told(s[0], POLL_HUP, POLLHUP | POLLERR);
+    close(s[0]);
+
+    unix_pair(type, s);
+    CHECK(shutdown(s[1], SHUT_WR) == 0);
+    end_told(s[0], POLL_IN, POLLIN | POLLRDNORM);
+    close(s[1]);
+    end_told(s[0], POLL_HUP, POLLHUP | POLLERR);
+    close(s[0]);
+
+    unix_pair(type, s);
+    CHECK(shutdown(s[1], SHUT_RD) == 0);
+    end_told(s[0], 0, 0);
+    CHECK(shutdown(s[1], SHUT_RDWR) == 0);
+    end_told(s[0], POLL_HUP, POLLHUP | POLLERR);
+    close(s[1]);
+    close(s[0]);
+    drain();
+}
+
+/** The Unix datagram sockets of the row `ends`: only a peer that leaves with
+ * messages unread is told of. */
+static void unix_dgram_ends(void)
+{
+    struct sockaddr_un none;
+    int s[2];
+
+    memset(&none, 0, sizeof(none));
+    none.sun_family = AF_UNSPEC;
+    unix_pair(SOCK_DGRAM, s);
+    CHECK(write(s[0], "a", 1) == 1);
+    CHECK(connect(s[1], (struct sockaddr *)&none, sizeof(none.sun_family)) == 0);
+    end_told(s[0], POLL_ERR, POLLERR);
+    close(s[1]);
+    end_told(s[0], 0, 0);
+    close(s[0]);
+}
+
+/** Make a TCP connection through `l`, a listener at `*a`: the opener's socket,
+ * and the accepted one, which asks, in `*d`. */
+static int connected(int l, const struct sockaddr_in *a, int *d)
+{
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+
+    CHECK(c >= 0 && connect(c, (const struct sockaddr *)a, sizeof(*a)) == 0);
+    *d = accept(l, NULL, NULL);
+    CHECK(*d >= 0);
+    ask(*d, CHOSEN);
+    return c;
+}
+
+/** The TCP and UDP sockets of the row `ends`. */
+static void inet_ends(void)
+{
+    static const struct linger reset = {1, 0};
+    struct sockaddr_in a;
+    int l = socket(AF_INET, SOCK_STREAM, 0), u, c, d;
+
+    at_loopback(l, &a);
+    CHECK(listen(l, 4) == 0);
+
+    c = connected(l, &a, &d);
+    close(c);
+    end_told(d, POLL_IN, POLLIN | POLLRDNORM);
+    CHECK(shutdown(d, SHUT_WR) == 0);
+    end_told(d, 0, 0);
+    close(d);
+
+    c = connected(l, &a, &d);
+    CHECK(shutdown(d, SHUT_WR) == 0);
+    end_told(d, 0, 0);
+    close(c);
+    end_told(d, POLL_HUP, POLLHUP | POLLERR);
+    close(d);
+
+    c = connected(l, &a, &d);
+    CHECK(setsockopt(c, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)) == 0);
+    close(c);
+    end_told(d, POLL_ERR, POLLERR);
+    close(d);
+
+    c = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    ask(c, CHOSEN);
+    CHECK(connect(c, (struct sockaddr *)&a, sizeof(a)) == 0 || errno == EINPROGRESS);
+    end_told(c, POLL_OUT, POLLOUT | POLLWRNORM | POLLWRBAND);
+    close(c);
+    ask(l, CHOSEN);
+    CHECK(shutdown(l, SHUT_RDWR) == 0);
+    end_told(l, POLL_ERR, POLLERR);
+    close(l);
+
+    c = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    ask(c, CHOSEN);
+    CHECK(connect(c, (struct sockaddr *)&a, sizeof(a)) != 0);
+    end_told(c, POLL_ERR, POLLERR);
+    close(c);
+
+    u = socket(AF_INET, SOCK_DGRAM, 0);
+    at_loopback(u, &a);
+    c = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(connect(c, (struct sockaddr *)&a, sizeof(a)) == 0);
+    close(u);
+    ask(c, CHOSEN);
+    CHECK(write(c, "a", 1) == 1);
+    end_told(c, POLL_ERR, POLLERR);
+    close(c);
+}
+
+/** The row `ends`. */
+static void ends_row(void)
+{
+    int m, s;
+
+    row = "ends";
+    unix_ends(SOCK_STREAM);
+    unix_ends(SOCK_SEQPACKET);
+    unix_dgram_ends();
+    inet_ends();
+    m = posix_openpt(O_RDWR | O_NOCTTY);
+    CHECK(m >= 0 && grantpt(m) == 0 && unlockpt(m) == 0);
+    s = open(ptsname(m), O_RDWR | O_NOCTTY);
+    CHECK(s >= 0);
+    ask(m, CHOSEN);
+    close(s);
+    end_told(m, 0, 0);
+    close(m);
+    held();
+}
+
 /** Read the request of `fd` and answer it: INIT with the version and a page as
  * the longest write, another with ENOENT. Returns its opcode. */
 static uint32_t serve_one(int fd)
@@ -594,8 +770,8 @@ static void tap_row(void)
 
 int main(void)
 {
-    static const char *const path[] = {"flag", "pipe", "chosen", "close", "owner",
-                                       "unix", "inet", "pty",    "fuse",  "tap"};
+    static const char *const path[] = {"flag", "pipe", "chosen", "close", "owner", "unix",
+                                       "inet", "pty",  "ends",   "fuse",  "tap"};
     static const int blocked[] = {SIGIO, SIGCHLD};
     cpu_set_t one;
     sigset_t set;
@@ -627,6 +803,7 @@ int main(void)
     unix_row();
     inet_row();
     pty_row();
+    ends_row();
     row = "namespaces";
     CHECK(unshare(CLONE_NEWNS | CLONE_NEWNET) == 0);
     CHECK(mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) == 0);

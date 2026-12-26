@@ -887,7 +887,7 @@ void evdev_unregister(struct evdev *dev)
     change_count++;
     spin_unlock(&dev->lock);
     spin_unlock_irqrestore(&evdev_lock, flags);
-    wq_wake_all(&dev->wq);
+    wq_wake(&dev->wq, WQ_ALL | WQ_TELL(WQ_HANGUP));
     wq_wake_all(&change_wq);
     kfree(slots);
 }
@@ -1674,7 +1674,7 @@ static int32_t revoke(struct evdev_client *c, uintptr_t arg)
         dev->grab = NULL;
     }
     spin_unlock_irqrestore(&dev->lock, flags);
-    wq_wake_all(&dev->wq);
+    wq_wake(&dev->wq, WQ_ALL | WQ_TELL(0));
     return 0;
 }
 

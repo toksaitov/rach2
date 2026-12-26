@@ -153,7 +153,7 @@ void packet_dev_gone(int ifindex)
         if (ifindex > 0 && b->ifindex == ifindex) {
             b->ifindex = -1;
             b->sock->so_error = ENETDOWN;
-            wq_wake(&b->sock->waiters, WQ_DATA);
+            wq_wake(&b->sock->waiters, WQ_DATA | WQ_HANGUP | WQ_TELL(WQ_ERROR));
         }
     }
     net_unlock(flags);

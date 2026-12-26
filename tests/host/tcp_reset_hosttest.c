@@ -84,7 +84,7 @@ static struct {
     uint8_t opt;        /* the first option's kind, or 0 for none */
 } segs[MAX_SEGS];       /* the first MAX_SEGS segments ip_tx sent */
 static unsigned n_segs; /* the segments sent, MAX_SEGS and past it */
-static unsigned cb_connected, cb_fin, cb_accept, unrefs; /* calls of each */
+static unsigned cb_connected, cb_fin, cb_error, cb_closed, cb_accept, unrefs; /* calls of each */
 
 uint32_t read32be(const uint8_t *p);
 
@@ -124,6 +124,20 @@ void socket_tcp_fin(struct socket *sock)
 {
     (void)sock;
     cb_fin++;
+}
+
+/** Count a connection's end with an error, or a disconnection. */
+void socket_tcp_error(struct socket *sock)
+{
+    (void)sock;
+    cb_error++;
+}
+
+/** Count a connection's end after both FINs. */
+void socket_tcp_closed(struct socket *sock)
+{
+    (void)sock;
+    cb_closed++;
 }
 
 /** Note freed send-ring space: a no-op. */
@@ -334,7 +348,7 @@ static void reset_all(void)
         tcb_free(tcbs);
     }
     n_segs = 0;
-    cb_connected = cb_fin = cb_accept = unrefs = forget_queues = 0;
+    cb_connected = cb_fin = cb_error = cb_closed = cb_accept = unrefs = forget_queues = 0;
     pooled = 0;
     kernel_ticks = 1000;
 }
@@ -412,7 +426,7 @@ static void test_established(void)
 
     rx(SELF_PORT, nxt + 1000, 0, F_RST);
     CHECK("a reset inside the window but not at the next sequence number closes nothing",
-          conn->state == TCP_ESTABLISHED && conn->so_error == 0 && cb_fin == 0);
+          conn->state == TCP_ESTABLISHED && conn->so_error == 0 && cb_error == 0);
     CHECK("and draws one acknowledgement at the numbers the peer must answer",
           n_segs == 1 && segs[0].flags == F_ACK && segs[0].seq == conn->snd_nxt &&
               segs[0].ack == nxt);
@@ -447,7 +461,7 @@ static void test_established(void)
           n_segs == 1 && segs[0].flags == F_ACK && conn->state == TCP_ESTABLISHED);
     rx(SELF_PORT, nxt + 400, 0, F_RST);
     CHECK("and one at the rightmost block's right edge closes the connection",
-          conn->state == TCP_CLOSED && conn->so_error == ECONNRESET && cb_fin == 1);
+          conn->state == TCP_CLOSED && conn->so_error == ECONNRESET && cb_error == 1);
     conn->ooo_count = 0;
     tcp_close(&sock);
 
@@ -456,7 +470,8 @@ static void test_established(void)
     nxt = conn->rcv_nxt;
     rx(SELF_PORT, nxt, 0, F_RST);
     CHECK("a reset at the next sequence number closes the connection",
-          conn->state == TCP_CLOSED && conn->so_error == ECONNRESET && cb_fin == 1 && n_segs == 0);
+          conn->state == TCP_CLOSED && conn->so_error == ECONNRESET && cb_error == 1 &&
+              n_segs == 0);
     tcp_close(&sock);
     reset_all();
 }

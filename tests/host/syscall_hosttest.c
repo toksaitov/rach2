@@ -198,7 +198,7 @@ static int halts, unmasked_halts, blocks;
 static uint64_t first_blocked_until, wakeup_at_unmask;
 static int unarmed_unmasks, switch_back, tick_at_save, tick_after_yield, halt_without_tick;
 static int sibling_runs;
-static int wakes_all; /* the calls of wq_wake_all */
+static int wakes_all; /* the wakes for every kind of change */
 
 #define CHECK(c, detail)                                    \
     do {                                                    \
@@ -855,10 +855,10 @@ struct ip_tx_context *ip_tx_here(void)
 }
 
 /** Count a wake of every waiter, which a shutdown makes. */
-void wq_wake_all(wait_queue_t *wq)
+void wq_wake(wait_queue_t *wq, uint32_t kinds)
 {
     (void)wq;
-    wakes_all++;
+    wakes_all += (kinds & WQ_ALL) == WQ_ALL;
 }
 
 /** 0: no row shuts down a stream. */

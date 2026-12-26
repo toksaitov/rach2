@@ -251,6 +251,8 @@ static void wake_kinds(void)
     CHECK(wq_wakes(&wq, WQ_HANGUP) == 1 && wq_wakes(&wq, WQ_DATA | WQ_HANGUP) == 2);
     wq_wake(&wq, 0);
     CHECK(wq_wakes(&wq, WQ_ALL) == 3);
+    wq_wake(&wq, WQ_TELL(WQ_ALL | WQ_ERROR));
+    CHECK(wq_wakes(&wq, WQ_ALL) == 3);
     wait_queue_init(&wq);
     CHECK(wq_wakes(&wq, WQ_ALL) == 0);
 
