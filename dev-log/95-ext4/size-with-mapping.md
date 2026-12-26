@@ -64,7 +64,7 @@ A node is made in two places (`tree_node_new`, called by `tree_node_change` for 
 * **`fallocate` with `FALLOC_FL_KEEP_SIZE`** leaves whole leaves behind the size, as on Linux.
 * **What a cut left** behind the size are unwritten blocks, as `fallocate` leaves them, and nobody can tell the two apart. If they fill more than half of a leaf that is full, a write among them after the next start halves it, and the second half begins behind the size until the file has grown over it. With blocks of 4 KiB that takes a cut in a file of more than 1,360 extents whose last seconds lie in more than 170 of them, and a second cut, or a check, just then. A cut point chosen by the size, in `tree_node_change`, would end this too.
 * **A cut that takes several transactions,** and a copy that ends at a page that is not there, have blocks behind the size for a while. The file is on the orphan list from the same handle on, as on Linux, and `e2fsck` ends the orphans before it looks at the trees.
-* So our patch of `e2fsck` stays, and NixOS can do with its own, as any Linux does.
+* So our patch of `e2fsck` stays. NixOS could do with its own, as any Linux does, and has ours since #7185.
 
 ### Why the writer cannot wait for itself
 
