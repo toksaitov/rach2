@@ -1009,10 +1009,15 @@ uint32_t bcache_shrink(uint32_t want, int can_write, uint32_t *written);
 /**
  * `bcache_shrink` that looks at no more than about `scan` buffers, those it
  * leaves included, and writes no more than `want` back: reclaim's batch.
- * Adds the buffers it looked at to `*scanned`.
+ * Each batch goes on in the release order from where the one before it stopped,
+ * so that one behind a run of buffers that cannot go is reached; with
+ * `can_write` it writes dirty ones back only once it, or the batches since the
+ * last that freed a clean one, have looked at them all. Adds the buffers it
+ * looked at to `*scanned`, and sets `*same` to whether it looked at every one,
+ * so that a second batch at once would only look at the same.
  */
 uint32_t bcache_scan(uint32_t want, uint32_t scan, int can_write, uint32_t *written,
-                     uint32_t *scanned);
+                     uint32_t *scanned, int *same);
 
 /** A count that moves whenever a buffer may have become one a shrink can
  * give back: one made, let go by its holder or written clean. */

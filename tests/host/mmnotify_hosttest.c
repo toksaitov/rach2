@@ -91,13 +91,14 @@ static int irq_on, in_call;
 
 /** Nothing, and nothing looked at. */
 uint32_t bcache_scan(uint32_t want, uint32_t scan, int can_write, uint32_t *written,
-                     uint32_t *scanned)
+                     uint32_t *scanned, int *same)
 {
     (void)want;
     (void)scan;
     (void)can_write;
     (void)written;
     (void)scanned;
+    *same = 1;
     return 0;
 }
 
