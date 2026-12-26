@@ -570,7 +570,6 @@ No finding stays open. What was known before the review is in [its brief](review
 
 Files and volumes:
 
-* After a rename, what a program does through a descriptor that it opened before is told to the `inotify` watch of the directory that the file was in, under its old name, where Linux tells the directory that the file is in now. The file's own watch is told on both. The installed system has it.
 * On ext4, a directory whose blocks lie in more than four pieces, and whose move to another directory fails, can be left with a `..` that leads there, when the block that lists its pieces cannot be read any more. It has its old name, and the volume asks for `e2fsck`, which mends it. The installed system has no ext4.
 
 Disks:
@@ -589,7 +588,6 @@ The boot menu:
 
 Memory and FUSE:
 
-* On a FUSE mount whose program gives a new file the number of one that was removed and is still open, the two share their locks of `flock` and `fcntl`, which are found by the number (`fd_lock_key`), where Linux keeps them apart. The installed system has it.
 * `sync_file_range` on a FUSE mount has the program that serves it sync the file (`FUSE_FSYNC`), where Linux sends that program the bytes alone. The installed system has it.
 * On i686 the kernel's heap has 256 MiB of addresses whatever the memory, so a request for a small kernel object can be refused with memory free, where Linux's i386 kernel has up to 896 MiB for the same. Another place for the heap needs another layout of i686's addresses. The installed system is x86-64 and has the whole fault that is in the table below.
 * The rule that ends a program once swap is nearly full, at 90% of its slots, takes the free count under a watermark in the same second as the sign that memory is short, where `systemd-oomd`, whose limit it follows, asks for 90% of the memory used as well. The installed system has it.
@@ -788,6 +786,9 @@ Waits, and calls that answered wrong:
 | A mount of an ext2 volume for writing could be refused for lack of memory while the caches held enough of it, when the free memory stood at the reserve, as on a machine of 32 MiB | The mount asks again for a page it was refused once reclaim has had a turn | `a80563b6d6` |
 | After a grow of a volume that was cut while `resize2fs` wrote the resize inode anew, the check at the mount reported the blocks kept for the descriptor tables as lost, 315 of them on a volume of 1 GiB, though none was | They are counted by themselves, as reserved blocks that the resize inode does not name, and the volume is still marked for `e2fsck` | `e43615f5b1` |
 | A group of processes, a service's, a container's or a terminal session's, could get as little as half of its share of a busy processor, for as long as it ran there | A group's load goes from a processor that its processes have left, and its weight is computed again at the end of each of its turns | `bf08d998cb`, `7945d73d3f` |
+| After a rename, what a program did through a descriptor that it had opened before was told to the `inotify` watch of the directory that the file had been in, under its old name, and through one opened before the watch to no directory, so that a file manager or an editor saw a change of a name that was gone | It is told to the watch of the directory that the file is in, under the name that it has there, after a move to another directory and an exchange too, as on Linux, and a watch with `IN_EXCL_UNLINK` hears no more of it once the name is removed | `36424b380b` |
+| On a FUSE mount whose program gives a new file the number of one that was removed and is still open, the two shared their locks of `flock` and `fcntl` | Each has its own | `36424b380b` |
+| On a FUSE mount whose program lets no attributes be kept, a `statx` asked that program twice, once to learn whether the file is the root of the mount | It asks once | `36424b380b` |
 | mount(8) said that `/proc/mounts` leaves out a file system's own options | The page has what is shown | `c0b680ba89` |
 | A program that asked with `mincore` how much of a file is in memory was told of the pages that it had touched itself alone, so a cached file looked as if it were not | The call asks the pages that the kernel has of the file, as on Linux. Who may not write the file is told that every page is there. No data was at risk, and core files were right | `1937a5d1f5` |
 
