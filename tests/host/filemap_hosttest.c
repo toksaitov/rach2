@@ -3080,8 +3080,11 @@ static void idle_place_row(struct vm_file *f)
  * for never; and the pages reclaim passed over that a short wait gives. */
 static int turns, lock_waits, unlock_after, busy_pages;
 
+/* The mapping of the file whose lock a group's walk waits for. */
+static const struct filemap *waited_for;
+
 /** Count a rest, which finds the file's lock free, or a group's wait for the
- * lock. */
+ * lock, in which the walk holds no mapping. */
 void mem_reclaim_turn(void)
 {
     model_ticks++;
@@ -3090,6 +3093,7 @@ void mem_reclaim_turn(void)
         check(file_locked == 0, "a pass rests with the file's lock let go");
         return;
     }
+    check(waited_for->holds == 1, "the release of a mapping waits for no walk that sleeps");
     if (++lock_waits == unlock_after) {
         file_locked = 0;
     }
@@ -3229,6 +3233,7 @@ static void group_walk_rows(struct vm_file *f)
     check(group_gives(&hand, 64, &ended) == 0 && ended && group_gives(&hand, 64, &ended) == 1,
           "a walk that begins behind the last file ends, and the next one takes the page");
     k_memset(&hand, 0, sizeof(hand));
+    waited_for = (struct filemap *)f;
     file_locked = 1;
     unlock_after = 2;
     check(group_gives(&hand, 64, &ended) == 1 && lock_waits == 2 && file_locked == 0,
