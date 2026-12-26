@@ -240,7 +240,7 @@ static int32_t device_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 /* The calls run under the connection's own lock, so that a daemon is served
  * beside any other program. */
 static const struct file_ops device_ops = {device_read,  device_write, device_poll, device_ioctl,
-                                           device_close, NULL,         NULL,        0};
+                                           device_close, NULL,         NULL,        FILE_OPS_ASYNC};
 
 /** Allocate a fresh connection for an open file description. */
 static int32_t device_open(struct devfs_node *node, struct fd_entry *e, int flags)
@@ -272,6 +272,11 @@ int fuse_device_register(void)
 int fuse_device_is(const struct fd_entry *e)
 {
     return e && e->ops == &device_ops;
+}
+
+int fuse_device_unmounted(const struct fd_entry *e)
+{
+    return fuse_device_is(e) && fuse_conn_readable(dev_conn(e)) == -EPERM;
 }
 
 struct fuse_conn *fuse_device_conn(int fd)

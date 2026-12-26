@@ -16,6 +16,11 @@ int fuse_device_register(void);
 /** Whether the descriptor `e` is an open of /dev/fuse. */
 int fuse_device_is(const struct fd_entry *e);
 
+/** Whether `e` is an open of /dev/fuse that serves no mount yet: only then may
+ * FUSE_DEV_IOC_CLONE give it another connection, and so another queue to poll.
+ */
+int fuse_device_unmounted(const struct fd_entry *e);
+
 /** Get the connection of a read-write FUSE descriptor, with a reference,
  * or NULL. The caller drops the result with put. */
 struct fuse_conn *fuse_device_conn(int fd);

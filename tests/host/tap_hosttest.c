@@ -11,7 +11,7 @@
  * host-deps: rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/kirq_none.c
- * host-deps: tests/host/compat/net_config_none.c
+ * host-deps: tests/host/compat/net_config_none.c tests/host/compat/rcu_none.c
  *
  * The interface's `tx` is called as the stack calls it, and the frames it
  * takes are read back through the descriptor's `read`; a descriptor is an
@@ -395,7 +395,9 @@ static void check_before(void)
     CHECK(open_tap(0, 0) == 0 && fds[0].priv, "an open has its record");
     CHECK(k.node->ops->read(&fds[0], buf, sizeof(buf)) == -EBADFD, "a read before TUNSETIFF");
     CHECK(k.node->ops->write(&fds[0], buf, sizeof(buf)) == -EBADFD, "a write before TUNSETIFF");
-    CHECK(k.node->ops->poll(&fds[0], POLLIN, &wq) == POLLERR, "a poll before TUNSETIFF");
+    CHECK(k.node->ops->poll(&fds[0], POLLIN, &wq) == POLLERR &&
+              wq == &((struct tap_file *)fds[0].priv)->wq,
+          "a poll before TUNSETIFF names the queue the open keeps");
     CHECK(k.node->ops->ioctl(&fds[0], TUNGETIFF, (uintptr_t)buf) == -EBADFD,
           "TUNGETIFF before TUNSETIFF");
     CHECK(k.node->ops->ioctl(&fds[0], TUNGETFEATURES, (uintptr_t)&word) == 0 &&
@@ -500,7 +502,8 @@ static void check_ring(void)
     uint32_t i;
     int ok = 1;
 
-    CHECK(k.node->ops->poll(&fds[0], POLLIN | POLLOUT, &wq) == POLLOUT && wq == &t->wq,
+    CHECK(k.node->ops->poll(&fds[0], POLLIN | POLLOUT, &wq) == POLLOUT &&
+              wq == &((struct tap_file *)fds[0].priv)->wq,
           "an empty ring is writable and not readable");
     for (i = 0; i < TAP_RING; i++) {
         ok &= tap_ops.tx(t, frame_of((uint16_t)(60 + i % 1000), (uint8_t)i),

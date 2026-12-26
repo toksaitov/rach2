@@ -116,15 +116,19 @@ the owner of the description is sent a signal when
 can be read or written.
 A pipe or a FIFO, a socket, the console and either end of a pseudo-terminal,
 an event device, an inotify descriptor, a virtio port,
-.Pa /dev/rtc
-and
-.Pa /dev/random
-take it; for any other file the bit is passed over.
+.Pa /dev/rtc ,
+.Pa /dev/random ,
+.Pa /dev/net/tun
+and a
+.Pa /dev/fuse
+that serves a mount take it; for any other file the bit is passed over.
 Input, and the end of it, send one each time some comes.
 Room to write sends one at each read of a pipe, and for the others only after
 a write that found no room for all its bytes, so that a handler may write.
 A terminal without an owner is given one, its foreground process group, or the
-calling process when it has none, as a pseudo-terminal's master.
+calling process when it has none, as a pseudo-terminal's master and
+.Pa /dev/net/tun
+are.
 Any other file sends nothing until
 .Dv F_SETOWN
 gives it an owner.
@@ -607,7 +611,13 @@ would change
 of an append-only file; or
 .Dv F_SETPIPE_SZ
 would grow a pipe past one of the three limits its entry names, for a
-caller without privilege.
+caller without privilege; or
+.Dv F_SETFL
+would set
+.Dv O_ASYNC
+of a
+.Pa /dev/fuse
+that no mount uses yet.
 .It Bq Er ENOTTY
 .Dv F_SETFL
 would set

@@ -203,6 +203,14 @@ of no bytes returns 0 and sends nothing, as Linux's.
 .Xr poll 2
 reports the descriptor readable while a frame waits and always
 writable.
+With
+.Dv O_ASYNC
+.Pq Xr fcntl 2 ,
+set before
+.Dv TUNSETIFF
+or after it, the descriptor's owner, the caller if it has none, is sent a
+signal for each frame that comes and when the interface goes with its
+network namespace.
 .Pp
 When the last descriptor of the open closes, the interface loses its
 carrier and its queued frames and, unless
@@ -381,6 +389,7 @@ is not.
 .El
 .Sh SEE ALSO
 .Xr ifconfig 1 ,
+.Xr fcntl 2 ,
 .Xr ioctl 2 ,
 .Xr kvm 4 ,
 .Xr vhost-net 4 ,

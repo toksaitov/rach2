@@ -599,7 +599,7 @@ KVM:
 Calls and `/proc`:
 
 * When the master of a pseudo-terminal closes, the group in the foreground is sent `SIGHUP` and `SIGCONT` at once, with the session's leader, where Linux sends the group its two when the leader ends. A program that outlives its shell there is ended a moment sooner. The installed system tells the leader only when it is in that group.
-* The signal of `O_ASYNC` tells the end of a connection as input (`POLL_IN`), where Linux may say `POLL_HUP`, and `/dev/fuse` and a tap device send none. The installed system sends none at all.
+* The signal of `O_ASYNC` tells the end of a connection as input (`POLL_IN`), where Linux may say `POLL_HUP`. The installed system sends no signal for `O_ASYNC`.
 
 ### Repaired on the last night
 

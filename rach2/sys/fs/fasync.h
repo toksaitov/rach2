@@ -34,8 +34,11 @@ int fasync_on(const struct open_file *ofd);
  * Turn O_ASYNC of the description of `e` on or off. A signal set by F_SETSIG
  * then names `fd`, the caller's number for it. A terminal whose description has
  * no owner gets one, its foreground group or else the calling process, as
- * Linux's __tty_fasync gives. Returns 0, -ENOTTY for an object that sends none
- * (`fasync_has`) or a terminal hung up since the open, or -ENOMEM. May sleep.
+ * Linux's __tty_fasync gives, and a tap device the calling process, as its
+ * tun_chr_fasync. Returns 0, -ENOTTY for an object that sends none
+ * (`fasync_has`) or a terminal hung up since the open, -EPERM for a /dev/fuse
+ * that serves no mount yet, whose queue is not settled before
+ * (`device_clone`), or -ENOMEM. May sleep.
  */
 int32_t fasync_set(struct fd_entry *e, int fd, int on);
 
