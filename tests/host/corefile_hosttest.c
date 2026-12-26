@@ -1902,6 +1902,15 @@ int procfs_held_pid(const struct synth_owner *own)
     return own->kept ? own->node[2] : -1;
 }
 
+/** No watch is on a file of a process, so its number is as it stands. */
+int procfs_watch_ino(const struct vpath *vp, const struct synth_owner *own, uint64_t *ino)
+{
+    (void)vp;
+    (void)own;
+    (void)ino;
+    return 0;
+}
+
 /** No model descriptor is open on fdinfo. */
 int procfs_fdinfo_access(const struct fd_entry *e, int use_real)
 {

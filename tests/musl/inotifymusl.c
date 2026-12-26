@@ -35,12 +35,14 @@
  * The reads and writes of a FIFO and of a device are told to its own watches
  * and not to its directory's, and a pseudo-terminal's master tells nothing.
  * Those of a file of /proc or /sys, and the reads of a directory there, are
- * told to both, as on a disk. A truncation by path and a change of attributes,
- * by the file's own path, a symbolic link or the link of /proc/self/fd, are
- * told to the directory the file is in under its name there, and then to the
- * file. execve tells of the open and the reads of a script and of its program,
- * of the script's close and, once the process that runs it ends, of the
- * program's.
+ * told to both, as on a disk. The watches in /proc of a process that ended hear
+ * of the descriptors that were open there and nothing of the next process with
+ * its number, whose directory is watched anew. A truncation by path and a
+ * change of attributes, by the file's own path, a symbolic link or the link of
+ * /proc/self/fd, are told to the directory the file is in under its name there,
+ * and then to the file. execve tells of the open and the reads of a script and
+ * of its program, of the script's close and, once the process that runs it
+ * ends, of the program's.
  *
  * inotify_init made with inline assembly
  * leaves the caller's EBX, which i386 code keeps its global offset table in, as
@@ -60,10 +62,13 @@
  * each check `checks` lists; a failure leaves the checks after it not run.
  */
 
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <mqueue.h>
 #include <poll.h>
+#include <sched.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -179,6 +184,7 @@ enum {
     DEVICE_USED,
     TABLE_USED,
     QUEUE_USED,
+    PROCESS_ENDED,
     CUT_BY_PATH,
     CHANGED_BY_LINK,
     PROGRAM_RUN,
@@ -238,6 +244,7 @@ static const struct {
     {"device-used", "devices read and written"},
     {"table-used", "files and a directory of /proc and /sys read and written"},
     {"queue-used", "a message queue read, removed and closed"},
+    {"process-ended", "the directory of a process that ended, whose number another has"},
     {"cut-by-path", "a file truncated by its path and by a link"},
     {"changed-by-link", "a file whose attributes are changed through a link"},
     {"program-run", "a script and its program run by execve"},
@@ -1198,6 +1205,96 @@ static int queue_used(int fd)
     return expect_as(fd, w, COUNT(w), QUEUE_USED, NAMED);
 }
 
+/** Have the next process take the number `pid`: 0, or -1 with errno. */
+static int number_next(pid_t pid)
+{
+    char last[16];
+    int f = open("/proc/sys/kernel/ns_last_pid", O_WRONLY), n, rc;
+
+    if (f < 0) {
+        return -1;
+    }
+    n = snprintf(last, sizeof last, "%d", (int)pid - 1);
+    rc = write(f, last, (size_t)n) == n ? 0 : -1;
+    close(f);
+    return rc;
+}
+
+/** A process that waits to be killed, with the number `pid` unless that is 0,
+ * asked for again when another process takes it first: its number, or -1 with
+ * errno. It shares the descriptors, so that a close here is the last. */
+static pid_t waiting(pid_t pid)
+{
+    pid_t made;
+    int tries;
+
+    for (tries = 0; tries < 100; tries++) {
+        if (pid != 0 && number_next(pid) != 0) {
+            return -1;
+        }
+        made = (pid_t)syscall(SYS_clone, CLONE_FILES | SIGCHLD, 0, 0, 0, 0);
+        if (made == 0) {
+            for (;;) {
+                pause();
+            }
+        }
+        if (made < 0 || pid == 0 || made == pid) {
+            return made;
+        }
+        kill(made, SIGKILL);
+        waitpid(made, NULL, 0);
+    }
+    errno = EAGAIN;
+    return -1;
+}
+
+/** On the instance `fd`, the directory in /proc of a process and its comm are
+ * watched, and comm is opened. The process ends and another takes its number,
+ * whose comm is read: the watches hear nothing of that, a watch of the same
+ * path is a new one, and the close of the old descriptor is told to the old
+ * ones. A caller that may not choose a process's number is not judged.
+ * Returns 0, or 1 once the failure is reported. */
+static int process_ended(int fd)
+{
+    static const struct want w[] = {{1, IN_OPEN, "comm"},          {2, IN_OPEN, ""},
+                                    {3, IN_OPEN, "comm"},          {3, IN_CLOSE_NOWRITE, "comm"},
+                                    {1, IN_CLOSE_NOWRITE, "comm"}, {2, IN_CLOSE_NOWRITE, ""}};
+    char dir[32], comm[40], name[16];
+    pid_t pid = waiting(0), next;
+    int early, late = -1, ok, why;
+
+    snprintf(dir, sizeof dir, "/proc/%d", (int)pid);
+    snprintf(comm, sizeof comm, "%s/comm", dir);
+    ok = pid > 0 && inotify_add_watch(fd, dir, IN_ALL_EVENTS) == 1 &&
+         inotify_add_watch(fd, comm, IN_ALL_EVENTS) == 2;
+    early = open(comm, O_RDONLY);
+    why = errno;
+    if (pid > 0) {
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+    }
+    errno = why;
+    if (!ok || early < 0) {
+        return fail(PROCESS_ENDED);
+    }
+    next = waiting(pid);
+    if (next < 0 && (errno == EACCES || errno == EPERM)) {
+        printf("inotifymusl: process-ended: not judged: no right to choose a number\n");
+        close(early);
+        return 0;
+    }
+    ok = next == pid && (late = open(comm, O_RDONLY)) >= 0 && read(late, name, sizeof name) > 0 &&
+         close(late) == 0 && inotify_add_watch(fd, dir, IN_ALL_EVENTS) == 3 &&
+         (late = open(comm, O_RDONLY)) >= 0 && close(late) == 0 && close(early) == 0;
+    why = errno;
+    if (next > 0) {
+        kill(next, SIGKILL);
+        waitpid(next, NULL, 0);
+    }
+    errno = why;
+    return ok ? expect_as(fd, w, COUNT(w), PROCESS_ENDED, NAMED) : fail(PROCESS_ENDED);
+}
+
 /** Make the file "p/a" and the symbolic link "p/s/k" to it, and watch "p", the
  * file and "p/s" on the instance `fd` as 1, 2 and 3: the file's descriptor, or
  * -1 with errno. */
@@ -1376,8 +1473,8 @@ static int ends(void)
            alone(removed_order, REMOVED_ORDER) || alone(two_names, TWO_NAMES) ||
            alone(fifo_used, FIFO_USED) || alone(device_used, DEVICE_USED) ||
            alone(table_used, TABLE_USED) || alone(queue_used, QUEUE_USED) ||
-           alone(cut_by_path, CUT_BY_PATH) || alone(changed_by_link, CHANGED_BY_LINK) ||
-           alone(program_run, PROGRAM_RUN);
+           alone(process_ended, PROCESS_ENDED) || alone(cut_by_path, CUT_BY_PATH) ||
+           alone(changed_by_link, CHANGED_BY_LINK) || alone(program_run, PROGRAM_RUN);
 }
 
 int main(int argc, char **argv)

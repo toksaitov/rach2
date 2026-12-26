@@ -3289,6 +3289,17 @@ int procfs_held_pid(const struct synth_owner *own)
     return own->kept && own->serial == proc.serial ? own->node[2] : -1;
 }
 
+/** Put the kept owner's lifetime into the number, as procfs.c does; no other
+ * node of the rows is a process's. */
+int procfs_watch_ino(const struct vpath *vp, const struct synth_owner *own, uint64_t *ino)
+{
+    (void)vp;
+    if (own) {
+        *ino |= own->serial << 32;
+    }
+    return 0;
+}
+
 /** The model caller is the only member of its thread group. */
 int procfs_same_group(int pid)
 {

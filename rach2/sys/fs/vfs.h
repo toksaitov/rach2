@@ -2729,8 +2729,8 @@ int vfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st);
 /** The inode number of `node` of `mnt`, which the caller holds, into `*ino`:
  * `getattr`'s, but with no request to a program that serves the mount, whose
  * last word for it is the answer (`known_ino`), and of /proc and /sys, whose
- * `getattr` has none, stat's (`synth_node_ino`). 0, or a negative number for
- * one that is not known. May sleep. */
+ * `getattr` has none, the one inotify knows it by (`synth_node_ino`). 0, or a
+ * negative number for one that is not known. May sleep. */
 int vfs_node_ino(struct vfs_mount *mnt, void *node, uint64_t *ino);
 /** The type's setattr of the fields `what` gives: 0, -EBUSY for a size change
  * of a file that backs a loop device, whose length is the device's, -EROFS for

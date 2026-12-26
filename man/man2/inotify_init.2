@@ -167,6 +167,9 @@ or
 are reported to both, with its opens, its closes and the listings of a
 directory there, but nothing is reported when the kernel changes a value that
 such a file shows.
+A watch in
+.Pa /proc/ Ns Ar pid
+is of the process that has the number then, and hears nothing of the next one.
 A program that
 .Xr execve 2
 runs is opened and read by the call, and closed when the last process that
@@ -176,9 +179,12 @@ Where Linux differs: a few files of
 .Pa /sys
 report an
 .Dv IN_MODIFY
-when the kernel changes what they show, and a watch of a file or a directory of
+when the kernel changes what they show, and the close of a file of
 .Pa /proc/ Ns Ar pid
-hears nothing of the next process with that number.
+that was opened before any watch was on
+.Pa /proc ,
+and whose process has ended since, is not reported to the watches of the next
+process with that number.
 .Pp
 The removal of a cgroup2 group does not end the watches of its directory and
 its files, on Linux too: they hear of the last closes of what was open, and go

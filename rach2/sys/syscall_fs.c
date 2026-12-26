@@ -12891,18 +12891,17 @@ static int32_t synth_stat_ref(const struct vfs_ref *ref, const struct vpath *vp,
 int synth_node_ino(const struct vfs_ref *ref, uint64_t *ino)
 {
     const struct synth_owner *own = vfs_proc_dir_owner(ref);
+    const struct vpath *vp = vfs_synth_vpath(ref->mnt, ref->node);
     struct kstat st;
-    int32_t rc;
+    int32_t rc = 0;
 
     if (own) {
         *ino = own->ino;
-        return 0;
-    }
-    rc = synth_stat_node(vfs_synth_vpath(ref->mnt, ref->node), &st, 1, 0);
-    if (rc == 0) {
+    } else {
+        rc = synth_stat_node(vp, &st, 1, 0);
         *ino = st.st_ino;
     }
-    return rc;
+    return rc == 0 ? procfs_watch_ino(vp, own, ino) : rc;
 }
 
 /** Whether the synthetic node `vp` is a block device, a disk or a loop
@@ -16010,9 +16009,9 @@ long sys_access(isr_params_t *params)
 
 /** The errno of a watch of the synthetic node `vp`, of which `own` is the kept
  * owner or NULL: -ENOTDIR for no directory where the caller asks for one with
- * `dir`, then that of a caller that may not read it, or 0 with its inode's
- * number in `*ino` and whether it is a directory in `*isdir`. A last link was
- * followed with `follow`. */
+ * `dir`, then that of a caller that may not read it, or 0 with the number that
+ * inotify knows it by (`procfs_watch_ino`) in `*ino` and whether it is a
+ * directory in `*isdir`. A last link was followed with `follow`. */
 static int32_t watch_synth(const struct vpath *vp, const struct synth_owner *own, int follow,
                            int dir, uint64_t *ino, int *isdir)
 {
@@ -16022,7 +16021,8 @@ static int32_t watch_synth(const struct vpath *vp, const struct synth_owner *own
     if (own) {
         *ino = own->ino;
         *isdir = 1;
-        return proc_held_dir_permission(vp, own, CRED_R, 0);
+        rc = proc_held_dir_permission(vp, own, CRED_R, 0);
+        return rc == 0 ? procfs_watch_ino(vp, own, ino) : rc;
     }
     rc = synth_stat(vp, &s, follow);
     if (rc == 0) {
@@ -16032,7 +16032,7 @@ static int32_t watch_synth(const struct vpath *vp, const struct synth_owner *own
                             : cred_access_bits((uint32_t)s.st_uid, (uint32_t)s.st_gid,
                                                s.st_mode & 0777u, CRED_R, 0);
     }
-    return rc;
+    return rc == 0 ? procfs_watch_ino(vp, NULL, ino) : rc;
 }
 
 /**

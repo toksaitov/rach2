@@ -42,10 +42,21 @@ void procfs_put_u64(struct procfs_text *t, uint64_t v);
 int proc_held_dir_permission(const struct vpath *vp, const struct synth_owner *own, int want,
                              int real);
 
-/** The inode number that stat reports of the node of /proc or /sys in `ref`,
- * which the caller holds, a device's link of /sys taken for the directory it
- * leads to, into `*ino`: 0, or a negative errno for one that is gone. May
- * sleep. In syscall_fs.c. */
+/** Put into the high word of `*ino`, the number that stat reports of the /proc
+ * node `vp`, the lifetime of the process or thread the node is of (`serial`,
+ * proc/process.h), taken from `own`, the kept owner of a held directory, when
+ * it is not NULL: 0, or -ENOENT when there is no such process. The numbers of
+ * /proc have 32 bits and pass to the next process with the pid, so inotify
+ * keeps a watch by this one, which does not, as Linux keeps it by an inode that
+ * is the process's own. A node of no process, and those of /proc/PID/net, which
+ * all processes share, keep the number they have. */
+int procfs_watch_ino(const struct vpath *vp, const struct synth_owner *own, uint64_t *ino);
+
+/** The number by which inotify knows the node of /proc or /sys in `ref`, which
+ * the caller holds, into `*ino`: the one that stat reports, a device's link of
+ * /sys taken for the directory it leads to, and of a process's node with the
+ * process's lifetime (`procfs_watch_ino`). 0, or a negative errno for one that
+ * is gone. May sleep. In syscall_fs.c. */
 int synth_node_ino(const struct vfs_ref *ref, uint64_t *ino);
 
 /* st_dev for /proc nodes, distinct from KRFFS (0) and devfs (DEVFS_FSID). */

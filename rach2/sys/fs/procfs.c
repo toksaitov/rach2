@@ -10948,6 +10948,22 @@ static int procfs_serial(int pid, uint64_t *serial)
     return p != NULL;
 }
 
+int procfs_watch_ino(const struct vpath *vp, const struct synth_owner *own, uint64_t *ino)
+{
+    uint64_t serial;
+    int node[4];
+
+    if (own) {
+        serial = own->serial;
+    } else if (!procfs_node_of(vp, 0, node)) {
+        return 0;
+    } else if (!procfs_serial(procfs_resolve_id(vp), &serial)) {
+        return -ENOENT;
+    }
+    *ino |= serial << 32;
+    return 0;
+}
+
 void procfs_owner_chown(const struct vpath *vp, const struct synth_owner *held, uint32_t uid,
                         uint32_t gid)
 {
