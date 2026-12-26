@@ -872,7 +872,11 @@ first touch.
 .Dv MAP_LOCKED
 locks a new mapping as
 .Fn mlock
-would, but waits for no memory and leaves out what finds none.
+would, but waits for no memory and leaves out what finds none, as
+.Dv MAP_POPULATE
+and a new mapping under
+.Dv MCL_FUTURE
+do.
 The bytes locked are VmLck of
 .Pa /proc/PID/status
 and the Locked line of each locked region in
