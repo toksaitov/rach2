@@ -1435,16 +1435,37 @@ endif
 # zeros and writes them, which the wide cases' disk reservation counts. Its
 # prerequisites are the sealed root's, since the manifest is the same.
 INSTALLER_EXT2 = $(IMAGES_DIR)/installer-root.ext2
-# The same root of the other types, which nix/boot/check.py puts in its place.
-INSTALLER_EXTS = $(INSTALLER_EXT2) $(IMAGES_DIR)/installer-root.ext3 \
-                 $(IMAGES_DIR)/installer-root.ext4
-$(INSTALLER_EXTS): $(FS_DEMO_IMAGES) $(DEMO_CREDS) krffs/manifests/rach2-metal-disk.manifest \
+# The same root of the types with a journal, which nix/boot/check.py,
+# nix/boot/release_check.py, tests/system/generations/check.py and the user
+# test's disk.py write over it on a copy of the installer's disk, and so in the
+# same 64 MiB. The journal takes 4 MiB of them, ext4 keeps one block in fifty
+# for the nodes of its extent trees, and the checks add e2fsck, so this root is
+# staged without the source trees in /src, over half of what the ext2 one holds,
+# which none of them reads. Each tree gives way to the files of it that
+# tools/inspect/setid.allow requires of a root of this manifest: its guest.mk,
+# and the kernel's syscall.c. The filtered manifest keeps its name, by which
+# the set-id guard finds those declarations, and is rewritten only when it
+# changes.
+INSTALLER_JOURNALED = $(IMAGES_DIR)/installer-root.ext3 $(IMAGES_DIR)/installer-root.ext4
+INSTALLER_NOSRC_MANIFEST = $(IMAGES_DIR)/installer-nosrc/rach2-metal-disk.manifest
+$(INSTALLER_NOSRC_MANIFEST): krffs/manifests/rach2-metal-disk.manifest tests/system/suites.mk
+	@mkdir -p $(@D)
+	@awk '$$1 == "tree" && index($$3, "/src/") == 1 { \
+	          print "file", $$2, $$3 "/guest.mk", $$4 "/guest.mk"; \
+	          if ($$4 == "rach2") print "file", $$2, $$3 "/sys/syscall.c", $$4 "/sys/syscall.c"; \
+	          next } \
+	      { print }' $< > $@.new
+	@if cmp -s $@.new $@; then rm -f $@.new; else mv $@.new $@; fi
+$(INSTALLER_JOURNALED): $(INSTALLER_NOSRC_MANIFEST)
+$(INSTALLER_EXT2) $(INSTALLER_JOURNALED): $(FS_DEMO_IMAGES) $(DEMO_CREDS) \
+                   krffs/manifests/rach2-metal-disk.manifest \
                    $(MANIFEST_DEPS_rach2_metal_disk) $(MAN_ALL) \
                    tools/image/mkext2.sh $(IMAGE_TOOLS) | preflight krffs rach2 utils \
                    check-busybox check-tcc check-pdpmake check-setid check-dropbearmulti \
                    check-e2fsck kbd libtsm sox_ng hostap iw ports/doom term unifont
 	sh tools/image/mkext2.sh --type $(patsubst .%,%,$(suffix $@)) \
-	    krffs/manifests/rach2-metal-disk.manifest $@ 64 16384 24576
+	    $(if $(filter %.ext2,$@),krffs/manifests/rach2-metal-disk.manifest,$(INSTALLER_NOSRC_MANIFEST)) \
+	    $@ 64 16384 24576
 INSTALLER_DISK = $(IMAGES_DIR)/installer-test.disk
 # The disk's layout is in its recipe here, so the recipe's file is a
 # prerequisite.
