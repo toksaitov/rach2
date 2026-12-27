@@ -9,6 +9,14 @@
 #include "network/socket/sockfilter.h"
 #include "mm/usercopy.h"
 
+/** Clear `s` to a new stream, whose buffers have the sizes a machine's do. */
+static void sock_clear(struct socket *s)
+{
+    k_memset(s, 0, sizeof(*s));
+    s->rcvbuf = tcp_rmem[1];
+    s->sndbuf = tcp_wmem[1];
+}
+
 /** The test's tick count, which its timers run by. */
 uint64_t tick_count(void)
 {

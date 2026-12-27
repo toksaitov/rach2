@@ -108,6 +108,8 @@ case musl/textbusymusl root:krffs stage:musl/statushelper -- musl/textbusymusl h
 # Left out: the framebuffer's row, which the case that follows runs alone.
 case musl/smptlbmusl alone -- musl/smptlbmusl
 case musl/tcpreadymusl alone -- musl/tcpreadymusl
+# It sets the machine's bound on TCP's memory for some seconds.
+case musl/tcpgrowmusl alone -- musl/tcpgrowmusl
 case musl/urgmusl -- musl/urgmusl
 case musl/sigiomusl -- musl/sigiomusl
 case musl/threadscaling ids:1000 alone -- musl/threadscaling

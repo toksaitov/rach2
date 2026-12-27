@@ -7355,6 +7355,39 @@
       "native": {"plan": "native", "fixtures": [{"fixture": "workspace"}]}
     },
     {
+      "case_id": "guest.default.tcpgrowmusl",
+      "behavior": "The send and receive buffers of a TCP connection grow as Linux's do, within tcp_wmem, tcp_rmem and tcp_mem, and keep a size a program set.",
+      "units": ["default", "musl/tcpgrowmusl"],
+      "domain": "guest",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": [], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}, "qemu": {"kernel": "kernel", "initrd": "test-image", "disks": [], "cpu": "max", "processors": 2, "memory_bytes": 134217728, "firmware": "direct", "devices": ["virtio-net-pci"], "boot_options": []}},
+      "execution": {"program": "tcpgrowmusl", "stdin": null, "role": "ordinary", "privileges": "any", "isolation": [], "children": "reaped", "cleanup": "the probe removes what it made"},
+      "assertions": [
+        {"assertion_id": "sizes", "checks": "a new socket has the second values of tcp_wmem and tcp_rmem, and a connection a larger send buffer, within the third", "source": "program"},
+        {"assertion_id": "both", "checks": "two processes that each write before they read get rid of what one send buffer may hold, 2 MiB at most, in each direction, and read each other's bytes in order", "source": "program"},
+        {"assertion_id": "streams", "checks": "four streams of 12 MiB at once arrive in order, and a fast reader's receive buffer grows, within tcp_rmem's third value", "source": "program"},
+        {"assertion_id": "kept", "checks": "sizes set by SO_SNDBUF and SO_RCVBUF stay, and bound the bytes sent to a peer that reads nothing", "source": "program"},
+        {"assertion_id": "poll", "checks": "a socket that poll says is writable takes a write of 8 KiB whole, at each size its buffer grows to", "source": "program"},
+        {"assertion_id": "fixed", "checks": "with tcp_moderate_rcvbuf at 0 no receive buffer grows", "source": "program"},
+        {"assertion_id": "bound", "checks": "sixteen connections nobody reads take no more pages than tcp_mem's third value and a few each, and all their bytes arrive once their peers read", "source": "program"},
+        {"assertion_id": "files", "checks": "tcp_rmem gives three numbers with tabs between and takes one or three, and 0, a minus and a tcp_moderate_rcvbuf of 256 are refused", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 120000000, "ceiling_us": 600000000}, "stages": {"boot": {"floor_us": 1000000, "initial_us": 60000000, "ceiling_us": 300000000}}},
+      "resources": {"cpu_millis": 2000, "cpu_ceiling_millis": 2000, "memory_bytes": 268435456, "disk_bytes": 0, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "tcpgrowmusl", "node": "tests/musl/tcpgrowmusl", "per_architecture": true},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "etude-guest", "node": "tools/etude/guest/etude-guest", "per_architecture": true},
+        {"name": "test-image", "node": "images/test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "native", "fixtures": [{"fixture": "workspace"}]}
+    },
+    {
       "case_id": "guest.default.devwatchmusl",
       "behavior": "inotify reports the opens and the last closes of device nodes, in /dev and made by mknod, to their own watches and their directories'.",
       "units": ["default", "musl/devwatchmusl"],
