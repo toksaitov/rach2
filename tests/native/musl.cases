@@ -102,6 +102,7 @@ case musl/statfsmusl root:ext2-dir ipcns -- musl/statfsmusl
 case musl/statmusl root:krffs -- musl/statmusl
 case musl/statxmusl root:krffs -- musl/statxmusl
 case musl/suidmusl root:ext2-dir ids:1000 -- musl/suidmusl
+case musl/tcpfullmusl -- musl/tcpfullmusl
 case musl/tcpsendrecv peer:echo -- musl/tcpsendrecv
 case musl/textbusymusl root:krffs stage:musl/statushelper -- musl/textbusymusl helper=/statushelper
 # Left out: the framebuffer's row, which the case that follows runs alone.
