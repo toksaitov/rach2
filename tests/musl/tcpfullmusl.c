@@ -279,7 +279,7 @@ static void alarm_in(long ms)
 static int write_out(int s, long alarm_ms, ssize_t *first)
 {
     ssize_t n;
-    int i, error = 0;
+    int i, error;
 
     for (i = 0; i < 64; i++) {
         alarm_in(alarm_ms);
@@ -455,12 +455,17 @@ struct writer {
     ssize_t got;
 };
 
-/** Write WHOLE bytes of the writer's value in one call. */
+/** Write WHOLE bytes of the writer's value in one call; without the memory for
+ * them, -1. */
 static void *write_same(void *arg)
 {
     struct writer *w = arg;
     char *mine = malloc(WHOLE);
 
+    if (!mine) {
+        w->got = -1;
+        return NULL;
+    }
     memset(mine, w->byte, WHOLE);
     w->got = write(w->fd, mine, WHOLE);
     free(mine);
@@ -556,6 +561,10 @@ int main(int argc, char **argv)
 
     many = mmap(NULL, MANY, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     data = malloc(WHOLE);
+    if (many == MAP_FAILED || !data) {
+        printf("TCPFULLMUSL FAIL: no memory\n");
+        return 1;
+    }
     for (i = 0; i < WHOLE; i++) {
         data[i] = byte_at(i);
     }
