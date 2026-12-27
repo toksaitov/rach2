@@ -142,4 +142,14 @@ static __inline__ int refusal_wait_work(uint64_t *since)
     return again;
 }
 
+/** `refusal_wait` without a limit, for a call that has made what would stay
+ * behind its error, as the file of an open: 1 once it has waited, past a
+ * SIGKILL too, as Linux's allocator waits, and 0 for a victim of the OOM killer
+ * and when the call was refused nothing, so that an -ENOMEM that a file
+ * system's daemon answers stands. */
+static __inline__ int refusal_wait_made(void)
+{
+    return current_proc && current_proc->call_refused && refusal_wait_work(NULL);
+}
+
 #endif
