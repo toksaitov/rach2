@@ -20,6 +20,10 @@
  * controller has one command ring and this driver keeps one command in
  * flight on it. A second device on the same controller waits at its port.
  * The class drivers' commands take the same turn (`enumerating`).
+ *
+ * A step that finds no memory is made again at a later pass (`memory_again`),
+ * where Linux's hub thread sleeps in its allocator: the passes complete the
+ * requests of the USB disks, on which reclaim may wait for its own writes.
  */
 
 #include "core.h"
@@ -115,6 +119,12 @@ void class_sleep(int (*done)(void *), void *arg);
  * refused: Linux's four tries of a port. */
 #define ADDRESS_TRIES 4
 
+/* How long a device being brought up waits for memory in all, from the first
+ * step that found none, as long as a system call waits (`mem_call_wait`), and
+ * the time between two tries of the step. */
+#define MEMORY_MS     4000u
+#define MEMORY_TRY_MS 10u
+
 /* Where a device is in its enumeration. */
 #define ST_FREE         0
 #define ST_SETTLING     1
@@ -163,6 +173,17 @@ void class_sleep(int (*done)(void *), void *arg);
 /* A device of another kind than HID has its strings read, `hid_step` the
  * one asked for, before its driver takes it. */
 #define ST_STRINGS      27
+/* The bulk or interrupt IN endpoint of a stick or a hub, or of a HID device's
+ * first interface, is to be opened (ST_OPEN_IN), and then a stick's OUT
+ * endpoint (ST_OPEN_OUT). */
+#define ST_OPEN_IN      28
+#define ST_OPEN_OUT     29
+/* The hub driver found no memory for a hub whose strings are read, and is
+ * handed it again. */
+#define ST_ATTACH       30
+/* A step of a HID device's setup, `hid_step`, found no memory, and is made
+ * again. */
+#define ST_HIDAGAIN     31
 
 /* The steps of ST_HIDSETUP, in their order: the device's strings, then the
  * requests of each interface, from HS_IDLE to HS_PROTOCOL. */
@@ -273,6 +294,7 @@ struct class_fn {
     struct usb_cfg *cfg;
     int excluded; /* an interface of it is the HID, hub or storage driver's */
     int attached; /* `attach` returned 0 */
+    int refused;  /* `attach` returned an error, and is called no more */
     int detached; /* `detach` was called */
     int eps;      /* how many `ep` has */
     struct class_endpoint *ep;
@@ -349,8 +371,8 @@ struct usb_hid_if {
     /* Its reports handed to `hid_report`, for /proc/usb. */
     uint32_t reports;
     /* The last report, in `report` or, for a report longer, in
-     * `long_report` of `long_cap` bytes from the heap; `report_at` is the
-     * one the transfer outstanding fills. */
+     * `long_report` of `long_cap` bytes from the heap, -1 while none could be
+     * had; `report_at` is the one the transfer outstanding fills. */
     uint8_t *report_at;
     uint8_t *long_report;
     int long_cap;
@@ -399,6 +421,12 @@ struct usb_device_state {
     int closing_asked;
     /* Said once, so a device waiting for a slot does not say so every pass. */
     int waiting_said;
+    /* A step found no memory (`memory_again`): whether it is to be made again,
+     * the `core_ms` of the next try, and the one of the last, 0 while no step
+     * has found none. */
+    int memory_wait;
+    uint32_t memory_at;
+    uint32_t memory_by;
     /* A command whose result must be consumed before the device closes. */
     int abandoned;
     uint32_t short_by; /* bytes the last control transfer came back short */
@@ -918,6 +946,69 @@ static int expired(const struct usb_device_state *d)
 
 static void subtree_gone(int hub);
 static void fn_gone_all(struct usb_device_state *d);
+static const char *path_of(const struct usb_device_state *d);
+
+/**
+ * Whether the step of `d` that has just found no memory is to be made again, as
+ * it is MEMORY_TRY_MS later (`memory_due`): 0 once MEMORY_MS have passed since
+ * the first step of `d` that found none, for the caller to say what `d` goes
+ * without. The step has changed nothing or can be made twice.
+ *
+ * Nothing sleeps and nothing is held between the tries, since a USB disk may
+ * need it for a write that reclaim waits for: not the passes' mutex, nor, with
+ * `lend`, the command ring, which `memory_due` takes again. Without `lend` the
+ * device has been reset and not addressed, and no other may be until it is.
+ */
+static int memory_again(struct usb_device_state *d, int lend)
+{
+    if (d->memory_by == 0) {
+        d->memory_by = core_ms + MEMORY_MS;
+        d->memory_by += d->memory_by == 0; /* 0 says that no step found none */
+        klog(KLOG_INFO, "usb", "device: port %s: waiting for memory", path_of(d));
+    }
+    if ((int32_t)(core_ms - d->memory_by) >= 0) {
+        return 0;
+    }
+    d->memory_wait = 1;
+    d->memory_at = core_ms + MEMORY_TRY_MS;
+    if (lend && enumerating[bus_of(d)] == d->index) {
+        enumerating[bus_of(d)] = -1;
+    }
+    return 1;
+}
+
+/** Whether a step of `d`, which is being enumerated, may be made: not while
+ * `d` waits for memory (`memory_again`), nor after that before the command ring
+ * is its own again. A step after a wait has its whole time. */
+static int memory_due(struct usb_device_state *d)
+{
+    if (!d->memory_wait) {
+        return 1;
+    }
+    if ((int32_t)(core_ms - d->memory_at) < 0) {
+        return 0;
+    }
+    if (enumerating[bus_of(d)] != d->index) {
+        if (enumerating[bus_of(d)] >= 0 || !xhci_command_free(d->hc)) {
+            return 0;
+        }
+        enumerating[bus_of(d)] = d->index;
+    }
+    d->memory_wait = 0;
+    arm(d);
+    return 1;
+}
+
+/** `memory_again` for a step that began by taking the answer of a control
+ * transfer, which it takes again. */
+static int answer_again(struct usb_device_state *d)
+{
+    if (!memory_again(d, 1)) {
+        return 0;
+    }
+    d->have_control = 1; /* `control` still has it */
+    return 1;
+}
 
 /* The bytes of a device's path (`path_text`), its terminator among them. */
 #define DEVICE_PATH_MAX (USB_TREE_TIERS * 3 + 4)
@@ -1161,6 +1252,20 @@ static int subtree_closing(int hub)
     return 0;
 }
 
+/** Remember port `port` as refused, a root port of `hc` for `owner` -1 and else
+ * one of the hub at entry `owner`, until what is plugged in there leaves. */
+static void port_refuse(struct xhci_ctrl *hc, int owner, int port)
+{
+    if (port < 0 || port >= 32) {
+        return;
+    }
+    if (owner >= 0) {
+        dev_at(owner)->refused |= (uint32_t)1u << port;
+    } else {
+        port_refused[xhci_number(hc)] |= (uint32_t)1u << port;
+    }
+}
+
 /**
  * Fail a device with `why` in the record and close its slot, retaining any
  * outstanding command; its class driver is told, and a hub's devices are
@@ -1198,13 +1303,7 @@ static void fail(struct usb_device_state *d, const char *why)
         subtree_gone(d->index);
     }
     hid_gone(d->index + 1);
-    if (d->port >= 0 && d->port < 32) {
-        if (d->owner >= 0) {
-            dev_at(d->owner)->refused |= (uint32_t)1u << d->port;
-        } else {
-            port_refused[bus_of(d)] |= (uint32_t)1u << d->port;
-        }
-    }
+    port_refuse(d->hc, d->owner, d->port);
     if (d->slot > 0 || d->abandoned) {
         d->state = ST_CLOSING;
         d->deadline = core_ms + STEP_MS;
@@ -1231,13 +1330,7 @@ static void unsupported(struct usb_device_state *d)
         enumerating[bus_of(d)] = -1;
     }
     hid_gone(d->index + 1);
-    if (d->port >= 0 && d->port < 32) {
-        if (d->owner >= 0) {
-            dev_at(d->owner)->refused |= (uint32_t)1u << d->port;
-        } else {
-            port_refused[bus_of(d)] |= (uint32_t)1u << d->port;
-        }
-    }
+    port_refuse(d->hc, d->owner, d->port);
     if (d->slot > 0) {
         d->state = ST_CLOSING;
         d->deadline = core_ms + STEP_MS;
@@ -2051,32 +2144,42 @@ static void fn_endpoint_open(struct class_fn *fs, int iface, const struct usb_en
 }
 
 /**
- * Attach each function of `d` a driver matched, its alternate setting zero
- * in use and its endpoints open. Returns how many drivers took theirs; a
- * driver that refused is called no more for that function.
+ * Attach each function of `d` a driver matched and has not been offered, its
+ * alternate setting zero in use and its endpoints open. Returns how many
+ * drivers have theirs, and sets `*waits` when one found no memory and is to be
+ * offered its function again (`memory_again`); a driver that refused is called
+ * no more for that function.
  */
-static int fn_attach_all(struct usb_device_state *d)
+static int fn_attach_all(struct usb_device_state *d, int *waits)
 {
-    int k, refused, attached = 0;
+    int k, rc, attached = 0;
 
+    *waits = 0;
     for (k = 0; d->cfg && k < d->cfg->functions; k++) {
         struct class_fn *fs = &d->cfg->fn[k];
 
-        if (!fs->f.driver) {
+        if (!fs->f.driver || fs->attached || fs->refused) {
+            attached += fs->attached;
             continue;
         }
         fs->f.gone = 0;
         fs->attached = 1; /* so that `attach` may submit */
-        refused = fs->f.driver->attach(&fs->f);
-        if (!refused) {
+        rc = fs->f.driver->attach(&fs->f);
+        if (rc == 0) {
             attached++;
             klog(KLOG_INFO, "usb", "device: port %s: interface %d: %s", path_of(d),
                  fs->f.interface[0].number, fs->f.driver->name);
-        } else {
-            fs->attached = 0;
-            klog(KLOG_INFO, "usb", "device: port %s: interface %d: %s refused it", path_of(d),
-                 fs->f.interface[0].number, fs->f.driver->name);
+            continue;
         }
+        fs->attached = 0;
+        if (rc == -ENOMEM && memory_again(d, 0)) {
+            *waits = 1;
+            continue;
+        }
+        fs->refused = 1;
+        klog(rc == -ENOMEM ? KLOG_WARN : KLOG_INFO, "usb",
+             "device: port %s: interface %d: %s refused it%s", path_of(d),
+             fs->f.interface[0].number, fs->f.driver->name, rc == -ENOMEM ? ": no memory" : "");
     }
     return attached;
 }
@@ -2328,6 +2431,17 @@ static int fn_matched(const struct usb_device_state *d)
         }
     }
     return 0;
+}
+
+/** How many functions of `d` have their driver. */
+static int fn_attached(const struct usb_device_state *d)
+{
+    int k, attached = 0;
+
+    for (k = 0; d->cfg && k < d->cfg->functions; k++) {
+        attached += d->cfg->fn[k].attached;
+    }
+    return attached;
 }
 
 /** Have the functions of `d` the class drivers matched attached once /sys
@@ -2723,20 +2837,31 @@ static void job_step(struct usb_device_state *d, struct class_fn *fs)
 /**
  * Attach the functions of the running device `d` the class drivers matched,
  * once /sys shows it or ATTACH_WAIT_MS has passed, and have /sys show the
- * drivers bound. A device of USB_KIND_CLASS whose drivers all refused is a
- * device with no driver here. Returns 0 while the attach waits or when `d`
- * was let go, 1 otherwise.
+ * drivers bound. A driver that found no memory is asked again, and the attach
+ * goes on until then; the functions attached work meanwhile. A device of
+ * USB_KIND_CLASS whose drivers all refused is a device with no driver here.
+ * Returns 0 while no function is attached and the attach waits, or when `d` was
+ * let go, 1 otherwise.
  */
 static int class_attach(struct usb_device_state *d)
 {
     struct usb_cfg *cfg = d->cfg;
+    int attached, waits;
 
     if (!usb_sysfs_published(d->index, running[d->index]) &&
         (int32_t)(core_ms - cfg->attach_by) < 0) {
         return 0;
     }
+    if (d->memory_wait && (int32_t)(core_ms - d->memory_at) < 0) {
+        return fn_attached(d) > 0;
+    }
+    d->memory_wait = 0;
+    attached = fn_attach_all(d, &waits);
+    if (waits) {
+        return attached > 0;
+    }
     cfg->attach_pending = 0;
-    if (fn_attach_all(d) > 0) {
+    if (attached > 0) {
         usb_sysfs_device_add(d->index); /* the drivers' links and bind uevents */
         return 1;
     }
@@ -3184,8 +3309,15 @@ static int command_result(struct usb_device_state *d, struct usb_command_result 
  */
 static void address_begin(struct usb_device_state *d)
 {
-    if (xhci_device_address(d->hc, d->slot) != 0) {
-        fail(d, "the device could not be addressed");
+    int rc = xhci_device_address(d->hc, d->slot);
+
+    if (rc == -ENOMEM && memory_again(d, 0)) {
+        d->ready_at = core_ms;
+        d->state = ST_RECOVERY; /* which comes back here, `d` having a slot */
+        return;
+    }
+    if (rc != 0) {
+        fail(d, rc == -ENOMEM ? "no memory for its slot" : "the device could not be addressed");
         return;
     }
     d->state = ST_ADDRESS;
@@ -3389,7 +3521,7 @@ static void report_ask(struct usb_device_state *d, int k)
     if (length > (int)sizeof(f->report) && length > f->long_cap) {
         kfree(f->long_report);
         f->long_report = (uint8_t *)kzalloc((size_t)length);
-        f->long_cap = f->long_report ? length : 0;
+        f->long_cap = f->long_report ? length : -1;
         if (!f->long_report) {
             return; /* no memory for its reports yet */
         }
@@ -3567,7 +3699,8 @@ static void hid_ids_of(const struct usb_device_state *d, int k, struct hid_ids *
     ids->interface = d->hid->info[k].number;
 }
 
-/** Queue the next feature read or write of the interface being set up. */
+/** Queue the next feature read or write of the interface being set up: 1 when
+ * it is out, 0 with none left, -1 when it could not be queued, or -ENOMEM. */
 static int hid_feature_request(struct usb_device_state *d, int number)
 {
     int need, size, len, value, write;
@@ -3579,7 +3712,7 @@ static int hid_feature_request(struct usb_device_state *d, int number)
     need = hid_output_size(d->index + 1, d->hid_if);
     data = hid_control_buffer(d, need);
     if (!data) {
-        return -1;
+        return -ENOMEM;
     }
     size = need > (int)sizeof(d->buffer) ? need : (int)sizeof(d->buffer);
     len = hid_setup_request(d->index + 1, d->hid_if, data, size, &value, &write);
@@ -3653,7 +3786,7 @@ static void string_take(struct usb_device_state *d, int step)
  * and for its interface `hid_if`, SET_IDLE with a duration of 0, as
  * Linux's usbhid sends it, its report descriptor, and SET_PROTOCOL to the
  * boot protocol. Returns 1 when the request is out, 0 when the step has
- * nothing to send, -1 when it could not be queued.
+ * nothing to send, -1 when it could not be queued, or -ENOMEM.
  */
 static int hid_request(struct usb_device_state *d, int step)
 {
@@ -3708,27 +3841,76 @@ static void hid_give_up(struct usb_device_state *d, const char *why)
          d->hid->info[d->hid_if].number, why ? why : "no input device in it");
 }
 
-/** Leave the report protocol when it supplies no usable input device. */
-static void hid_bad_report(struct usb_device_state *d)
+/** Leave the report protocol when it supplies no usable input device, or, for
+ * `err` -ENOMEM, when memory for its driver could not be had in time. */
+static void hid_bad_report(struct usb_device_state *d, int err)
 {
+    int number = d->hid->info[d->hid_if].number;
+
     if (boot_capable(&d->hid->info[d->hid_if])) {
         d->hid->at[d->hid_if].boot = 1;
+        if (err == -ENOMEM) {
+            klog(KLOG_WARN, "usb",
+                 "device: port %s: interface %d: no memory for its report descriptor", path_of(d),
+                 number);
+        }
     } else {
-        hid_give_up(d, 0);
+        hid_give_up(d, err == -ENOMEM ? "no memory for its driver" : 0);
     }
 }
 
-/** Publish the devices after their last feature reply. */
-static void hid_finish_features(struct usb_device_state *d)
+/** Whether step `step` of the HID setup of `d`, which found no memory, is to be
+ * made again (`memory_again`), in ST_HIDAGAIN. */
+static int hid_again(struct usb_device_state *d, int step)
+{
+    if (!memory_again(d, 1)) {
+        return 0;
+    }
+    d->hid_step = step;
+    d->state = ST_HIDAGAIN;
+    return 1;
+}
+
+/** Publish the devices after their last feature reply. Returns 1 when there was
+ * no memory for them, and the interface's setup begins again at its report
+ * descriptor, since the driver kept nothing; 0 otherwise. */
+static int hid_finish_features(struct usb_device_state *d)
 {
     struct usb_hid_if *f = &d->hid->at[d->hid_if];
+    int rc;
 
-    if (f->features) {
-        f->features = 0;
-        if (hid_setup_finish(d->index + 1, d->hid_if) != 0) {
-            hid_bad_report(d);
-        }
+    if (!f->features) {
+        return 0;
     }
+    f->features = 0;
+    rc = hid_setup_finish(d->index + 1, d->hid_if);
+    if (rc == -ENOMEM && hid_again(d, HS_REPORT)) {
+        return 1;
+    }
+    if (rc != 0) {
+        hid_bad_report(d, rc);
+    }
+    return 0;
+}
+
+/** Have the driver take interface `hid_if` of `d` in the boot protocol, or give
+ * the interface up. Returns 1 when there was no memory for the driver's state
+ * and it is to be asked again (`hid_again`), 0 otherwise. */
+static int hid_boot_take(struct usb_device_state *d)
+{
+    int keyboard = d->hid->info[d->hid_if].protocol == USB_PROTOCOL_KBD;
+    struct hid_ids ids;
+    int rc;
+
+    hid_ids_of(d, d->hid_if, &ids);
+    rc = hid_attach_boot(d->index + 1, d->hid_if, keyboard ? HID_KEYBOARD : HID_MOUSE, &ids);
+    if (rc == -ENOMEM && hid_again(d, HS_DONE)) {
+        return 1;
+    }
+    if (rc != 0) {
+        hid_give_up(d, "no memory for its driver's state");
+    }
+    return 0;
 }
 
 /**
@@ -3743,12 +3925,12 @@ static void hid_finish_features(struct usb_device_state *d)
  * HS_IDLE. Past the last interface the device runs if its driver took one
  * interface or more, or a class driver matched a function of it; one with
  * neither is given up, as failed when an interface refused a request and as
- * a device with no driver here otherwise.
+ * a device with no driver here otherwise. A step that finds no memory is made
+ * again in ST_HIDAGAIN.
  */
 static void hid_advance(struct usb_device_state *d, int step)
 {
     struct usb_hid_if *f;
-    struct hid_ids ids;
     int sent, k, live = 0;
 
     for (;;) {
@@ -3758,8 +3940,12 @@ static void hid_advance(struct usb_device_state *d, int step)
                 continue;
             }
             sent = hid_request(d, step);
+            if (sent == -ENOMEM && hid_again(d, step)) {
+                return;
+            }
             if (sent < 0) {
-                fail(d, "a request to it could not be queued");
+                fail(d, sent == -ENOMEM ? "no memory for a request to it"
+                                        : "a request to it could not be queued");
                 return;
             }
             if (sent > 0) {
@@ -3769,19 +3955,13 @@ static void hid_advance(struct usb_device_state *d, int step)
                 return;
             }
             if (step == HS_REPORT) {
-                hid_bad_report(d);
-            } else if (step == HS_FEATURE) {
-                hid_finish_features(d);
+                hid_bad_report(d, 0);
+            } else if (step == HS_FEATURE && hid_finish_features(d)) {
+                return;
             }
         }
-        if (!f->given_up && f->boot) {
-            hid_ids_of(d, d->hid_if, &ids);
-            if (hid_attach_boot(d->index + 1, d->hid_if,
-                                d->hid->info[d->hid_if].protocol == USB_PROTOCOL_KBD ? HID_KEYBOARD
-                                                                                     : HID_MOUSE,
-                                &ids) != 0) {
-                hid_give_up(d, "no memory for its driver's state");
-            }
+        if (!f->given_up && f->boot && hid_boot_take(d)) {
+            return;
         }
         f->live = !f->given_up;
         if (d->hid_if + 1 >= d->hid->count) {
@@ -3812,7 +3992,8 @@ static void hid_advance(struct usb_device_state *d, int step)
  * refuses the boot protocol, or its report descriptor without having a boot
  * protocol, is given up. The report descriptor goes to the driver
  * (`hid_attach`), and a keyboard or mouse whose descriptor it refuses runs
- * in the boot protocol; another interface it refuses is given up.
+ * in the boot protocol; another interface it refuses is given up. A driver that
+ * finds no memory is given the descriptor again (`answer_again`).
  */
 static void hid_answer(struct usb_device_state *d, int answer)
 {
@@ -3852,8 +4033,11 @@ static void hid_answer(struct usb_device_state *d, int answer)
     case HS_REPORT:
         hid_ids_of(d, d->hid_if, &ids);
         attached = hid_attach(d->index + 1, d->hid_if, &ids, d->buffer, got);
+        if (attached == -ENOMEM && answer_again(d)) {
+            return;
+        }
         if (attached < 0) {
-            hid_bad_report(d);
+            hid_bad_report(d, attached);
         }
         f->features = attached > 0;
         break;
@@ -3959,16 +4143,81 @@ static int hid_ifs_take(struct usb_device_state *d, const uint8_t *config, int l
     return 1;
 }
 
+/** The controller's driver answered `rc`, an error, for an endpoint of `d` to
+ * be opened: leave `d` in its state, to ask again once there is memory
+ * (`memory_again`) or, for a request the controller cannot take now, at the
+ * next step until the deadline; else fail it with `why`. */
+static void open_refused(struct usb_device_state *d, int rc, const char *why)
+{
+    if (rc == -ENOMEM) {
+        if (!memory_again(d, 1)) {
+            fail(d, "no memory for an endpoint of it");
+        }
+    } else if (expired(d)) {
+        fail(d, why);
+    }
+}
+
+/**
+ * The step of ST_OPEN_IN: ask the controller to open the IN endpoint of a
+ * stick or a hub, or of the first interface of a HID device, and wait in
+ * ST_OPEN_EP for the answer (`open_refused`).
+ */
+static void open_in_step(struct usb_device_state *d)
+{
+    struct usb_endpoint endpoint;
+    int rc;
+
+    k_memset(&endpoint, 0, sizeof(endpoint));
+    endpoint.number = d->interface.ep_number;
+    endpoint.direction = USB_DIR_IN;
+    endpoint.type = d->interface.kind == USB_KIND_STORAGE ? USB_EP_BULK : USB_EP_INTERRUPT;
+    endpoint.max_packet = d->interface.ep_max_packet;
+    endpoint.interval = d->interface.ep_interval;
+    d->ep_dci = d->interface.ep_number * 2 + 1;
+    d->ep_out_dci = 0;
+    rc = xhci_endpoint_open(d->hc, d->slot, &endpoint);
+    if (rc != 0) {
+        open_refused(d, rc, "its endpoint could not be opened");
+        return;
+    }
+    d->state = ST_OPEN_EP;
+    arm(d);
+}
+
+/** The step of ST_OPEN_OUT: ask the controller to open a stick's OUT endpoint,
+ * and wait in ST_OPEN_EP2 for the answer (`open_refused`). */
+static void open_out_step(struct usb_device_state *d)
+{
+    struct usb_endpoint endpoint;
+    int rc;
+
+    k_memset(&endpoint, 0, sizeof(endpoint));
+    endpoint.number = d->interface.ep_out_number;
+    endpoint.direction = USB_DIR_OUT;
+    endpoint.type = USB_EP_BULK;
+    endpoint.max_packet = d->interface.ep_out_max_packet;
+    endpoint.interval = 0;
+    d->ep_out_dci = d->interface.ep_out_number * 2;
+    rc = xhci_endpoint_open(d->hc, d->slot, &endpoint);
+    if (rc != 0) {
+        open_refused(d, rc, "its second endpoint could not be opened");
+        return;
+    }
+    d->state = ST_OPEN_EP2;
+    arm(d);
+}
+
 /**
  * The step of ST_OPEN_HID: ask the controller to open the interrupt IN
  * endpoint of `d`'s interface `hid_if`, and wait in ST_OPEN_EP for the
- * answer. A request the controller cannot take now is asked again at the
- * next step, until the deadline.
+ * answer (`open_refused`).
  */
 static void open_hid_step(struct usb_device_state *d)
 {
     const struct usb_interface_info *info = &d->hid->info[d->hid_if];
     struct usb_endpoint endpoint;
+    int rc;
 
     k_memset(&endpoint, 0, sizeof(endpoint));
     endpoint.number = info->ep_number;
@@ -3976,10 +4225,9 @@ static void open_hid_step(struct usb_device_state *d)
     endpoint.type = USB_EP_INTERRUPT;
     endpoint.max_packet = info->ep_max_packet;
     endpoint.interval = info->ep_interval;
-    if (xhci_endpoint_open(d->hc, d->slot, &endpoint) != 0) {
-        if (expired(d)) {
-            fail(d, "the endpoint of an interface could not be opened");
-        }
+    rc = xhci_endpoint_open(d->hc, d->slot, &endpoint);
+    if (rc != 0) {
+        open_refused(d, rc, "the endpoint of an interface could not be opened");
         return;
     }
     d->state = ST_OPEN_EP;
@@ -4010,7 +4258,8 @@ static void report_route(struct usb_hid_ifs *hid, const struct usb_completion *c
  * driven, and the rest offered to the class drivers. A device that only
  * class drivers take is of kind USB_KIND_CLASS, its `interface` the first
  * interface of the first function matched. Returns 1, or 0 with `d` failed
- * or let go as a device with no driver here.
+ * or let go as a device with no driver here, or when there was no memory and
+ * the configuration is taken again (`answer_again`).
  */
 static int configuration_take(struct usb_device_state *d)
 {
@@ -4026,7 +4275,9 @@ static int configuration_take(struct usb_device_state *d)
     }
     if (d->interface.kind == USB_KIND_HID) {
         if (!hid_ifs_take(d, config, length)) {
-            fail(d, "no frame for its interfaces");
+            if (!answer_again(d)) {
+                fail(d, "no frame for its interfaces");
+            }
             return 0;
         }
         for (k = 0; k < d->hid->count; k++) {
@@ -4035,12 +4286,14 @@ static int configuration_take(struct usb_device_state *d)
     }
     cfg_release(d->cfg);
     d->cfg = cfg_build(config, length, d->speed, taken);
-    kfree(d->config_long);
-    d->config_long = 0;
     if (!d->cfg) {
-        fail(d, "no memory for its configuration");
+        if (!answer_again(d)) {
+            fail(d, "no memory for its configuration");
+        }
         return 0;
     }
+    kfree(d->config_long);
+    d->config_long = 0;
     if (fn_match(d) == 0 && !d->interface.found) {
         unsupported(d);
         return 0;
@@ -4068,14 +4321,14 @@ static int configuration_take(struct usb_device_state *d)
  * The step of ST_OPEN_FN: ask the controller to open the next endpoint of
  * alternate setting zero of a function a class driver matched, and wait in
  * ST_OPEN_FN_WAIT for the answer; with none left, tell the device its
- * configuration (ST_SET_CONFIG). An endpoint the controller cannot take now
- * is asked again at the next step, until the deadline.
+ * configuration (ST_SET_CONFIG). An endpoint not taken now is asked for again
+ * (`open_refused`).
  */
 static void open_fn_step(struct usb_device_state *d)
 {
     struct class_fn *fs;
     const struct usb_endpoint *ep;
-    int iface;
+    int iface, rc;
 
     if (!fn_nth_endpoint(d, d->fn_cursor, &fs, &iface, &ep)) {
         if (control_out(d, 0x00, REQ_SET_CONFIGURATION, d->interface.config_value, 0) != 0) {
@@ -4086,10 +4339,9 @@ static void open_fn_step(struct usb_device_state *d)
         d->deadline = core_ms + CONFIG_MS;
         return;
     }
-    if (xhci_endpoint_open(d->hc, d->slot, ep) != 0) {
-        if (expired(d)) {
-            fail(d, "an endpoint of a function could not be opened");
-        }
+    rc = xhci_endpoint_open(d->hc, d->slot, ep);
+    if (rc != 0) {
+        open_refused(d, rc, "an endpoint of a function could not be opened");
         return;
     }
     d->state = ST_OPEN_FN_WAIT;
@@ -4100,7 +4352,7 @@ static void open_fn_step(struct usb_device_state *d)
  * Ask `d` for its whole configuration, `config_length` bytes: into the
  * record's buffer, or into a heap buffer of its own (`config_long`) when it
  * is longer than USB_DESC_MAX, as a camera's is. Returns 1, or 0 with `d`
- * failed.
+ * failed or, when there was no memory, to ask again (`answer_again`).
  */
 static int config_ask(struct usb_device_state *d)
 {
@@ -4110,12 +4362,15 @@ static int config_ask(struct usb_device_state *d)
     d->config_long = 0;
     if (d->config_length > USB_DESC_MAX) {
         d->config_long = (uint8_t *)kzalloc(d->config_length);
-        if (!d->config_long) {
-            fail(d, "no memory for its configuration");
+        setup_fill(d->setup, 0x80, REQ_GET_DESCRIPTOR, DESC_CONFIG << 8, 0, (int)d->config_length);
+        answer = d->config_long ? control(d, USB_DIR_IN, d->config_long, (int)d->config_length)
+                                : -ENOMEM;
+        if (answer == -ENOMEM) {
+            if (!answer_again(d)) {
+                fail(d, "no memory for its configuration");
+            }
             return 0;
         }
-        setup_fill(d->setup, 0x80, REQ_GET_DESCRIPTOR, DESC_CONFIG << 8, 0, (int)d->config_length);
-        answer = control(d, USB_DIR_IN, d->config_long, (int)d->config_length);
     } else {
         answer = control_in(d, REQ_GET_DESCRIPTOR, DESC_CONFIG << 8, 0, (int)d->config_length);
     }
@@ -4158,10 +4413,13 @@ static void configure_begin(struct usb_device_state *d)
  * Hand the configured device `d`, its strings read, to its driver: a stick
  * to the storage driver, a hub to the hub driver, and a device of
  * USB_KIND_CLASS to the class drivers that matched its functions, once it
- * runs and /sys shows it (`class_attach`).
+ * runs and /sys shows it (`class_attach`). A hub whose driver finds no memory
+ * is handed to it again, in ST_ATTACH.
  */
 static void configured(struct usb_device_state *d)
 {
+    int rc;
+
     if (d->interface.kind == USB_KIND_STORAGE) {
         if (msc_attach(d->hc, d->slot, d->interface.number, d->ep_dci, d->ep_out_dci) != 0) {
             fail(d, "this kernel drives no more sticks at once");
@@ -4176,9 +4434,15 @@ static void configured(struct usb_device_state *d)
         return;
     }
     if (d->interface.kind == USB_KIND_HUB) {
-        if (hub_attach(d->hc, d->index, d->slot, d->interface.number, d->interface.protocol,
-                       d->ep_dci, d->where.depth, d->speed == USB_SPEED_SUPER) != 0) {
-            fail(d, "this kernel drives no more hubs at once");
+        rc = hub_attach(d->hc, d->index, d->slot, d->interface.number, d->interface.protocol,
+                        d->ep_dci, d->where.depth, d->speed == USB_SPEED_SUPER);
+        if (rc == -ENOMEM && memory_again(d, 1)) {
+            d->state = ST_ATTACH;
+            return;
+        }
+        if (rc != 0) {
+            fail(d, rc == -ENOMEM ? "no frame for its hub's record"
+                                  : "this kernel drives no more hubs at once");
             return;
         }
         d->state = ST_RUNNING;
@@ -4278,6 +4542,9 @@ static void strings_begin(struct usb_device_state *d)
  * cannot be had or is refused and it is a boot keyboard or mouse. A running
  * keyboard or mouse whose report endpoint halted (ST_HALTED) has the endpoint
  * quiesced and runs again, or fails when it will not.
+ *
+ * A step that found no memory has left the device in a state that makes it
+ * again, and the device rests until then (`memory_due`).
  */
 static void step_device(struct usb_device_state *d)
 {
@@ -4285,6 +4552,9 @@ static void step_device(struct usb_device_state *d)
     int index = d->index;
     int answer;
 
+    if (d->state != ST_CLOSING && d->state != ST_HALTED && !memory_due(d)) {
+        return;
+    }
     switch (d->state) {
     case ST_CLOSING:
         step_closing(d);
@@ -4535,28 +4805,13 @@ static void step_device(struct usb_device_state *d)
             configure_begin(d);
             return;
         }
-        {
-            struct usb_endpoint endpoint;
-
-            k_memset(&endpoint, 0, sizeof(endpoint));
-            endpoint.number = d->interface.ep_number;
-            endpoint.direction = USB_DIR_IN;
-            endpoint.type =
-                (d->interface.kind == USB_KIND_STORAGE) ? USB_EP_BULK : USB_EP_INTERRUPT;
-            endpoint.max_packet = d->interface.ep_max_packet;
-            endpoint.interval = d->interface.ep_interval;
-            d->ep_dci = d->interface.ep_number * 2 + 1;
-            d->ep_out_dci = 0;
-            if (xhci_endpoint_open(d->hc, d->slot, &endpoint) != 0) {
-                if (!expired(d)) {
-                    return;
-                }
-                fail(d, "its endpoint could not be opened");
-                return;
-            }
-        }
-        d->state = ST_OPEN_EP;
+        d->state = ST_OPEN_IN;
         arm(d);
+        open_in_step(d);
+        return;
+
+    case ST_OPEN_IN:
+        open_in_step(d);
         return;
 
     case ST_OPEN_EP:
@@ -4569,24 +4824,9 @@ static void step_device(struct usb_device_state *d)
             return;
         }
         if (d->interface.kind == USB_KIND_STORAGE) {
-            struct usb_endpoint endpoint;
-
-            k_memset(&endpoint, 0, sizeof(endpoint));
-            endpoint.number = d->interface.ep_out_number;
-            endpoint.direction = USB_DIR_OUT;
-            endpoint.type = USB_EP_BULK;
-            endpoint.max_packet = d->interface.ep_out_max_packet;
-            endpoint.interval = 0;
-            d->ep_out_dci = d->interface.ep_out_number * 2;
-            if (xhci_endpoint_open(d->hc, d->slot, &endpoint) != 0) {
-                if (!expired(d)) {
-                    return;
-                }
-                fail(d, "its second endpoint could not be opened");
-                return;
-            }
-            d->state = ST_OPEN_EP2;
+            d->state = ST_OPEN_OUT;
             arm(d);
+            open_out_step(d);
             return;
         }
         if (d->interface.kind == USB_KIND_HID && d->hid_if + 1 < d->hid->count) {
@@ -4601,6 +4841,10 @@ static void step_device(struct usb_device_state *d)
 
     case ST_OPEN_HID:
         open_hid_step(d);
+        return;
+
+    case ST_OPEN_OUT:
+        open_out_step(d);
         return;
 
     case ST_OPEN_EP2:
@@ -4675,8 +4919,40 @@ static void step_device(struct usb_device_state *d)
         ep0reset_step(d);
         return;
 
+    case ST_HIDAGAIN:
+        hid_advance(d, d->hid_step - 1);
+        return;
+
+    case ST_ATTACH:
+        configured(d);
+        return;
+
     default:
         return;
+    }
+}
+
+/* Whether a device that has appeared waits for a frame for its record, whether
+ * the pass under way found it still there, and the `core_ms` until which its
+ * port is tried at every pass. */
+static int arrive_waits;
+static int arrive_asked;
+static uint32_t arrive_by;
+
+/** No frame could be had for the record of the device on port `port`: have the
+ * next passes try the port again, for MEMORY_MS from the first of them, as
+ * `memory_again` does for a device with a record, and then refuse it. */
+static void arrive_again(struct xhci_ctrl *hc, int owner, int port)
+{
+    arrive_asked = 1;
+    if (!arrive_waits) {
+        arrive_waits = 1;
+        arrive_by = core_ms + MEMORY_MS;
+        klog(KLOG_INFO, "usb", "device: port %d: waiting for memory", port + 1);
+    } else if ((int32_t)(core_ms - arrive_by) >= 0) {
+        arrive_waits = 0;
+        port_refuse(hc, owner, port);
+        klog(KLOG_WARN, "usb", "device: port %d: refused: no frame for its record", port + 1);
     }
 }
 
@@ -4689,7 +4965,8 @@ static void step_device(struct usb_device_state *d)
  * hub that owns the port is on, so a device is always recorded against the
  * controller that will drive it. When the table is full the port is marked
  * as waiting for an entry, a hub's port on the hub's own record, and the
- * warning is made once; the port is tried again on every pass.
+ * warning is made once; the port is tried again on every pass. A port whose
+ * device finds no frame for its record is tried again too (`arrive_again`).
  */
 static void device_arrive(struct xhci_ctrl *hc, int owner, int port)
 {
@@ -4700,10 +4977,10 @@ static void device_arrive(struct xhci_ctrl *hc, int owner, int port)
             device_lock(i);
             if (!dev_take(i)) {
                 device_unlock(i);
-                klog(KLOG_WARN, "usb", "device: port %d: refused: no frame for its record",
-                     port + 1);
+                arrive_again(hc, owner, port);
                 return;
             }
+            arrive_waits = 0;
             dev_at(i)->state = ST_SETTLING;
             dev_at(i)->hc = hc;
             dev_at(i)->owner = owner;
@@ -4711,6 +4988,8 @@ static void device_arrive(struct xhci_ctrl *hc, int owner, int port)
             dev_at(i)->port = port;
             dev_at(i)->slot = 0;
             dev_at(i)->address_tries = 0;
+            dev_at(i)->memory_wait = 0;
+            dev_at(i)->memory_by = 0;
             dev_at(i)->ep_dci = 0;
             dev_at(i)->closing_asked = 0;
             dev_at(i)->abandoned = 0;
@@ -4899,6 +5178,7 @@ void usb_core_step(uint32_t elapsed_ms)
     int n;
 
     core_ms += elapsed_ms;
+    arrive_asked = 0;
     entries_release();
 
     for (n = 0; n < xhci_controllers(); n++) {
@@ -4999,6 +5279,8 @@ void usb_core_step(uint32_t elapsed_ms)
         }
     }
 
+    arrive_waits &= arrive_asked; /* it may have been pulled out again */
+
     devices_step();
     msc_step(elapsed_ms);
     hub_step(elapsed_ms);
@@ -5022,6 +5304,7 @@ void usb_core_reset(void)
         mutex_init(&device_mutex[i], "usb_device");
     }
     device_nest = 0;
+    arrive_waits = 0;
     devices_made = 1;
     core_ms = 0;
 }
@@ -5164,6 +5447,9 @@ int usb_core_waiting(void)
 {
     int i, k;
 
+    if (arrive_waits) {
+        return 1;
+    }
     for (i = 0; i < USB_MAX_DEVICES; i++) {
         const struct usb_device_state *d = dev_at(i);
         const struct usb_cfg *cfg = d->cfg;
@@ -5173,6 +5459,11 @@ int usb_core_waiting(void)
         }
         if (d->state != ST_RUNNING || d->quiesce_stage != 0 || d->output_quiesce) {
             return 1;
+        }
+        for (k = 0; d->hid && k < d->hid->count; k++) {
+            if (d->hid->at[k].live && d->hid->at[k].long_cap < 0) {
+                return 1; /* no memory for its reports yet (`report_ask`) */
+            }
         }
         if (!cfg) {
             continue;

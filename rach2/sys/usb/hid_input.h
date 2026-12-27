@@ -101,8 +101,9 @@ struct hid_dev {
  * device that maps nothing is dropped. A keyboard, an input device with
  * keyboard usages, is attached to the input layer, which repeats its keys
  * and gives them to the console; a pointer with REL_X and REL_Y moves the
- * mouse queue as well. Returns the input devices registered, or -1 for
- * none.
+ * mouse queue as well. Returns the input devices registered, -1 for none, or
+ * -ENOMEM with none shown at any time; `hid` is then parsed again before
+ * another call, which finds its usages mapped.
  */
 int hidinput_connect(struct hid_dev *hid);
 

@@ -1572,14 +1572,15 @@ static void led_changed(void *ctx, uint16_t type, uint16_t code, int32_t value)
     usb_kick();
 }
 
-/** Register input device `in` of `hid` with its capabilities. Return 1
- * on success or 0 if evdev could not take it. */
-static int register_input(struct hid_dev *hid, struct hid_input *in)
+/** Make the event device of input device `in` of `hid`, with its
+ * capabilities, for `evdev_register` to show. Return 1, 0 if evdev could not
+ * take it, or -ENOMEM with none made. */
+static int make_input(struct hid_dev *hid, struct hid_input *in)
 {
     struct evdev_keymap km;
     struct evdev *dev;
     unsigned code;
-    int lit = 0;
+    int lit = 0, rc;
 
     dev = in->mt_flags ? evdev_reserve()
                        : evdev_make(in->name, EVDEV_BUS_USB, hid->vendor, hid->product, in->keys);
@@ -1617,9 +1618,10 @@ static int register_input(struct hid_dev *hid, struct hid_input *in)
     }
     register_axes(hid, in, dev);
     if (in->mt_flags) {
-        if (setup_mt_slots(hid, in, dev) != 0) {
+        rc = setup_mt_slots(hid, in, dev);
+        if (rc != 0) {
             evdev_unregister(dev);
-            return 0;
+            return rc == -ENOMEM ? rc : 0;
         }
         evdev_make_in(dev, in->name, EVDEV_BUS_USB, hid->vendor, hid->product, in->keys);
         if (in->ev & (1u << EV_REP)) {
@@ -1628,11 +1630,6 @@ static int register_input(struct hid_dev *hid, struct hid_input *in)
     }
     in->dev = dev;
     in->mouse = !(in->ev & (1u << EV_REP)) && test_bit(in->rel, REL_X) && test_bit(in->rel, REL_Y);
-    if (in->mouse) {
-        /* An open of `mouse` fails until a mouse of any kind is found. */
-        input_mouse_found();
-    }
-    evdev_register(dev);
     return 1;
 }
 
@@ -2071,6 +2068,7 @@ static void configure_reports(struct hid_dev *hid)
 int hidinput_connect(struct hid_dev *hid)
 {
     uint32_t i, f, registered = 0;
+    int made;
 
     hid->ninputs = 0;
     hid->multiplier = -1;
@@ -2090,12 +2088,18 @@ int hidinput_connect(struct hid_dev *hid)
     configure_reports(hid);
     mt_find_serial(hid);
     if (mt_workspace(hid) != 0) {
-        return -1;
+        hid->ninputs = 0;
+        return -ENOMEM;
     }
     for (i = 0; i < hid->ninputs; i++) {
         struct hid_input *it = &hid->inputs[i];
 
-        if (populated(it) && register_input(hid, it)) {
+        made = populated(it) ? make_input(hid, it) : 0;
+        if (made < 0) {
+            hidinput_disconnect(hid); /* nothing of it was shown */
+            return made;
+        }
+        if (made) {
             registered++;
         } else {
             /* Its fields belong to no input device. */
@@ -2110,6 +2114,13 @@ int hidinput_connect(struct hid_dev *hid)
         kfree(hid->contacts);
         hid->contacts = NULL;
         return -1;
+    }
+    for (i = 0; i < hid->ninputs; i++) {
+        if (hid->inputs[i].mouse) {
+            /* An open of `mouse` fails until a mouse of any kind is found. */
+            input_mouse_found();
+        }
+        evdev_register(hid->inputs[i].dev);
     }
     return (int)registered;
 }

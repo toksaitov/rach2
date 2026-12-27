@@ -30,6 +30,7 @@
 #include "hub.h"
 
 #include "../klog.h"
+#include "../lib/kerrno.h"
 #include "../lib/kstring.h"
 #include "../mm/paging.h"
 #include "core.h"
@@ -385,8 +386,7 @@ int hub_attach(struct xhci_ctrl *hc, int index, int device, int interface, int p
         if (!hubs[i]) {
             h = hub_take(i);
             if (!h) {
-                klog(KLOG_WARN, "usb", "hub: device %d refused: no frame for its record", device);
-                return -1;
+                return -ENOMEM;
             }
             break;
         }

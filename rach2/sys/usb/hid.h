@@ -50,11 +50,10 @@ struct hid_ids {
  * is a state the entry's last device left, and is taken away first, as
  * `hid_gone` takes it. Returns 0 for a registered interface or 1 when the
  * core must fetch multitouch features before registration. -EINVAL or
- * -E2BIG for a descriptor
- * refused, -ENOMEM when its tables cannot be had, and -ENODEV when it makes
- * no input device, each logged; or -ENODEV, not logged, when it names no
- * interface the table has room for. Nothing is kept on an error, and the
- * core may try the boot protocol.
+ * -E2BIG for a descriptor refused and -ENODEV when it makes no input device,
+ * each logged; -ENODEV, not logged, when it names no interface the table has
+ * room for; or -ENOMEM, not logged, after which the core asks again. Nothing is
+ * kept on an error, and the core may try the boot protocol.
  */
 int hid_attach(int device, int iface, const struct hid_ids *ids, const uint8_t *rdesc, int length);
 
@@ -65,7 +64,9 @@ int hid_setup_request(int device, int iface, uint8_t *data, int size, int *value
 /** Finish the last feature request with `length` bytes or -1 on refusal. */
 void hid_setup_answer(int device, int iface, const uint8_t *data, int length);
 
-/** Publish the report-protocol input devices, or return -ENODEV. */
+/** Publish the report-protocol input devices. Returns 0; -ENODEV when there are
+ * none; or -ENOMEM, not logged, with none shown. Nothing of the interface is
+ * kept on an error. */
 int hid_setup_finish(int device, int iface);
 
 /**
@@ -75,7 +76,7 @@ int hid_setup_finish(int device, int iface);
  * axis, each named "MANUFACTURER PRODUCT", or "USB HIDBP Keyboard
  * VVVV:PPPP" or "USB HIDBP Mouse VVVV:PPPP" without strings. An interface
  * taken already is taken away first, as `hid_attach` does. Returns 0;
- * -ENOMEM, logged, when its state cannot be had, and -ENODEV for a `kind`
+ * -ENOMEM, not logged, when its state cannot be had, and -ENODEV for a `kind`
  * of neither or an interface out of range.
  */
 int hid_attach_boot(int device, int iface, int kind, const struct hid_ids *ids);

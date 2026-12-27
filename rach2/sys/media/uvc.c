@@ -1175,7 +1175,7 @@ static int uvc_parent(int key)
  * frame and interval, give it a discard slot and register its video
  * device below the VideoControl interface. Pump context. Returns 0, or
  * -ENODEV for a function with no stream the driver offers, -ENOSPC with
- * every slot taken, or -ENOMEM.
+ * every slot taken, or -ENOMEM, not logged, with which the core calls again.
  */
 static int uvc_attach(struct usb_function *function)
 {
@@ -1191,8 +1191,10 @@ static int uvc_attach(struct usb_function *function)
     cam->last_fid = -1;
     rc = uvc_parse(cam, function);
     if (rc != 0) {
-        klog(KLOG_WARN, "uvc", "device %x:%x: refused: %s", (int)function->vendor,
-             (int)function->product, rc == -ENOMEM ? "no memory" : "no stream it can take");
+        if (rc != -ENOMEM) {
+            klog(KLOG_WARN, "uvc", "device %x:%x: refused: no stream it can take",
+                 (int)function->vendor, (int)function->product);
+        }
         uvc_free(cam);
         return rc;
     }
@@ -1219,8 +1221,6 @@ static int uvc_attach(struct usb_function *function)
     video = cam->video;
     mutex_unlock(&cam->lock);
     if (!video) {
-        klog(KLOG_WARN, "uvc", "device %x:%x: refused: no video device", (int)function->vendor,
-             (int)function->product);
         slot_give(slot);
         uvc_free(cam);
         return -ENOMEM;

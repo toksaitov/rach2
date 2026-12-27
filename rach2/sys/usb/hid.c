@@ -486,18 +486,17 @@ int hid_attach(int device, int iface, const struct hid_ids *ids, const uint8_t *
     }
     state_drop(device, iface); /* a state left from the entry's last device */
     err = parse_tables(rdesc, length, &hid);
+    if (err == -ENOMEM) {
+        return err;
+    }
     if (err) {
         klog(KLOG_WARN, "usb", "hid: device %d interface %d: %x:%x: report descriptor refused: %s",
              device, ids->interface, (int)ids->vendor, (int)ids->product,
-             err == -ENOMEM  ? "no memory for its tables"
-             : err == -E2BIG ? "past this kernel's tables"
-                             : "malformed");
+             err == -E2BIG ? "past this kernel's tables" : "malformed");
         return err;
     }
     state = state_new(device, iface);
     if (!state) {
-        klog(KLOG_WARN, "usb", "hid: device %d interface %d: no memory for its state", device,
-             ids->interface);
         free_tables(hid);
         return -ENOMEM;
     }
@@ -558,11 +557,14 @@ int hid_setup_finish(int device, int iface)
     }
     made = hidinput_connect(hid);
     if (made < 0) {
-        klog(KLOG_INFO, "usb", "hid: device %d interface %d: %s: no input device in its descriptor",
-             device, state->number, hid->name);
+        if (made != -ENOMEM) {
+            klog(KLOG_INFO, "usb",
+                 "hid: device %d interface %d: %s: no input device in its descriptor", device,
+                 state->number, hid->name);
+        }
         free_tables(hid);
         state_free(device, iface);
-        return -ENODEV;
+        return made == -ENOMEM ? made : -ENODEV;
     }
     klog(KLOG_INFO, "usb", "hid: device %d interface %d: %s on %s, input devices: %d", device,
          state->number, hid->name, state->phys, (int)hid->ninputs);
@@ -579,8 +581,6 @@ int hid_attach_boot(int device, int iface, int kind, const struct hid_ids *ids)
     state_drop(device, iface); /* a state left from the entry's last device */
     state = state_new(device, iface);
     if (!state) {
-        klog(KLOG_WARN, "usb", "hid: device %d interface %d: no memory for its state", device,
-             ids->interface);
         return -ENOMEM;
     }
     state->mode = kind;

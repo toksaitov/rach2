@@ -276,7 +276,9 @@ int usb_core_busy(void);
  * interrupt will announce: one being enumerated, recovered or closed, or
  * waiting for a slot; and on a running one a class driver's request for
  * endpoint zero not yet given to the controller, functions to be attached, a
- * change of setting, or an endpoint to be quiesced. In a pass.
+ * change of setting, an endpoint to be quiesced, or no memory yet for a HID
+ * interface's reports; or a device that has appeared and waits for a frame for
+ * its record. In a pass.
  */
 int usb_core_waiting(void);
 
@@ -301,9 +303,11 @@ int usb_core_waiting(void);
  * process context under a lock of its own, as Linux's drivers do. `match`,
  * which reads the function alone and holds no lock, returns 1 to claim it and 0
  * to pass it by; `attach` returns 0, or -errno, after which the driver is
- * called no more for that function. The core routes every completion on an
- * endpoint the function opened to the driver's `completion`; a control request
- * of `usb_core_control_wait` ends in its caller instead.
+ * called no more for that function, but for -ENOMEM, which has it called again
+ * for as long as a device waits for memory, and which the core logs. The core
+ * routes every completion on an endpoint the function opened to the driver's
+ * `completion`; a control request of `usb_core_control_wait` ends in its
+ * caller instead.
  *
  * Removal runs in this order, in the passes: the core marks the function
  * gone, so every later call on it returns -ENODEV and every sleeper in a

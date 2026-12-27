@@ -477,11 +477,12 @@ int xhci_device_open(struct xhci_ctrl *hc, const struct usb_location *where, int
  * Give a device its address and its default control endpoint, with an
  * Address Device command.
  *
- * Takes the slot's device context and endpoint zero's ring, a page each, if
- * the slot has none yet, and fills the input context with the slot's place in
- * the tree and with endpoint zero, whose packet size is 8, 64 or 512 by the
- * device's speed. Returns 0 when the command was issued; -1 for a slot not in
- * use, while a command is busy, or when a page could not be had.
+ * Takes the slot's device context and endpoint zero's ring, a page each, and
+ * that endpoint's transfer records, if the slot has none yet, and fills the
+ * input context with the slot's place in the tree and with endpoint zero, whose
+ * packet size is 8, 64 or 512 by the device's speed. Returns 0 when the command
+ * was issued; -1 for a slot not in use or while a command is busy; -ENOMEM with
+ * no command issued, and the caller may ask again.
  */
 int xhci_device_address(struct xhci_ctrl *hc, int device);
 
@@ -535,8 +536,9 @@ int xhci_command_busy(struct xhci_ctrl *hc);
  * transfer records are taken on its first open, and again when it is
  * reopened as the other kind: a page and two records, or for an isochronous
  * endpoint five pages and `USB_ISO_IN_FLIGHT` records. Returns 0 when the
- * command was issued; -1 for a slot not in use, an endpoint number above 15,
- * while a command is busy, or when memory could not be had.
+ * command was issued; -1 for a slot not in use, an endpoint number above 15, or
+ * while a command is busy; -ENOMEM with nothing taken and no command issued,
+ * and the caller may ask again.
  */
 int xhci_endpoint_open(struct xhci_ctrl *hc, int device, const struct usb_endpoint *endpoint);
 

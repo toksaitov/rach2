@@ -31,8 +31,9 @@ struct xhci_ctrl;
  * number, `protocol` the interface's protocol byte, `ep_dci` the change
  * endpoint's handle, `depth` the hub's tier below its root port, and `super`
  * whether it is a SuperSpeed hub. The request for its descriptor goes out
- * here, and `hub_step` does the rest. Returns 0 when the hub was taken, -1
- * when it was refused, with the reason in the record.
+ * here, and `hub_step` does the rest. Returns 0 when the hub was taken; -1
+ * when it was refused, with the reason in the record; -ENOMEM, not logged,
+ * when no frame could be had for its record, and the caller may ask again.
  */
 int hub_attach(struct xhci_ctrl *hc, int index, int device, int interface, int protocol, int ep_dci,
                int depth, int super);

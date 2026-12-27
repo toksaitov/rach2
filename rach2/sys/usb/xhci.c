@@ -2755,25 +2755,32 @@ static void res_put(struct xhci_slot *s, uint32_t dci, struct xhci_ep_res *r)
 }
 
 /**
- * Take the pages a slot needs: its device context and the ring of endpoint
- * zero, one page each, read by the controller at their physical addresses.
- * A page the slot has already is kept.
+ * Take what a slot needs of memory: its device context and the ring of
+ * endpoint zero, one page each, read by the controller at their physical
+ * addresses, and that endpoint's transfer records, so that no request to the
+ * device asks for them. What the slot has already is kept.
  *
- * @return 0, or -1 when a page could not be had.
+ * @return 0, or -ENOMEM, with what was had kept for the next try.
  */
 static int slot_pages(struct xhci_ctrl *hc, struct xhci_slot *s)
 {
     if (!s->ctx) {
         s->ctx = (uint8_t *)dma_page(hc, &s->ctx_phys);
         if (!s->ctx) {
-            return -1;
+            return -ENOMEM;
         }
         k_memset(s->ctx, 0, 4096);
     }
     if (!s->ring[1]) {
         s->ring[1] = (uint32_t *)dma_page(hc, &s->ring_phys[1]);
         if (!s->ring[1]) {
-            return -1;
+            return -ENOMEM;
+        }
+    }
+    if (!s->td[1]) {
+        s->td[1] = kzalloc(sizeof(struct xhci_td) * XHCI_TD_RECORDS);
+        if (!s->td[1]) {
+            return -ENOMEM;
         }
     }
     return 0;
@@ -2840,7 +2847,7 @@ static int device_address(struct xhci_ctrl *hc, int device)
     }
     s = &hc->slots[device];
     if (slot_pages(hc, s) != 0) {
-        return -1;
+        return -ENOMEM;
     }
 
     for (i = 0; i <= XHCI_MAX_DCI; i++) {
@@ -3079,7 +3086,7 @@ static int endpoint_open(struct xhci_ctrl *hc, int device, const struct usb_endp
         struct xhci_ep_res old, fresh;
 
         if (res_alloc(hc, &fresh, iso) != 0) {
-            return -1;
+            return -ENOMEM;
         }
         res_take(s, dci, &old);
         res_free(hc, &old);
@@ -3595,12 +3602,6 @@ static int submit(struct xhci_ctrl *hc, int device, int endpoint,
     }
     blocks = transfer->setup != 0 ? 2 + p.n : p.n;
 
-    if (dci < XHCI_TD_DCI && !s->td[dci]) {
-        s->td[dci] = kzalloc(sizeof(struct xhci_td) * XHCI_TD_RECORDS);
-        if (!s->td[dci]) {
-            return -ENOMEM;
-        }
-    }
     t = td_take(s, dci);
     if (!t) {
         return -1;
