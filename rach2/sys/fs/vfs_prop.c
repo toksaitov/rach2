@@ -1561,7 +1561,9 @@ struct vfs_mount *vfs_umount_take(const struct vfs_mount *named)
     while (named && (q = spot_next(named, &i)) != NULL) {
         q->locked = 0;
     }
-    marks_spread(0);
+    if (named) {
+        marks_spread(0);
+    }
     vfs_seq_begin();
     for (i = 0; i < vfs_mount_slots(); i++) {
         struct vfs_mount *m = vfs_mount_at(i);
