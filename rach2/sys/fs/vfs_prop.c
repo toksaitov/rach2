@@ -669,8 +669,7 @@ int vfs_tree_attach(struct vfs_mount *top)
     return rc;
 }
 
-int vfs_tree_bind(struct vfs_mount *top, struct vfs_mount *from, const char *full,
-                  const struct vfs_mount *skip, int all)
+int vfs_tree_bind(struct vfs_mount *top, struct vfs_mount *from, const char *full)
 {
     uint32_t len = full[1] == '\0' ? 0 : (uint32_t)k_strlen(full);
     struct vfs_mount *c, *n, *last = top;
@@ -687,7 +686,7 @@ int vfs_tree_bind(struct vfs_mount *top, struct vfs_mount *from, const char *ful
     from->twin = top;
     for (c = from->tree_next; c && rc == 0; c = c->tree_next) {
         c->twin = NULL;
-        if (!c->parent->twin || c == top || c == skip || (c->unbindable && !all)) {
+        if (!c->parent->twin || c == top || c->unbindable) {
             continue;
         }
         n = vfs_mount_clone(c, c->parent->twin, c->covered,
@@ -973,6 +972,268 @@ void vfs_tree_moved(struct vfs_mount *m, const char *was)
 {
     cwds_follow(m, was);
     vfs_text_free(was);
+}
+
+/** Set the places that `pivot_places` made, or with a zero `take` let go of
+ * them. */
+static void pivot_places_end(int take)
+{
+    int i;
+
+    for (i = 0; i < vfs_mount_slots(); i++) {
+        struct vfs_mount *m = vfs_mount_at(i);
+
+        if (m && m->place_next && take) {
+            vfs_mount_place_set(m, m->place_next);
+        } else if (m) {
+            vfs_text_free(m->place_next);
+        }
+        if (m) {
+            m->place_next = NULL;
+        }
+    }
+}
+
+/** Make in `place_next` the place of each mount in the tree of the old root
+ * `old` for when `to`, a mount in it, is where `old` is and `old` is at `put`,
+ * a place of the tree of `to` by then: whoever sees it, and one being made or
+ * unmounted too. 0; or -ENAMETOOLONG for a place that would be too long, or
+ * -ENOMEM, with none made. */
+static int pivot_places(const struct vfs_mount *to, const struct vfs_mount *old, const char *put)
+{
+    int i, rc = 0;
+
+    for (i = 0; i < vfs_mount_slots() && rc == 0; i++) {
+        struct vfs_mount *m = vfs_mount_at(i);
+        const struct vfs_mount *top;
+        const char *front;
+        uint32_t len;
+
+        if (!m || !vfs_mount_within(m, old)) {
+            continue;
+        }
+        top = vfs_mount_within(m, to) ? to : old;
+        front = top == to ? old->covered_path : put;
+        len = vfs_place_len(top);
+        if (!place_in(m->covered_path, top->covered_path, len)) {
+            continue;
+        }
+        if (k_strlen(front) + k_strlen(m->covered_path + len) >= VFS_COVERED_PATH_MAX) {
+            rc = -ENAMETOOLONG;
+        } else {
+            m->place_next = twin_place(top, m, front);
+            rc = m->place_next ? 0 : -ENOMEM;
+        }
+    }
+    if (rc != 0) {
+        pivot_places_end(0);
+    }
+    return rc;
+}
+
+int vfs_tree_pivot(struct vfs_mount *to, struct vfs_mount *old, const struct vfs_ref *at,
+                   int nameless, const char *path, struct vfs_ref was[2])
+{
+    const char *put = vfs_text_join(old->covered_path[1] == '\0' ? "" : old->covered_path,
+                                    path + vfs_place_len(to));
+    int rc = put ? pivot_places(to, old, put) : -ENOMEM;
+
+    vfs_text_free(put);
+    if (rc != 0) {
+        return rc;
+    }
+    vfs_seq_begin();
+    if (old->locked) {
+        to->locked = 1;
+        old->locked = 0;
+    }
+    vfs_mount_put_on(to, old->parent, old->covered, &was[0]); /* first: no ring of parents */
+    vfs_mount_put_on(old, at->mnt, nameless ? NULL : at->node, &was[1]);
+    pivot_places_end(1);
+    vfs_seq_end();
+    return 0;
+}
+
+/** Put the front `to` in place of the front `from`, both places, of `path`, a
+ * place in a path page: 0, -ENOENT for one that is not at or below `from`, or
+ * -ENAMETOOLONG, with `path` as it was. */
+static int front_moved(char *path, const char *from, const char *to)
+{
+    uint32_t fl = from[1] == '\0' ? 0 : (uint32_t)k_strlen(from);
+    uint32_t tl = to[1] == '\0' ? 0 : (uint32_t)k_strlen(to), n;
+
+    if (!place_in(path, from, fl)) {
+        return -ENOENT;
+    }
+    n = path[fl] == '/' && path[fl + 1] == '\0' ? 0 : (uint32_t)k_strlen(path + fl);
+    if (tl + n + 2 > VFS_PATH_MAX) {
+        return -ENAMETOOLONG;
+    }
+    k_memmove(path + tl, path + fl, n);
+    k_memcpy(path, to, tl);
+    path[tl + n] = '\0';
+    if (tl + n == 0) {
+        k_memcpy(path, "/", 2);
+    }
+    return 0;
+}
+
+/** Whether the directory `node` of `mnt` is the one `at` names. */
+static int dir_is(const struct vfs_mount *mnt, const void *node, const struct vfs_ref *at)
+{
+    return mnt == at->mnt && node == at->node;
+}
+
+/** The tree of `pv` that the mount `m` is in, the old root's before the new
+ * one's, which it is in by now: its top, with the place that had into `*was`;
+ * NULL for neither, and for a NULL `m`. */
+static const struct vfs_mount *pivot_tree(const struct pivot_moved *pv, const struct vfs_mount *m,
+                                          const char **was)
+{
+    int in_old = m && vfs_mount_within(m, pv->old.mnt);
+
+    *was = in_old ? pv->old_was : pv->to_was;
+    return in_old ? pv->old.mnt : m && vfs_mount_within(m, pv->to.mnt) ? pv->to.mnt : NULL;
+}
+
+/** The next process that `pivot_dirs` is to see: of those above the pid
+ * `after`, the one of the least pid with its root or its working directory in a
+ * tree of `pv`, of those that share a record of their directories the first; or
+ * with `left` any whose root or working directory is still the old root. With a
+ * reference to its record, or NULL. */
+static process_t *pivot_next(const struct pivot_moved *pv, uint32_t after, int left)
+{
+    uint32_t flags = tasklist_read_lock();
+    process_t *p, *best = NULL;
+    struct vfs_ref cwd, root;
+    const char *was;
+
+    proc_for_each(p)
+    {
+        int due;
+
+        if (p->state == PROC_UNUSED || p->state == PROC_ZOMBIE || p->pid <= after ||
+            (best && p->pid >= best->pid) || proc_dir_of(p, 0, &cwd) != 0 ||
+            proc_dir_of(p, 1, &root) != 0) {
+            continue;
+        }
+        due = left ? dir_is(cwd.mnt, cwd.node, &pv->old) || dir_is(root.mnt, root.node, &pv->old)
+                   : (!root.mnt && pv->machine) || pivot_tree(pv, cwd.mnt, &was) ||
+                         pivot_tree(pv, root.mnt, &was);
+        if (due && !cwd_counted(p)) {
+            best = p;
+        }
+    }
+    if (best) {
+        proc_ref_get(best);
+    }
+    tasklist_read_unlock(flags);
+    return best;
+}
+
+/** Make in `pv->text`, the path of a working directory as a process stored it,
+ * the one it has now. `root_was` and `cwd_was` are the places that the trees
+ * `root_top` and `cwd_top` had, in which the process's root and that directory
+ * are, or NULL trees; `pv->root` is the root's path as it is now, `pv->made` a
+ * page to work in. A path that does not fit, or that a rename has made old,
+ * becomes that of the directory's tree. In a read section of RCU. */
+static void pivot_text(const struct pivot_moved *pv, const struct vfs_mount *root_top,
+                       const char *root_was, const struct vfs_mount *cwd_top, const char *cwd_was)
+{
+    const char *place = cwd_top ? rcu_dereference(const char, cwd_top->covered_path) : "/";
+    char *text = pv->text, *made = pv->made;
+    int rc = 0;
+
+    if (text[0] == '/' && text[1] == '/') {
+        k_memmove(text, text + 1, k_strlen(text));
+    } else {
+        k_strncpy(made, pv->root, VFS_PATH_MAX);
+        if (root_top) {
+            rc = front_moved(made, rcu_dereference(const char, root_top->covered_path), root_was);
+        }
+        rc = rc == 0 ? front_moved(text, "/", made) : rc;
+    }
+    if (rc == 0 && cwd_top) {
+        rc = front_moved(text, cwd_was, place);
+    }
+    if (rc != 0) {
+        k_strncpy(text, place, VFS_PATH_MAX);
+    }
+    place_from(pv->root, text, made);
+}
+
+/**
+ * Give the process `p` in `fs`, its directories, which the caller holds
+ * (`proc_fs_hold`), what it has after `pv`: the new root for a root or a
+ * working directory that is the old root itself, as Linux's `chroot_fs_refs`
+ * does (fs/fs_struct.c in 6.12), and for a working directory in one of the
+ * trees the path it has from the process's root now. What is stored was read at
+ * one count of the record: -EAGAIN when that has moved, for the caller to come
+ * again; -ENOMEM; or 0. With no memory for the path, `bare` stores "/" for it,
+ * since what shows it makes it from the directory anew. May sleep.
+ */
+static int pivot_dirs(process_t *p, struct fs_struct *fs, const struct pivot_moved *pv, int bare)
+{
+    struct vfs_dirs_new next = {NULL, NULL, NULL, NULL, NULL};
+    uint32_t since = fs_dirs_read(fs, pv->text, NULL), flags;
+    const struct vfs_mount *root_top, *cwd_top;
+    const char *root_was, *cwd_was;
+    int rooted, homed, stood, rc = root_text(p, pv->root);
+
+    if (rc == -ENOMEM && !bare) {
+        return rc;
+    }
+    rcu_read_lock();
+    flags = spin_lock_irqsave(&fs->lock);
+    stood = fs->dirs.moves == since;
+    rooted = fs->root_mnt ? dir_is(fs->root_mnt, fs->root_node, &pv->old) : pv->machine;
+    homed = dir_is(fs->cwd_mnt, fs->cwd_node, &pv->old);
+    root_top = pivot_tree(pv, fs->root_mnt, &root_was);
+    cwd_top = pivot_tree(pv, homed ? pv->to.mnt : fs->cwd_mnt, &cwd_was);
+    spin_unlock_irqrestore(&fs->lock, flags);
+    if (rooted) {
+        root_top = pv->to.mnt;
+        root_was = pv->old_was;
+        k_strncpy(pv->root, rcu_dereference(const char, root_top->covered_path), VFS_PATH_MAX);
+        rc = 0;
+    }
+    if (rc == 0 && homed) {
+        place_from(pv->root, rcu_dereference(const char, cwd_top->covered_path), pv->made);
+    } else if (stood && rc == 0) {
+        pivot_text(pv, root_top, root_was, cwd_top, cwd_was);
+    }
+    rcu_read_unlock();
+    if (!stood) {
+        return -EAGAIN;
+    }
+    next.path = bare || (homed && rc != 0) ? "/" : rc == 0 ? pv->made : NULL;
+    next.cwd = homed ? &pv->to : NULL;
+    next.root = rooted ? &pv->to : NULL;
+    next.since = &since;
+    return vfs_dirs_store(fs, &next, NULL);
+}
+
+void vfs_pivot_dirs(const struct pivot_moved *pv)
+{
+    struct fs_struct *fs;
+    uint32_t pid = 0;
+    uint64_t since = 0;
+    process_t *p;
+    int rc, left, bare = 0;
+
+    refusals_forget();
+    for (left = 0; left < 2; left++) {
+        while ((p = pivot_next(pv, left ? 0 : pid, left)) != NULL) {
+            pid = p->pid;
+            fs = proc_fs_hold(p);
+            do {
+                rc = fs ? pivot_dirs(p, fs, pv, bare) : 0;
+                bare = rc == -ENOMEM && !refusal_wait_work(&since);
+            } while (rc == -EAGAIN || rc == -ENOMEM);
+            proc_fs_unhold(fs);
+            proc_ref_put(p);
+        }
+    }
 }
 
 /* Unmounting. */
@@ -1267,36 +1528,6 @@ static void topper_stays(struct vfs_mount *over, struct vfs_mount *m)
     vfs_place_put(&was); /* the mount that goes holds its root and is not reaped yet */
 }
 
-/** Whether some namespace sees a mount that shows the file system of
- * `base`. */
-static int volume_seen(const struct vfs_mount *base)
-{
-    int i;
-
-    for (i = 0; i < vfs_mount_slots(); i++) {
-        const struct vfs_mount *m = vfs_mount_at(i);
-
-        if (m && vfs_mount_base(m) == base && !vfs_mount_unseen(m)) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-void vfs_hidden_loosen(void)
-{
-    int i;
-
-    for (i = 0; i < vfs_mount_slots(); i++) {
-        struct vfs_mount *m = vfs_mount_at(i);
-
-        if (m && !m->loose && m->parent && vfs_mount_unseen(m) && vfs_mount_unseen(m->parent) &&
-            !volume_seen(vfs_mount_base(m->parent))) {
-            m->loose = 1;
-        }
-    }
-}
-
 /** Whether the mount `m`, marked as going, comes off the one it is on
  * (`vfs_umount_take`): not from one that goes too when it is locked to it, or
  * with `joined`, when all that goes stays together. The unmount that has
@@ -1338,7 +1569,6 @@ struct vfs_mount *vfs_umount_take(const struct vfs_mount *named)
         }
     }
     marks_clear();
-    vfs_hidden_loosen();
     vfs_seq_end();
     return off;
 }

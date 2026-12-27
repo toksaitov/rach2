@@ -868,11 +868,9 @@ struct vfs_mount {
      * but the permanent mounts is where the boot put them. */
     int on_parent;
     /* Nonzero once an unmount or the end of its namespace has taken the mount
-     * from view, or a pivot_root has and no namespace sees its parent's file
-     * system any more (`vfs_hidden_loosen`). It then does not keep its parent,
-     * whose end takes it off (`vfs_mount_off`), linked through `off_next`
-     * with the node it covered in `off_node` of `off_from` until that is let go
-     * of. Under the tree lock. */
+     * from view. It then does not keep its parent, whose end takes it off
+     * (`vfs_mount_off`), linked through `off_next` with the node it covered in
+     * `off_node` of `off_from` until that is let go of. Under the tree lock. */
     int loose;
     struct vfs_mount *off_next, *off_from;
     void *off_node;
@@ -1006,12 +1004,6 @@ struct vfs_mount {
      * followed, since the record copied may be gone. */
     const struct vfs_mount *copy_of;
     const struct vfs_mount *origin;
-    /* 1 for the mount that pivot_root made the root of the mount namespace
-     * that sees it, and for the copies made of that mount, where setns puts
-     * a process that joins the namespace (`vfs_mntns_joined`); 0 for every
-     * other mount, and in a namespace with none the root is the mount it
-     * sees that has no parent. */
-    int ns_root;
     /* The inotify watches on the file system, counted on its base mount
      * (`inotify_mount_watched`); changes under `mount_table_lock` and is
      * read without it as one word. */
@@ -1235,13 +1227,6 @@ int vfs_call_again(void);
 void vfs_call_end(void);
 
 struct fd_kept;
-
-/* The caller's root as pivot_root found it (`vfs_pivot_mounts`), held, and its
- * path from the root of the mount table, in a path page of the caller's. */
-struct pivot_old {
-    struct vfs_ref root;
-    char *path;
-};
 
 /**
  * Resolve `path` as vfs_resolve and follow a final proc descriptor link to its
@@ -1590,8 +1575,18 @@ void vfs_mount_view_free(struct vfs_mount *m);
  * `origin` otherwise; NULL when it has none. */
 const struct vfs_mount *vfs_mount_seen_as(const struct vfs_mount *m, int immediate);
 
-/** Entry zero, the root of the mount table, read under the table's lock. */
+/** The machine's root, the root of the first mount namespace: the mount of
+ * entry zero until a pivot_root there gives its place to another, after which
+ * that one may be unmounted and freed. The answer stays while the caller is in
+ * a read section of RCU or holds the tree lock; one that keeps it longer takes
+ * a hold there (`vfs_desc_open`). */
 struct vfs_mount *vfs_root_mount(void);
+
+/** The machine's root into `r`, held as a descriptor holds its directory, for
+ * `vfs_desc_close`: read and held in one hold of the tree lock, under which an
+ * unmount decides, so that it is no mount on its way out. Without the tree
+ * lock; may sleep. */
+void vfs_root_open(struct vfs_ref *r);
 
 /** Forget every name the cache keeps of the file system the calling
  * process's root lies on, which a chroot or a mount namespace may have put
@@ -2193,22 +2188,17 @@ int vfs_do_umount(const char *target, int how);
 /**
  * umount2(2) with MNT_DETACH: take the mount whose root `target` names, and
  * every mount below it, from the caller's mount namespace at once, however
- * busy they are; `how` is as `vfs_do_umount` takes it. The caller's root and
- * the mounts below it stay, so that after pivot_root the old root can be
- * let go of while the new one, which was below it, is in use. Resolve a
- * target naming an outside working directory from its held reference,
- * since a pivot can leave its recorded path unreachable. A mount no
- * live namespace sees any more is unmounted once nothing holds it
+ * busy they are; `how` is as `vfs_do_umount` takes it. A target that names a
+ * working directory outside the caller's root is walked from the reference the
+ * process holds, and a "." goes on to the last mount stacked over it, as the
+ * old root is over the new one after pivot_root(".", "."). A mount no live
+ * namespace sees any more is unmounted once nothing holds it
  * (`vfs_reap_detached`); a volume that nothing holds at the call is written and
  * its device free at the return, as for `vfs_do_umount`, but for a type that
  * waits for a server (`umount_begin`), which is waited for a second at most.
- * A namespace's copy of the root is taken only when
- * the caller's root is below it, as pivot_root(".", ".") leaves it; the
- * mounts the caller's root is below then stay, out of their peer groups.
  * Returns 0 or a negative errno: the resolver's errors; ENOTDIR and EINVAL
- * as `vfs_do_umount` gives them; EINVAL for the root of the mount table and
- * for a namespace's copy of it that is the caller's root or above none of
- * it; and EBUSY for a mount that is not active.
+ * as `vfs_do_umount` gives them; EINVAL for the root of the namespace's tree,
+ * which has no parent; and EBUSY for a mount that is not active.
  */
 int vfs_do_detach(const char *target, int how);
 
@@ -2224,48 +2214,28 @@ int vfs_do_detach(const char *target, int how);
 void vfs_reap_detached(void);
 
 /**
- * The mounts' part of pivot_root(2): `new_root` names the root of a mount,
- * which becomes the caller's root, and `put_old` a directory at or below it
- * where the old root is shown, both as paths from the caller's root. The
- * old root, which must be the root of a mount, is shown at `put_old` by a
- * bind, with the mounts below it but the new root and those below that, and
- * the originals are taken from the caller's namespace, as Linux moves them,
- * but for those the new root is below, through which a descriptor opened
- * before still reaches it.
- * When `put_old` names the new root itself nothing is shown or taken: Linux
- * stacks the old root over the new, where it stays until a lazy unmount
- * through a descriptor or a working directory on it. The new root's mount
- * becomes the namespace's own root (`ns_root`), where setns puts a process
- * that joins it.
+ * pivot_root(2): the mount whose root `new_root` names takes the place of the
+ * mount of the caller's root, and that one goes to `put_old`, a directory at or
+ * below `new_root`, each with what is mounted below it, both paths from the
+ * caller's root. Every process, of whatever namespace, whose root or working
+ * directory is the old root has the new one instead; any other directory stays,
+ * and so does a root that chroot(2) put elsewhere. With `put_old` the new root
+ * itself the old root is stacked over it, where an unmount of "." finds it.
  *
- * The whole is one change of what paths name, the processes' roots too:
- * once both paths are walked, the mounts are checked and changed in one hold
- * of the tree lock if nothing has changed what a path names since the caller's
- * root was read, and otherwise all of it is done again. The change stays under
- * way on success until the system call layer has moved the processes' roots and
- * calls `vfs_pivot_done`, so that no walk sees the new mounts with an old root.
- * On success `*out` has the new root, held, for the system call layer to
- * move the processes' roots to and release, and `*old`, whose page the caller
- * gives, the caller's root as the change found it. 0, or the resolver's
- * errors; ENOTDIR for a `put_old` that is no
- * directory; EINVAL for a `new_root` that is no
- * mount's root, is in a synthetic type or is a permanent mount, for a
- * caller whose root is no mount's root, for a `put_old` not at or below
- * `new_root`, for a `put_old` on a shared mount, a shared mount under
- * either root, and for a new root the caller's user namespace was given;
- * EBUSY for a `new_root` or a `put_old` on the caller's root mount; or the
- * errors of a bind (`vfs_do_bind`).
+ * The whole is one change of what paths name, the processes' directories too:
+ * the mounts are checked and moved in one hold of the tree lock if nothing has
+ * changed what a path names since the caller's root was read, and otherwise all
+ * of it is done again. The caller has checked the privilege. 0, or the
+ * resolver's errors; ENOTDIR for a path that names no directory; ENOENT for one
+ * that was removed; EBUSY for a `new_root` or a `put_old` on the caller's root
+ * mount; ENAMETOOLONG when a mount would get a place of 4096 bytes; ENOMEM; and
+ * EINVAL for a `new_root` that is no mount's root or is in /dev, /proc or /sys,
+ * for a caller whose root is no mount's root, for a `put_old` not at or below
+ * `new_root`, for a `put_old` on a shared mount, a shared mount under either
+ * root, and for a new root that the caller's user namespace was given. May
+ * sleep.
  */
-int vfs_pivot_mounts(const char *new_root, const char *put_old, struct vfs_ref *out,
-                     struct pivot_old *old);
-
-/** Whether the root `at` of a process, a NULL mount being the machine's, is the
- * one that pivot_root found the caller with. */
-int vfs_pivot_at(const struct pivot_old *old, const struct vfs_ref *at);
-
-/** End the change `vfs_pivot_mounts` left under way, let go of the old root,
- * and reap what it detached. May sleep. */
-void vfs_pivot_done(struct pivot_old *old);
+int vfs_do_pivot(const char *new_root, const char *put_old);
 
 /**
  * mount(2) with MS_BIND: the file or directory `source` names is shown at
@@ -3124,7 +3094,8 @@ extern const struct vfs_type vfs_debugfs_type;
  * tmpfs of memfd_create's files, which no path reaches, /sys, the mqueue
  * file system /dev/mqueue, nameless in /dev as /dev/shm is, and debugfs at
  * /sys/kernel/debug, nameless in /sys and entered by the names
- * kernel/debug. Their records stay when umount2 takes them from view. */
+ * kernel/debug. Their records stay when umount2 takes them from view, but for
+ * the root's once a pivot_root has made another mount the machine's root. */
 #define VFS_PERMANENT 8
 
 struct synth_view;

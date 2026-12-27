@@ -1904,10 +1904,7 @@ static int link_target_of(const process_t *p, const struct vpath *vp, struct vfs
     if (vp->kind == VNODE_PROC_ROOT) {
         rc = proc_dir_hold(p, 1, out);
         if (rc == 0 && !out->mnt) {
-            out->mnt = vfs_root_mount();
-            out->node = out->mnt->root;
-            vfs_ref_hold(out);
-            vfs_desc_open(out->mnt);
+            vfs_root_open(out);
         }
         return rc;
     }
@@ -5987,7 +5984,10 @@ static int mount_view_new(const process_t *p, struct mount_view **out)
         kfree(v);
         return -EINVAL;
     }
-    v->root = root.mnt ? root.mnt : vfs_root_mount();
+    if (!root.mnt) {
+        vfs_root_open(&root);
+    }
+    v->root = root.mnt;
     vfs_desc_open(v->root);
     v->ns = (struct mntns *)ns_of(p, NS_MNT);
     if (!v->ns) {
@@ -5995,7 +5995,7 @@ static int mount_view_new(const process_t *p, struct mount_view **out)
     } else {
         v->seen = v->ns->changes;
     }
-    if (rc == 0 && root.mnt && root.node != root.mnt->root) {
+    if (rc == 0 && root.node != root.mnt->root) {
         v->dir = root;
     } else {
         dir_let_go(&root);
@@ -6509,10 +6509,9 @@ static void ap_mount_ids(struct procfs_text *t, int i, const struct vfs_mount *m
  * files, the root of the mount within its file system, its mount point, its
  * options, how it passes on mounts (`ap_propagation`), a hyphen, its type,
  * its source and the file system's options. The id is the entry's index plus
- * one, and a mount with no parent, the root or a namespace's copy of it, is
- * its own parent; one whose parent is hidden, as after pivot_root, gives
- * the hidden parent's id, as Linux gives the id of a parent outside the
- * process's view. A bind mount has the device of the mount it shows and the
+ * one, and a mount with no parent, the root of a namespace's tree, is its own
+ * parent; one whose parent is outside the process's root gives that parent's
+ * id, as Linux does. A bind mount has the device of the mount it shows and the
  * path of its root within that file system, with "//deleted" after it once
  * that directory is removed, as Linux's `seq_dentry` writes it. Under the lock
  * of the tree of mounts.

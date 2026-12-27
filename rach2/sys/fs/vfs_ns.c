@@ -162,29 +162,28 @@ void vfs_mntns_release(void)
 }
 
 /* What `vfs_mntns_copy` knows of a mount's parent (`parent_at`). */
-#define COPY_UNDER_ITS_OWN (-1) /* none, or one the namespace copies not */
-#define COPY_LEFT_OUT      (-2) /* one seen but not copied: left out too */
+#define COPY_NO_PARENT (-1) /* none: the root of the namespace */
+#define COPY_LEFT_OUT  (-2) /* one that is not copied: left out too */
 
 /**
  * The parent of `m`, of the `n` mounts of `orig`, for the copy: its index
- * there when it is copied too, COPY_UNDER_ITS_OWN when `m` has none or one
- * the namespace `from` does not see, under which the copy goes as it is,
- * and COPY_LEFT_OUT for one `from` sees that is not copied, being made or
- * unmounted, under which nothing is copied.
+ * there when it is copied too, COPY_NO_PARENT when `m` has none, and
+ * COPY_LEFT_OUT for one that is not copied, being made or unmounted, under
+ * which nothing is copied.
  */
-static int parent_at(const struct vfs_mount *m, struct vfs_mount *const *orig, int n, uint32_t from)
+static int parent_at(const struct vfs_mount *m, struct vfs_mount *const *orig, int n)
 {
     int j;
 
     if (!m->parent) {
-        return COPY_UNDER_ITS_OWN;
+        return COPY_NO_PARENT;
     }
     for (j = 0; j < n; j++) {
         if (orig[j] == m->parent) {
             return j;
         }
     }
-    return idset_has(&m->parent->ns_seen, from) ? COPY_LEFT_OUT : COPY_UNDER_ITS_OWN;
+    return COPY_LEFT_OUT;
 }
 
 /**
@@ -205,7 +204,6 @@ static struct vfs_mount *copy_made(struct vfs_mount *c, struct vfs_mount *parent
     }
     m->copy_of = c;
     m->origin = c->origin ? c->origin : c;
-    m->ns_root = c->ns_root;
     if (less) {
         m->locked = 1;
         if (m->group) {
@@ -251,7 +249,7 @@ int vfs_mntns_copy(uint32_t from, uint32_t to, int less)
         }
     }
     for (i = 0; i < n; i++) {
-        up[i] = orig[i] ? parent_at(orig[i], orig, n, from) : COPY_LEFT_OUT;
+        up[i] = orig[i] ? parent_at(orig[i], orig, n) : COPY_LEFT_OUT;
     }
     while (rc == 0) {
         int best = -1;
@@ -265,8 +263,7 @@ int vfs_mntns_copy(uint32_t from, uint32_t to, int less)
         if (best < 0) {
             break;
         }
-        made[best] =
-            copy_made(orig[best], up[best] < 0 ? orig[best]->parent : made[up[best]], to, less);
+        made[best] = copy_made(orig[best], up[best] < 0 ? NULL : made[up[best]], to, less);
         rc = made[best] ? 0 : -ENOMEM;
     }
     kfree(orig);
@@ -296,14 +293,32 @@ static struct vfs_mount *copy_in(const struct vfs_mount *m, uint32_t id)
     return NULL;
 }
 
+/** `copy_in` of the machine's root, which a process with a NULL root has: the
+ * top of the tree that the copy is in, since a pivot_root in the first
+ * namespace may have made another mount the root after the copy was made. Under
+ * the tree lock. */
+static struct vfs_mount *root_copy_in(uint32_t id)
+{
+    struct vfs_mount *c = copy_in(vfs_root_mount(), id), *top = c;
+
+    while (top && top->parent) {
+        top = top->parent;
+    }
+    if (top != c) {
+        vfs_mount_get(top);
+        (void)vfs_mount_put(c); /* the namespace sees it, so it stays */
+    }
+    return top;
+}
+
 /**
- * A root of NULL is the root of the mount table, entry zero, which a new
- * namespace sees through its copy. A working directory of NULL, in /dev
- * or /proc or none, is kept by its path alone, which the new namespace's
- * walk reads the same way. The directories of `p` are its own alone, but a
- * pivot_root or a move of a mount in the namespace it leaves may have found it
- * there and change them yet, so both are held across the look at the table and
- * stored only while the record's count stands.
+ * A root of NULL is the machine's root, which a new namespace sees through its
+ * copy (`root_copy_in`). A working directory of NULL, in /dev or /proc or none,
+ * is kept by its path alone, which the new namespace's walk reads the same way.
+ * The directories of `p` are its own alone, but a pivot_root or a move of a
+ * mount in the namespace it leaves may have found it there and change them yet,
+ * so both are held across the look at the table and stored only while the
+ * record's count stands.
  */
 void vfs_mntns_moved(process_t *p)
 {
@@ -317,10 +332,10 @@ void vfs_mntns_moved(process_t *p)
         since = fs_dirs_read(p->fs, NULL, NULL);
         (void)proc_dir_hold(p, 1, &old_root);
         (void)proc_dir_hold(p, 0, &old_cwd);
-        root.node = old_root.mnt ? old_root.node : vfs_root_mount()->root;
         cwd.node = old_cwd.node;
         vfs_tree_lock();
-        root.mnt = copy_in(old_root.mnt ? old_root.mnt : vfs_root_mount(), id);
+        root.mnt = old_root.mnt ? copy_in(old_root.mnt, id) : root_copy_in(id);
+        root.node = old_root.mnt || !root.mnt ? old_root.node : root.mnt->root;
         cwd.mnt = copy_in(old_cwd.mnt, id);
         vfs_tree_unlock();
         to.root = root.mnt ? &root : NULL;
@@ -352,8 +367,8 @@ static struct vfs_mount *root_of(uint32_t id)
     for (i = 0; i < vfs_mount_slots(); i++) {
         struct vfs_mount *m = vfs_mount_at(i);
 
-        if (m && m->state == VFS_ACTIVE && m != vfs_memfd_mount() && idset_has(&m->ns_seen, id) &&
-            (m->ns_root || (!m->parent && !(top && top->ns_root)))) {
+        if (m && m->state == VFS_ACTIVE && m != vfs_memfd_mount() && !m->parent &&
+            idset_has(&m->ns_seen, id)) {
             top = m;
         }
     }
@@ -377,11 +392,11 @@ static struct vfs_mount *root_of(uint32_t id)
 /**
  * The root is the namespace's own, whatever root its processes have, as
  * Linux starts from `mnt_ns->root` (`mntns_install`, fs/namespace.c in
- * 6.12): the mount pivot_root made its root (`ns_root`), else the mount it
- * sees that has no parent, the root of the mount table or the copy the
- * namespace made of it; the memfd mount, which every namespace sees and no
- * walk reaches, is neither. A mount stacked on that root is crossed, the
- * one placed last at the end, as the walk crosses them.
+ * 6.12): the mount it sees that has no parent, the machine's root, the copy
+ * the namespace made of it, or the one a pivot_root put there; the memfd mount,
+ * which every namespace sees and no walk reaches, is none. A mount stacked on
+ * that root is crossed, the one placed last at the end, as the walk crosses
+ * them.
  */
 void vfs_mntns_joined(process_t *p)
 {
@@ -432,7 +447,6 @@ void vfs_mntns_gone(uint32_t id)
         }
     }
     if (had) {
-        vfs_hidden_loosen();
         vfs_seq_end();
     }
     vfs_tree_unlock();

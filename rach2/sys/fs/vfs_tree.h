@@ -52,10 +52,10 @@ uint32_t vfs_place_len(const struct vfs_mount *m);
 struct vfs_mount *vfs_mount_clone(struct vfs_mount *c, struct vfs_mount *parent, void *covered,
                                   const char *path, uint32_t id);
 
-/** Put the mount `m` on `parent`, over `covered` or nameless, with the
- * counts and the hold of the new place, and those of the old one in `*was`, for
- * `vfs_place_put`. `m` keeps its string. Under the tree lock, inside a change
- * of what paths name. */
+/** Put the mount `m` on `parent`, over `covered` or nameless, or with a NULL
+ * `parent` on none, with the counts and the hold of the new place, and those of
+ * the old one in `*was`, for `vfs_place_put`. `m` keeps its string. Under the
+ * tree lock, inside a change of what paths name. */
 void vfs_mount_put_on(struct vfs_mount *m, struct vfs_mount *parent, void *covered,
                       struct vfs_ref *was);
 
@@ -105,12 +105,10 @@ void vfs_mount_leave(struct vfs_mount *m, int slave);
 
 /** Give the bind `top`, not yet active, binds of the mounts below the place
  * `full` that the namespace which sees `from` sees, each where it is
- * below `top`. The mount `skip`, NULL for none, and an unbindable one are
- * left out with what is below them; `all` takes the unbindable ones too.
- * 0, or -ENOMEM with some made, for the caller to give up the whole
+ * below `top`. An unbindable one is left out with what is below it. 0, or
+ * -ENOMEM with some made, for the caller to give up the whole
  * (`vfs_tree_drop`). */
-int vfs_tree_bind(struct vfs_mount *top, struct vfs_mount *from, const char *full,
-                  const struct vfs_mount *skip, int all);
+int vfs_tree_bind(struct vfs_mount *top, struct vfs_mount *from, const char *full);
 
 /** Make the tree at `top` active, the mounts `vfs_tree_bind` gave it among
  * them, with a copy at the same place on each mount that receives from its
@@ -144,6 +142,37 @@ int vfs_tree_propagation(struct vfs_mount *m, uint32_t type, int rec);
  * the caller to reap the copies (`vfs_reap_detached`). */
 int vfs_tree_move(struct vfs_mount *m, struct vfs_mount *parent, void *covered, const char *path,
                   struct vfs_ref *old, const char **was);
+
+/** Move the mounts as pivot_root(2) does, each with what is below it: `to`,
+ * a mount below the old root `old`, to the place of `old`, or to no place when
+ * `old` has none, and `old` to the place `at`, which is on `to` or below it and
+ * whose path is `path` before the move, over the node of `at` or, with
+ * `nameless`, over none. What locks `old` to its place locks `to` from then on.
+ * Nothing is copied to other mounts. The caller has made the checks and holds
+ * the lock of the node of `at`. 0 with what the two held of their old places in
+ * `was`, for `vfs_place_put`; or -ENAMETOOLONG for a mount whose place would
+ * have too long a path, or -ENOMEM, with nothing moved. */
+int vfs_tree_pivot(struct vfs_mount *to, struct vfs_mount *old, const struct vfs_ref *at,
+                   int nameless, const char *path, struct vfs_ref was[2]);
+
+/* What a pivot_root moved, for the directories of the processes: the new root
+ * and the old one, which the caller holds, the places they were at, whether the
+ * old one was the machine's root, which a process with a NULL root has, and
+ * three path pages to work in. */
+struct pivot_moved {
+    struct vfs_ref to, old;
+    const char *to_was, *old_was;
+    int machine;
+    char *text, *root, *made;
+};
+
+/** Give every process whose root or working directory is the old root of `pv`
+ * the new one, whatever namespace it is in, and bring the paths of the working
+ * directories in the trees that moved up to date. It does not fail: what is
+ * refused memory waits for reclaim. The caller has a change of what paths name
+ * under way, so that no walk sees the moved mounts with an old root, and no
+ * lock. May sleep. */
+void vfs_pivot_dirs(const struct pivot_moved *pv);
 
 /** Have the paths of the working directories in the tree `m`, which
  * `vfs_tree_move` moved from the place `was`, follow it, and free `was`. The
@@ -179,12 +208,6 @@ struct vfs_mount *vfs_copies_shut(struct vfs_mount *m);
 /** Let operations enter the copies that `vfs_copies_shut` shut. An unmount that
  * goes through has taken them from view by then. */
 void vfs_copies_open(void);
-
-/** Have the mounts that a pivot_root hid keep the mounts they are on no longer
- * (`loose`) where no namespace sees the file system of those any more. Until
- * then a `..` from an open file of one climbs through them, as on Linux, where
- * the pivot moves the mounts themselves. */
-void vfs_hidden_loosen(void);
 
 /** Mark `m` as going, for `vfs_umount_take`. */
 void vfs_umount_mark(struct vfs_mount *m);

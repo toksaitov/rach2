@@ -137,7 +137,6 @@ rach2/sys/fs/synthfs.c:synth_sys_path complexity 30 a dispatcher, one arm per co
 
 rach2/sys/fs/vfs.c:resolve_path params 7 the parameters are the start, the path and its flags, the place found, the last name with its room, and the record of what the walk read
 rach2/sys/fs/vfs.c:vfs_resolve_scoped params 7 the parameters are the scope and path walked and the four things the walk gives: the node, the missing name, the real path and what it found at the end
-rach2/sys/fs/vfs.c:bind_refs params 7 the parameters are one bind's source and target, each a place and what the walk recorded of it, and the mount a recursive bind skips
 
 
 rach2/sys/ipc/unix.c:build params 7 the parameters are the fields of one message; a struct for them would be filled and unpacked once

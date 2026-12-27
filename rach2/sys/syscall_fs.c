@@ -6714,111 +6714,20 @@ long sys_umount2(isr_params_t *params)
 }
 
 /**
- * Move the root in `fs`, the caller's or that of a process that shares its
- * mount namespace, from the old root `old` to `nref`, after pivot_root: its
- * working directory's path, which is a path from its root, becomes the same
- * place's path from the new root, or the path from the root of the mount table
- * an outside one keeps (`cwd_outside`); a working directory at the old root
- * goes to the new one, as on Linux. `buf` is a path page. The path and the root
- * are stored together, and only in the record they were read from: a process
- * that changed either meanwhile keeps what it has, and `pivot_next` finds it
- * again while its root is the old one. The mounts have changed, so a long path
- * that is refused memory waits for reclaim here (`refusal_wait_work`), and only
- * after a wait in vain does the working directory go to the new root.
- */
-static void pivot_one(struct fs_struct *fs, const struct vfs_ref *nref, const struct pivot_old *old,
-                      char *buf)
-{
-    uint32_t ol = old->path[1] == '\0' ? 0u : (uint32_t)k_strlen(old->path);
-    struct vfs_dirs_new to = {NULL, NULL, NULL, NULL, NULL};
-    struct vfs_ref root;
-    uint32_t since = fs_dirs_read(fs, buf, &root);
-    uint32_t cl = (uint32_t)k_strlen(buf);
-    int home = buf[0] == '/' && buf[1] == '\0', at, rc;
-    uint64_t waited = 0;
-
-    if (!vfs_pivot_at(old, &root)) {
-        return;
-    }
-    if (cwd_outside(buf)) {
-        k_memmove(buf, buf + 1, cl);
-    } else if (ol + cl + 1 <= VFS_PATH_MAX) {
-        k_memmove(buf + ol, buf, cl + 1);
-        k_memcpy(buf, old->path, ol);
-    } else {
-        home = 1;
-    }
-    rcu_read_lock(); /* a move gives the mount another string */
-    at = home ? 0 : path_strip(buf, rcu_dereference(const char, nref->mnt->covered_path));
-    rcu_read_unlock();
-    if (at != 0) {
-        cl = (uint32_t)k_strlen(buf);
-        home = cl + 2 > VFS_PATH_MAX;
-        if (!home) {
-            k_memmove(buf + 1, buf, cl + 1);
-        }
-    }
-    to.path = home ? "/" : buf;
-    to.cwd = home ? nref : NULL;
-    to.root = nref;
-    to.since = &since;
-    refusals_forget();
-    do {
-        rc = vfs_dirs_store(fs, &to, NULL);
-    } while (rc == -ENOMEM && refusal_wait_work(&waited));
-    if (rc == -ENOMEM) {
-        to.path = "/";
-        to.cwd = nref;
-        (void)vfs_dirs_store(fs, &to, NULL);
-    }
-}
-
-/** The directories of the first process of the mount namespace `ns` whose root
- * is still the old root (`vfs_pivot_at`), held (`proc_fs_hold`); or NULL when
- * none is. The search starts again after each move, since a move may sleep and
- * the list change meanwhile. */
-static struct fs_struct *pivot_next(const struct mntns *ns, const struct pivot_old *old)
-{
-    uint32_t flags = tasklist_read_lock();
-    struct fs_struct *fs = NULL;
-    struct vfs_ref at;
-    process_t *q;
-
-    proc_for_each(q)
-    {
-        if (q->state != PROC_UNUSED && q->state != PROC_ZOMBIE && proc_in_mntns(q, ns) &&
-            proc_dir_of(q, 1, &at) == 0 && vfs_pivot_at(old, &at) &&
-            (fs = proc_fs_hold(q)) != NULL) {
-            break;
-        }
-    }
-    tasklist_read_unlock(flags);
-    return fs;
-}
-
-/**
- * pivot_root(2) takes new_root and put_old: the root of a mount becomes the
- * caller's root, and the old root is shown at put_old, a directory at or
- * below new_root (`vfs_pivot_mounts`). Every process of the caller's mount
- * namespace whose root was the old root has the new one after, the caller
- * among them, and its working directory keeps its place (`pivot_one`),
- * inside the one change of what paths name that the mounts' part began. The
- * caller needs privilege over its mount namespace (`mount_privileged`), or
- * the call is -EPERM.
+ * pivot_root(2) takes new_root and put_old: the mount new_root names takes the
+ * place of the caller's root, and the old root goes to put_old, a directory at
+ * or below new_root, with every process whose root or working directory was the
+ * old root moved to the new one (`vfs_do_pivot`). The caller needs privilege
+ * over its mount namespace (`mount_privileged`), or the call is -EPERM.
  *
- * With put_old naming new_root itself, as bubblewrap, runc and LXC call it
- * with ".", ".", the old root is not shown anywhere: on Linux it is stacked
- * over the new one, and the caller lets go of it by a descriptor opened on
- * it before, fchdir, and umount2 of "." with MNT_DETACH. Returns 0, -EFAULT,
- * -EPERM, -ENOMEM, or the errors of `vfs_pivot_mounts`.
+ * With put_old naming new_root itself, as bubblewrap, runc and LXC call it with
+ * ".", ".", the old root is stacked over the new one, and the caller lets go of
+ * it with umount2 of "." and MNT_DETACH. Returns 0, -EFAULT, -EPERM, -ENOMEM,
+ * or the errors of `vfs_do_pivot`.
  */
 long sys_pivot_root(isr_params_t *params)
 {
-    const struct mntns *ns;
-    struct vfs_ref nref;
-    struct pivot_old old;
-    char *npath, *opath, *buf;
-    struct fs_struct *fs;
+    char *npath, *opath;
     int32_t rc;
 
     if (!current_proc) {
@@ -6830,30 +6739,15 @@ long sys_pivot_root(isr_params_t *params)
     if (!SC_ARG(params, 0) || !SC_ARG(params, 1)) {
         return -EFAULT;
     }
-    ns = proc_mntns(current_proc);
     rc = mount_path(SC_ARG(params, 0), &npath, NULL);
     if (rc != 0) {
         return rc;
     }
     rc = mount_path(SC_ARG(params, 1), &opath, NULL);
-    if (rc != 0) {
-        path_buf_put(npath);
-        return rc;
-    }
-    old.path = path_buf_get();
-    buf = path_buf_get();
-    rc = old.path && buf ? vfs_pivot_mounts(npath, opath, &nref, &old) : -ENOMEM;
     if (rc == 0) {
-        while ((fs = pivot_next(ns, &old)) != NULL) {
-            pivot_one(fs, &nref, &old, buf);
-            proc_fs_unhold(fs);
-        }
-        vfs_ref_release(&nref);
-        vfs_pivot_done(&old);
+        rc = vfs_do_pivot(npath, opath);
+        path_buf_put(opath);
     }
-    path_buf_put(buf);
-    path_buf_put(old.path);
-    path_buf_put(opath);
     path_buf_put(npath);
     return rc;
 }
