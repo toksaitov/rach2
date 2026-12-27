@@ -269,14 +269,14 @@
 #   region, and `netconsole=6665@MACHINE/,PORT@PEER/STATION`, PORT being the
 #   `lenovo netconsole` setting, PEER this computer's address on the way to
 #   the machine and STATION the station address that the machine's
-#   /proc/net/arp holds for PEER, so that a reset during the release, or
-#   later, leaves the log of the boot it ended: in the next boot's
-#   /sys/fs/pstore, and, from the release's steps on the machine to its end,
-#   in STATE/netconsole.log, which a process of the release writes and which
-#   a passed release keeps beside its record. The lines also get
-#   rach2.desktop=console, so that the trial boot, whose checks and native
-#   cases expect the console, starts no desktop session (desktop(7)); the
-#   commit takes it away.
+#   /proc/net/arp holds for PEER on the interface of its route there, so that
+#   a reset during the release, or later, leaves the log of the boot it ended:
+#   in the next boot's /sys/fs/pstore, and, from the release's steps on the
+#   machine to its end, in STATE/netconsole.log, which a process of the
+#   release writes and which a passed release keeps beside its record. The
+#   lines also get rach2.desktop=console, so that the trial boot, whose checks
+#   and native cases expect the console, starts no desktop session
+#   (desktop(7)); the commit takes it away.
 # * trial: the machine boots the trial, its /proc/cmdline must have
 #   rach2.slot=candidate and rach2.console=term, which the install's
 #   `--console term` puts in the menu, rach2.i915 when the install was given
@@ -1410,24 +1410,59 @@ install()
 # boot_words: set `bwords` to the words that the installed root's lines get:
 # those of the `lenovo boot` setting and the netconsole from the machine's
 # UDP port 6665 to this computer's port of `lenovo netconsole`, with the
-# station address that the machine's /proc/net/arp holds for this computer,
-# since most of the broadcast datagrams that a netconsole sends without one
-# never arrive. Fail the step under way, install or commit, when either
-# address cannot be read.
+# station address that route_station gives, since most of the broadcast
+# datagrams that a netconsole sends without one never arrive. Fail the step
+# under way, install or commit, when either address cannot be read.
 boot_words()
 {
     bpeer=$(peer_address)
     case $bpeer in
         *[!0-9.]* | '') fail "$step" "this computer has no IPv4 address on the way to $address: ${bpeer:-none}" ;;
     esac
-    bstation=$(lenovo "awk '\$1 == \"$bpeer\" { print \$4 }' /proc/net/arp") ||
-        later "the machine does not answer"
+    bstation=$(route_station "$bpeer") || later "the machine does not answer"
     case $bstation in
         00:00:00:00:00:00) fail "$step" "the machine's /proc/net/arp has no complete entry for $bpeer" ;;
         [0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) ;;
-        *) fail "$step" "the machine's /proc/net/arp has no station address for $bpeer: ${bstation:-none}" ;;
+        *) fail "$step" "the machine's /proc/net/arp has no one station address for $bpeer on the interface of its route there: $(printf '%s' "${bstation:-none}" | tr '\n' ' ')" ;;
     esac
     bwords="$(setting lenovo boot | tr '\n' ' ')$(netconsole_word)$bpeer/$bstation"
+}
+
+# route_station PEER: print the station address that the machine's
+# /proc/net/arp holds for the IPv4 address PEER on the interface of the
+# machine's route to PEER, since a machine on the cable and the Wi-Fi may hold
+# one on each. Equal ones are printed once, and nothing when there is none.
+# The route is the kernel's choice from /proc/net/route: the longest prefix,
+# then the lowest metric, then the first listed; the recovery system has no
+# ip(8) to ask.
+route_station()
+{
+    lenovo "sh -s $1" << 'EOF'
+awk -v peer="$1" '
+    # octet WORD N: octet N, from 0, of an address that the table gives as
+    # the hexadecimal of a little-endian word.
+    function octet(word, n) {
+        return 16 * (index(hex, substr(word, 7 - 2 * n, 1)) - 1) + index(hex, substr(word, 8 - 2 * n, 1)) - 1
+    }
+    BEGIN { hex = "0123456789ABCDEF"; split(peer, to, ".") }
+    FILENAME == ARGV[1] {
+        if (FNR == 1) next
+        size = 0
+        for (n = 0; n < 4; n++) {
+            mask = octet($8, n)
+            if (octet($2, n) != to[n + 1] - to[n + 1] % (256 - mask)) next
+            size += mask
+        }
+        if (dev == "" || size > best || (size == best && $7 + 0 < metric)) {
+            dev = $1
+            best = size
+            metric = $7 + 0
+        }
+        next
+    }
+    $1 == peer && $6 == dev && !seen[$4]++ { print $4 }
+' /proc/net/route /proc/net/arp
+EOF
 }
 
 # netconsole_word: print the netconsole word of the root's lines up to this

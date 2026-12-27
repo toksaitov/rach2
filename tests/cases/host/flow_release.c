@@ -593,10 +593,43 @@ static int install_mock(const char *command)
     append(ev("RELEASE_TEST_CALLS"), line);
     return 1;
 }
+/* The tables of a machine that knows this computer by its cable alone. */
+#define ARP_HEAD "IP address       HW type     Flags       HW address            Mask     Device\n"
+#define ARP_LINE(station, dev) \
+    "192.168.0.100    0x1         0x2         " station "     *        " dev "\n"
+#define ROUTE_HEAD \
+    "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n"
+#define ROUTE_LINE(dev, dst, metric, mask) \
+    dev "\t" dst "\t00000000\t0001\t0\t0\t" metric "\t" mask "\t0\t0\t0\n"
+#define CABLE "02:00:00:00:00:01"
+#define WIFI  "02:00:00:00:00:02"
+/**
+ * Run the script that route_station gives the machine's shell for this
+ * computer's address PEER, on the tables of the row, in place of those of
+ * /proc/net. Return the shell's status, or 127 when it cannot be run.
+ */
+static int station_mock(const char *peer)
+{
+    char sent[4200], script[4200], net[4200], b[4096];
+    size_t n;
+    FILE *f;
+    append(ev("RELEASE_TEST_CALLS"), "machine read\n");
+    snprintf(sent, sizeof(sent), "%s/net/sent", ev("FLOW_WORK"));
+    snprintf(script, sizeof(script), "%s/net/script", ev("FLOW_WORK"));
+    snprintf(net, sizeof(net), "%s/net/", ev("FLOW_WORK"));
+    if ((f = fopen(sent, "wb")) == NULL)
+        return 127;
+    while ((n = fread(b, 1, sizeof(b), stdin)))
+        fwrite(b, 1, n, f);
+    if (fclose(f) != 0 || !fx_replace(sent, script, "/proc/net/", net))
+        return 127;
+    execl("/bin/sh", "sh", script, peer, (char *)NULL);
+    return 127;
+}
 /**
  * Answer the machine's commands of the commit step: bootctl commit and
  * fallback, then the words of the root's lines, for which boot_words reads
- * this computer's station address from the ARP table and bootwords.sh
+ * this computer's station address from the machine's tables and bootwords.sh
  * rewrites the menu. Return -1 for any other command.
  */
 static int commit_mock(const char *command)
@@ -613,11 +646,8 @@ static int commit_mock(const char *command)
             "bootctl: fallback: 16777216 bytes written from the committed candidate and read back");
         return 0;
     }
-    if (!strncmp(command, "awk '$1 == \"", 12) && strstr(command, " /proc/net/arp")) {
-        append(ev("RELEASE_TEST_CALLS"), "machine read\n");
-        puts("02:00:00:00:00:01");
-        return 0;
-    }
+    if (!strcmp(command, "sh -s 192.168.0.100"))
+        return station_mock(command + 6);
     if (!strncmp(command, "sh -s /dev/disk", 15)) {
         snprintf(line, sizeof(line), "machine write bootwords %s\n", command + 6);
         append(ev("RELEASE_TEST_CALLS"), line);
@@ -970,6 +1000,8 @@ struct release_row {
         *failures, *milestone, *ancestor, *master, *push, *lenovo, *prepare, *hold, *testing,
         *cmdline, *open, *slots;
     const char *config; /* what the slot of bootctl config holds, or NULL, empty */
+    const char *arp;    /* the machine's /proc/net/arp, or NULL for the cable alone */
+    const char *route;  /* its /proc/net/route, or NULL for the cable alone */
     const char *screen; /* "dark" fails the trial, "no-login" fails the final check */
     const char *detach; /* the Mac's run waits until the release has ended */
     const char *again;  /* the machine of -a, or NULL for a release */
@@ -1080,6 +1112,10 @@ static void run(struct release *r, const struct release_row *spec)
      * machine's shell. */
     flow_copy(f, "tools/flow/bootwords.sh", "state/wt/tools/flow/bootwords.sh");
     flow_put(f, "calls", "");
+    flow_put(f, "net/arp", spec->arp ? spec->arp : ARP_HEAD ARP_LINE(CABLE, "eth0"));
+    flow_put(f, "net/route",
+             spec->route ? spec->route
+                         : ROUTE_HEAD ROUTE_LINE("eth0", "0000A8C0", "0", "00FFFFFF"));
     flow_put(f, "tree/tools/flow/machines", spec->machines ? spec->machines : "# none\n");
     if (spec->record)
         flow_put(f, "state/record", spec->record);
@@ -4133,6 +4169,71 @@ static int lenovo_rows(struct release *r)
          ok;
     return ok;
 }
+/**
+ * The commit gives the root's lines the station address that the machine
+ * holds for this computer on the interface of its route there, when it holds
+ * one on the cable and one on the Wi-Fi, and stops when that interface has
+ * none.
+ */
+static int station_rows(struct release *r)
+{
+    static const char two[] = ARP_HEAD ARP_LINE(CABLE, "eth0") ARP_LINE(WIFI, "wlan0");
+    static const char far[] = ARP_HEAD ARP_LINE(WIFI, "wlan0");
+    static const char same[] =
+        ARP_HEAD ARP_LINE(CABLE, "eth0") ARP_LINE(CABLE, "eth0") ARP_LINE(CABLE, "wlan0");
+    static const char both[] = ROUTE_HEAD ROUTE_LINE("eth0", "0000A8C0", "0", "00FFFFFF")
+        ROUTE_LINE("wlan0", "0000A8C0", "0", "00FFFFFF");
+    static const char metric[] = ROUTE_HEAD ROUTE_LINE("eth0", "0000A8C0", "1002", "00FFFFFF")
+        ROUTE_LINE("wlan0", "0000A8C0", "600", "00FFFFFF");
+    static const char prefix[] = ROUTE_HEAD ROUTE_LINE("eth0", "00000000", "0", "00000000")
+        ROUTE_LINE("eth0", "0000A8C0", "0", "00FFFFFF")
+            ROUTE_LINE("eth0", "6800A8C0", "0", "F8FFFFFF")
+                ROUTE_LINE("wlan0", "6000A8C0", "9", "F8FFFFFF");
+    static const struct {
+        const char *arp, *route, *station, *label;
+    } rows[] = {
+        {two, both, CABLE, "of two routes alike the first listed gives this computer's station"},
+        {two, metric, WIFI, "the route of the lower metric gives this computer's station"},
+        {two, prefix, WIFI, "the route of the longer prefix gives this computer's station"},
+        {same, both, CABLE, "equal stations for this computer count as one"},
+        {far, both, NULL, "a station on another interface than the route's stops the commit"},
+        {two, ROUTE_HEAD, NULL, "a machine with no route to this computer stops the commit"},
+    };
+    struct fixture *f = r->f;
+    char text[6000], want[300];
+    unsigned i;
+    int ok = 1, held;
+    snprintf(text, sizeof(text), "%saccept done %s metal-accept: PASS\nlenovo done %s run l\n",
+             r->tried, T, T);
+    for (i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        run(r, &(struct release_row){.record = text,
+                                     .git = "yes",
+                                     .writes = "yes",
+                                     .machines = LENOVO,
+                                     .arp = rows[i].arp,
+                                     .route = rows[i].route});
+        snprintf(want, sizeof(want),
+                 "machine write bootwords /dev/disk0p1 'ramoops.mem_size=0x100000 "
+                 "netconsole=6665@192.168.0.106/,6666@192.168.0.100/%s'\n",
+                 rows[i].station ? rows[i].station : "");
+        held = rows[i].station
+                   ? !f->status && before(r, want, NULL)
+                   : f->status == 1 && !called(r, "^machine write bootwords ") &&
+                         last_is(record(r), "failed commit: the machine's /proc/net/arp has no one "
+                                            "station address for 192.168.0.100 on the interface of "
+                                            "its route there: none");
+        ok = check(r, held, rows[i].label) && ok;
+    }
+    return ok;
+}
+/** Every row of the steps on the Lenovo but its trial boot's and install's. */
+static int machine_rows(struct release *r)
+{
+    int ok = lenovo_off_row(r);
+    ok = lenovo_rows(r) && ok;
+    ok = station_rows(r) && ok;
+    return ok;
+}
 /** Succeed when directory `dir` has no entry whose name holds `text`. */
 static int none_named(const char *dir, const char *text)
 {
@@ -4464,8 +4565,7 @@ int flow_release(struct fixture *f)
     ok = slots_rows(&r) && ok;
     ok = acceptance_rows(&r) && ok;
     ok = windows_rows(&r) && ok;
-    ok = lenovo_off_row(&r) && ok;
-    ok = lenovo_rows(&r) && ok;
+    ok = machine_rows(&r) && ok;
     ok = mac_rows(&r) && ok;
     ok = prepare_rows(&r) && ok;
     ok = prepare_stop_row(&r) && ok;
