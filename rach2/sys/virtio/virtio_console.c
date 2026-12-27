@@ -18,6 +18,7 @@
 #include "../fs/devfs.h"
 #include "../fs/fd.h"
 #include "../fs/file.h"
+#include "../fs/sysfs.h"
 #include "../io/poll.h"
 #include "../lib/kerrno.h"
 #include "../lib/kirq.h"
@@ -28,6 +29,7 @@
 #include "../proc/process.h"
 #include "../proc/sched.h"
 #include "../proc/percpu.h"
+#include "../proc/refusal.h"
 #include "../proc/wait_queue.h"
 #include "../tty/pty.h"
 #include "../tty/tty.h"
@@ -120,6 +122,7 @@ struct vcon_port {
     struct vcon *dev;
     uint32_t id;
     int present;          /* the device has the port, written as `life` is */
+    int short_told;       /* the log says that the port waits for memory */
     int console;          /* a console port: port 0 without F_MULTIPORT, or one
                            * the device marked with CONSOLE_PORT */
     int hvc;              /* the N of the console port's name hvcN, given when it
@@ -317,6 +320,10 @@ static struct vcon_port *vcon_attaching;
 static wait_queue_t vcon_wq;
 static volatile unsigned int vcon_work;
 
+/* A step of the last pass found no memory: the thread makes the next pass once
+ * it has waited for some. Under `vcon_mutex`. */
+static int vcon_short;
+
 static void vcon_out(char c);
 static void vcon_flush(void);
 static void vcon_rx_room(void);
@@ -455,6 +462,14 @@ static void vcon_kick(void)
 {
     vcon_work = 1;
     wq_wake(&vcon_wq, WQ_DATA);
+}
+
+/** A step found no memory, for which it cannot wait under `vcon_mutex`, since
+ * the other terminals' bytes would wait with it: the thread does it again. */
+static void vcon_no_memory(void)
+{
+    vcon_short = 1;
+    vcon_kick();
 }
 
 /* ---- the transmit side ---- */
@@ -1863,7 +1878,8 @@ static void vcon_node_set(struct vcon_port *p, struct vcon_node *node,
     node->on = 1;
 }
 
-/** Make `p`'s hvc terminal, the pair whose master the driver holds. */
+/** Make `p`'s hvc terminal, the pair whose master the driver holds, now or,
+ * without memory, on a later pass of the thread (`vcon_again`). */
 static void vcon_tty_open(struct vcon_port *p)
 {
     p->hold = (unsigned char *)kmalloc(VCON_HOLD);
@@ -1871,8 +1887,7 @@ static void vcon_tty_open(struct vcon_port *p)
     if (!p->tty) {
         kfree(p->hold);
         p->hold = 0;
-        klog(KLOG_WARN, "virtio_console", "port: %s: no memory for %s's terminal",
-             p->dev->vdev->name, vcon_hvc_names[p->hvc]);
+        vcon_no_memory();
         return;
     }
     p->hold_n = 0;
@@ -2033,7 +2048,7 @@ static void vcon_hvc_pump(struct vcon_port *p)
 
 /** Make `p`'s pages: its receive buffers, given to the device, its
  * transmit buffers and its panic buffer, once for the device's life.
- * -ENOMEM, with what was made kept for the device's reset. */
+ * -ENOMEM, with what was made kept for the next try or the device's reset. */
 static int vcon_port_bufs(struct vcon_port *p)
 {
     struct virtio_dev *v = p->dev->vdev;
@@ -2059,7 +2074,7 @@ static int vcon_port_bufs(struct vcon_port *p)
 
         b->data = (unsigned char *)virtio_dma_alloc(v, VCON_BUF, &b->addr);
         if (!b->data) {
-            return p->nrx ? 0 : -ENOMEM;
+            return -ENOMEM;
         }
         flags = console_lock();
         vcon_rx_queue(p, b);
@@ -2072,18 +2087,22 @@ static int vcon_port_bufs(struct vcon_port *p)
 
 /** The port the device announced, as Linux's add_port: its pages made, its
  * vport node given its device's major and the minor of its number, and the
- * device answered with PORT_READY, or PORT_READY 0 when the pages cannot be
- * had. */
-static void vcon_port_add(struct vcon_port *p)
+ * device answered with PORT_READY. -ENOMEM when the pages cannot be had yet,
+ * for which Linux's allocator waits: the port is not there, and the caller
+ * asks again. */
+static int vcon_port_add(struct vcon_port *p)
 {
     uint32_t flags;
 
     if (vcon_port_bufs(p) != 0) {
-        klog(KLOG_WARN, "virtio_console", "port: %s: port %u refused: no memory for its buffers",
-             p->dev->vdev->name, (unsigned)p->id);
-        vcon_ctl_tell(p->dev, p->id, VIRTIO_CONSOLE_PORT_READY, 0);
-        return;
+        if (!p->short_told) {
+            p->short_told = 1;
+            klog(KLOG_WARN, "virtio_console", "port: %s: port %u waits for memory for its buffers",
+                 p->dev->vdev->name, (unsigned)p->id);
+        }
+        return -ENOMEM;
     }
+    p->short_told = 0;
     p->sent_open = -1;
     flags = vcon_state_lock();
     p->present = 1;
@@ -2097,6 +2116,7 @@ static void vcon_port_add(struct vcon_port *p)
     klog(KLOG_INFO, "virtio_console", "port: %s: port %u added", p->dev->vdev->name,
          (unsigned)p->id);
     vcon_ctl_reply(p, VCON_DUE_READY);
+    return 0;
 }
 
 /** The port has gone, or its device is going, as Linux's unplug_port: off
@@ -2138,29 +2158,31 @@ static void vcon_port_remove(struct vcon_port *p, const char *why)
  * with PORT_READY, a console port is given its hvc number and answered with
  * PORT_OPEN, a port removed is taken down, and a port's size, name and the
  * host's open are recorded. A size is rows and then columns, as Linux reads
- * it. A port past the device's is logged and left. Under `vcon_mutex`.
+ * it. A port past the device's is logged and left. 0, or -ENOMEM when the
+ * message found no memory and is to be acted on again. Under `vcon_mutex`.
  */
-static void vcon_ctl_message(struct vcon *d, const struct virtio_console_control *m, uint32_t len)
+static int vcon_ctl_message(struct vcon *d, const struct virtio_console_control *m, uint32_t len)
 {
     const unsigned char *more = (const unsigned char *)(m + 1);
     uint32_t extra = len - (uint32_t)sizeof(*m), i, flags;
     struct vcon_port *p;
+    char *name;
 
     if (m->id >= d->nports) {
         if (m->event == VIRTIO_CONSOLE_PORT_ADD) {
             klog(KLOG_INFO, "virtio_console", "port: %s: port %u left: the device has %u",
                  d->vdev->name, (unsigned)m->id, (unsigned)d->nports);
         }
-        return;
+        return 0;
     }
     p = &d->port[m->id];
     if (!p->rxq || (!p->present && m->event != VIRTIO_CONSOLE_PORT_ADD)) {
-        return;
+        return 0;
     }
     switch (m->event) {
     case VIRTIO_CONSOLE_PORT_ADD:
-        if (!p->present) {
-            vcon_port_add(p);
+        if (!p->present && vcon_port_add(p) != 0) {
+            return -ENOMEM;
         }
         break;
     case VIRTIO_CONSOLE_PORT_REMOVE:
@@ -2196,14 +2218,16 @@ static void vcon_ctl_message(struct vcon *d, const struct virtio_console_control
     case VIRTIO_CONSOLE_PORT_NAME:
         for (i = 0; i < extra && more[i] != '\0'; i++) {
         }
-        kfree(p->name);
-        p->name = (char *)kmalloc(i + 1u);
-        if (p->name) {
-            k_memcpy(p->name, more, i);
-            p->name[i] = '\0';
-            klog(KLOG_INFO, "virtio_console", "port: %s: port %u is named %s", d->vdev->name,
-                 (unsigned)p->id, p->name);
+        name = (char *)kmalloc(i + 1u);
+        if (!name) {
+            return -ENOMEM;
         }
+        k_memcpy(name, more, i);
+        name[i] = '\0';
+        kfree(p->name);
+        p->name = name;
+        klog(KLOG_INFO, "virtio_console", "port: %s: port %u is named %s", d->vdev->name,
+             (unsigned)p->id, p->name);
         if (i > (uint32_t)VCON_NAME_MAX) {
             klog(KLOG_WARN, "virtio_console", "port: %s: port %u's name is longer than %d bytes",
                  d->vdev->name, (unsigned)p->id, VCON_NAME_MAX);
@@ -2214,6 +2238,7 @@ static void vcon_ctl_message(struct vcon *d, const struct virtio_console_control
     }
     vcon_ports_try();
     vcon_settle(p);
+    return 0;
 }
 
 /** The device returned a control receive buffer with `len` bytes: keep it
@@ -2248,12 +2273,13 @@ static void vcon_ctl_give(struct vcon *d, int i)
 
 /** Act on the control messages `d` returned, oldest first: each port is
  * first given the replies it is still owed, and each buffer goes back to
- * the device after its message, as Linux's control_work_handler. Under
- * `vcon_mutex`. */
+ * the device after its message, as Linux's control_work_handler. A message that
+ * finds no memory stays the oldest, for the next pass, and those behind it wait
+ * as they do for Linux's handler. Under `vcon_mutex`. */
 static void vcon_ctl_run(struct vcon *d)
 {
     uint32_t flags, len, k;
-    int i;
+    int i, rc;
 
     while (!d->closed) {
         flags = spin_lock_irqsave(&vcon_ctl_lock);
@@ -2263,10 +2289,7 @@ static void vcon_ctl_run(struct vcon *d)
         }
         i = d->ctl_pend[d->ctl_head];
         len = d->ctl_len[i];
-        d->ctl_head = (d->ctl_head + 1) % d->nctl;
-        d->ctl_n--;
         spin_unlock_irqrestore(&vcon_ctl_lock, flags);
-        vcon_n.control_in++;
         mutex_lock(&d->ctl_mutex);
         for (k = 0; d->owed > 0 && k < d->nports; k++) {
             if (d->port[k].ctl_due) {
@@ -2274,13 +2297,23 @@ static void vcon_ctl_run(struct vcon *d)
             }
         }
         mutex_unlock(&d->ctl_mutex);
+        rc = 0;
         if (len >= sizeof(struct virtio_console_control)) {
             if (len > VCON_BUF) {
                 len = VCON_BUF;
             }
-            vcon_ctl_message(d, (const struct virtio_console_control *)(void *)d->ctl_rx[i].data,
-                             len);
+            rc = vcon_ctl_message(
+                d, (const struct virtio_console_control *)(void *)d->ctl_rx[i].data, len);
         }
+        if (rc != 0) {
+            vcon_no_memory();
+            break;
+        }
+        flags = spin_lock_irqsave(&vcon_ctl_lock);
+        d->ctl_head = (d->ctl_head + 1) % d->nctl;
+        d->ctl_n--;
+        spin_unlock_irqrestore(&vcon_ctl_lock, flags);
+        vcon_n.control_in++;
         if (!d->closed) {
             vcon_ctl_give(d, i);
             virtqueue_kick(d->ctl_rxq);
@@ -2306,11 +2339,34 @@ static void vcon_config_changed(struct virtio_dev *v)
     vcon_kick();
 }
 
+static void vcon_one_port_start(struct vcon *d);
+
+/** Do again what a pass or a bind found no memory for and no control message
+ * brings: the port of a device of one port, and the hvc terminal of a console
+ * port that is not the console's input. Under `vcon_mutex`. */
+static void vcon_again(void)
+{
+    struct vcon *d;
+    uint32_t k;
+
+    for (d = vcon_list; d; d = d->next) {
+        if (!d->closed && !d->multiport && !d->port[0].present) {
+            vcon_one_port_start(d);
+        }
+        for (k = 0; !d->closed && k < d->nports; k++) {
+            if (d->port[k].present && !d->port[k].tty) {
+                vcon_settle(&d->port[k]);
+            }
+        }
+    }
+}
+
 /**
- * The thread's work, also run by the boot's wait: each device's control
- * messages, then each hvc terminal's bytes and a size owed to the console
- * terminal. Under `vcon_mutex`. The exchange of `vcon_work` is a full barrier,
- * so that work told of after it is done here or leaves the word set.
+ * The thread's work, also run by the boot's wait: what is to be done again for
+ * want of memory, each device's control messages, then each hvc terminal's
+ * bytes and a size owed to the console terminal. Under `vcon_mutex`. The
+ * exchange of `vcon_work` is a full barrier, so that work told of after it is
+ * done here or leaves the word set.
  */
 static void vcon_service(void)
 {
@@ -2318,6 +2374,10 @@ static void vcon_service(void)
     int h;
 
     (void)arch_atomic_xchg(&vcon_work, 0);
+    if (vcon_short) {
+        vcon_short = 0;
+        vcon_again();
+    }
     for (d = vcon_list; d; d = d->next) {
         vcon_ctl_run(d);
     }
@@ -2429,6 +2489,32 @@ static void vcon_removed(struct virtio_dev *v)
     virtio_put(v);
 }
 
+/** `virtio_queue_setup` of a queue of `d`, which waits for its memory without a
+ * limit, as Linux's allocator does in virtcons_probe. */
+static int vcon_queue(struct vcon *d, uint16_t index, virtqueue_done_t done, void *priv,
+                      struct virtqueue **out)
+{
+    int r;
+
+    do {
+        r = virtio_queue_setup(d->vdev, index, done, priv, out);
+    } while (r == -ENOMEM && refusal_wait_work(NULL));
+    return r;
+}
+
+/** A page of `d`'s own, by address `*addr` for the device, waited for as a
+ * queue's memory is; NULL only for a victim of the OOM killer and at the
+ * boot. */
+static void *vcon_page(struct vcon *d, uint64_t *addr)
+{
+    void *page;
+
+    do {
+        page = virtio_dma_alloc(d->vdev, VCON_BUF, addr);
+    } while (!page && refusal_wait_work(NULL));
+    return page;
+}
+
 /** Set up port `id`'s two queues, `rx` and `rx + 1`, with no interrupt
  * asked for yet on the transmit queue, which the driver polls while no
  * writer waits. 0 or -errno. */
@@ -2437,9 +2523,9 @@ static int vcon_port_queues(struct vcon *d, uint32_t id, uint16_t rx)
     struct vcon_port *p = &d->port[id];
     int r;
 
-    r = virtio_queue_setup(d->vdev, rx, vcon_rx_done, p, &p->rxq);
+    r = vcon_queue(d, rx, vcon_rx_done, p, &p->rxq);
     if (r == 0) {
-        r = virtio_queue_setup(d->vdev, (uint16_t)(rx + 1u), vcon_tx_done, p, &p->txq);
+        r = vcon_queue(d, (uint16_t)(rx + 1u), vcon_tx_done, p, &p->txq);
     }
     if (r != 0) {
         return r;
@@ -2452,10 +2538,10 @@ static int vcon_port_queues(struct vcon *d, uint32_t id, uint16_t rx)
 /** Set up the queues of the device, as Linux's init_vqs for every port it
  * may have, and with F_MULTIPORT the control queues and their pages. A
  * port whose queues the device lacks is left without them. 0 or -errno;
- * the caller tears down on an error. */
+ * the caller tears down on an error. Without `vcon_mutex`, since it waits for
+ * memory. */
 static int vcon_setup(struct vcon *d)
 {
-    struct virtio_dev *v = d->vdev;
     uint32_t k;
     int r, i;
 
@@ -2463,28 +2549,28 @@ static int vcon_setup(struct vcon *d)
     if (r != 0 || !d->multiport) {
         return r;
     }
-    r = virtio_queue_setup(v, 2, vcon_ctl_done, d, &d->ctl_rxq);
+    r = vcon_queue(d, 2, vcon_ctl_done, d, &d->ctl_rxq);
     if (r == 0) {
-        r = virtio_queue_setup(v, 3, vcon_ctl_sent, d, &d->ctl_txq);
+        r = vcon_queue(d, 3, vcon_ctl_sent, d, &d->ctl_txq);
     }
     if (r != 0) {
         return r;
     }
     (void)virtqueue_irq(d->ctl_txq, 0);
     d->nctl = d->ctl_rxq->size;
-    d->ctl_rx = (struct vcon_buf *)kzalloc((uint32_t)d->nctl * sizeof(*d->ctl_rx));
-    d->ctl_pend = (uint16_t *)kzalloc((uint32_t)d->nctl * sizeof(*d->ctl_pend));
-    d->ctl_len = (uint32_t *)kzalloc((uint32_t)d->nctl * sizeof(*d->ctl_len));
+    d->ctl_rx = (struct vcon_buf *)sysfs_memory((uint32_t)d->nctl * sizeof(*d->ctl_rx));
+    d->ctl_pend = (uint16_t *)sysfs_memory((uint32_t)d->nctl * sizeof(*d->ctl_pend));
+    d->ctl_len = (uint32_t *)sysfs_memory((uint32_t)d->nctl * sizeof(*d->ctl_len));
     if (!d->ctl_rx || !d->ctl_pend || !d->ctl_len) {
         return -ENOMEM;
     }
     for (i = 0; i < d->nctl; i++) {
-        d->ctl_rx[i].data = (unsigned char *)virtio_dma_alloc(v, VCON_BUF, &d->ctl_rx[i].addr);
+        d->ctl_rx[i].data = (unsigned char *)vcon_page(d, &d->ctl_rx[i].addr);
         if (!d->ctl_rx[i].data) {
             return -ENOMEM;
         }
     }
-    d->ctl_tx = (struct virtio_console_control *)virtio_dma_alloc(v, VCON_BUF, &d->ctl_tx_addr);
+    d->ctl_tx = (struct virtio_console_control *)vcon_page(d, &d->ctl_tx_addr);
     if (!d->ctl_tx) {
         return -ENOMEM;
     }
@@ -2633,21 +2719,26 @@ static uint32_t vcon_ports_max(struct virtio_dev *vdev)
 }
 
 /** A record of `nports` ports for `vdev`, whose features are negotiated,
- * numbered and put last on the list of devices; NULL without memory. */
+ * numbered, and not yet on the list of devices; NULL without memory, which it
+ * waits for as `sysfs_memory` does. No other bind takes the number meanwhile,
+ * since the boot's come one after another and the later ones under
+ * `pci_rescan_lock`. */
 static struct vcon *vcon_new(struct virtio_dev *vdev, uint32_t nports)
 {
-    struct vcon *d = (struct vcon *)kzalloc(sizeof(*d)), **link;
+    struct vcon *d = (struct vcon *)sysfs_memory(sizeof(*d));
     uint32_t k;
 
     if (d) {
-        d->port = (struct vcon_port *)kzalloc(nports * sizeof(*d->port));
+        d->port = (struct vcon_port *)sysfs_memory(nports * sizeof(*d->port));
     }
     if (!d || !d->port) {
         kfree(d);
         return NULL;
     }
     d->vdev = vdev;
+    mutex_lock(&vcon_mutex);
     d->index = vcon_index();
+    mutex_unlock(&vcon_mutex);
     d->nports = nports;
     d->multiport = virtio_has(vdev, VIRTIO_CONSOLE_F_MULTIPORT);
     d->emerg = virtio_has(vdev, VIRTIO_CONSOLE_F_EMERG_WRITE);
@@ -2664,9 +2755,6 @@ static struct vcon *vcon_new(struct virtio_dev *vdev, uint32_t nports)
     }
     mutex_init(&d->ctl_mutex, "virtio_console_ctl");
     vdev->priv = d;
-    for (link = &vcon_list; *link; link = &(*link)->next) {
-    }
-    *link = d;
     return d;
 }
 
@@ -2691,8 +2779,9 @@ static void vcon_early_start(struct vcon *d)
 /** Start a device of one port: port 0, a console port with the size of the
  * configuration, is there from the start. It takes an hvc number only once
  * its pages are made, as Linux's add_port fills the receive queue before
- * init_port_console, so that a port refused for want of them, which its
- * device's removal does not take down, leaves no entry in `vcon_hvc`. */
+ * init_port_console, so that a port that still waits for them, which its
+ * device's removal does not take down, leaves no entry in `vcon_hvc`. The
+ * thread starts such a port again (`vcon_again`). */
 static void vcon_one_port_start(struct vcon *d)
 {
     struct vcon_port *p = &d->port[0];
@@ -2702,10 +2791,11 @@ static void vcon_one_port_start(struct vcon *d)
         virtio_config_read(d->vdev, VIRTIO_CONSOLE_CFG_COLS, &p->cols, 2);
         virtio_config_read(d->vdev, VIRTIO_CONSOLE_CFG_ROWS, &p->rows, 2);
     }
-    vcon_port_add(p);
-    if (p->present) {
-        vcon_hvc_take(p);
+    if (vcon_port_add(p) != 0) {
+        vcon_no_memory();
+        return;
     }
+    vcon_hvc_take(p);
     vcon_ports_try();
     vcon_settle(p);
 }
@@ -2714,12 +2804,13 @@ static void vcon_one_port_start(struct vcon *d)
  * Bind `vdev`, whose bring-up answered 0, as `virtio_console_bind` says; 0 or
  * -errno, with the device torn down. The device is told the driver is ready,
  * but the boot waits for the ports it names itself (`vcon_boot_wait`), after
- * binding every device. Under `vcon_mutex`, so that the thread acts on the
- * device's messages once the bind is done.
+ * binding every device. The memory comes first, waited for without
+ * `vcon_mutex`, while no one else knows of the device; the rest is done under
+ * it, so that the thread acts on the device's messages once the bind is done.
  */
 static int vcon_bind(struct virtio_dev *vdev, uint32_t nports)
 {
-    struct vcon *d = vcon_new(vdev, nports);
+    struct vcon *d = vcon_new(vdev, nports), **link;
     int r;
 
     if (!d) {
@@ -2730,6 +2821,7 @@ static int vcon_bind(struct virtio_dev *vdev, uint32_t nports)
     if (r == 0) {
         r = vcon_setup(d);
     }
+    mutex_lock(&vcon_mutex);
     if (r == 0) {
         vdev->config_changed = vcon_config_changed;
         vdev->removed = vcon_removed;
@@ -2737,8 +2829,12 @@ static int vcon_bind(struct virtio_dev *vdev, uint32_t nports)
     }
     if (r != 0) {
         vcon_remove(d);
+        mutex_unlock(&vcon_mutex);
         return r;
     }
+    for (link = &vcon_list; *link; link = &(*link)->next) {
+    }
+    *link = d;
     klog(KLOG_INFO, "virtio_console", "bound: %s: %s %u%s%s", vdev->name,
          d->multiport ? "ports with the control queues, at most" : "one port", (unsigned)nports,
          d->size ? ", size" : "", d->emerg ? ", emergency write" : "");
@@ -2748,6 +2844,7 @@ static int vcon_bind(struct virtio_dev *vdev, uint32_t nports)
     } else {
         vcon_one_port_start(d);
     }
+    mutex_unlock(&vcon_mutex);
     return 0;
 }
 
@@ -2756,6 +2853,7 @@ int32_t virtio_console_bind(struct virtio_dev *vdev)
     uint64_t wanted = VIRTIO_BIT(VIRTIO_CONSOLE_F_SIZE) | VIRTIO_BIT(VIRTIO_CONSOLE_F_MULTIPORT) |
                       VIRTIO_BIT(VIRTIO_CONSOLE_F_EMERG_WRITE);
     uint32_t nports = vcon_ports_max(vdev);
+    struct call_marks was;
     int r;
 
     vdev->irq_lock = vcon_irq_enter;
@@ -2772,9 +2870,9 @@ int32_t virtio_console_bind(struct virtio_dev *vdev)
         r = -EIO;
     }
     if (r == 0) {
-        mutex_lock(&vcon_mutex);
+        call_marks_keep(&was);
         r = vcon_bind(vdev, nports);
-        mutex_unlock(&vcon_mutex);
+        call_marks_put(&was);
     }
     if (r != 0) {
         virtio_put(vdev);
@@ -2910,15 +3008,22 @@ static int vcon_due(void *arg)
  * terminal has bytes to move or a size is owed, then do it, with a service
  * point after each pass, as Linux's khvcd calls cond_resched: a waiter for the
  * mutex that this processor is to run could not take it while there is always
- * more to do. */
+ * more to do. After a pass that found no memory it waits a turn of reclaim
+ * without the mutex, so that the other terminals' bytes move meanwhile. */
 static void vcon_thread(void)
 {
+    int waits;
+
     arch_irq_enable();
     for (;;) {
         (void)wq_wait_event_idle(&vcon_wq, vcon_due, NULL);
         mutex_lock(&vcon_mutex);
         vcon_service();
+        waits = vcon_short;
         mutex_unlock(&vcon_mutex);
+        if (waits) {
+            (void)mem_work_wait(NULL);
+        }
         sched_service_point();
     }
 }

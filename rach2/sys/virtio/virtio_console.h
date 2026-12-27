@@ -101,7 +101,8 @@ void virtio_console_thread_start(void);
  * `virtio_console`, and with F_MULTIPORT the device told the driver is
  * ready, on which it announces its ports. Each port gets its nodes, and a
  * port the boot line names becomes the console's line, as soon as it is
- * known.
+ * known. Waits for memory for as long as there is none, but at the boot, and
+ * leaves a port that finds none to khvcd. Process context, one bind at a time.
  *
  * @return 0; or the error of the bring-up, with the device reset. The
  *         device is given back with virtio_put on an error.

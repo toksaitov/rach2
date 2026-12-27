@@ -23,6 +23,7 @@
 #include "../mm/pressure.h"
 #include "../proc/percpu.h"
 #include "../proc/process.h"
+#include "../proc/refusal.h"
 #include "../proc/sched.h"
 #include "../proc/wait_queue.h"
 
@@ -38,6 +39,11 @@
 
 /* The work AcpiOsExecute may hold before its thread runs it. */
 #define OSL_QUEUE 64
+
+/* The most memory that one request of ACPICA waits for, in bytes: what Linux's
+ * allocator never refuses, eight pages in a run (PAGE_ALLOC_COSTLY_ORDER). A
+ * firmware's method may ask for more than there will ever be. */
+#define OSL_SURE_MAX 32768u
 
 /* The longest line of ACPICA's output kept whole; the rest is cut. */
 #define OSL_LINE_MAX 200
@@ -62,9 +68,25 @@ static int maps_full_said;
  * made stays, so its address is used without it. */
 static struct spinlock maps_lock = SPINLOCK_INIT_NAMED("acpi_maps_lock");
 
+/**
+ * `size` bytes from the heap for ACPICA, which ends a method at a request that
+ * is refused, and the event it handled is lost, as a device plugged into a
+ * running machine. So the request waits for memory without a limit, as Linux's
+ * acpi_os_allocate does with GFP_KERNEL: NULL only with interrupts off, for a
+ * victim of the OOM killer or for more than OSL_SURE_MAX.
+ */
 void *AcpiOsAllocate(ACPI_SIZE size)
 {
-    return kmalloc((size_t)size);
+    struct call_marks was;
+    void *p;
+
+    call_marks_keep(&was);
+    do {
+        refusals_forget();
+        p = kmalloc((size_t)size);
+    } while (!p && size > 0 && size <= OSL_SURE_MAX && refusal_wait_work(NULL));
+    call_marks_put(&was);
+    return p;
 }
 
 void AcpiOsFree(void *memory)
@@ -358,10 +380,11 @@ ACPI_STATUS AcpiOsCreateSemaphore(UINT32 max, UINT32 initial, ACPI_SEMAPHORE *ou
     if (!out || initial > max) {
         return AE_BAD_PARAMETER;
     }
-    s = (struct osl_sem *)kzalloc(sizeof(*s));
+    s = (struct osl_sem *)AcpiOsAllocate(sizeof(*s));
     if (!s) {
         return AE_NO_MEMORY;
     }
+    k_memset(s, 0, sizeof(*s));
     s->units = initial;
     s->max = max;
     wait_queue_init(&s->waiters);

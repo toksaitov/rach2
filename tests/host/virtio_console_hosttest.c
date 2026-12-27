@@ -39,7 +39,8 @@
  * and not on one with it, and the nodes; `console=hvc0` on the same device
  * and on one of a single port, with the size of its configuration and a
  * change of it, and with no memory for its port's pages, which leaves no
- * hvc number after the removal; the `console=` words, each in turn, with
+ * hvc number after the removal and gives the port once there is memory; the
+ * `console=` words, each in turn, with
  * a line for output alone beside the UART, whose port is hvc0's own
  * terminal; output of
  * 100,000 bytes to a device that takes late and to a host that stops
@@ -55,8 +56,11 @@
  * port through the port's panic buffer, and one that finds the queue's
  * lock held, whose bytes go to `emerg_wr`, which the model gives port 0 as
  * QEMU does; two devices, both bound, the line on the second; each
- * allocation failing in turn, and every one from it on; a third port added
- * and removed through the control queue, with its nodes; a generic port's
+ * allocation failing in turn, and every one from it on, until there is memory
+ * again; a third port added and removed through the control queue, with its
+ * nodes, and one that finds no memory for its pages, its terminal or its name
+ * until later, while the other terminal goes on; a bind that waits for each of
+ * its requests; a generic port's
  * vport node read, written and polled with the host's end open and closed,
  * and opened again after its pages came back with no interrupt; two
  * readers of one description whose first's copy sleeps, losing no input;
@@ -386,12 +390,16 @@ struct model_pty {
 
 static struct model_pty ptys[4];
 static const struct file_ops slave_ops;
+static int no_ptys; /* there is no memory for a pair */
 
 /** A pair, in the first free slot. */
 struct pty *pty_kernel_make(uint32_t dev, const char *name)
 {
     int i;
 
+    if (no_ptys) {
+        return 0;
+    }
     for (i = 0; i < 4; i++) {
         if (!ptys[i].made) {
             k_memset(&ptys[i], 0, sizeof(ptys[i]));
@@ -719,6 +727,14 @@ static struct model *cur = &models[0];
 static uint8_t arena[ARENA_PAGES][4096] __attribute__((aligned(4096)));
 static uint8_t arena_taken[ARENA_PAGES];
 static uint8_t arena_given[ARENA_PAGES]; /* a queue's memory, or a buffer put in one */
+extern long kheap_host_fail_in;
+
+/* The running thread, and the waits for memory that work without a way back
+ * may still make before there is some again (`mem_work_wait`). */
+static process_t thread_now;
+struct percpu cpu_table[NR_CPUS];
+static int short_waits, waited;
+
 static virtio_probe_t registered;
 static uint16_t registered_id;
 static int event_idx;
@@ -1382,6 +1398,32 @@ static void model_fresh(int k, const char *name, int kind)
     }
 }
 
+/** The wait for memory: after `short_waits` of them the models have some. */
+int mem_work_wait(uint64_t *since)
+{
+    check(since == 0, "a bind's wait has no limit");
+    check(vcon_mutex.owner == 0, "and is made without the driver's mutex");
+    if (short_waits == 0) {
+        return 0;
+    }
+    waited++;
+    if (--short_waits == 0) {
+        models[0].dma_fail_from = models[1].dma_fail_from = -1;
+    }
+    return 1;
+}
+
+/** Zeroed memory of the heap, waited for as the kernel's is. */
+void *sysfs_memory(size_t size)
+{
+    void *p;
+
+    do {
+        p = kzalloc(size);
+    } while (!p && refusal_wait_work(0));
+    return p;
+}
+
 /** A machine with a fresh model of `kind` plugged in, the boot line
  * `line`, and the driver, the serial console and the counters as a boot
  * finds them. A second model, of the same kind, waits for a row to plug it
@@ -1405,6 +1447,10 @@ static void fresh(const char *line, int kind)
     vcon_in = vcon_only = 0;
     vcon_early = 0;
     vcon_work = 0;
+    vcon_short = 0;
+    no_ptys = short_waits = waited = 0;
+    kheap_host_fail_in = 0;
+    current_proc = 0;
     k_memset(&vcon_n, 0, sizeof(vcon_n));
     k_memset(vcon_hvc, 0, sizeof(vcon_hvc));
     k_memset(nodes, 0, sizeof(nodes));
@@ -1677,11 +1723,12 @@ static void one_port(void)
 }
 
 /**
- * A device of one port whose pages cannot be had: the port is refused
+ * A device of one port whose pages cannot be had: the port waits for them
  * before it takes hvc0, as Linux's add_port fills the receive queue before
  * it makes the hvc console, so that the device's removal, which takes down
  * only the ports present, leaves no hvc number naming the port's freed
- * record, which the console's service reads.
+ * record, which the console's service reads. Once there is memory the thread
+ * starts the port.
  */
 static void one_port_no_memory(void)
 {
@@ -1696,8 +1743,10 @@ static void one_port_no_memory(void)
      * receive. */
     m.dma_fail_from = calls - (VCON_TX_BUFS + 1 + VCON_RX_BUFS);
     check(virtio_console_start() == 1 && P(0) && !P(0)->present,
-          "a port without its pages is refused");
+          "a port without its pages is not there");
     check(vcon_hvc[0] == 0 && P(0)->hvc < 0, "and takes no hvc number");
+    irq();
+    check(!P(0)->present && vcon_work, "and is asked for again while there is no memory");
     m.dev.removed(&m.dev);
     check(vcon_hvc[0] == 0 && m.dma_out == 0,
           "the device's removal leaves no hvc number and no page");
@@ -1705,6 +1754,17 @@ static void one_port_no_memory(void)
     say("uart", 4);
     serial_flush();
     check(uart_sent("uart"), "and the console stays on the UART");
+
+    fresh("console=hvc0", UART);
+    m.dma_fail_from = calls - (VCON_TX_BUFS + 1 + VCON_RX_BUFS);
+    check(virtio_console_start() == 1 && !node("hvc0"), "with no memory hvc0 is not there");
+    m.dma_fail_from = -1;
+    irq();
+    check(P(0)->present && vcon_hvc[0] == P(0) && term_node("hvc0") && !vcon_work,
+          "and with memory again it is, and the thread has no more to do");
+    say("port", 4);
+    serial_flush();
+    check(host_read(0, "port") && nuart == 0, "and carries the console");
 }
 
 /** What `console=` words leave: the ports asked for, in order and each
@@ -2226,25 +2286,44 @@ static void second(void)
           "and the log says the console stays on the UART");
 }
 
+/** A boot of `no_memory` has left the port that carries the console waiting
+ * for memory: the device is told nothing, the console stays on the UART, and
+ * with `back` there is memory again. */
+static void port_waits(int back)
+{
+    check(strstr(logged, "waits for memory for its buffers\n") &&
+              !sent(0, VIRTIO_CONSOLE_PORT_READY, 0) && !sent(1, VIRTIO_CONSOLE_PORT_READY, 0) &&
+              !m.port[1].ready,
+          "a port without its pages is not there, and the device is told nothing");
+    say("uart", 4);
+    serial_flush();
+    check(uart_sent("uart"), "and the console stays on the UART");
+    nuart = 0;
+    if (back) {
+        m.dma_fail_from = -1;
+        irq();
+    }
+}
+
 /**
- * The boot short of memory. With one allocation failing, each in turn, or
- * every allocation from one on: the bring-up fails with nothing kept; or a
- * port whose pages cannot be had is refused with PORT_READY 0, as Linux's
- * add_port refuses it, and the console stays on the UART when it was the
- * line; or a port with fewer receive pages than it asks for works with
- * those. Nothing is kept by half, and a removal gives every page back.
+ * The boot short of memory, where nothing can wait yet. With one allocation
+ * failing, each in turn, or every allocation from one on: the bring-up fails
+ * with nothing kept; or a port whose pages cannot be had is not there, the
+ * device is told nothing, and the console stays on the UART, until there is
+ * memory again, when the port carries the console, or the device is removed
+ * (`all` 2). Nothing is kept by half, and a removal gives every page back.
  */
 static void no_memory(void)
 {
     int k, all, calls, setup;
-    int failed[2] = {0, 0}, refused[2] = {0, 0}, lined[2] = {0, 0};
+    int failed[3] = {0, 0, 0}, late[3] = {0, 0, 0}, lined[3] = {0, 0, 0};
 
     fresh("console=vport0p1", MULTI | UART);
     check(virtio_console_start() == 1 && term_node("vport0p1"), "the boot has memory");
     calls = m.dma_calls;
     /* Each port's pages: four to send, the panic's and eight to receive. */
     setup = calls - 2 * (VCON_TX_BUFS + 1 + VCON_RX_BUFS);
-    for (all = 0; all < 2; all++) {
+    for (all = 0; all < 3; all++) {
         for (k = 0; k < calls; k++) {
             int32_t rc;
 
@@ -2264,32 +2343,125 @@ static void no_memory(void)
                 continue;
             }
             check(rc == 1 && (m.status & VIRTIO_STATUS_DRIVER_OK), "the device stays driven");
-            if (term_node("vport0p1")) {
+            if (!term_node("vport0p1")) {
+                late[all]++;
+                port_waits(all == 1);
+            }
+            if (all != 2) {
+                check(term_node("vport0p1") && m.port[1].ready && !vcon_work,
+                      "with memory again the port is there");
                 lined[all]++;
                 say("port", 4);
                 serial_flush();
                 check(host_read(1, "port") && nuart == 0, "the line carries the console");
-            } else {
-                refused[all]++;
-                check(
-                    strstr(logged, "port: virtio0: port 1 refused: no memory for its buffers\n") &&
-                        sent(1, VIRTIO_CONSOLE_PORT_READY, 0) && !m.port[1].ready,
-                    "a port without its pages is refused, and the device told");
-                say("uart", 4);
-                serial_flush();
-                check(uart_sent("uart"), "and the console stays on the UART");
             }
             m.dev.removed(&m.dev);
             check(m.dma_out == 0, "the removal gives every page back");
         }
     }
-    check(failed[0] == setup && failed[1] == setup,
+    check(failed[0] == setup && failed[1] == setup && failed[2] == setup,
           "every allocation of the bring-up fails it, and none of a port's");
-    check(refused[0] == VCON_TX_BUFS + 2 && lined[0] == calls - setup - refused[0],
-          "one failure refuses the line's port only at its send pages or its first receive page");
-    check(refused[1] == 2 * (VCON_TX_BUFS + 1 + VCON_RX_BUFS) - (VCON_RX_BUFS - 1) &&
-              lined[1] == VCON_RX_BUFS - 1,
-          "every allocation from one on failing leaves the line only with some receive pages");
+    check(late[0] == 0 && late[1] == calls - setup && late[2] == calls - setup &&
+              lined[0] == calls - setup && lined[1] == calls - setup,
+          "a port's allocation that fails once is made on the next pass, and later otherwise");
+}
+
+/**
+ * A console port added to a running machine that is short of memory, in turn
+ * for its pages, its terminal and its name: it is not lost, but there once
+ * there is memory; the device's later messages wait behind it, in their order,
+ * and hvc0's own terminal moves its bytes meanwhile.
+ */
+static void short_port(void)
+{
+    struct model_pty *t;
+
+    fresh("", MULTI | UART);
+    m.config[VIRTIO_CONSOLE_CFG_MAX_PORTS] = 3;
+    check(virtio_console_start() == 1, "the boot binds the console");
+    irq();
+    t = tty_of("hvc0");
+    check(t != 0, "hvc0 has a terminal of its own");
+    m.port[2].exists = 1;
+    m.port[2].console = 1;
+    m.port[2].host_open = 1;
+    m.port[2].name = "org.rach2.late";
+    m.dma_fail_from = m.dma_calls + 2;
+    announce(2);
+    model_ctl_give();
+    irq();
+    check(!P(2)->present && !node("vport0p2") && !m.port[2].ready &&
+              !sent(2, VIRTIO_CONSOLE_PORT_READY, 0) && vcon_work,
+          "a port that finds no pages is not refused and is asked for again");
+    tty_says(t, "beside");
+    irq();
+    check(host_read(0, "beside"), "and hvc0's terminal goes on");
+    m.dma_fail_from = -1;
+    no_ptys = 1;
+    irq();
+    check(P(2)->present && m.port[2].ready && node("vport0p2") && !node("hvc1") && vcon_work,
+          "with pages the port is there, and its terminal, which finds no memory, is not");
+    tty_says(t, "+");
+    irq();
+    check(host_read(0, "beside+"), "and hvc0's terminal goes on again");
+    no_ptys = 0;
+    irq();
+    check(tty_of("hvc1") && node("hvc1") && !vcon_work, "with memory again it is hvc1");
+    tty_says(tty_of("hvc1"), "$ ");
+    irq();
+    check(host_read(2, "$ "), "whose output reaches the host");
+
+    post(2, VIRTIO_CONSOLE_PORT_NAME, 1, "org.rach2.other", 15);
+    model_ctl_give();
+    kheap_host_fail_in = 1;
+    irq_only();
+    vcon_service();
+    check(P(2)->name && vcon_same(P(2)->name, "org.rach2.late") && vcon_work,
+          "a name that finds no memory leaves the port the one it had");
+    irq();
+    check(P(2)->name && vcon_same(P(2)->name, "org.rach2.other") &&
+              node("virtio-ports/org.rach2.other") && !node("virtio-ports/org.rach2.late"),
+          "and is taken on the next pass");
+}
+
+/**
+ * A device plugged into a running machine that is short of memory: the bind
+ * waits for each of its requests, however long, without the driver's mutex,
+ * as Linux's probe does, and the console is there after it.
+ */
+static void short_bind(void)
+{
+    int k, calls;
+
+    fresh("", MULTI | UART);
+    check(virtio_console_start() == 1, "the boot binds the first console");
+    calls = m.dma_calls;
+    for (k = 0; k < calls; k++) {
+        fresh("", MULTI | UART);
+        check(virtio_console_start() == 1, "the boot binds the first console");
+        irq();
+        current_proc = &thread_now;
+        models[1].dma_fail_from = k;
+        short_waits = 5000;
+        check(registered(&models[1].dev) == 0 && models[1].dev.priv, "a bind is not refused");
+        models[1].dma_fail_from = -1;
+        current_proc = 0;
+        irq();
+        check(node("hvc1") && node("vport1p1") && models[1].port[1].ready && !vcon_work,
+              "and the console plugged in is there");
+        check(waited == 5000 || short_waits == 5000 - waited, "after waits without a limit");
+        models[1].dev.removed(&models[1].dev);
+        check(models[1].dma_out == 0, "its removal gives every page back");
+    }
+    fresh("", MULTI | UART);
+    check(virtio_console_start() == 1, "the boot binds the first console");
+    irq();
+    current_proc = &thread_now;
+    short_waits = 1;
+    kheap_host_fail_in = 1;
+    check(registered(&models[1].dev) == 0 && waited == 1, "and waits for the heap's too");
+    current_proc = 0;
+    models[1].dev.removed(&models[1].dev);
 }
 
 /**
@@ -2972,6 +3144,8 @@ int main(void)
         panic_queue_held();
         second();
         no_memory();
+        short_port();
+        short_bind();
         third_port();
         vport();
         vport_reopen();

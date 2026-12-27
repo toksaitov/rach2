@@ -1632,7 +1632,7 @@ static int vp_probe_one(const pci_device_t *p, struct virtio_pci **out)
     uint32_t flags;
     int k, key;
 
-    vp = (struct virtio_pci *)kzalloc(sizeof(*vp));
+    vp = (struct virtio_pci *)sysfs_memory(sizeof(*vp));
     if (!vp) {
         klog(KLOG_WARN, "virtio", "refused: %02x:%02x.%d: no memory for its record", p->bus,
              p->device, p->function);
