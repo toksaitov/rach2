@@ -409,8 +409,8 @@ static void receive_kept_rows(void)
     tcp_buffers_begin(&conn, 1460);
     take_and_read(1000, 100);
     take_and_read(400000, 10000);
-    CHECK("without a scale the table reaches no farther than the window field",
-          tcp_buf_reach(&conn.recv) < 200000u);
+    CHECK("without a scale the table reaches over what a slow reader leaves and a window past it",
+          tcp_rcv_space(&conn) == (uint32_t)sock.rcvbuf / 2u && tcp_rcv_space(&conn) > 400000u);
 }
 
 /** The shift of the window field for SO_RCVBUF's sizes and tcp_rmem's. */
