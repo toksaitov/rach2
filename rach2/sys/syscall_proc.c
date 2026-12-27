@@ -1710,12 +1710,15 @@ static int32_t exec_check(struct exec_file *f, const struct vfs_ref *ref, struct
 {
     int32_t rc;
 
-    if (vfs_synth_vpath(ref->mnt, ref->node) || (ref->mnt->flags & VFS_MS_NOEXEC) ||
-        vfs_mount_base(ref->mnt)->sb_noexec) {
+    if (vfs_synth_vpath(ref->mnt, ref->node)) {
         return -EACCES;
     }
     rc = vfs_getattr(ref->mnt, ref->node, vst);
-    if (rc == 0 && (vst->mode & 0170000u) == 0040000u) {
+    if (rc == 0 && (vst->mode & 0170000u) == 0120000u) {
+        return -ELOOP;
+    }
+    if (rc == 0 && ((vst->mode & 0170000u) == 0040000u || (ref->mnt->flags & VFS_MS_NOEXEC) ||
+                    vfs_mount_base(ref->mnt)->sb_noexec)) {
         return -EACCES;
     }
     if (rc == 0) {
@@ -1754,25 +1757,26 @@ static int32_t exec_check(struct exec_file *f, const struct vfs_ref *ref, struct
  * -ELOOP; or a descriptor of the caller's, whose file is opened in place of
  * a walk (`exec_fd_file`), `path` naming it.
  *
- * A walk that ends on a /proc/PID/fd/N link goes on to the file the
- * descriptor is open on (`proc_fd_file`), as Linux's does, which is how
- * the C library's fexecve runs a descriptor without execveat; every check
- * below is made of that file, as of one its own path named. The program's
- * name in its address space, which /proc/PID/exe and maps give, is then the
- * path the descriptor was opened by, when it has one. Any other end on the
- * synthetic /dev and /proc mounts, which hold no programs, is refused, so
- * execve sees the mount boundary open sees and cannot reach a file a
- * hostile image placed below the synthetic prefix; a mount with MS_NOEXEC
- * holds none either. A directory is no program and is -EACCES, as Linux's
- * open for an exec answers. The caller needs the execute right, root too.
- * The set-id facts are taken while the node is at hand and apply only once
- * the exec commits. Setgid counts only with the group-execute bit beside
- * it, which is Linux's rule: without it a 02700 file owned 1000:0 passes the
- * execute check on its owner bits, since the check judges one identity
- * class and the owner's first, and would hand its executor egid 0. Setgid
- * without group-execute is the mark of mandatory locking in Unix, which
- * nothing here implements. On a mount with MS_NOSUID the bits are read and
- * ignored, and file capabilities are not read. 0 or a negative errno.
+ * A walk that ends on a /proc/PID/fd/N link goes on to the file the descriptor
+ * is open on (`proc_fd_file`), as Linux's does, which is how the C library's
+ * fexecve runs a descriptor without execveat; every check below is made of that
+ * file, as of one its own path named. The program's name in its address space,
+ * which /proc/PID/exe and maps give, is then the path the descriptor was opened
+ * by, when it has one. Any other end on the synthetic /dev and /proc mounts,
+ * which hold no programs, is refused, so execve sees the mount boundary open
+ * sees and cannot reach a file a hostile image placed below the synthetic
+ * prefix; a mount with MS_NOEXEC holds none either. A symbolic link, which only
+ * an O_PATH descriptor leads to, is -ELOOP first, as Linux's `may_open` answers
+ * for one. A directory is no program and is -EACCES, as Linux's open for an
+ * exec answers. The caller needs the execute right, root too. The set-id facts
+ * are taken while the node is at hand and apply only once the exec commits.
+ * Setgid counts only with the group-execute bit beside it, which is Linux's
+ * rule: without it a 02700 file owned 1000:0 passes the execute check on its
+ * owner bits, since the check judges one identity class and the owner's first,
+ * and would hand its executor egid 0. Setgid without group-execute is the mark
+ * of mandatory locking in Unix, which nothing here implements. On a mount with
+ * MS_NOSUID the bits are read and ignored, and file capabilities are not read.
+ * 0 or a negative errno.
  */
 static int32_t exec_open(struct exec_file *f, const char *path, int end, int how,
                          struct exec_setid *id, struct mm *keep)

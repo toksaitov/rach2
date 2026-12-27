@@ -404,8 +404,9 @@ int32_t mount_open_root(struct vfs_mount *m, int flags);
  * process's descriptor needs a privileged caller or one with its effective
  * user ID. A descriptor of anything but a file or a directory, such as a
  * pipe, a socket or a node of /dev or /proc, is -EACCES, which is what Linux
- * answers for an exec of a file that is not regular. 0, -ENOENT for no such
- * process or descriptor or a mount being unmounted, or -EACCES.
+ * answers for an exec of a file that is not regular, and an O_PATH descriptor
+ * of a link of /proc or /sys is -ELOOP. 0, -ENOENT for no such process or
+ * descriptor or a mount being unmounted, or one of the two.
  */
 int32_t proc_fd_file(const struct vpath *vp, struct vfs_ref *ref, struct open_file **held);
 

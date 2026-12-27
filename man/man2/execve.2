@@ -445,7 +445,8 @@ of
 .Pa /proc/self/fd/ Ns Ar dirfd
 runs it, an
 .Dv O_PATH
-descriptor's included.
+descriptor's included, but one of a symbolic link, which fails with
+.Er ELOOP .
 With
 .Dv AT_FDCWD
 that is the working directory, which no program is, and fails with
@@ -766,8 +767,8 @@ component of the path
 .Fn execveat
 was given with
 .Dv AT_SYMLINK_NOFOLLOW
-is a symbolic link, or the program is a sixth script that interpreters
-which are scripts reach.
+is a symbolic link, its descriptor names one, or the program is a sixth
+script that interpreters which are scripts reach.
 .It Bq Er ENAMETOOLONG
 The path, its current-directory prefix, a component, or a symbolic-link
 expansion exceeds its buffer.

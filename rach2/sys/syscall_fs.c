@@ -4322,6 +4322,7 @@ static int32_t proc_fd_reopen_device(fd_entry_t *src, int flags)
 }
 
 static int fd_names_file(const fd_entry_t *e);
+static int synth_is_link(const struct vpath *vp);
 static int32_t proc_fd_open_from(fd_entry_t *src, int flags);
 static int32_t synth_path_reopen(const fd_entry_t *src, int flags);
 
@@ -4485,6 +4486,11 @@ int32_t proc_fd_file(const struct vpath *vp, struct vfs_ref *ref, struct open_fi
     fd_entry_t src;
     int32_t rc = proc_fd_entry(vp, &src);
 
+    if (rc == 0 && src.type == FD_TYPE_SYNTH_PATH && src.priv &&
+        synth_is_link((const struct vpath *)src.priv)) {
+        fd_peek_drop(&src);
+        return -ELOOP;
+    }
     return rc == 0 ? fd_copy_file(&src, ref, held) : rc;
 }
 
@@ -5873,8 +5879,6 @@ static int32_t open_install(struct vfs_ref *ref, int fd, const char *name, int f
 }
 
 static int synth_is_block(const struct vpath *vp);
-static int synth_is_link(const struct vpath *vp);
-
 /**
  * The open of the synthetic node `vp` a resolution arrived at, for
  * `do_open`. The /proc links, /proc/self and the descriptor links, are links
