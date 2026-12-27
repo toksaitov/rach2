@@ -257,5 +257,5 @@ if [ "$nleft" != 0 ]; then
     exit 1
 fi
 : > "$out/done"
-say "done at $(now): $(grep -c ' PASS ' "$out/ended") words passed; not passed: $bad; ${kept:-0} MiB of failed cases in /tmp/chosen-kept/${out##*/}"
+say "done at $(now): $(grep -c ' PASS ' "$out/ended") words passed; not passed: $bad; ${kept:-0} MiB of the runs' files in /tmp/chosen-kept/${out##*/}, which a restart does not keep"
 [ -z "$bad" ]
