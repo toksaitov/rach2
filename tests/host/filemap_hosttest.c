@@ -1150,11 +1150,20 @@ static int writer_opens, writer_releases, node_holds, open_error;
 /* What another pass does at the next write of the file, run once. */
 static void (*model_write_hook)(void);
 
+/* The writes of the file, whole pages or pieces; the bytes the next one takes
+ * at most, once, 0 for all; and, while `many` is set, the writes of each page
+ * and the page whose write fails, MANY_PAGES for none. */
+static int disk_pieces;
+static uint32_t disk_takes;
+static int many_writes[MANY_PAGES];
+static uint32_t many_bad = MANY_PAGES;
+
 /**
  * Write the model file through a record's own handle, the one write-back
- * path: the bytes reach `disk_bytes` unless `disk_error` fails the write.
+ * path: the bytes reach `disk_bytes`, or while `many` is set the page's count
+ * in `many_writes`, unless `disk_error` or `many_bad` fails the write.
  * `disk_writes` counts the pages written, one at the first piece of each,
- * since a pass writes a page in pieces of its stack buffer.
+ * since a pass with no page of memory to write by writes a page in pieces.
  */
 int32_t vfs_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
                   uint64_t offset)
@@ -1170,11 +1179,24 @@ int32_t vfs_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t
         model_write_hook = NULL;
         hook();
     }
+    disk_pieces++;
     if (offset % PAGE_SIZE == 0) {
         disk_writes++;
     }
     if (disk_error) {
         return disk_error;
+    }
+    if (many) {
+        uint32_t page = (uint32_t)(offset / PAGE_SIZE);
+
+        check(offset + count <= (uint64_t)MANY_PAGES * PAGE_SIZE && count == PAGE_SIZE,
+              "a page of the file of many is written whole");
+        many_writes[page % MANY_PAGES]++;
+        return page == many_bad ? -EIO : (int32_t)count;
+    }
+    if (disk_takes != 0) {
+        count = disk_takes < count ? disk_takes : count;
+        disk_takes = 0;
     }
     check(offset + count <= PAGE_SIZE, "writeback stays within the model file");
     if (offset + count <= PAGE_SIZE) {
@@ -1991,7 +2013,8 @@ static void late_mark_rows(struct vm_file *f)
     check(f->mkwrite(f, 1, old) == -EAGAIN && !dshare_stored(ds, 1),
           "a delayed mark also refuses a replacement at the same file offset");
     disk_writes = 0;
-    check(dshare_write_word(ds, 1, 2, &next) == 0 && next == 2 && disk_writes == 0,
+    dshare_owe(ds, 1, 2);
+    check(dshare_write_word(ds, 1, 2, &next, NULL) == 0 && next == 2 && disk_writes == 0,
           "writeback leaves a regrown clean hole unallocated");
     check(f->mkwrite(f, 1, model_page) == 0 && dshare_stored(ds, 1),
           "a new fault may mark the replacement frame itself");
@@ -2427,8 +2450,9 @@ static void stored_and_gone(void)
     check(read_map->vf.mkwrite(&read_map->vf, 0, MODEL_OTHER) == 0,
           "the other mapping marks its page");
     k_memset(other_bytes, 0x77, sizeof(other_bytes));
+    dshare_owe(ds, 0, 1);
     writeback_put_off(1);
-    check(dshare_write_word(ds, 0, 1, &next) == 1 && disk_bytes[0] == 0x77,
+    check(dshare_write_word(ds, 0, 1, &next, NULL) == 1 && disk_bytes[0] == 0x77,
           "a pass writes the store to the file");
     writeback_put_off(-1);
     read_byte = 0x77;
@@ -4714,6 +4738,173 @@ static void loop_rows(void)
     check(dshare_count == 0 && !filemap_disk_shared_mapped(&mnt, 21), "until it goes");
 }
 
+/** Store into page 0 of `ds` and sync the file, whose bytes then are the
+ * page's: the writes that took, or the sync's error. */
+static int piece_sync(struct vm_file *f, struct open_file *ofd, uint8_t byte)
+{
+    int rc;
+
+    k_memset(model_bytes, byte, sizeof(model_bytes));
+    model_bytes[PAGE_SIZE - 1] = (uint8_t)(byte + 1u);
+    check(f->mkwrite(f, 0, model_page) == 0, "the page is stored to");
+    disk_pieces = 0;
+    rc = filemap_sync_file(ofd);
+    check(rc != 0 || (disk_bytes[0] == byte && disk_bytes[PAGE_SIZE - 2] == byte &&
+                      disk_bytes[PAGE_SIZE - 1] == (uint8_t)(byte + 1u)),
+          "a sync that succeeds wrote every byte of the page");
+    return rc != 0 ? rc : disk_pieces;
+}
+
+/** A page goes to the file in one write, since a file system reads a block
+ * from the disk before it changes a part of it, and in pieces when there is no
+ * page of memory to write it by. A write that ends short goes on. */
+static void piece_rows(void)
+{
+    extern long kheap_host_pages_left;
+    struct vfs_mount mnt;
+    struct open_file ofd;
+    struct vm_file *f;
+
+    model_mount(&mnt);
+    k_memset(&ofd, 0, sizeof(ofd));
+    f = writeback_file(&mnt, &ofd);
+    if (!f) {
+        return;
+    }
+    check(piece_sync(f, &ofd, 0x31) == 1, "a page is written whole");
+    kheap_host_pages_left = 0;
+    check(piece_sync(f, &ofd, 0x32) == (int)(PAGE_SIZE / 1024u),
+          "and in pieces when no page of memory is to be had");
+    kheap_host_pages_left = -1;
+    disk_takes = 1500;
+    check(piece_sync(f, &ofd, 0x33) == 2, "a write that takes a part goes on with the rest");
+    disk_error = -ENOSPC;
+    check(piece_sync(f, &ofd, 0x34) == -ENOSPC && record_of(f)->ndirty == 1,
+          "and a write that fails is told, with the page still dirty");
+    disk_error = 0;
+    check(model_fsync(&ofd) != 0 && model_fsync(&ofd) == 0 && disk_bytes[0] == 0x34,
+          "which the next sync writes");
+    vm_file_put(f);
+    vm_file_reap();
+    check(dshare_count == 0, "the rows of the pieces leave no record");
+}
+
+/* The mapping of `owed_rows` and its description, for what others do between
+ * two words of its pass, and what the pass beside it answered. */
+static struct vm_file *owed_file;
+static struct open_file *owed_ofd;
+static int owed_beside;
+
+/** A store into page `i` of that file. */
+static void owed_store(uint32_t i)
+{
+    check(owed_file->mkwrite(owed_file, i, many_page[i]) == 0, "a page is stored to");
+}
+
+/** Stores in front of the pass, behind it, and into a page it still has to
+ * write. */
+static void owed_stores(void)
+{
+    owed_store(1);
+    owed_store(33);
+    owed_store(34);
+}
+
+/** A second sync of the file from start to end. */
+static void owed_sync(void)
+{
+    owed_beside = filemap_sync_file(owed_ofd);
+}
+
+/** A second sync, after which page 40 is stored to again. */
+static void owed_sync_store(void)
+{
+    owed_sync();
+    owed_store(40);
+}
+
+/** A second sync that cannot write page 33, which can be written afterwards. */
+static void owed_sync_fails(void)
+{
+    many_bad = 33;
+    owed_sync();
+    many_bad = MANY_PAGES;
+}
+
+/** Sync the file with pages 0, 33 and 40 dirty and `beside` run between the
+ * first word, which has page 0, and the second: the sync's answer. */
+static int owed_run(void (*beside)(void))
+{
+    check(filemap_sync_file(owed_ofd) == 0 && record_of(owed_file)->ndirty == 0,
+          "the file is clean before the row");
+    owed_store(0);
+    owed_store(33);
+    owed_store(40);
+    k_memset(many_writes, 0, sizeof(many_writes));
+    owed_beside = 1;
+    model_unlock_hook = beside;
+    return filemap_sync_file(owed_ofd);
+}
+
+/** A sync writes the pages that were dirty when it began and none that a store
+ * reaches later, so that it ends however fast others store. Two at one time
+ * write each page once, and neither passes over one the other could not
+ * write. */
+static void owed_rows(void)
+{
+    struct vfs_mount mnt;
+    struct open_file ofd;
+    struct dshare *ds;
+    uint32_t i;
+
+    model_mount(&mnt);
+    k_memset(&ofd, 0, sizeof(ofd));
+    owed_ofd = &ofd;
+    owed_file = writeback_file(&mnt, &ofd);
+    if (!owed_file) {
+        return;
+    }
+    check(filemap_sync_file(&ofd) == 0, "the file's first page is written");
+    ds = record_of(owed_file);
+    many = 1;
+    k_memset(many_page, 0, sizeof(many_page));
+    k_memset(many_refs, 0, sizeof(many_refs));
+    for (i = 0; i < MANY_PAGES; i++) {
+        many_page[i] = many_alloc();
+    }
+    ds->sh.npages = MANY_PAGES;
+    model_size = (uint64_t)MANY_PAGES * PAGE_SIZE;
+
+    check(owed_run(owed_stores) == 0 && many_writes[0] == 1 && many_writes[33] == 1 &&
+              many_writes[40] == 1,
+          "a sync writes each page that was dirty when it began");
+    check(many_writes[1] == 0 && many_writes[34] == 0 && ds->ndirty == 2 && dshare_stored(ds, 1) &&
+              dshare_stored(ds, 34),
+          "and leaves those stored to since, behind it and in front of it, dirty");
+    check(filemap_sync_file(&ofd) == 0 && many_writes[1] == 1 && many_writes[34] == 1 &&
+              many_writes[33] == 1 && ds->ndirty == 0,
+          "which the next sync writes");
+    check(owed_run(owed_sync_store) == 0 && owed_beside == 0 && many_writes[0] == 1 &&
+              many_writes[33] == 1 && many_writes[40] == 1,
+          "a page that a second sync has written is not written again by the first");
+    check(ds->ndirty == 1 && dshare_stored(ds, 40), "and one stored to since then stays dirty");
+    check(owed_run(owed_sync_fails) == 0 && owed_beside == -EIO && many_writes[33] == 2 &&
+              many_writes[40] == 1 && ds->ndirty == 0,
+          "but the first writes the page that the second could not");
+    (void)model_fsync(&ofd);
+
+    for (i = 0; i < MANY_PAGES; i++) {
+        free_frame(many_page[i]);
+        many_page[i] = 0;
+    }
+    many = 0;
+    ds->sh.npages = 1;
+    model_size = PAGE_SIZE;
+    vm_file_put(owed_file);
+    vm_file_reap();
+    check(dshare_count == 0, "the rows of the pages owed leave no record");
+}
+
 /** sync(2) reaches every record of a bucket, those after one that leaves the
  * bucket as its pass ends among them. */
 static void walk_rows(void)
@@ -4993,20 +5184,21 @@ static void marks_places(uint32_t pages[MARK_PAGES])
     }
 }
 
-/** Marks, clears, truncations and searches at random, against a list of the
- * pages that should be marked, with a heap that has no block larger than a
- * node. */
+/** Marks, clears, truncations, passes that begin and searches at random,
+ * against a list of the pages that should be marked and of those that should be
+ * owed to a pass, with a heap that has no block larger than a node. */
 static void marks_random_rows(void)
 {
     extern unsigned long kheap_host_largest;
     extern long kheap_host_blocks;
-    uint32_t pages[MARK_PAGES], marked[MARK_PAGES], turn, k, n, from, want, end;
+    uint32_t pages[MARK_PAGES], marked[MARK_PAGES], owed[MARK_PAGES], turn, k, n, from, want, end;
     uint32_t count = 0, wrong = 0;
     long blocks = kheap_host_blocks;
     struct dshare ds;
 
     k_memset(&ds, 0, sizeof(ds));
     k_memset(marked, 0, sizeof(marked));
+    k_memset(owed, 0, sizeof(owed));
     marks_places(pages);
     kheap_host_largest = DSHARE_NODE_BYTES;
     for (turn = 0; turn < 40000u; turn++) {
@@ -5017,6 +5209,7 @@ static void marks_random_rows(void)
             for (n = want = 0; n < MARK_PAGES; n++) {
                 want += marked[n] && pages[n] >= from;
                 marked[n] = marked[n] && pages[n] < from;
+                owed[n] = owed[n] && marked[n];
             }
             wrong += dshare_unmark_from(&ds, from) != want;
             count -= want;
@@ -5026,7 +5219,21 @@ static void marks_random_rows(void)
         case 3:
             dshare_clear(&ds, pages[k]);
             count -= marked[k];
-            marked[k] = 0;
+            marked[k] = owed[k] = 0;
+            break;
+        case 4: /* a pass over the words from the page's to that of `end - 1` */
+            end = turn & 2u ? 0xFFFFFFFFu : pages[mark_random() % MARK_PAGES];
+            dshare_owe(&ds, pages[k], end);
+            for (n = 0; pages[k] < end && n < MARK_PAGES; n++) {
+                owed[n] |= marked[n] && pages[n] / 32u >= pages[k] / 32u &&
+                           pages[n] / 32u <= (end - 1u) / 32u;
+            }
+            break;
+        case 5: /* a failed write of a marked page, or a pin of one */
+            if (marked[k]) {
+                dshare_set(&ds, pages[k], (int)(turn & 1u));
+                owed[k] |= turn & 1u;
+            }
             break;
         default:
             wrong += dshare_mark(&ds, pages[k]) != 0;
@@ -5036,7 +5243,7 @@ static void marks_random_rows(void)
         }
         k = mark_random() % MARK_PAGES;
         end = turn & 2u ? 0xFFFFFFFFu : pages[mark_random() % MARK_PAGES];
-        for (n = k; n < MARK_PAGES && !marked[n]; n++) {
+        for (n = k; n < MARK_PAGES && !owed[n]; n++) {
         }
         wrong += dshare_stored(&ds, pages[k]) != (int)marked[k] || dshare_dirty(&ds) != count;
         wrong +=
@@ -5046,6 +5253,14 @@ static void marks_random_rows(void)
     dshare_marks_free(ds.stored, ds.levels);
     kheap_host_largest = 0;
     check(kheap_host_blocks == blocks, "and every block of the tree goes back");
+}
+
+/** The first dirty page of `ds` from `i` on, as a pass that begins now finds
+ * it. */
+static uint32_t marks_next(struct dshare *ds, uint32_t i)
+{
+    dshare_owe(ds, i, 0xFFFFFFFFu);
+    return dshare_next(ds, i, 0xFFFFFFFFu);
 }
 
 /** A mark far out in the file that gets no block at its first, second or any
@@ -5066,7 +5281,7 @@ static void marks_failure_rows(void)
               "a mark that gets no block marks nothing");
         kheap_host_fail_in = 0;
         check(dshare_mark(&ds, 0xFFFFFFF0u) == 0 && ds.ndirty == 2 && dshare_stored(&ds, 3) &&
-                  dshare_next(&ds, 4, 0xFFFFFFFFu) == 0xFFFFFFF0u,
+                  marks_next(&ds, 4) == 0xFFFFFFF0u,
               "and is made at the next try, beside the one before");
         dshare_marks_free(ds.stored, ds.levels);
     }
@@ -5241,6 +5456,8 @@ int main(int argc, char **argv)
     release_rows();
     loop_rows();
     walk_rows();
+    piece_rows();
+    owed_rows();
     writeback_tail_rows();
     clean_rows();
     check(writers_open() == 0 && node_holds == 0 && mount_enters == 0,
