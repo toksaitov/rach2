@@ -1,0 +1,56 @@
+The deaths of Wine's d3d9:device under WineD3D's Vulkan renderer, x86_64, KVM,
+8 processors, 16 GiB, the testing PC, 2026-12-28, the host's lavapipe of Mesa
+26.0.8 (build ID 1dab537b...). For each: the exception, what it read, and the
+first two frames, as Wine's +seh prints them; the first column is the thread,
+which is the worker that WineD3D calls wined3d_cs. Each unit ended with exit 5
+after 5 test records, the last at device.c:1131.
+
+Rach2 at 4206ca2dfd, Proton's own library, four units at once. The lines are
+taken from the units' whole logs.
+
+first series, unit 2 of 24
+  021c:trace:seh:dispatch_exception code=c0000005 (EXCEPTION_ACCESS_VIOLATION) flags=0 addr=00006FFFFD73C9C7
+  021c:trace:seh:dispatch_exception  info[0]=0000000000000000
+  021c:trace:seh:dispatch_exception  info[1]=0000000000000000
+  021c:warn:seh:virtual_unwind backtrace: 00006FFFFD73C9C7: L"wined3d.dll" + 000000000001C9C7.
+  021c:warn:seh:virtual_unwind backtrace: 00006FFFFD7B37FE: L"wined3d.dll" + 00000000000937FE.
+
+first series, unit 23 of 24
+  021c:trace:seh:dispatch_exception code=c0000005 (EXCEPTION_ACCESS_VIOLATION) flags=0 addr=00006FFFFD73C9C7
+  021c:trace:seh:dispatch_exception  info[0]=0000000000000000
+  021c:trace:seh:dispatch_exception  info[1]=0000000000000000
+  021c:warn:seh:virtual_unwind backtrace: 00006FFFFD73C9C7: L"wined3d.dll" + 000000000001C9C7.
+  021c:warn:seh:virtual_unwind backtrace: 00006FFFFD7B37FE: L"wined3d.dll" + 00000000000937FE.
+
+second series, unit 1 of 100
+  0230:trace:seh:dispatch_exception code=c0000005 (EXCEPTION_ACCESS_VIOLATION) flags=0 addr=00006FFFFD73C9C7
+  0230:trace:seh:dispatch_exception  info[0]=0000000000000000
+  0230:trace:seh:dispatch_exception  info[1]=0000000000000000
+  0230:warn:seh:virtual_unwind backtrace: 00006FFFFD73C9C7: L"wined3d.dll" + 000000000001C9C7.
+  0230:warn:seh:virtual_unwind backtrace: 00006FFFFD7B37FE: L"wined3d.dll" + 00000000000937FE.
+
+second series, unit 15 of 100
+  022c:trace:seh:dispatch_exception code=c0000005 (EXCEPTION_ACCESS_VIOLATION) flags=0 addr=00006FFFFD73C9C7
+  022c:trace:seh:dispatch_exception  info[0]=0000000000000000
+  022c:trace:seh:dispatch_exception  info[1]=0000000000000000
+  022c:warn:seh:virtual_unwind backtrace: 00006FFFFD73C9C7: L"wined3d.dll" + 000000000001C9C7.
+  022c:warn:seh:virtual_unwind backtrace: 00006FFFFD7B37FE: L"wined3d.dll" + 00000000000937FE.
+
+Debian 13's reference guest, the two stores held 20,000 cycles apart by a
+patched copy of the library, four units at once: units 1, 2 and 4 died and
+unit 3 did not. These are the lines printed at the end of the series; the
+units' whole logs were not kept. With Proton's own library no unit of 100 died
+there.
+
+  0204:trace:seh:dispatch_exception code=c0000005 (EXCEPTION_ACCESS_VIOLATION) flags=0 addr=00006FFFFD73C9C7
+  0204:trace:seh:dispatch_exception  info[1]=0000000000000000
+  0204:warn:seh:virtual_unwind backtrace: 00006FFFFD73C9C7: L"wined3d.dll" + 000000000001C9C7.
+  0204:warn:seh:virtual_unwind backtrace: 00006FFFFD7B37FE: L"wined3d.dll" + 00000000000937FE.
+  020c:trace:seh:dispatch_exception code=c0000005 (EXCEPTION_ACCESS_VIOLATION) flags=0 addr=00006FFFFD73C9C7
+  020c:trace:seh:dispatch_exception  info[1]=0000000000000000
+  020c:warn:seh:virtual_unwind backtrace: 00006FFFFD73C9C7: L"wined3d.dll" + 000000000001C9C7.
+  020c:warn:seh:virtual_unwind backtrace: 00006FFFFD7B37FE: L"wined3d.dll" + 00000000000937FE.
+  0218:trace:seh:dispatch_exception code=c0000005 (EXCEPTION_ACCESS_VIOLATION) flags=0 addr=00006FFFFD73C9C7
+  0218:trace:seh:dispatch_exception  info[1]=0000000000000000
+  0218:warn:seh:virtual_unwind backtrace: 00006FFFFD73C9C7: L"wined3d.dll" + 000000000001C9C7.
+  0218:warn:seh:virtual_unwind backtrace: 00006FFFFD7B37FE: L"wined3d.dll" + 00000000000937FE.

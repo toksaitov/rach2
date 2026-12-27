@@ -1,0 +1,48 @@
+The gap between the two stores of device_context_add at a device reset, in
+cycles of the TSC at 4.2 GHz, 2026-12-28, the machine and guests of
+deaths.txt. A patched copy of GE-Proton11-12's wined3d.dll took the TSC before
+the store of the count and, behind an mfence, after the store of the list, and
+printed the difference at each reset; "reader" is how long before the first
+store the worker last entered device_invalidate_state. hold.s is the patch.
+Each series is 12 units, four at once, 50 resets in a unit: 600 resets. No
+unit died in these four. The lines are what a script printed of the series;
+the single times were not kept.
+
+The library with the times alone:
+
+Rach2  resets 600 window: min 84 median 462 p90 1218 p99 2394; largest [2226, 2310, 2394, 2436, 2436, 2646, 2772, 2898]
+  reader's last call before the add, cycles: min [122, 295, 461, 543, 753, 2780] median 984010098; within 1e4: 74, 1e5: 129, 1e6: 162; inside or after the window: 7
+Debian resets 600 window: min 84 median 420 p90 1512 p99 2310; largest [2310, 2310, 2310, 2310, 2352, 2394, 3024, 87822]
+  reader's last call before the add, cycles: min [1810, 3192, 3615, 4075, 4195, 4613] median 1043475471; within 1e4: 120, 1e5: 151, 1e6: 185; inside or after the window: 4
+
+The same with the second store held back for 2000 cycles, and a reader that
+waits for a null list and prints how long it was null, where Proton's own
+would die:
+
+Rach2  resets 600 window: min 2100 median 2142 p90 2226 p99 3528; largest [3444, 3444, 3528, 3528, 3864, 4242, 4410, 5670]
+  reader's last call before the add, cycles: min [183, 1093, 1385, 2112, 2227, 2309] median 924714123; within 1e4: 56, 1e5: 145, 1e6: 171; inside or after the window: 2
+Debian resets 600 window: min 2100 median 2142 p90 2184 p99 2982; largest [2814, 2940, 2982, 3024, 3192, 3234, 3612, 5460]
+  reader's last call before the add, cycles: min [146, 835, 1452, 1519, 1800, 4092] median 1183836104; within 1e4: 102, 1e5: 154, 1e6: 182; inside or after the window: 6
+
+Null lists read, Rach2 1 of 600 resets, Debian 5 of 600:
+
+  Rach2  r3 null for 1428 cycles, then 00000000008255C0, count 1
+  Debian r1 null for 1932 cycles, then 0000000000823610, count 1
+  Debian r2 null for 1218 cycles, then 00000000008235E0, count 1
+  Debian r5 null for 1135 cycles, then 00000000008235E0, count 1
+  Debian r5 null for 252 cycles, then 00000000008252B0, count 1
+  Debian r11 null for 1219 cycles, then 00000000008254F0, count 1
+
+One null list was caught on Rach2 with the gap as it is, in some 6200 resets
+with that reader, by a copy of the test program that repeats test_reset alone:
+
+  null for 924 cycles, then 0000000000823080, count 1
+
+The units that ran with Proton's own library, stopped at the first record
+behind the resets:
+
+guest   at once  units  dead
+Rach2   1        30     0
+Rach2   4        24     2
+Rach2   4        100    2
+Debian  4        100    0
