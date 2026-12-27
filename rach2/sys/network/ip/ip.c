@@ -40,32 +40,47 @@
 #include "../../proc/refusal.h"
 #include "../../timer.h"
 
+/* Four bytes of a packet, which lie at any address. */
+struct ip_word {
+    uint32_t v;
+} __attribute__((packed));
+
 /**
- * The words are summed four bytes a turn into a 32-bit accumulator, which
- * cannot overflow before 65536 words, and the carries are folded back into
- * the low 16 bits once at the end.
+ * The sum of the 16-bit words is the same in either order of their bytes, but
+ * for the order of its own, since a carry out of one byte goes into the other
+ * (RFC 1071, section 2). So the words are added four bytes at a time as the
+ * processor reads them, into 64 bits, which 65535 bytes cannot overflow, and
+ * the sum's halves are folded together and its bytes exchanged at the end.
  */
 uint16_t ip_checksum(const uint8_t *buf, uint16_t len)
 {
-    uint32_t sum = 0;
-    uint16_t i = 0;
+    const struct ip_word *w = (const struct ip_word *)(const void *)buf;
+    uint32_t left = len, low, high;
+    uint64_t sum = 0;
 
-    while ((uint32_t)len - i >= 4u) {
-        sum += (uint32_t)(((uint32_t)buf[i] << 8) | buf[i + 1]) +
-               (uint32_t)(((uint32_t)buf[i + 2] << 8) | buf[i + 3]);
-        i = (uint16_t)(i + 4);
+    for (; left >= 32u; left -= 32u, w += 8) {
+        sum += ((uint64_t)w[0].v + w[1].v) + ((uint64_t)w[2].v + w[3].v);
+        sum += ((uint64_t)w[4].v + w[5].v) + ((uint64_t)w[6].v + w[7].v);
     }
-    for (; i + 1 < len; i = (uint16_t)(i + 2)) {
-        sum += (uint32_t)(((uint32_t)buf[i] << 8) | buf[i + 1]);
+    for (; left >= 4u; left -= 4u, w++) {
+        sum += w->v;
     }
-    if (len & 1) {
-        sum += (uint32_t)buf[len - 1] << 8;
+    buf = (const uint8_t *)w;
+    if (left & 2u) {
+        sum += (uint32_t)buf[0] | (uint32_t)buf[1] << 8;
+        buf += 2;
     }
-    while (sum >> 16) {
-        sum = (sum & 0xFFFFu) + (sum >> 16);
+    if (left & 1u) {
+        sum += buf[0];
     }
-
-    return (uint16_t)(~sum & 0xFFFF);
+    low = (uint32_t)(sum & 0xFFFFFFFFu);
+    high = (uint32_t)(sum >> 32);
+    low = (low & 0xFFFFu) + (low >> 16) + (high & 0xFFFFu) + (high >> 16);
+    while (low >> 16) {
+        low = (low & 0xFFFFu) + (low >> 16);
+    }
+    low = ~low;
+    return (uint16_t)((low & 0xFFu) << 8 | (low >> 8 & 0xFFu));
 }
 
 /**
