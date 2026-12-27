@@ -93,7 +93,10 @@
  * the peer reads all twenty. `maxseg`: TCP_MAXSEG
  * of the connection is TCP_INFO's tcpi_snd_mss. `linger`: SO_LINGER of 0
  * seconds has the close reset the connection: the peer's read is
- * ECONNRESET.
+ * ECONNRESET. `timestamps`: TCP_INFO says that a connection has timestamps,
+ * and still does after a 0 written to net/ipv4/tcp_timestamps, but that one
+ * opened then has none and twelve bytes more in a segment; the file takes 255
+ * and refuses 256, EINVAL, and has its first value again at the end.
  *
  * `defer-accept`: TCP_DEFER_ACCEPT, which Apache Thrift's servers set before
  * they listen and without which they give up, reads back as Linux rounds it
@@ -137,6 +140,7 @@
 #define SOL_UDP 17
 #endif
 #define UDP_SEGMENT_OPT 103
+#define STAMPS_FILE     "/proc/sys/net/ipv4/tcp_timestamps"
 #define UDP_GRO_OPT     104
 #ifndef SO_RXQ_OVFL
 #define SO_RXQ_OVFL 40
@@ -1138,10 +1142,29 @@ static int rules_remove(void)
     return error;
 }
 
-/** Remove the rules at exit, as `rules_remove` without its result. */
+static char stamps_kept[16]; /* what the row `timestamps` found, to put back */
+
+/** Write `text` to net/ipv4/tcp_timestamps: 0, or errno. */
+static int stamps_write(const char *text)
+{
+    int fd = open(STAMPS_FILE, O_WRONLY), error;
+
+    if (fd < 0) {
+        return errno;
+    }
+    error = write(fd, text, strlen(text)) == (ssize_t)strlen(text) ? 0 : errno;
+    close(fd);
+    return error;
+}
+
+/** Remove the rules at exit, as `rules_remove` without its result, and put
+ * tcp_timestamps back. */
 static void rules_at_exit(void)
 {
     (void)rules_remove();
+    if (stamps_kept[0] != '\0') {
+        (void)stamps_write(stamps_kept);
+    }
 }
 
 /** Give sockopt0 the address `local` of `family` with `prefix` bits, the
@@ -1626,6 +1649,53 @@ static int tcp_rows(void)
     return 0;
 }
 
+/** End the pair `client` and `server` with a reset, which leaves its port free:
+ * 0, or -1. */
+static int pair_reset(int client, int server)
+{
+    struct linger lg = {1, 0};
+
+    return setsockopt(client, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg)) != 0 || close(client) != 0 ||
+                   close(server) != 0
+               ? -1
+               : 0;
+}
+
+/** The row `timestamps`: a connection has them, and one opened while
+ * tcp_timestamps is 0 has not. */
+static int timestamps(void)
+{
+    struct tcp_info with, still, without;
+    int client, server, fd = open(STAMPS_FILE, O_RDONLY);
+    ssize_t n = fd < 0 ? -1 : read(fd, stamps_kept, sizeof(stamps_kept) - 1);
+
+    close(fd);
+    if (n <= 0) {
+        stamps_kept[0] = '\0';
+        return fail("timestamps: tcp_timestamps cannot be read");
+    }
+    if (stamps_write("1\n") != 0 || tcp_pair(&client, &server) != 0 ||
+        tcp_info_of(client, &with) != 0 || stamps_write("0\n") != 0 ||
+        tcp_info_of(client, &still) != 0 || pair_reset(client, server) != 0 ||
+        tcp_pair(&client, &server) != 0 || tcp_info_of(client, &without) != 0 ||
+        pair_reset(client, server) != 0) {
+        return fail("timestamps: the two connections");
+    }
+    if (!(with.tcpi_options & TCPI_OPT_TIMESTAMPS) || !(still.tcpi_options & TCPI_OPT_TIMESTAMPS)) {
+        return fail("timestamps: a connection opened with them has none");
+    }
+    if ((without.tcpi_options & TCPI_OPT_TIMESTAMPS) ||
+        without.tcpi_snd_mss != with.tcpi_snd_mss + 12) {
+        return fail("timestamps: a connection opened without has them or their room");
+    }
+    if (stamps_write("256\n") != EINVAL || stamps_write("255\n") != 0 ||
+        stamps_write(stamps_kept) != 0) {
+        return fail("timestamps: tcp_timestamps is not from 0 to 255");
+    }
+    report_held();
+    return 0;
+}
+
 /** The row `defer-accept`: TCP_DEFER_ACCEPT set and read back on a
  * listener, as Apache Thrift's server sets it, and a connection it
  * accepts. */
@@ -1714,7 +1784,7 @@ static void plan(void)
         "reuseport",    "reuseport-tcp",  "rxq-ovfl",    "pktinfo-lo", "pktinfo-card",
         "reply-source", "tun-setup",      "pktinfo-tun", "reply-tun",  "mark-readback",
         "mark-lookup",  "mark-privilege", "nodelay",     "cork",       "maxseg",
-        "linger",       "defer-accept"};
+        "linger",       "timestamps",     "defer-accept"};
     unsigned i;
 
     report_begin(report_case(environ, "guest.default.sockoptmusl"));
@@ -1730,7 +1800,7 @@ int main(void)
     if (defaults() != 0 || refusals() != 0 || readback() != 0 || rcvtimeo() != 0 ||
         buffers() != 0 || reuseport() != 0 || reuseport_tcp() != 0 || rxq_ovfl() != 0 ||
         wildcard_rows() != 0 || mark_readback() != 0 || mark_lookup() != 0 ||
-        mark_privilege() != 0 || tcp_rows() != 0 || defer_accept() != 0) {
+        mark_privilege() != 0 || tcp_rows() != 0 || timestamps() != 0 || defer_accept() != 0) {
         return 1;
     }
     report_end();
