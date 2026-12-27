@@ -2088,50 +2088,6 @@ static int path_prepend(char *buf, uint32_t size, uint32_t len, const char *base
 }
 
 /**
- * Whether the working directory `at`, which the caller holds, has been removed
- * while it was one: its node has no name left, which a type reports as a link
- * count of 0.
- */
-static int cwd_removed(const struct vfs_ref *at)
-{
-    struct vfs_stat st;
-
-    return at->mnt && at->node && vfs_getattr(at->mnt, at->node, &st) == 0 && st.nlink == 0;
-}
-
-/**
- * Take a name off the removed working directory's path, the first `blen`
- * bytes of `path`, for each `..` the relative path after it begins with.
- *
- * The walk of the joined path would fail at the removed directory's name,
- * where Linux climbs from the directory to the parent it had, so `cd ..`
- * leaves a directory removed under the shell. The parent is the one the
- * path names, which is the one it had unless a directory above was renamed.
- */
-static void removed_cwd_parents(char *path, uint32_t blen)
-{
-    const char *rest = path + blen + 1;
-    uint32_t keep = blen;
-
-    while (rest[0] == '.' && rest[1] == '.' && (rest[2] == '/' || rest[2] == '\0')) {
-        while (keep > 0 && path[keep - 1] != '/') {
-            keep--;
-        }
-        if (keep > 0) {
-            keep--;
-        }
-        rest += 2;
-        while (*rest == '/') {
-            rest++;
-        }
-    }
-    if (rest != path + blen + 1) {
-        path[keep] = '/';
-        k_memmove(path + keep + 1, rest, k_strlen(rest) + 1);
-    }
-}
-
-/**
  * Collapse `.` and `..` in an absolute path that a physical walk has just
  * resolved, for the working directory's string: after the walk succeeded,
  * every `..` names the parent the walk climbed to. `path` must start with
@@ -2409,8 +2365,7 @@ static int dir_node_path(struct vfs_mount *mnt, void *node, char *out, uint32_t 
  * directory it was in, as that is named now (`place`); and the path it was
  * opened by where the caller's root has no such name, and for one moved out of
  * the tree its bind shows. A walk from the descriptor starts at the directory
- * itself, so the path only shows its name and leads the `..` of a removed
- * working directory (`removed_cwd_parents`), always from the caller's root. 0,
+ * itself, so the path only shows its name, always from the caller's root. 0,
  * -ENAMETOOLONG, -ENOENT without a path, -ENOMEM, or -EIO.
  */
 static int dir_last_path(const struct open_file *ofd, char *out, uint32_t cap)
@@ -2623,21 +2578,15 @@ static int join_cwd(char *pathbuf, uint32_t size, int len, int *outside)
 {
     char *cwd = path_buf_get();
     struct vfs_ref at;
-    int r, removed;
+    int r;
 
     if (!cwd) {
         return -ENOMEM;
     }
     vfs_cwd_hold(cwd, &at);
-    removed = pathbuf[0] == '.' && pathbuf[1] == '.' && cwd_removed(&at);
-    if (!removed) {
-        path_buf_set_cwd(pathbuf, &at, cwd);
-    }
+    path_buf_set_cwd(pathbuf, &at, cwd);
     *outside = cwd_outside(cwd);
     r = path_prepend(pathbuf, size, (uint32_t)len, cwd);
-    if (r >= 0 && removed) {
-        removed_cwd_parents(pathbuf, (uint32_t)(r - len - 1));
-    }
     if (at.mnt) {
         vfs_desc_close(at.mnt, at.node, NULL);
     }
@@ -2696,9 +2645,10 @@ static int join_path_at(char *pathbuf, uint32_t size, int dirfd, int len, int *d
  * -ENOTDIR for one that is not a directory, -ENOMEM when the heap has no
  * path page, or another error of `fd_dir_path`.
  *
- * A removed working directory is not kept for a path that begins with `..`,
- * whose parents are taken off its path instead (`removed_cwd_parents`),
- * since a removed directory has no `..` to look up.
+ * A removed working directory is kept as any other, and a `..` from it is
+ * the type's, as from a descriptor of a removed directory: the directory it
+ * was in, wherever a rename has put that since, and never whatever has its
+ * path now.
  *
  * A relative path joined to a directory outside the process's root, which
  * a descriptor opened before a chroot or a pivot_root may be on, and so the
