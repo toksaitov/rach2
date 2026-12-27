@@ -158,12 +158,13 @@ static int open_send(struct fuse_file *f, struct fuse_node *n, int flags)
  * node for this open (`made_take`).
  *
  * A regular file takes its I/O mode (`fuse_file_io_open`), as Linux's
- * `fuse_finish_open` does; an open that the mode refuses is -EIO, and its
- * handle is released without a wait. The memory of the handle's RELEASE comes
- * before the OPEN (`fuse_file_new`). With the writeback cache, the handle
- * starts at the errors an fsync has told, and one that may write joins the
- * node's writers (`fuse_wb_open`). Such a node has its attributes before that,
- * since the size is the kernel's from the first write on.
+ * `fuse_finish_open` does; an open that the mode refuses is -EIO, or -ENOMEM
+ * for want of memory, by which it is made again, and its handle is released
+ * without a wait. The memory of the handle's RELEASE comes before the OPEN
+ * (`fuse_file_new`). With the writeback cache, the handle starts at the errors
+ * an fsync has told, and one that may write joins the node's writers
+ * (`fuse_wb_open`). Such a node has its attributes before that, since the size
+ * is the kernel's from the first write on.
  */
 int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
 {
@@ -191,9 +192,10 @@ int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
             return rc;
         }
     }
-    if (!dir && fuse_file_io_open(f) != 0) {
+    rc = dir ? 0 : fuse_file_io_open(f);
+    if (rc != 0) {
         fuse_release_unheld(n->fs, n->id, f);
-        return -EIO;
+        return rc;
     }
     if (!dir) {
         fuse_wb_open(f);

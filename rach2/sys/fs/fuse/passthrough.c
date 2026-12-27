@@ -358,7 +358,7 @@ static int passthrough_open(struct fuse_file *f)
 int fuse_file_io_open(struct fuse_file *f)
 {
     struct fuse_node *n = f->node;
-    int pass = (f->daemon_flags & FUSE_OPEN_PASSTHROUGH) != 0;
+    int pass = (f->daemon_flags & FUSE_OPEN_PASSTHROUGH) != 0, rc;
 
     if (f->no_release || n->type != FUSE_MODE_REG) {
         return 0;
@@ -370,7 +370,8 @@ int fuse_file_io_open(struct fuse_file *f)
         return 0;
     }
     if (pass) {
-        return passthrough_open(f) == 0 ? 0 : -EIO;
+        rc = passthrough_open(f);
+        return rc == 0 || rc == -ENOMEM ? rc : -EIO;
     }
     n->cached_opens++;
     f->cached = 1;
