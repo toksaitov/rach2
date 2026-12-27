@@ -768,6 +768,24 @@ static void queue_deadlines(uint32_t start)
     check(behind->state == BLOCK_REQ_IN_FLIGHT && behind->overdue == 3,
           "a request that is never sent has its periods, whatever another stick does");
     check(queue_answer(behind, gb) && queue_answer(far, gr), "both are answered");
+
+    front = begin(&unit[0], &gf);
+    behind = begin(&unit[1], &gb);
+    block_request_sent(front);
+    block_request_sent(behind);
+    advance(7);
+    check(front->overdue == 1 && behind->overdue == 1, "two that were sent both have periods");
+    block_request_returned(behind);
+    block_request_returned(front);
+    advance(15);
+    check(front->overdue == 3 && behind->overdue == 3,
+          "that begin again when the driver has both back, and pass with none out");
+    block_request_returned(behind);
+    block_request_sent(front);
+    advance(15);
+    check(front->overdue == 3 && behind->overdue == 0,
+          "one to be sent again behind the other loses none");
+    check(queue_answer(front, gf) && queue_answer(behind, gb) && live == 0, "and both end well");
 }
 
 /** Consume a held read and its duplicate, checking its bytes and result. */

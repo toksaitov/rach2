@@ -73,10 +73,15 @@ When several failures come within ten minutes, errors of its link or commands
 without an answer above all, it is sent one command at a time from then on, or
 its link is slowed, from 6 Gb/s to 3 and then to 1.5, until the next boot.
 The kernel's log names each step; the usual cause is a bad cable.
-One that is away after a reset of its port is waited for, for a minute, and the
-port is reset again up to three times meanwhile.
-When none brings the disk back, or another disk answers in its place, every
-transfer fails with
+One that does not answer a command for 30 seconds, or a flush for 60, has its
+port reset, and the command is sent again, up to twice, with 30 seconds more
+each time, up to 90.
+One that is away after a reset of its port is waited for, for a minute, or
+longer when it comes back late and does not say which disk it is, and the port
+is reset again up to three times meanwhile.
+When none brings the disk back, or another disk answers in its place, or the
+disk is back each time and answers no command for six minutes, every transfer
+fails with
 .Er EIO
 until the next boot.
 An NVMe controller that does not answer a command for a minute is reset, and
@@ -84,8 +89,9 @@ its commands are sent once more; when it answers none for another minute, every
 transfer fails with
 .Er EIO
 until the next boot.
-A write that a disk has not answered in two minutes, or in four when its port
-or controller was reset meanwhile, fails with
+A write that a disk has not answered in two minutes, or in four when its
+controller was reset meanwhile, or that an AHCI disk has not answered each time
+it was sent, fails with
 .Er EIO ,
 and so does every later write over its sectors until the disk has answered it,
 since the disk could still carry out the older one after the newer.

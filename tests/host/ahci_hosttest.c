@@ -852,6 +852,14 @@ void block_request_sent(struct block_request *request)
     sent_requests++;
 }
 
+/** The block layer's start of the periods of a request to be sent again: count
+ *  it too. */
+void block_request_returned(struct block_request *request)
+{
+    block_request_sent(request);
+    request->unsent = 1;
+}
+
 /** The block layer's end of a request whose buffer the controller keeps: count
  *  it in `lost`, apart from the completions. */
 void block_request_lost(struct block_request *request, uint32_t generation)
@@ -1152,7 +1160,7 @@ static void model_reset(void)
         ahci_disks[i].down = ahci_disks[i].halting = ahci_disks[i].asked = 0;
         ahci_disks[i].relink = ahci_disks[i].relinked = ahci_disks[i].questioned = 0;
         ahci_disks[i].resets = ahci_disks[i].lowered = 0;
-        ahci_disks[i].away = 0;
+        ahci_disks[i].away = ahci_disks[i].unnamed = 0;
         ahci_disks[i].pace = 0;
         ahci_disks[i].tried = 0;
         ahci_disks[i].recv_fis[AHCI_RFIS_STATUS] = 0x50;
@@ -2613,15 +2621,24 @@ static void late_answer(void)
     ahci_handler(0);
 }
 
+/** Complete IDENTIFY, the first command after a reset, and no other. */
+static void identify_only(void)
+{
+    complete_command();
+    command_completes = 0;
+}
+
 /**
- * Check a healthy disk that is slow: a read, a write or a flush answered after
- * 29, 31, 59, 61 or 88 seconds ends well and once, with no reset of its link,
- * though a period of its request ends at each 30 s before it.
+ * Check a healthy disk that is slow: a read, a write or a flush that takes it
+ * 28, 31, 58, 61 or 88 seconds each time it is sent ends well and once. The
+ * link is reset only for a command that has been out for 30 seconds, a flush 60
+ * and a command that runs again 30 more each time, and the port is kept.
  */
 static void slow_disk_rows(void)
 {
-    static const unsigned after[5] = {29, 31, 59, 61, 88};
-    unsigned i, s;
+    static const unsigned after[5] = {28, 31, 58, 61, 88};
+    static const unsigned resets[2][5] = {{0, 1, 1, 2, 2}, {0, 0, 0, 1, 1}};
+    unsigned i, s, periods;
     int told = 0;
 
     for (i = 0; i < 15; i++) {
@@ -2636,35 +2653,35 @@ static void slow_disk_rows(void)
         active_request.page = silent_page;
         d->dev.unflushed = kind == 2;
         ticks_now = 1000;
+        on_comreset = device_revived;
+        on_command_issued = identify_only;
+        completed = 0;
+        periods = 0;
         (void)ahci_submit(&d->dev, &active_request);
         for (s = 1; s < after[i % 5]; s++) {
+            unsigned was = p0_resets;
+
             ticks_now += TICK_HZ;
             if (s % 30 == 0) {
-                told += late_period(d, s / 30);
+                told += late_period(d, ++periods);
+                s = p0_resets == was ? s : 0;
             }
         }
         CHECK("a slow command is waited for, and its flush owed",
-              told == 0 && completed == 0 && d->active == &active_request && p0_resets == 0 &&
-                  d->dev.unflushed == (kind == 2));
+              told == 0 && completed == 0 && d->active == &active_request &&
+                  p0_resets == resets[kind == 2][i % 5] && d->dev.unflushed == (kind == 2));
         late_answer();
-        CHECK("and ends well, once, with no reset", completed == 1 && last_status == 0 &&
-                                                        p0_resets == 0 && !d->active && !d->dead &&
-                                                        d->dev.unflushed == (kind == 1));
+        CHECK("and ends well, once, on a port that has all its resets again",
+              completed == 1 && last_status == 0 && !d->active && !d->dead && d->resets == 0 &&
+                  p0_resets == resets[kind == 2][i % 5] && d->dev.unflushed == (kind == 1));
     }
 }
 
-/**
- * Check a period of a request that ends with no answer on a port that runs one
- * command at a time: an interrupt that was lost is made up for; a command is
- * waited for until it has been out for 89 seconds; then the link is reset and
- * the command runs again and ends well, and what a flush covers is owed until
- * then.
- */
-static void late_alone_rows(void)
+/** Check that the end of a request's period makes up for an interrupt that was
+ *  lost, and for a command that was not issued. */
+static void late_lost_rows(void)
 {
     struct ahci_disk *d = silent_port(1);
-    unsigned begun;
-    int flush;
 
     if (!d) {
         return;
@@ -2683,18 +2700,31 @@ static void late_alone_rows(void)
     (void)ahci_late(&d->dev);
     CHECK("and ends well with no reset",
           completed == 1 && last_status == 0 && !d->active && p0_resets == 0);
+}
+
+/**
+ * Check a command with no answer on a port that runs one at a time. It is
+ * waited for until it has been out for 30 seconds, and a flush for 60, less the
+ * second that a period may be early; then the link is reset and the command
+ * runs again and ends well, and what a flush covers is owed until then.
+ */
+static void late_alone_rows(void)
+{
+    unsigned begun;
+    int flush;
 
     for (flush = 0; flush < 2; flush++) {
-        d = silent_port(1);
+        struct ahci_disk *d = silent_port(1);
+
         if (!d) {
             return;
         }
         on_comreset = device_revived;
         d->dev.unflushed = 1;
         late_submit(d, flush);
-        ticks_now += 89 * TICK_HZ - 1;
-        (void)late_period(d, 3);
-        CHECK("a command is waited for until it has been out for 89 s",
+        ticks_now += (flush ? 59 : 29) * TICK_HZ - 1;
+        (void)late_period(d, flush ? 2 : 1);
+        CHECK("a command is waited for until it has been out for its time",
               p0_resets == 0 && d->active == &active_request && completed == 0);
         ticks_now++;
         d->polling = 1;
@@ -2719,24 +2749,52 @@ static void late_alone_rows(void)
     }
 }
 
-/** Complete IDENTIFY, the first command after a reset, and no other. */
-static void identify_only(void)
+/**
+ * Check the request after the one that a silent device let end with EIO on
+ * `d`'s port, at the third reset: it ends so at the sixth, which gives the port
+ * up, since no command ended between them. One that comes later ends with EIO
+ * at once, with no reset more.
+ */
+static void late_silent_next(struct ahci_disk *d)
 {
-    complete_command();
-    command_completes = 0;
+    static struct block_request next;
+    unsigned i;
+
+    next = active_request;
+    next.again = 0;
+    next.periods = 0;
+    (void)ahci_submit(&d->dev, &next);
+    for (i = 1; i <= 2; i++) {
+        ticks_now += i * 30 * TICK_HZ;
+        next.periods += i;
+        (void)ahci_late(&d->dev);
+        CHECK("the next request runs again after the fourth reset and the fifth",
+              p0_resets == 3 + i && !d->dead && completed == 1 && d->active == &next);
+    }
+    ticks_now += 90 * TICK_HZ;
+    next.periods += 3;
+    (void)ahci_late(&d->dev);
+    CHECK("the sixth reset in a row gives the port up, and the request ends with EIO",
+          p0_resets == 6 && d->dead && completed == 2 && last_completed == &next &&
+              last_status == -EIO && !d->active);
+    issued = 0;
+    next.again = 0;
+    (void)ahci_submit(&d->dev, &next);
+    ticks_now += 300 * TICK_HZ;
+    (void)ahci_late(&d->dev);
+    CHECK("a later one ends at once, with nothing sent and no reset",
+          completed == 3 && last_status == -EIO && issued == 0 && p0_resets == 6);
+    d->dead = 0;
 }
 
 /**
  * Check a device that comes back from each reset and still answers nothing, on
- * a link at its lowest speed: its command runs again once, and at the second
- * reset ends with EIO, once, and so does the next at the fourth, which gives
- * the port up, since no command ended between them. All that comes later ends
- * with EIO, with no reset more.
+ * a link at its lowest speed: its command runs three times, for 30, 60 and 90
+ * seconds, and at the third reset ends with EIO, once.
  */
 static void late_silent_rows(void)
 {
     struct ahci_disk *d = silent_port(1);
-    static struct block_request next;
 
     if (!d) {
         return;
@@ -2745,41 +2803,26 @@ static void late_silent_rows(void)
     on_command_issued = identify_only;
     d->spd = d->speed = 1;
     late_submit(d, 0);
-    ticks_now += 89 * TICK_HZ;
-    (void)late_period(d, 3);
+    ticks_now += 30 * TICK_HZ;
+    (void)late_period(d, 1);
     CHECK("the command of a silent device runs again",
           p0_resets == 1 && completed == 0 && d->active == &active_request && !d->dead);
     ticks_now += 30 * TICK_HZ;
-    (void)late_period(d, 4);
-    CHECK("and is waited for anew", p0_resets == 1 && d->active == &active_request);
-    ticks_now += 59 * TICK_HZ;
+    (void)late_period(d, 2);
+    CHECK("and is waited for longer", p0_resets == 1 && d->active == &active_request);
+    ticks_now += 30 * TICK_HZ;
+    (void)late_period(d, 3);
+    CHECK("then it runs a third time",
+          p0_resets == 2 && completed == 0 && d->active == &active_request && !d->dead);
+    ticks_now += 60 * TICK_HZ;
+    (void)late_period(d, 5);
+    CHECK("which is waited for longer still", p0_resets == 2 && d->active == &active_request);
+    ticks_now += 30 * TICK_HZ;
     (void)late_period(d, 6);
-    CHECK("it runs no third time, and ends with EIO once",
-          p0_resets == 2 && completed == 1 && last_completed == &active_request &&
+    CHECK("it runs no fourth time, and ends with EIO once",
+          p0_resets == 3 && completed == 1 && last_completed == &active_request &&
               last_status == -EIO && !d->active && !d->queue_head && !d->dead);
-    next = active_request;
-    next.again = 0;
-    next.periods = 0;
-    (void)ahci_submit(&d->dev, &next);
-    ticks_now += 89 * TICK_HZ;
-    next.periods = 3;
-    (void)ahci_late(&d->dev);
-    CHECK("the next request runs again after the third",
-          p0_resets == 3 && !d->dead && completed == 1 && d->active == &next);
-    ticks_now += 89 * TICK_HZ;
-    next.periods = 6;
-    (void)ahci_late(&d->dev);
-    CHECK("the fourth reset in a row gives the port up, and the request ends with EIO",
-          p0_resets == 4 && d->dead && completed == 2 && last_completed == &next &&
-              last_status == -EIO && !d->active);
-    issued = 0;
-    next.again = 0;
-    (void)ahci_submit(&d->dev, &next);
-    ticks_now += 300 * TICK_HZ;
-    (void)ahci_late(&d->dev);
-    CHECK("a later one ends at once, with nothing sent and no reset",
-          completed == 3 && last_status == -EIO && issued == 0 && p0_resets == 4);
-    d->dead = 0;
+    late_silent_next(d);
 }
 
 /** Whether port 0's device, away or silent, has had its time after a reset, and
@@ -2789,7 +2832,7 @@ static int away_over(struct ahci_disk *d)
 {
     uint64_t from = ticks_now;
     unsigned resets = p0_resets;
-    const uint32_t time = ahci_away_ticks[d->away];
+    const uint32_t time = d->questioned ? ahci_name_ticks[d->unnamed] : ahci_away_ticks[d->away];
 
     while (d->down && p0_resets == resets && look_in != 0) {
         ticks_now += look_in;
@@ -2972,7 +3015,7 @@ static void late_identify_rows(void)
           delays == 200 && look_in == 1 && reg[P0 + P_CI] == 1u &&
               d->cmdtable[0][2] == ATA_IDENTIFY);
     issued = delays = 0;
-    for (i = 0; i < 9u * TICK_HZ && delays == 0; i++) {
+    for (i = 0; i < 4u * TICK_HZ && delays == 0; i++) {
         ticks_now++;
         ahci_look_run();
     }
@@ -2980,7 +3023,7 @@ static void late_identify_rows(void)
           delays == 0 && issued == 0 && look_in == 1 && d->down && p0_resets == 1);
     identify_answered();
     ahci_look_run();
-    CHECK("the look that finds it, 9 seconds on, sends the write again, with no reset more",
+    CHECK("the look that finds it, 4 seconds on, sends the write again, with no reset more",
           !d->down && d->active == &active_request && p0_resets == 1 && completed == 0);
     d->active = 0;
 
@@ -3045,8 +3088,9 @@ static void late_refusal_rows(void)
 
 /**
  * Check the end of a device that never says which it is, silent or refusing:
- * its link is reset again each time its time is over and it is asked anew, and
- * then the port is given up, its write ended with EIO. The interrupts are off
+ * its link is reset again when it has not said so in 5 seconds and in 10, and
+ * after 35 more the port is given up, its write ended with EIO. The interrupts
+ * are off
  * for the 2 ms of each COMRESET and in no look between. One that came back just
  * before its time was over keeps its link for the five seconds it has to
  * answer.
@@ -3062,13 +3106,13 @@ static void late_mute_rows(void)
         if (!d) {
             return;
         }
-        for (i = 1; i < AHCI_AWAY_TRIES; i++) {
+        for (i = 1; i < AHCI_NAME_TRIES; i++) {
             CHECK("the link of a device that does not say which it is is reset again",
                   away_over(d) && p0_resets == i + 1);
         }
         issued = 0;
         CHECK("it is asked anew, and then the port is given up, and the write ends with EIO",
-              away_over(d) && p0_resets == AHCI_AWAY_TRIES && d->dead && completed == 1 &&
+              away_over(d) && p0_resets == AHCI_NAME_TRIES && d->dead && completed == 1 &&
                   last_status == -EIO && !d->queue_head && (issued != 0) == refuses);
         CHECK("with no wait but that of each COMRESET", delays == p0_resets * 200);
         d->dead = d->resets = 0;
@@ -3488,8 +3532,8 @@ static void look_shared_rows(void)
 
 /**
  * Check a clock that moves on by ten minutes at once, as in a guest whose host
- * slept: the write that was out is given two periods more before the link of a
- * disk that could not answer meanwhile is reset, and ends well in them. The two
+ * slept: the write that was out is given a whole period more before the link of
+ * a disk that could not answer meanwhile is reset, and ends well in it. The two
  * it had waited before its command was issued do not count.
  */
 static void late_jump_rows(void)
@@ -3504,8 +3548,7 @@ static void late_jump_rows(void)
     late_submit(d, 0);
     ticks_now += 600 * TICK_HZ;
     i = late_period(d, 3);
-    ticks_now += 30 * TICK_HZ;
-    i += late_period(d, 4);
+    ticks_now += 29 * TICK_HZ;
     CHECK("a clock that jumped resets no link",
           i == 0 && p0_resets == 0 && d->active == &active_request && completed == 0);
     late_answer();
@@ -3565,7 +3608,7 @@ static void drain_slow_rows(void)
 /**
  * Check queued commands the device does not answer: a tag that ended without
  * its interrupt ends well, the link is reset once the others have been out for
- * 89 seconds, and they run again alone, the lowest tag first, with none beside
+ * 30 seconds, and they run again alone, the lowest tag first, with none beside
  * them, each answered once; then the disk queues again.
  */
 static void ncq_late_rows(void)
@@ -3583,9 +3626,9 @@ static void ncq_late_rows(void)
         (void)ncq_submit(i, 100u * (uint32_t)(i + 1), i & 1, BLOCK_REQ_NOFLUSH);
     }
     model_ncq_end(0x2u);
-    ticks_now += 89 * TICK_HZ;
+    ticks_now += 30 * TICK_HZ;
     for (i = 0; i < 4; i++) {
-        ncq_req[i].periods = 3;
+        ncq_req[i].periods = 1;
     }
     (void)ahci_late(&d->dev);
     CHECK("the tag that ended is answered and the link reset for the others",
@@ -3593,6 +3636,8 @@ static void ncq_late_rows(void)
               d->sactive == 0 && alone_ops[0] == ATA_IDENTIFY);
     CHECK("which run again alone, the lowest tag first",
           d->active == &ncq_req[0] && d->alone == 2 && alone_ops[1] == ATA_READ_DMA_EXT);
+    CHECK("and the others wait as ones to be sent",
+          !ncq_req[0].unsent && ncq_req[2].unsent && ncq_req[3].unsent);
     for (i = 0; i < 3; i++) {
         ahci_handler(0);
     }
@@ -3625,8 +3670,8 @@ static void ncq_late_order_rows(void)
     (void)ncq_submit(1, 100, 1, BLOCK_REQ_NOFLUSH);
     (void)ahci_flush_submit(&d->dev, ncq_request(2, 0, 0, 0));
     CHECK("the newer write waits for the older", ncq_held == 0x1u && d->queue_head == &ncq_req[1]);
-    ticks_now += 89 * TICK_HZ;
-    ncq_req[0].periods = 3;
+    ticks_now += 30 * TICK_HZ;
+    ncq_req[0].periods = 1;
     (void)ahci_late(&d->dev);
     CHECK("the older write runs again first", d->active == &ncq_req[0] && ncq_held == 0 &&
                                                   completed == 0 &&
@@ -4155,7 +4200,7 @@ static void power_refused_rows(void)
 
 /**
  * Check a device that sends a COMINIT at every flush: its link, at 3 Gb/s, is
- * slowed at the second, and the fourth after that gives its port up, and the
+ * slowed at the second, and the sixth after that gives its port up, and the
  * flush ends with EIO, polled or not. One that sends them with no command out
  * keeps its port however many come.
  */
@@ -4179,8 +4224,8 @@ static void power_endless_rows(void)
         } else {
             CHECK("and a polled one", ahci_flush_now(&d->dev) == -EIO);
         }
-        CHECK("with the port given up at the sixth reset",
-              d->dead && p0_resets == 6 && d->spd == 1);
+        CHECK("with the port given up at the eighth reset",
+              d->dead && p0_resets == 8 && d->spd == 1);
         d->dead = d->resets = 0;
     }
     d = power_port(AHCI_COUNT_LOG, 1);
@@ -4713,7 +4758,7 @@ static const struct setting_row {
     {"RL", "-s", "-s"},
     {"LA", "--", "--"},
     {"ALA", "--q", "---"},
-    {"XXXXXXX", "-ss---x", "-ss---x"},
+    {"XXXXXXXXX", "-ss-----x", "-ss-----x"},
     /* Of one that has, four, or seven of the device's, and the count begins
        anew after each step. */
     {".LLLLLLLLL", "----s---s-", "----s---s-"},
@@ -4728,11 +4773,11 @@ static const struct setting_row {
     {".TLATA", "-----q", "------"},
     {".TLWL", "----s", "----s"},
     {"L.LLL", "----s", "----s"},
-    {".XXXXXXXXXXXX", "----s---s---x", "----s---s---x"},
+    {".XXXXXXXXXXXXXX", "----s---s-----x", "----s---s-----x"},
     /* A link that runs slower than it may, which is slowed from there. */
     {"LLL", "-s-", "-s-", 2},
     {"LLL", "---", "---", 1},
-    {".A.A.A.AXXXX", "-------q---x", "-----------x", 1},
+    {".A.A.A.AXXXXXX", "-------q-----x", "-------------x", 1},
     /* A disk whose failed queued command nothing names. */
     {".A.A.A.A", "-------q", "--------", 0, 1},
     {"AA", "-q", "--", 0, 1},
@@ -5126,16 +5171,16 @@ static void link_worsens(void)
 /**
  * Check the speed at which the link of a disk that does not come back is reset
  * again, as `ata_eh_reset` and `ata_eh_handle_dev_fail` choose it: a step lower
- * each time when the link stays down; from the third reset on when the disk is
- * there and answers no question; and at the last when it stays busy. Then the
- * port is given up. A link that ran at 3 Gb/s when the disk was last there,
+ * each time when the link stays down; at the third and last reset when the disk
+ * is there and answers no question; and at the last when it stays busy. Then
+ * the port is given up. A link that ran at 3 Gb/s when the disk was last there,
  * with no limit, is slowed from that speed.
  */
 static void setting_away_rows(void)
 {
     static const struct setting_row row = {"LL", "--", "--"};
     static const uint8_t speeds[4][AHCI_AWAY_TRIES + 1] = {
-        {0, 2, 1, 1}, {0, 0, 2, 1}, {0, 0, 0, 2}, {0, 0, 1, 1, 1}};
+        {0, 2, 1, 1}, {0, 0, 2}, {0, 0, 0, 2}, {0, 0, 1, 1, 1}};
     static void (*const comes[4])(void) = {ncq_comreset, device_mute, device_busy_on, link_worsens};
     int away;
     unsigned i, same, resets;
@@ -5153,7 +5198,7 @@ static void setting_away_rows(void)
         (void)ncq_submit(0, 100, 0, 0);
         ahci_handler(0);
         (void)look_on(d, 120u * TICK_HZ);
-        resets = AHCI_AWAY_TRIES + (away == 3);
+        resets = away == 1 ? AHCI_NAME_TRIES : AHCI_AWAY_TRIES + (away == 3);
         if (away == 3) {
             ahci_handler(0);
             (void)look_on(d, 120u * TICK_HZ);
@@ -5288,6 +5333,7 @@ static void interrupt_rows(void)
     held_command_rows();
     retry_rows();
     slow_disk_rows();
+    late_lost_rows();
     late_alone_rows();
     late_silent_rows();
     late_away_rows();
@@ -5527,9 +5573,9 @@ static int engine_fail(struct ahci_disk *d)
     case ENGINE_DRAIN:
         return ahci_run_command(d, ATA_IDENTIFY, 0, 0, buf, sizeof(buf), 0);
     default:
-        ticks_now += 89 * TICK_HZ;
+        ticks_now += 30 * TICK_HZ;
         for (i = 0; i < 4; i++) {
-            ncq_req[i].periods = 3;
+            ncq_req[i].periods = 1;
         }
         (void)ahci_late(&d->dev);
         return 0;
@@ -5731,13 +5777,14 @@ static void engine_lost(void)
 
 /**
  * Check a device that refuses IDENTIFY after each reset, with an engine that
- * each time stops only with another: those resets count too, so that the fourth
+ * each time stops only with another: those resets count too, so that the sixth
  * gives the port up, whose requests end with EIO. Its engine has stopped, so
  * none is lost.
  */
 static void engine_refused_again(void)
 {
     struct ahci_disk *d;
+    unsigned resets;
 
     engine_at = ENGINE_REFUSED;
     d = engine_port(2);
@@ -5748,13 +5795,16 @@ static void engine_refused_again(void)
     (void)engine_fail(d);
     (void)look_on(d, TICK_HZ + 1);
     ENGINE_CHECK("a second refusal is waited for", d->down && !d->dead && completed == 0);
+    for (resets = 3; resets <= 5; resets++) {
+        engine_stuck = 2;
+        (void)look_on(d, 3 * TICK_HZ);
+        ENGINE_CHECK("and those after it",
+                     d->down && !d->dead && p0_resets == resets && completed == 0);
+    }
     engine_stuck = 2;
     (void)look_on(d, 3 * TICK_HZ);
-    ENGINE_CHECK("and a third", d->down && !d->dead && p0_resets == 3 && completed == 0);
-    engine_stuck = 2;
-    (void)look_on(d, 3 * TICK_HZ);
-    ENGINE_CHECK("and gives the port up at the fourth reset",
-                 d->dead && !d->stuck && p0_resets == 4 && lost == 0 && completed == 2 &&
+    ENGINE_CHECK("and gives the port up at the sixth reset",
+                 d->dead && !d->stuck && p0_resets == 6 && lost == 0 && completed == 2 &&
                      ncq_answered(0, -EIO) && ncq_answered(1, -EIO) && running_starts == 0);
 }
 

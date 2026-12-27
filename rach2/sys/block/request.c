@@ -2524,14 +2524,25 @@ void block_request_tick(void)
     }
 }
 
-void block_request_sent(struct block_request *request)
+/** Begin the periods of `request` now, `unsent` or not. */
+static void begin_periods(struct block_request *request, int unsent)
 {
     uint32_t flags = pool_lock();
 
-    request->unsent = 0;
+    request->unsent = unsent;
     request->overdue = 0;
     request->deadline = req_clock() + req_period(request->device);
     pool_unlock(flags);
+}
+
+void block_request_sent(struct block_request *request)
+{
+    begin_periods(request, 0);
+}
+
+void block_request_returned(struct block_request *request)
+{
+    begin_periods(request, request->owner->sender != NULL);
 }
 
 /** Return the next service deadline for the stopped idle tick. */
