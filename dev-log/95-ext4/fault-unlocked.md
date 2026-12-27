@@ -275,6 +275,33 @@ The host's other work moves each figure by a third and more, so only kernels of 
 
 **The proof** is in [readers](readers/). `beside.c` has six readers of a file larger than the memory beside a process that writes, punches holes, cuts the file and lets it grow, and holds each word they find to its page and its generation. `force.py` makes the three short moments long, and takes the guard of one away: the count of turns, the reference, the size. With each guard gone a reader finds bytes that are old or another page's. With all three, and the moments as long, none did in 29 million looks on both architectures.
 
+### Room for the next window
+
+#7299. One reader of a file larger than the memory still had some three quarters of Linux's rate, and no lock was in it. Four readers did not show it, since one reads while another waits.
+
+**The cause.** A trace of the windows showed it. On a disk that turns a window has 512 pages, more than the free frames of a guest of 128 MB between its watermarks. A window takes no frame below the min watermark, so with memory short it ended after 32 to 169 pages. The page whose fault starts the next window, the mark, lay past that end. So no window was ahead any more, and the reader slept for the disk at each request, some 2,400 times a second and 47% of the time, where Linux waits 1%. On Linux the allocations of a window ahead reclaim for themselves (`readahead_gfp_mask`, `include/linux/pagemap.h`, forbids only the retries), and kswapd goes on once to a boosted watermark (`balance_pgdat`, `mm/vmscan.c`).
+
+**The repair:**
+
+* **The reader makes the room.** Before it starts the next window it gives back what the free count lacks of the window above the min watermark (`mem_reclaim_ahead`, `rach2/sys/mm/pressure.c`). When the window after would not fit either, kswapd gives back as many frames past the high watermark, once.
+* **Only clean pages of files make it.** Such a reclaim swaps nothing, writes nothing and passes over what `memory.low` protects. Four batches in a row that gave nothing end it, and the window is then shorter.
+* **A window that ends early keeps its mark,** on the first page of the last quarter that it read (`fc_mark_cut`, `rach2/sys/mm/filecache.c`).
+* **The rule that ends a program does not count it.** Four readers make room for half their time, and none of them lacks a page. Counted as any other stall, their figure stood at 48 to 54%, where the rule begins at 50. A kernel with that count and the limit at 30% ended a reader after 20 s; with the limit as low and the count as it is now none ended. `/proc/pressure` and `memory.pressure` show the stall.
+
+A window that a fault waits for, and a reader that jumps about, reclaim as before. No flush, no order of writes and no sync is touched.
+
+**In figures,** pages a second, a file of 640 MB on ext4, a virtio disk in the host's memory, the kernels one after another, on 2026-12-27. Each entry is the median, with the lowest and the highest round. "Before" is 4f767e07ca. Linux 6.18.67 has 22 MB more and its window of 8 MiB.
+
+| Guest | Rounds | Before | #7299 | Linux |
+|---|---|---|---|---|
+| one reader, 128 MB, 2 processors | 5, Linux 3 | 317,000 (258,000 to 352,000) | 814,000 (740,000 to 906,000) | 416,000 (412,000 to 450,000) |
+| the same, i686 | 4 | 290,000 (262,000 to 317,000) | 456,000 (396,000 to 621,000) | |
+| the same on an SSD, whose window is 128 KiB | 2 | 217,000 and 276,000 | 228,000 and 239,000 | |
+| four readers, 128 MB, 4 processors | 10, Linux 2 | 748,000 (567,000 to 832,000) | 1,010,000 (791,000 to 1,150,000) | 521,000 and 573,000 |
+| four readers, 384 MB, 4 processors | 4 | 440,000 (414,000 to 447,000) | 526,000 (483,000 to 901,000) | |
+
+In each of the ten pairs of rounds of four readers in 128 MB the new kernel was the faster one. The host's other work moves every figure: of ten other pairs, some on a host with more to do, two had it slower, 407,000 against 602,000 and 526,000 against 694,000. The four readers in 384 MB were measured in such an hour; in a quieter one an earlier form of the change, which woke kswapd at every window, had 904,000 and 962,000, the old kernel 802,000 and 803,000, and Linux 811,000 and 859,000. The reader now waits for the disk 0.3% of the time, and its two processors are idle 1% of it: what remains is the reclaim's own work.
+
 ### Stores, a power cut and a refused write
 
 The manager asked for more than the speed, since the bytes of such a file now lie in one place where they lay in two.
@@ -306,6 +333,8 @@ The manager asked for more than the speed, since the bytes of such a file now li
 For the run the model has a file of 48 pages with a frame and a count of references for each: the run's bounds, too few frames, a page of it written, cut off, brought by another or failed, the fault's own among them, a call that starts only some pages or none, answers that come after the call, the end of the file, and a file stored into. `mmnotify_hosttest` has the rows of the buffer cache's part.
 
 For #7280: `filemap_hosttest` has a lookup beside a cut that has set the size and not yet taken its page, two faults that share the lock and one page, a run whose page another begins to read while the frames are taken, and reclaim beside a fault, a write-back, a write(2), a growth and a read that each have a page of it; `tmpfs_hosttest` the taking of a page by its condition in one hold; `ext2_hosttest`, `--file-share-only` for these alone, and `ext4_extents_hosttest` the reads that share a file's lock and the kept run that a second reader sets meanwhile.
+
+For #7299: `filecache_hosttest` has a long window with memory short, which ends at the min watermark with its mark moved into what it read, and the same window whole where reclaim makes the room that it asks for.
 
 For the next window: `filemap_hosttest` has the pages and the mark of each kind of window, what starts one ahead and what does not; `filecache_hosttest` has the mark's life in the cache, the reads over holes, a window ahead whose pages a write drops, and the frames a fault's window may take; `smp_hosttest` has the flush: no lock held, one interrupt and one flush for two who ask, a flush asked during another's answer, the counts' wrap, and a processor that goes offline.
 
@@ -468,6 +497,17 @@ For #7280, on 2026-12-27:
 | `stallkillmusl`, both architectures | pass |
 | four guests of a runaway at once beside busy loops, both architectures | only the runaway ended, after 8 to 10 s; no sleep longer than 0.3 s |
 | the kernel that checks the order of locks: `maprace`, `beside.c`, `hold.c`, `mapbigmusl`, `wsetmusl` | on, no report |
+
+For #7299, on 2026-12-27, in guests, both architectures unless it says one:
+
+| What | Result |
+|---|---|
+| the loads of [the table](#room-for-the-next-window), and x86-64 alone: eight readers; four beside 200 MB in use, with swap; a reader that jumps about | no page wrong, nothing ended; by the median none of these three slower but the last, by 2%, with an earlier form of the change |
+| `beside.c` on ext4, and on ext2 on x86-64 | pass, no word late, `e2fsck` clean |
+| `filecache_hosttest`; copies without the call for room and without the moved mark | pass; each copy fails its row |
+| `mmnotify_hosttest`, both widths | pass |
+
+Not run: a suite, the kernel that checks the order of locks, and the LENOVO.
 
 ## What is left to run
 
