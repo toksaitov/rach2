@@ -4278,6 +4278,17 @@ static void joined_rows(void)
     CHECK("and the receive MSS is a segment's", conn->rcv_mss == 1200);
 
     n_segs = 0;
+    cb_deliver = delivered_bytes = 0;
+    tcp_join_begin();
+    for (i = 0; i < 44; i++) {
+        rx_data(conn, 129, lport, &peer_seq, F_ACK, TCP_MSS);
+    }
+    tcp_join_end();
+    CHECK("44 full segments, the most below 64 KiB, are delivered and acknowledged once",
+          cb_deliver == 1 && delivered_bytes == 44u * TCP_MSS && n_segs == 1 &&
+              last_ack() == peer_seq);
+
+    n_segs = 0;
     held_bytes = delivered_bytes = 0;
     tcp_join_begin();
     for (i = 0; i < 6; i++) {

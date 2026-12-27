@@ -91,7 +91,7 @@ struct shape {
     uint16_t len, window, hdr_len;
     uint8_t flags;
     uint32_t stamp, mark;
-    int ifindex;
+    int ifindex, v6; /* `v6`: the addresses are IPv6's, made of the same words */
     const struct netns *ns;
 };
 
@@ -114,6 +114,17 @@ static uint8_t byte_at(uint32_t seq)
 }
 
 static void give(const struct shape *s);
+
+/** The address of the word `a`, IPv6's for a `v6`. */
+static net_addr_t address(uint32_t a, int v6)
+{
+    uint8_t ip[16];
+
+    k_memset(ip, 0, sizeof(ip));
+    ip[0] = 0xFD;
+    write32be(ip + 12, a);
+    return v6 ? net_addr6(ip, 0) : net_addr4(a);
+}
 
 /** Record what TCP takes, after the segment that `answer` brings back. */
 void tcp_rx_seg(struct tcp_seg *seg)
@@ -192,8 +203,8 @@ static void give(const struct shape *s)
         data[s->hdr_len + i] = byte_at(s->seq + i);
     }
     k_memset(&seg, 0, sizeof(seg));
-    seg.src_ip = net_addr4(s->src);
-    seg.dst_ip = net_addr4(s->dst);
+    seg.src_ip = address(s->src, s->v6);
+    seg.dst_ip = address(s->dst, s->v6);
     seg.src_port = s->sport;
     seg.dst_port = s->dport;
     seg.data = data;
@@ -431,6 +442,39 @@ static void many_rows(void)
     CHECK("every segment of twenty streams arrives", total == 60);
 }
 
+/** A run joins while it makes a datagram of at most 65535 bytes with its IP
+ * header, as on Linux, and the byte after that begins the next segment. */
+static void longest_rows(void)
+{
+    unsigned v6, over;
+
+    for (v6 = 0; v6 < 2; v6++) {
+        for (over = 0; over < 2; over++) {
+            uint32_t room = 65535u - (v6 ? 40u : 20u) - 32u, seq = 1000;
+            struct shape s;
+
+            n_got = 0;
+            tcp_join_begin();
+            while (room >= MSS) {
+                s = full(seq);
+                s.v6 = (int)v6;
+                give(&s);
+                seq += MSS;
+                room -= MSS;
+            }
+            s = full(seq);
+            s.v6 = (int)v6;
+            s.len = (uint16_t)(room + over);
+            give(&s);
+            CHECK("45 segments and the rest of 65535 bytes are one",
+                  over || (n_got == 1 && is(0, 1000, 45u * MSS + s.len, 46)));
+            tcp_join_end();
+            CHECK("a byte more is a segment of its own",
+                  !over || (n_got == 2 && is(0, 1000, 45u * MSS, 45) && is(1, seq, s.len, 1)));
+        }
+    }
+}
+
 /** A run longer than a buffer is two, with no byte lost between them. */
 static void long_rows(void)
 {
@@ -441,7 +485,7 @@ static void long_rows(void)
     tcp_join_begin();
     seq = give_full(seq, 60);
     tcp_join_end();
-    CHECK("sixty segments are few", n_got == 3);
+    CHECK("sixty segments are two", n_got == 2);
     for (i = 0; i < n_got; i++) {
         CHECK("each run follows the last", got[i].seq == next && got[i].whole);
         next += got[i].len;
@@ -498,6 +542,7 @@ int main(void)
     apart_rows();
     stream_rows();
     many_rows();
+    longest_rows();
     long_rows();
     answer_rows();
     printf("tcpjoin-hosttest: result: %s: %d failures\n", fails ? "fail" : "pass", fails);

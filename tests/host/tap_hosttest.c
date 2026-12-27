@@ -36,6 +36,8 @@
 #include "network/driver/tap.c"
 #include "network/ip/ip.h"
 
+#include "compat/rx_pass.h"
+
 extern int printf(const char *fmt, ...);
 extern long kheap_host_blocks, kheap_host_fail_in;
 
@@ -165,6 +167,7 @@ void ethernet_rx(struct netdev *nd, const uint8_t *data, uint16_t len)
 {
     (void)nd;
     k.rx++;
+    rx_pass_frame();
     k.rx_len = len;
     k.rx_type = (uint16_t)(data[12] << 8 | data[13]);
     k.rx_first = len > ETH_HDR_SIZE ? data[ETH_HDR_SIZE] : 0;
@@ -1128,6 +1131,7 @@ static void check_vnet_writes(struct tap *t)
 {
     uint8_t h[10];
     uint64_t errors;
+    unsigned ended, stray;
     int rx;
 
     k_memset(h, 0, sizeof(h));
@@ -1144,8 +1148,12 @@ static void check_vnet_writes(struct tap *t)
     h[4] = 0xE8; /* a GSO size of 1000 */
     h[5] = 0x03;
     rx = k.rx;
+    ended = rx_pass_ended;
+    stray = rx_pass_stray;
     CHECK(gso_write(h, 2500) == 2550 && k.rx == rx + 3 && segments_good(rx),
           "a GSO write of 2500 bytes is 3 segments, each whole");
+    CHECK(rx_pass_ended == ended + 1 && rx_pass_stray == stray && !rx_pass_open,
+          "which are one pass, so that TCP takes them as one");
     rx = k.rx;
     CHECK(gso_write(h, 1000) == 1050 && k.rx == rx + 1 && sums_good(rx) == 1,
           "and a packet no longer than its GSO size is one, its checksum filled in");
