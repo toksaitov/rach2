@@ -8,10 +8,10 @@ What is done on the day, in its order: for each step what it does, what stops it
 |---|---:|---|---|
 | `/data`, partition 6 | 137 GiB | ext2 | the steps below |
 | The root image of the installed system, a file on `/data` | 4 GiB | ext2 | made anew in step 4 and moved inside `/data` |
-| The GNU root, partition 3, the fallback | 48 GiB | ext2 | [not by these tools as they stand](#partition-3) |
+| The GNU root, partition 3, the fallback | 48 GiB | ext2 | [the next release writes it whole](#partition-3) |
 
 * **The image keeps its name, `/nixos/root.ext2`.** The menu, `release.sh` and `nixstage.sh` ask for it, and the kernel goes by the superblock.
-* **The release builds both root images as ext2,** by `GNU_ROOT_TYPE` in `mk/gnu-image.mk` and `NIX_ROOT_TYPE` in `nix/boot/mkroot.sh`. The next release after the move must build both as ext4. `rach2-install --update` writes partition 3 whole, so with `GNU_ROOT_TYPE` as it is that release would turn partition 3 back into ext2. The installed system's image is written once and stays, but a release that has to make a new one would make it ext2.
+* **Both root images are built as ext4** since #7285, by `GNU_ROOT_TYPE` in `mk/gnu-image.mk` and `NIX_ROOT_TYPE` in `nix/boot/mkroot.sh`. `rach2-install --update` writes partition 3 whole, so the next release makes it ext4 whatever it was. The installed system's image is written once and stays, so a release does not change its type, and step 4 does.
 
 ## Where the figures come from
 
@@ -129,22 +129,25 @@ The lock is freed when the system has passed its checks.
 | **All** | **173** | **216** |
 
 * **Until step 7 the partition is only read.** The time in which it is no volume is that of the sending and the reading back, some half an hour. From there the way back takes 37 to 44 minutes until the old volume is whole, and then the trial and the normal start.
-* **What can change it most** is the speed of an upload into recovery, [point 4](#what-is-still-missing), and the speed of the external disk.
+* **What can change it most** is the speed of an upload into recovery, [point 1](#what-is-still-missing), and the speed of the external disk.
 
 ## Partition 3
 
-The approved plan has it go first, by the same program and the same steps, in one to one and a half hours; that figure is a guess, and nobody has rehearsed it. Read in the code, `volmove` takes such a volume and `volmake` does not:
+**The next release writes it whole as ext4,** and nothing of the steps above touches it. The approved plan had it go first, by the program and the steps of `/data`. `volmove` takes such a volume, but `volmake` does not: it needs a root image, and starts a system that the GNU root is not. An update by `rach2-install --update` writes the partition whole in any case, so since #7285 it writes ext4, with no copy on the Mac and no time of the machine beyond the release's. Until then the fallback is ext2 beside `/data` on ext4, which is among the starts that have been proven ([proof.md](proof.md#a-start-after-a-cut)).
 
-* `volmake new` needs ROOT, and refuses a volume that has no `/nixos/root.ext2`.
-* `volmake start` boots by `rach2.rootimage=` and waits for the unit "Checks of this boot". The GNU root is no image and has no such unit.
-* The rehearsal's machine had no volume of that kind.
+* **Does:** in recovery `rach2-install --update` keeps the machine's accounts, keys and policy on partition 6, makes recovery the saved default, writes the image over partition 3, reads it back, grows it to the partition's length, gives it the accounts and arms it for one trial start.
+* **Stops it:** an image that is not its sum, and bytes that do not read back as they were written.
+* **After a loss of power in the write** partition 3 is no volume, and nothing takes it for one. Recovery starts by itself, the installed system starts from its image when it is asked for, and the same command goes on from the copy it kept.
+* **Needs:** a kernel that reads ext4 in recovery and in both slots, as e5f180439a's does. A release writes recovery's and the candidate's before the root, and the fallback's once the trial has passed.
+* **Size:** the GNU root with every agent and application leaves 576 MiB of its 16 GiB free, with a journal of 128 MiB. On the partition it grows to 48 GiB.
 
-There are two ways:
+What has been run, all in QEMU:
 
-1. **The next release writes it.** With `GNU_ROOT_TYPE=ext4` its `rach2-install --update` writes partition 3 whole as ext4, and its mounts take all three types. It needs one word, no copies and no step of its own, and the fallback on ext4 has then been started by a release's own checks. Nobody has run `--update` with such an image. **This is the smaller one, and the one I advise.**
-2. **`volmake` learns a volume without a root image,** with a start that judges the GNU root by something else, and a rehearsal of it.
+* **The update over ext2 and over ext4,** `host.nix-boot.update-ext2` and `update-ext4`: a small root, the power cut in the middle of the write and, over ext2, once more before the root is grown. The new root starts as the trial and then as the fallback, and `e2fsck -fn` has no complaint.
+* **The same at the LENOVO's lengths,** once by hand on 27 December: a root of 16 GiB with 5.4 in use, the GNU root without its games, browsers and `/opt`, onto a partition of 48 GiB, first over a small ext2 root and then over itself. With the power cut at half of the write, recovery was there 5 s later and the installed system 4 to 5 s after that. The update run again took some 4 minutes, half of them for the sum of the image before the write and half for the write and the reading back, all in memory. The root then had its 48 GiB, started in 9 to 10 s, and Git and GCC worked in it. `e2fsck -fn` had no complaint at the end.
+* **A release over volumes of ext4,** `nix/boot/release_check.py` on x86-64, from the first release of the installed system through two later ones that fail and leave the machine as it was to one that passes: once with all three volumes ext4, and once, `oldroot`, with partition 3 still ext2, as the LENOVO stands between the move and the next release. The system there is a made-up small one.
 
-The first changes the approved plan's order, so it is for the manager to take to the owner. With either, a fallback on ext4 beside `/data` on ext2, and the other way round, are among the starts that have been proven ([proof.md](proof.md#a-start-after-a-cut)).
+Not run: an update to its end with the whole GNU root, 15.4 GiB in use, whose image was made and has no complaint from `e2fsck -fn`; and anything of this on the LENOVO.
 
 ## `e2fsck` started by hand
 
@@ -170,13 +173,10 @@ The other native cases have nothing to do with the volumes. Whether they run is 
 
 ## What is still missing
 
-Done since the first writing: the runs of the change that keeps leaves inside the size, and its install (#7177, e5f180439a); the rehearsal with the released kernel and programs at the LENOVO's bytes in use, with the second whole check in its place, and the hours (#7272); steps 8 and 9 in the tools' Readme.
+Done since the first writing: the runs of the change that keeps leaves inside the size, and its install (#7177, e5f180439a); the rehearsal with the released kernel and programs at the LENOVO's bytes in use, with the second whole check in its place, and the hours (#7272); steps 8 and 9 in the tools' Readme; the way of partition 3, both root images as ext4, and a release over volumes of ext4 (#7285).
 
-1. **The way of partition 3,** [one of two](#partition-3). *Who:* the manager proposes, the owner decides, since it changes the approved plan. *Waits for:* nothing.
-2. **`GNU_ROOT_TYPE` and `NIX_ROOT_TYPE` as ext4** in the first release after the move, or in the one that writes partition 3. *Who:* a worker. *Waits for:* point 1.
-3. **A release over volumes of ext4.** The rehearsal's upgrade was a switch of generations and not `release.sh`. By reading, `nixstage.sh` and `rach2-install` take all three types. *Who:* a team loop, with `nix/boot/release_check.py` on a disk whose volumes are ext4. *Waits for:* point 2.
-4. **The speed of an upload into the LENOVO's recovery.** Over a line with delay it was 0.46 MiB/s until Dropbear's window grew (5db0327a63), and 9 to 11 after it. The installed recovery has that commit. On the LENOVO nobody has measured it, and step 7 goes by it. *Who:* whoever has the LENOVO's lock with recovery running, in a minute, into memory. *Waits for:* a restart into recovery that is made anyway.
-5. **NOTES for the day:** `volpeer` and both guests from the installed commit with their sums, and a new `target`. *Who:* the manager. *Waits for:* nothing; a later install before the move has them made again.
-6. **The Crysis save.** *Who:* a loop that reaches the LENOVO, under its lock. *Waits for:* a GNU root on the LENOVO that is started for the move, by the manager's word of 25 December. That start comes only if partition 3's way has one; otherwise the save needs its two boots by itself.
-7. **Steam's start on ext4 and what it writes,** the open point of [proof.md](proof.md). *Who:* whoever looks at step 8 or at the system after step 9. *Waits for:* the move.
-8. **The time of the move.** *Who:* the owner. *Waits for:* points 1 and 4. Nobody asks for it sooner.
+1. **The speed of an upload into the LENOVO's recovery.** Over a line with delay it was 0.46 MiB/s until Dropbear's window grew (5db0327a63), and 9 to 11 after it. The installed recovery has that commit. On the LENOVO nobody has measured it, and step 7 goes by it. *Who:* whoever has the LENOVO's lock with recovery running, in a minute, into memory. *Waits for:* a restart into recovery that is made anyway.
+2. **NOTES for the day:** `volpeer` and both guests from the installed commit with their sums, and a new `target`. *Who:* the manager. *Waits for:* nothing; a later install before the move has them made again.
+3. **The Crysis save.** *Who:* a loop that reaches the LENOVO, under its lock. *Waits for:* nothing. The move starts no GNU root, so the save takes its two boots by itself.
+4. **Steam's start on ext4 and what it writes,** the open point of [proof.md](proof.md). *Who:* whoever looks at step 8 or at the system after step 9. *Waits for:* the move.
+5. **The time of the move.** *Who:* the owner. *Waits for:* point 1. Nobody asks for it sooner.
