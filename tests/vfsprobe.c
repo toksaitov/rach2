@@ -269,6 +269,9 @@ static const struct row rows[] = {
     {"open_by_handle_at with O_RDONLY|O_TRUNC empties the file", "handle-ext2", STATFS_MAGIC_EXT2},
     {"open_by_handle_at of a file a FIFO replaced after its walk is ESTALE and opens no FIFO",
      "handle-ext2", STATFS_MAGIC_EXT2},
+    {"open_by_handle_at opens a file below a caller's own root on the mount, and gives ESTALE for "
+     "one outside it",
+     "handle-ext2", STATFS_MAGIC_EXT2},
     {"remove the files of the handle rows", "handle-ext2", STATFS_MAGIC_EXT2},
     {"a file of a KRFFS root has a handle only with AT_HANDLE_FID, which opens nothing",
      "handle-krffs", STATFS_MAGIC_KRFFS},
@@ -1109,6 +1112,9 @@ static void handle_undo(void)
     syscall1(SYS_UNLINK, (long)"/vp/h/f");
     syscall1(SYS_UNLINK, (long)"/vp/h/g");
     syscall1(SYS_UNLINK, (long)"/vp/h/p");
+    syscall1(SYS_UNLINK, (long)"/vp/h/a");
+    syscall1(SYS_UNLINK, (long)"/vp/h/r/in");
+    syscall1(SYS_RMDIR, (long)"/vp/h/r");
     syscall1(SYS_RMDIR, (long)"/vp/h");
 }
 
@@ -1224,6 +1230,47 @@ static void handle_fifo_row(struct fhandle *hg)
 }
 
 /**
+ * A caller whose own root is a directory of the mount, below the mount's root,
+ * opens by its handle a file below that directory, whatever other name the file
+ * has outside it, and has ESTALE for a file outside it: a child in /vp/h/r
+ * opens /vp/h/r/in, which is /vp/h/a too, and not /vp/h.
+ */
+static void handle_root_row(void)
+{
+    const char *why = "open_by_handle_at opens a file below a caller's own root on the mount, and "
+                      "gives ESTALE for one outside it";
+    struct fhandle in, out;
+    char text[2];
+    long fd;
+    int pid, st;
+
+    if (syscall2(SYS_MKDIR, (long)"/vp/h/r", 0755) != 0) {
+        fail(why);
+    }
+    shared_file("/vp/h/r/in", "in", 2, why);
+    if (syscall2(SYS_LINK, (long)"/vp/h/r/in", (long)"/vp/h/a") != 0) {
+        fail(why);
+    }
+    handle_of("/vp/h/a", &in, why);
+    handle_of("/vp/h", &out, why);
+    pid = syscall5(SYS_CLONE, SIGCHLD, 0, 0, 0, 0);
+    if (pid == 0) {
+        if (syscall1(SYS_CHROOT, (long)"/vp/h/r") != 0 || syscall1(SYS_CHDIR, (long)"/") != 0) {
+            sys_exit(100);
+        }
+        fd = syscall3(SYS_OPEN_BY_HANDLE_AT, AT_FDCWD, (long)&in, O_RDONLY);
+        if (fd < 0 || syscall3(SYS_READ, fd, (long)text, 2) != 2 || text[0] != 'i') {
+            sys_exit(1);
+        }
+        fd = syscall3(SYS_OPEN_BY_HANDLE_AT, AT_FDCWD, (long)&out, O_RDONLY);
+        sys_exit(fd == -ESTALE ? 0 : 2);
+    }
+    if (pid < 0 || syscall4(SYS_WAIT4, pid, (long)&st, 0, 0) != pid || st != 0) {
+        fail(why);
+    }
+}
+
+/**
  * On a KRFFS root, whose inode numbers a file made again under a name takes
  * over, a file's handle is EOPNOTSUPP without AT_HANDLE_FID, and the handle
  * AT_HANDLE_FID gives is ESTALE to open_by_handle_at.
@@ -1253,8 +1300,9 @@ static void handle_krffs_row(void)
  * and no other: the handle of /vp/h/f, once f is unlinked and a new file
  * takes its inode (`handle_reuse`), is ESTALE, while the new file's own
  * handle opens it; an O_RDONLY|O_TRUNC open by that handle empties it, as
- * open(2) would; and a FIFO renamed over it during the open is never opened
- * (`handle_fifo_row`). A KRFFS root has `handle_krffs_row` instead.
+ * open(2) would; a FIFO renamed over it during the open is never opened
+ * (`handle_fifo_row`); and a caller with a root of its own reaches what is
+ * below that (`handle_root_row`). A KRFFS root has `handle_krffs_row` instead.
  */
 static void handle_rows(unsigned magic)
 {
@@ -1299,6 +1347,7 @@ static void handle_rows(unsigned magic)
         fail("read the walk gate");
     }
     handle_fifo_row(&hg);
+    handle_root_row();
     handle_undo();
     if (xstat("/vp/h") != -ENOENT) {
         fail("remove the files of the handle rows");

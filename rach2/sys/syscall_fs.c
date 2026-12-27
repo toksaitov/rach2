@@ -15580,9 +15580,9 @@ static int handle_entry(struct handle_level *lv, int *depth, const struct vfs_di
 }
 
 /**
- * Find the entry of inode `ino` on the mount of `root`, its root directory,
- * held: its path below the root, without a leading slash, into `out` of
- * VFS_PATH_MAX bytes, "" for the root itself. The tree is read depth first
+ * Find the entry of inode `ino` below the directory `root`, held, on its mount:
+ * its path from there, without a leading slash, into `out` of VFS_PATH_MAX
+ * bytes, "" for the directory itself. The tree is read depth first
  * through the type's readdir, as find(1) reads it, each directory on the way
  * down held and open; a directory that is another mount's place is passed
  * by, as is one past HANDLE_WALK_DEPTH or a path that does not fit. The
@@ -15669,36 +15669,62 @@ static int32_t handle_read(const struct linux_file_handle __user *uh, const stru
 }
 
 /**
+ * Take the directory that a search for a file of the mount `m` begins at into
+ * `top`, entered and held, with its path from the caller's root in `path`, a
+ * path page: the caller's root when that is on `m`, a directory of it below its
+ * own root too, and the root of `m` otherwise. 0; -ESTALE for a mount that is
+ * going or is outside the caller's root; -ENOMEM; or `vfs_node_path`'s error.
+ */
+static int32_t handle_top(struct vfs_mount *m, struct vfs_ref *top, char *path)
+{
+    int32_t rc;
+
+    if (current_proc->fs->root_mnt && vfs_root_take(top) == 0) {
+        if (top->mnt == m) {
+            path[0] = '/';
+            path[1] = '\0';
+            return 0;
+        }
+        vfs_ref_release(top);
+    }
+    if (vfs_enter_held(m) != 0) {
+        return -ESTALE;
+    }
+    top->mnt = m;
+    top->node = m->root;
+    vfs_ref_hold(top);
+    rc = vfs_node_path(m, m->root, path, VFS_PATH_MAX);
+    if (rc == 0) {
+        rc = path_in_root(path);
+        rc = rc == 0 || rc == -ENOMEM ? rc : -ESTALE;
+    }
+    if (rc != 0) {
+        vfs_ref_release(top);
+    }
+    return rc;
+}
+
+/**
  * The path from the caller's root of the file of inode `ino` on the mount
- * `m` into `path`, a path page: the mount's root's path and the path
- * `handle_find` gives below it. 0, or -ESTALE for a mount that is going, a
- * file it does not find or one outside the caller's root, -ENAMETOOLONG,
- * or -ENOMEM.
+ * `m` into `path`, a path page: that of the directory `handle_top` begins at
+ * and the path `handle_find` gives below it. 0, or -ESTALE for a mount that is
+ * going, a file it does not find or one outside the caller's root,
+ * -ENAMETOOLONG, or -ENOMEM.
  */
 static int32_t handle_path(struct vfs_mount *m, uint64_t ino, char *path)
 {
     char *rel = path_buf_get();
-    struct vfs_ref root;
+    struct vfs_ref top;
     uint32_t n;
     int32_t rc;
 
     if (!rel) {
         return -ENOMEM;
     }
-    root.mnt = m;
-    root.node = m->root;
-    rc = vfs_enter_held(m) != 0 ? -ESTALE : 0;
+    rc = handle_top(m, &top, path);
     if (rc == 0) {
-        vfs_ref_hold(&root);
-        rc = vfs_node_path(m, m->root, path, VFS_PATH_MAX);
-        if (rc == 0) {
-            rc = handle_find(&root, ino, rel);
-        }
-        vfs_ref_release(&root);
-    }
-    if (rc == 0) {
-        rc = path_in_root(path);
-        rc = rc == 0 || rc == -ENOMEM ? rc : -ESTALE;
+        rc = handle_find(&top, ino, rel);
+        vfs_ref_release(&top);
     }
     n = rc == 0 ? (uint32_t)k_strlen(path) : 0;
     if (rc == 0 && rel[0] && n + 1 + k_strlen(rel) + 1 > VFS_PATH_MAX) {
@@ -15822,9 +15848,9 @@ static int32_t handle_open(struct vfs_mount *m, int flags, const struct handle_w
  *
  * The mount is that of what the descriptor refers to, the working
  * directory's for AT_FDCWD, and the call holds it to its end, as Linux holds
- * the descriptor's path. The file with the handle's inode is found on it
- * (`handle_find`) and opened by its path from the caller's root as open(2)
- * opens it (`handle_open`), with `flags` less O_CREAT and O_EXCL, and
+ * the descriptor's path. The file with the handle's inode is found on it,
+ * below the caller's root (`handle_path`), and opened by its path from there as
+ * open(2) opens it (`handle_open`), with `flags` less O_CREAT and O_EXCL, and
  * O_NOFOLLOW, so that a symbolic link opens only with O_PATH, as Linux
  * opens the inode itself. The node the open's walk holds must be the
  * handle's file, of the same inode and generation, which is checked before
