@@ -188,67 +188,114 @@ static int key_is(const char *key, const char *end, const char *word)
     return key == end && *word == '\0';
 }
 
-/* `umask=`, `uid=` and `gid=` are the options Linux's vfat takes and
- * BusyBox passes through; `ro` is the mount flag, accepted when it is given
- * as data. */
+/* One item of the option string: its name from `key` to before `keyend`, and
+ * its value from `value`, or NULL with no `=`, to before `end`. */
+struct fat_option {
+    const char *key, *keyend, *value, *end;
+};
+
+/** Take the item at `p`, up to the next comma or the string's end, into `it`:
+ * where the next one begins. */
+static const char *option_next(const char *p, struct fat_option *it)
+{
+    it->key = p;
+    it->keyend = NULL;
+    it->value = NULL;
+    for (; *p && *p != ','; p++) {
+        if (*p == '=' && !it->value) {
+            it->keyend = p;
+            it->value = p + 1;
+        }
+    }
+    it->end = p;
+    if (!it->keyend) {
+        it->keyend = p;
+    }
+    return *p == ',' ? p + 1 : p;
+}
+
+/** Read the number of `it` in `base` into `*value`: 0, or -EINVAL for one with
+ * no digits, with anything else in it, or past 32 bits. */
+static int option_number(const struct fat_option *it, uint32_t base, uint32_t *value)
+{
+    const char *p = it->value;
+    uint32_t v = 0;
+
+    if (!p || p == it->end) {
+        return -EINVAL;
+    }
+    for (; p < it->end; p++) {
+        uint32_t digit = (uint32_t)(*p - '0');
+
+        if (*p < '0' || digit >= base || v > (0xFFFFFFFFu - digit) / base) {
+            return -EINVAL;
+        }
+        v = v * base + digit;
+    }
+    *value = v;
+    return 0;
+}
+
+/** Give the option `it` to the one of the three that it names: 0, or -EINVAL.
+ * `umask=`, `uid=` and `gid=` are the options Linux's vfat takes and BusyBox
+ * passes through; `ro` is the mount flag, accepted when it is given as data. */
+static int option_take(const struct fat_option *it, uint32_t *uid, uint32_t *gid, uint32_t *umask)
+{
+    int rc;
+
+    if (it->key == it->end || (key_is(it->key, it->keyend, "ro") && !it->value)) {
+        return 0; /* nothing, as after a trailing comma, or the flag */
+    }
+    if (key_is(it->key, it->keyend, "uid")) {
+        return option_number(it, 10, uid);
+    }
+    if (key_is(it->key, it->keyend, "gid")) {
+        return option_number(it, 10, gid);
+    }
+    rc = key_is(it->key, it->keyend, "umask") ? option_number(it, 8, umask) : -EINVAL;
+    *umask &= 0777u;
+    return rc;
+}
+
 int fat_parse_options(const char *options, uint32_t *uid, uint32_t *gid, uint32_t *umask)
 {
     const char *p = options ? options : "";
+    int rc = 0;
 
     *umask = 022;
     *uid = 0;
     *gid = 0;
-    while (*p) {
-        const char *key = p;
-        const char *keyend;
-        uint32_t value = 0;
-        int base = 10;
-        int digits = 0;
+    while (rc == 0 && *p) {
+        struct fat_option it;
 
-        int has_value = 0;
+        p = option_next(p, &it);
+        rc = option_take(&it, uid, gid, umask);
+    }
+    return rc;
+}
 
-        while (*p && *p != ',' && *p != '=') {
-            p++;
-        }
-        keyend = p;
-        if (*p == '=') {
-            p++;
-            has_value = 1;
-            if (key_is(key, keyend, "umask")) {
-                base = 8;
-            }
-            while (*p >= '0' && *p < '0' + base) {
-                uint32_t digit = (uint32_t)(*p - '0');
+int fat_options_kept(const char *options, uint32_t uid, uint32_t gid, uint32_t umask)
+{
+    static const char mask[] = "umask";
+    const char *p = options ? options : "";
+    int rc = 0;
 
-                if (value > (0xFFFFFFFFu - digit) / (uint32_t)base) {
-                    return -EINVAL;
-                }
-                value = value * (uint32_t)base + digit;
-                p++;
-                digits++;
-            }
+    while (rc == 0 && *p) {
+        struct fat_option it;
+        uint32_t u = uid, g = gid, m = umask;
+
+        p = option_next(p, &it);
+        if (it.value &&
+            (key_is(it.key, it.keyend, "fmask") || key_is(it.key, it.keyend, "dmask"))) {
+            it.key = mask;
+            it.keyend = mask + sizeof(mask) - 1;
         }
-        if (*p != '\0' && *p != ',') {
-            return -EINVAL;
-        }
-        if (key_is(key, keyend, "ro") && !has_value) {
-            /* the mount flag given as data */
-        } else if (key_is(key, keyend, "umask") && digits) {
-            *umask = value & 0777u;
-        } else if (key_is(key, keyend, "uid") && digits) {
-            *uid = value;
-        } else if (key_is(key, keyend, "gid") && digits) {
-            *gid = value;
-        } else if (p == key) {
-            /* an empty item, as in a trailing comma */
-        } else {
-            return -EINVAL;
-        }
-        if (*p == ',') {
-            p++;
+        rc = option_take(&it, &u, &g, &m);
+        if (rc == 0 && (u != uid || g != gid || m != umask)) {
+            rc = -EINVAL;
         }
     }
-    return 0;
+    return rc;
 }
 
 /* The mode the mount gives every entry stands in for the bits FAT cannot

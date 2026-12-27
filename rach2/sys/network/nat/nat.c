@@ -15,11 +15,16 @@
 #define UDP_CHECKSUM 6u
 #define TCP_CHECKSUM 16u
 
-/** Reuse the path's writable copy or make one large enough for this hook. */
+/** The packet's bytes to change: those of the path itself, where they are its
+ * own, which needs no memory, or its writable copy, made large enough for this
+ * hook. */
 static uint8_t *nat_copy(struct net_pkt *pkt)
 {
     struct ct_path *ct = pkt->ct;
 
+    if (ct->own && ct->own == pkt->data) {
+        return ct->own;
+    }
     if (ct->rewrite == pkt->data) {
         return ct->rewrite;
     }

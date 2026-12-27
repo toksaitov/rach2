@@ -18,14 +18,18 @@
 #include "../driver/netdev.h"
 #include "../ip/ip.h"
 #include "../core/byteorder.h"
+#include "../core/rxblock.h"
+#include "../socket/socket.h"
 
 /* A fragment held: its place in the fragmentable part, in bytes, and its
- * bytes, which follow the structure in the same block. */
+ * bytes, in the same block. */
 struct frag6_piece {
     struct frag6_piece *next; /* the next by offset */
     uint32_t off;
     uint32_t len;
+    uint32_t at; /* where its bytes begin in the block */
 };
+#define PIECE_BYTES(p) ((const uint8_t *)(p) + (p)->at)
 
 /* A datagram being reassembled. A queue is free when `used` is 0. */
 struct frag6_queue {
@@ -49,6 +53,10 @@ struct frag6_queue {
     uint32_t first_len;
     uint32_t nhoff;
     uint32_t mem; /* the bytes of the heap this queue holds */
+    /* What the last fragment was received by and with (`ip_rx_ifindex`,
+     * `ip_rx_mark`), for a datagram that is walked later than it. */
+    int ifindex;
+    uint32_t mark;
 };
 
 static struct frag6_queue frag6_queues[FRAG6_QUEUES];
@@ -226,12 +234,21 @@ static int frag6_chain_whole(const uint8_t *dg, uint32_t len, uint32_t p, uint8_
     }
 }
 
+/** Whether every byte of the datagram of `q` has come. */
+static int frag6_whole(const struct frag6_queue *q)
+{
+    return q->total != 0 && q->have == q->total && q->first;
+}
+
 /**
  * Build the datagram `q` holds, free the queue, and walk the datagram from
  * the header after the fragment header, as RFC 8200, 4.5 says: the first
  * fragment's headers before its fragment header, the byte that named the
  * fragment header now naming what followed it, and the payload length
- * counting the fragmentable part.
+ * counting the fragmentable part. The datagram is built in a block that its
+ * socket may keep (core/rxblock.h). When no memory holds it, the queue stays as
+ * it is and the timer comes back at the next tick, until the time of the
+ * reassembly is out: Linux links the fragments as they are and needs none.
  */
 static void frag6_complete(struct frag6_queue *q)
 {
@@ -239,26 +256,48 @@ static void frag6_complete(struct frag6_queue *q)
     uint32_t len = unfrag + q->total, nhoff = q->nhoff;
     struct netdev *nd = q->nd;
     struct frag6_piece *p;
-    uint8_t *dg = kmalloc(len);
+    struct rx_blocks outer;
+    uint8_t *block = kmalloc(RX_BLOCK_HEAD + len), *dg;
     uint8_t nh;
 
-    if (!dg) {
-        net_mib6.ip6_in_discards++;
-        net_mib6.ip6_reasm_fails++;
-        frag6_free(q);
+    if (!block) {
+        svc_timer_by(&frag6_timer, (uint32_t)kernel_ticks + 1);
         return;
     }
+    dg = block + RX_BLOCK_HEAD;
     nh = q->first[unfrag];
     k_memcpy(dg, q->first, unfrag);
     dg[nhoff] = nh;
     write16be(dg + 4, (uint16_t)(len - IP6_HDR_SIZE));
     for (p = q->pieces; p; p = p->next) {
-        k_memcpy(dg + unfrag + p->off, (const uint8_t *)(p + 1), p->len);
+        k_memcpy(dg + unfrag + p->off, PIECE_BYTES(p), p->len);
     }
     frag6_free(q);
     net_mib6.ip6_reasm_oks++;
+    rx_block_begin(&outer, block, RX_BLOCK_HEAD + len);
     ip6_walk(nd, dg, len, unfrag, nh, nhoff, 1);
-    kfree(dg);
+    kfree(rx_block_end(&outer));
+}
+
+/** The fragment of `len` bytes at `data`, `off` bytes into the data of the
+ * datagram, as a piece of a queue: a copy, or, when no memory holds that, the
+ * block it came in (core/rxblock.h); NULL when it came in none. */
+static struct frag6_piece *frag6_piece_of(const uint8_t *data, uint32_t off, uint32_t len)
+{
+    struct frag6_piece *p = kmalloc(sizeof(*p) + len);
+
+    if (p) {
+        p->at = (uint32_t)sizeof(*p);
+        k_memcpy((uint8_t *)(p + 1), data, len);
+    } else if (rx_block_size(data)) {
+        p = rx_block_take();
+        p->at = (uint32_t)(data - (const uint8_t *)p);
+    }
+    if (p) {
+        p->off = off;
+        p->len = len;
+    }
+    return p;
 }
 
 /**
@@ -338,15 +377,9 @@ void frag6_input(struct netdev *nd, const uint8_t *dg, uint32_t len, uint32_t of
         frag6_kill(q);
         return;
     }
-    p = kmalloc(sizeof(struct frag6_piece) + flen);
-    if (!p) {
-        net_mib6.ip6_in_discards++;
-        return;
-    }
     if (foff == 0) {
         q->first = kmalloc(data);
         if (!q->first) {
-            kfree(p);
             net_mib6.ip6_in_discards++;
             return;
         }
@@ -354,9 +387,16 @@ void frag6_input(struct netdev *nd, const uint8_t *dg, uint32_t len, uint32_t of
         q->first_len = data;
         q->nhoff = nhoff;
     }
-    p->off = foff;
-    p->len = flen;
-    k_memcpy((uint8_t *)(p + 1), dg + data, flen);
+    p = frag6_piece_of(dg + data, foff, flen);
+    if (!p) {
+        if (foff == 0) {
+            kfree(q->first);
+            q->first = 0;
+        }
+        net_mib6.ip6_in_discards++;
+        return;
+    }
+    cost += p->at - (uint32_t)sizeof(struct frag6_piece);
     p->next = *link;
     *link = p;
     q->npieces++;
@@ -364,9 +404,28 @@ void frag6_input(struct netdev *nd, const uint8_t *dg, uint32_t len, uint32_t of
     q->mem += cost;
     frag6_mem += cost;
 
-    if (q->total != 0 && q->have == q->total && q->first) {
+    q->ifindex = ip_rx_ifindex;
+    q->mark = ip_rx_mark;
+    if (frag6_whole(q)) {
         frag6_complete(q);
     }
+}
+
+/** Walk the datagram of `q`, which was whole before memory could be had for it,
+ * as its last fragment would have had it walked (`frag6_complete`). */
+static void frag6_again(struct frag6_queue *q)
+{
+    const struct netns *was = ip_ns;
+    uint32_t was_mark = ip_rx_mark;
+    int was_index = ip_rx_ifindex;
+
+    ip_ns = q->ns;
+    ip_rx_mark = q->mark;
+    ip_rx_ifindex = q->ifindex;
+    frag6_complete(q);
+    ip_ns = was;
+    ip_rx_mark = was_mark;
+    ip_rx_ifindex = was_index;
 }
 
 /**
@@ -469,7 +528,12 @@ static void frag6_expire(void)
             continue;
         }
         if ((int32_t)((uint32_t)kernel_ticks - q->expires) < 0) {
-            svc_timer_by(&frag6_timer, q->expires);
+            if (frag6_whole(q)) {
+                frag6_again(q);
+            }
+            if (q->used) {
+                svc_timer_by(&frag6_timer, q->expires);
+            }
             continue;
         }
         if (!q->dead) {
@@ -482,7 +546,7 @@ static void frag6_expire(void)
                 n = q->pieces->len;
             }
             k_memcpy(frag6_quote, q->first, q->first_len);
-            k_memcpy(frag6_quote + q->first_len, (const uint8_t *)(q->pieces + 1), n);
+            k_memcpy(frag6_quote + q->first_len, PIECE_BYTES(q->pieces), n);
             was = ip_ns;
             ip_ns = q->ns;
             icmp6_error(q->nd, frag6_quote, (uint16_t)(q->first_len + n), ICMP6_TIME_EXCEEDED,

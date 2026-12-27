@@ -1,11 +1,11 @@
 # FAT32
 
-`fat32.c` is the `vfat` file system type. It reads and writes a FAT32 volume on a device that `mount(2)` places: a disk partition, a USB stick or one of its partitions, or a loop device. Rach2's own disks keep their boot and recovery partitions in FAT32, which `rach2-install` and `init` mount through this type, and a volume another system wrote mounts the same way. The driver writes metadata in an order after which a crash leaves only a few known faults, and a writable mount of a volume that was not unmounted cleanly checks it and repairs those faults before the mount is published.
+`fat32.c` is the `vfat` file system type. It reads and writes a FAT32 volume on a device that `mount(2)` places: a disk partition, a USB stick or one of its partitions, or a loop device. Rach2's own disks keep their boot and recovery partitions in FAT32, which `rach2-install` and `init` mount through this type, and a volume another system wrote mounts the same way. The driver writes metadata in an order after which a crash leaves only a few known faults, and a writable mount of a volume that was not unmounted cleanly checks it and repairs those faults before the mount is published, as a remount that makes a mount writable does.
 
 ## Interfaces
 
-* `vfs_vfat_type`, declared in `fat32.h`, is the type record `mount(2)` finds by the name `vfat` ([vfs.Readme.md](vfs.Readme.md)). It has no operation for hard links, symbolic links, device nodes, preallocation or remounting.
-* The options are `umask=`, `uid=`, `gid=` and `ro`, as the last subsection of Design says; any other fails the mount with `EINVAL`.
+* `vfs_vfat_type`, declared in `fat32.h`, is the type record `mount(2)` finds by the name `vfat` ([vfs.Readme.md](vfs.Readme.md)). It has no operation for hard links, symbolic links, device nodes or preallocation.
+* The options are `umask=`, `uid=`, `gid=` and `ro`, as the last subsection of Design says; any other fails the mount with `EINVAL`. A remount ignores them all, as Linux's vfat does.
 * What a program sees is in the manual: [mount(2)](../../../man/man2/mount.2) for the flags, remounts and the bounds of the dirty-volume check; [stat(2)](../../../man/man2/stat.2), [statfs(2)](../../../man/man2/statfs.2) and [getdents64(2)](../../../man/man2/getdents64.2) for what they report; [chmod(2)](../../../man/man2/chmod.2) and [chown(2)](../../../man/man2/chown.2) for the changes refused; [truncate(2)](../../../man/man2/truncate.2) for the size limit; and [rename(2)](../../../man/man2/rename.2) for directory renames.
 
 ## Design
@@ -77,9 +77,13 @@ The first metadata write of a mount sets the dirty flag: bit 27 of FAT entry 1 c
 
 FSInfo gets the driver's free count and hint at `sync` while the flag is set, at every writable unmount, and after the dirty-volume check. Allocation is first-fit from the hint, wrapping once; the hint moves past each cluster taken and down to a lower one freed. `ENOSPC` is decided before any FAT entry is written, and a run that cannot be finished is freed.
 
+### Remounts
+
+`fat_remount` changes a mount between read-only and writable under its namespace lock. To read-only it does what a clean unmount does, everything written, FSInfo and then the flag cleared, and flushes the disk, so that a stick may be pulled afterwards. A removed file or directory that is still held refuses the change with `EBUSY`, since its last put frees clusters, and so does one whose chain is being freed (`removed_held`). A write or a flush that fails leaves the flag set, or everything on the medium. To writable it checks a dirty volume as below, which stays read-only with a fault (`EROFS`) or with no memory for the walk (`ENOMEM`), counts the free clusters anew, since a tool may have written the volume meanwhile, and has the flag on the medium before the first change. A remount of a writable mount that stays writable syncs it. All of it is as Linux has it, but for the check.
+
 ### The check of a dirty volume
 
-`fat_check_volume` runs before a writable mount of a dirty volume is published. It takes the walk's bitmap, or mounts read-only when memory is short, then walks the root's chain and every directory depth first, on a stack of its own, reading the active FAT, the copy written first, and marking each cluster a chain reaches. Four faults are what the order of writes leaves after a crash:
+`fat_check_volume` runs before a writable mount of a dirty volume is published, and before a remount makes a mount writable. It takes the walk's bitmap, or mounts read-only when memory is short, then walks the root's chain and every directory depth first, on a stack of its own, reading the active FAT, the copy written first, and marking each cluster a chain reaches. Four faults are what the order of writes leaves after a crash:
 
 * Orphan long entries, with no short entry after them or one whose checksum differs, are freed as the walk finds them, the last first.
 * A surplus tail is recorded and, once the whole tree has been walked, cut off: the size's last cluster is marked as the end and the tail freed. The walk finishes first because a tail that another chain enters is a cross-link, which no repair touches.
@@ -93,7 +97,7 @@ Anything else is a state this driver does not leave: a cluster reached twice; a 
 `fatcommon.c` and `fatchange.c` have what the FAT32 and exFAT drivers both need and neither owns; what is on the disk stays with each driver, and each function's contract is in `fatcommon.h` or `fatchange.h`.
 
 * Names: `fat_name_units` checks a name and converts it from UTF-8 to UTF-16, and `fat_units_utf8` converts back. A name FAT cannot store is `EINVAL`: `.` or `..`, malformed UTF-8, a control character or one of `" * / : < > ? \ |`, or a trailing dot or space. A name past 255 UTF-16 units or 255 bytes is `ENAMETOOLONG`.
-* Mount options: `fat_parse_options` takes `umask=` in octal and `uid=` and `gid=` in decimal, the options of Linux's vfat, which BusyBox's `mount` passes through; without them the values are 022, 0 and 0. It accepts `ro` and ignores it, since a read-only mount is the `MS_RDONLY` flag.
+* Mount options: `fat_options_kept` judges those of an exFAT remount, and `fat_parse_options` takes `umask=` in octal and `uid=` and `gid=` in decimal, the options of Linux's vfat, which BusyBox's `mount` passes through; without them the values are 022, 0 and 0. It accepts `ro` and ignores it, since a read-only mount is the `MS_RDONLY` flag.
 * Changes of names: `fatchange.c` writes the few places of one in their order and puts them back after a failure, as [The order of writes](#the-order-of-writes) says; the places are each driver's.
 * Timestamps: `fat_epoch`, `fat_stamp` and `fat_now` convert between seconds and DOS dates and times, which FAT records in local time with no zone and the kernel reads as UTC. A stamp `fat_stamp` or `fat_now` makes is floored at 1980-01-01 and capped at 2106-02-07 06:28:15 UTC, the last second an unsigned 32-bit count reaches, since the kernel has no 64-bit division.
 * Inode numbers: `fat_inode` gives a directory its first cluster, and a file its directory's first cluster plus one in the high 32 bits and its entry index plus one in the low, the root counting as cluster 0, so that no two entries share a number. A file whose entry is gone while something holds it has a number of its own, with the top bit of the low half set, since the next file with the entry, the one a rename put there above all, has the old one. A change of a file's number takes the file's inotify watches with it ([../io/Readme.md](../io/Readme.md)).

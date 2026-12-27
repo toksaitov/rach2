@@ -4,6 +4,8 @@
 #include "vhost_net.h"
 #include "tap.h"
 #include "../ethernet/ethernet.h"
+#include "../ip/ip.h"
+#include "../socket/socket.h"
 #include "../tcp/tcp.h"
 #include "../../fs/devfs.h"
 #include "../../fs/fd.h"
@@ -21,6 +23,7 @@
 #include "../../mm/usercopy.h"
 #include "../../proc/mutex.h"
 #include "../../proc/process.h"
+#include "../../proc/refusal.h"
 #include "../../proc/sched.h"
 #include "../../proc/wait_queue.h"
 #include "../../syscall_internal.h"
@@ -92,9 +95,9 @@ struct vn_vq {
  *   other request of the device run meanwhile. Only its holder changes the
  *   regions, the features, the rings' addresses and descriptors, and `tap`.
  * - `turn`, held by the thread while it works on the device, as Linux's
- *   worker holds a ring's `vq->mutex`: over the tap it gives frames to, `txbuf`
- *   and the pin it refills. A request that takes one of these away changes
- *   the device under `lock`, waits for the turn under way to end
+ *   worker holds a ring's `vq->mutex`: over the tap it gives frames to,
+ *   `txblock` and the pin it refills. A request that takes one of these away
+ *   changes the device under `lock`, waits for the turn under way to end
  *   (`vn_quiesce`), since a later one finds the change, and only then lets
  *   the thing go.
  * - `lock`, a spinlock over what a frame's way through a ring reads and
@@ -130,8 +133,12 @@ struct vnet {
     fd_entry_t tapfile;
     int has_tapfile;
     uint32_t to_guest, from_guest; /* frames moved since the tap came */
-    uint8_t txbuf[VN_TXBUF];
+    /* The block that a transmit chain is copied into, with VN_TXBUF bytes after
+     * its head (`VN_TXBYTES`), or NULL once who keeps the frame has it
+     * (core/rxblock.h), until the thread takes another (`vn_txblock`). */
+    uint8_t *txblock;
 };
+#define VN_TXBYTES(n) ((n)->txblock + RX_BLOCK_HEAD)
 
 /* Every open device, and the holds of each, under `vn_devs_lock`, under
  * which nothing is taken. */
@@ -617,7 +624,7 @@ out:
 }
 
 /**
- * Take the next chain of the transmit ring `q` whole into `txbuf` and put it
+ * Take the next chain of the transmit ring `q` whole into `txblock` and put it
  * on the used ring: 1 with the bytes in `*len`, or 0 there for a chain
  * longer than any frame, which is dropped; 0 when the ring is empty;
  * -EFAULT or -EAGAIN with the chain still the ring's. Under `lock`.
@@ -645,7 +652,7 @@ static int vn_take(struct vnet *n, struct vn_vq *q, uint32_t *len)
         if (d.len > VN_TXBUF - got) {
             over = 1;
         } else {
-            r = vn_mem(q, d.addr, 0, NULL, n->txbuf + got, d.len);
+            r = vn_mem(q, d.addr, 0, NULL, VN_TXBYTES(n) + got, d.len);
             got += d.len;
         }
         if (r != 0 || !(d.flags & DESC_NEXT)) {
@@ -664,6 +671,17 @@ static int vn_take(struct vnet *n, struct vn_vq *q, uint32_t *len)
     return 1;
 }
 
+/** Have a block for the next chain, as Linux's tun_get_user takes the memory of
+ * a frame before the frame: 1, or 0 when none can be had. The thread calls it
+ * in the device's turn. */
+static int vn_txblock(struct vnet *n)
+{
+    if (!n->txblock) {
+        n->txblock = (uint8_t *)kmalloc(RX_BLOCK_HEAD + VN_TXBUF);
+    }
+    return n->txblock != NULL;
+}
+
 /**
  * Take what the guest put on its transmit ring, at most VN_BUDGET frames,
  * and give each frame to the tap as a write would, after its chain is on
@@ -674,14 +692,16 @@ static int vn_take(struct vnet *n, struct vn_vq *q, uint32_t *len)
  * it in the device's turn, which keeps the tap; `lock` is let go after each
  * chain, for its frame's way through the stack if it holds one, since a chain
  * is walked with interrupts off; a request may stop the ring meanwhile.
- * 1 when the budget ran out with frames left.
+ * 1 when the budget ran out, or memory did (`vn_txblock`), with frames left,
+ * which wait in the guest's ring.
  */
 static int vn_tx(struct vnet *n)
 {
     struct vn_vq *q = &n->vq[VN_TX];
     uint32_t budget = VN_BUDGET, done = 0, len, hdr, flags;
+    struct rx_block block;
     struct tap *t;
-    int r = 0;
+    int r = 0, room = vn_txblock(n);
 
     flags = spin_lock_irqsave(&n->lock);
     if (vn_ready(n, q) && !q->want) {
@@ -690,7 +710,7 @@ static int vn_tx(struct vnet *n)
             r = vn_quiet(q, 1);
         }
     }
-    while (r == 0 && budget != 0 && vn_ready(n, q) && !q->want) {
+    while (r == 0 && room && budget != 0 && vn_ready(n, q) && !q->want) {
         r = vn_take(n, q, &len);
         if (r <= 0) {
             break;
@@ -705,7 +725,11 @@ static int vn_tx(struct vnet *n)
         }
         spin_unlock_irqrestore(&n->lock, flags);
         if (t) {
-            (void)tap_inject(t, n->txbuf + hdr, len - hdr);
+            block.mem = n->txblock;
+            block.size = RX_BLOCK_HEAD + VN_TXBUF;
+            (void)tap_inject(t, VN_TXBYTES(n) + hdr, len - hdr, &block);
+            n->txblock = block.mem;
+            room = vn_txblock(n);
         }
         flags = spin_lock_irqsave(&n->lock);
     }
@@ -716,7 +740,7 @@ static int vn_tx(struct vnet *n)
         vn_break(n, q);
     }
     spin_unlock_irqrestore(&n->lock, flags);
-    return budget == 0;
+    return budget == 0 || !room;
 }
 
 /** The kick's hook: the thread looks at the ring. Called with the
@@ -824,6 +848,7 @@ static void vn_put(struct vnet *n)
 
     spin_unlock_irqrestore(&vn_devs_lock, flags);
     if (last) {
+        kfree(n->txblock);
         kfree(n);
     }
 }
@@ -848,13 +873,17 @@ static struct vnet *vn_visit(void)
 /** The thread's turn at the rings of `n`: take a kicked transmit ring, its
  * frames given to the stack as one batch of TCP's acknowledgements
  * (`tcp_batch_begin`), and offer a kicked receive ring the frames waiting in
- * the tap. */
+ * the tap. The wait for the memory of a frame is made before the batch, which
+ * holds back what every connection acknowledges. */
 static void vn_serve(struct vnet *n)
 {
+    uint64_t since = 0;
     struct tap *t;
     int more;
 
     if (n->vq[VN_TX].kicked) {
+        while (!vn_txblock(n) && refusal_wait_work(&since)) {
+        }
         n->vq[VN_TX].kicked = 0;
         sched_mb(); /* the flag, then the ring */
         tcp_batch_begin();

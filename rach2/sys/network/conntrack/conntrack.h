@@ -39,6 +39,8 @@ struct ct_packet {
 
 struct ct_path {
     struct ct_tuple tuple; /* original tuple, or saved key for a translated packet */
+    uint8_t *own;          /* the packet's bytes where the path may change them,
+                              NULL where it only reads them */
     uint8_t *rewrite;      /* owned by the packet path and freed before it returns */
     uint32_t room;         /* bytes allocated for rewrite */
     unsigned nat;          /* CT_NAT_* bindings chosen on this packet */

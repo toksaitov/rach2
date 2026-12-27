@@ -113,6 +113,7 @@ struct ex_mount {
     uint64_t volume_length;   /* in sectors */
     uint32_t uid, gid, umask; /* the mount's options */
     int writable;
+    const char *readonly_why; /* what has the volume read only, or NULL */
     /* The allocation bitmap's first cluster and length in bytes. */
     uint32_t bitmap_first;
     uint64_t bitmap_length;
@@ -145,6 +146,7 @@ struct ex_mount {
     struct fat_change change;        /* the entries a change of names writes */
     struct ex_node *nodes;           /* the nodes in memory, from the heap */
     uint32_t gone;                   /* the files removed, modulo 2^32 */
+    uint32_t freeing; /* the removed nodes let go of whose clusters are not free yet */
     /* The last cache block a directory entry was read from, kept so a scan
      * of a directory costs a cache get per block and not per 32 bytes; a
      * write of any byte of the block empties it. A write of a file's bytes does
@@ -543,8 +545,9 @@ static int write_boot_state(struct ex_mount *em, int dirty);
 static int ex_check_volume(struct ex_mount *em);
 
 /** Drop a hold on `n` and take the node off the list with the last, in one step
- * under `lock`, so that a node there is always held: whether it was the
- * last. */
+ * under `lock`, so that a node there is always held: whether it was the last.
+ * One whose clusters are to be freed counts in `freeing` until they are
+ * (`chain_freed`), so that `removed_held` misses none. */
 static int node_leaves(struct ex_mount *em, struct ex_node *n)
 {
     uint32_t flags = spin_lock_irqsave(&em->lock);
@@ -552,9 +555,35 @@ static int node_leaves(struct ex_mount *em, struct ex_node *n)
 
     if (last) {
         node_out(em, n);
+        em->freeing += n->unlinked && n->first != 0;
     }
     spin_unlock_irqrestore(&em->lock, flags);
     return last;
+}
+
+/** The clusters of a node that `node_leaves` counted are free. */
+static void chain_freed(struct ex_mount *em)
+{
+    uint32_t flags = spin_lock_irqsave(&em->lock);
+
+    em->freeing--;
+    spin_unlock_irqrestore(&em->lock, flags);
+}
+
+/** Whether a removed file or directory is still held, whose last put frees its
+ * clusters, or is at that. */
+static int removed_held(struct ex_mount *em)
+{
+    uint32_t flags = spin_lock_irqsave(&em->lock);
+    const struct ex_node *n = em->nodes;
+    int held;
+
+    while (n && !n->unlinked) {
+        n = n->next;
+    }
+    held = n != 0 || em->freeing != 0;
+    spin_unlock_irqrestore(&em->lock, flags);
+    return held;
 }
 
 /**
@@ -586,6 +615,7 @@ static void ex_put(struct vfs_mount *mnt, void *node)
         if (n->unlinked && n->first != 0) {
             vfs_ns_lock(mnt);
             free_chain(em, n->first, n->nofat, n->length);
+            chain_freed(em);
             vfs_ns_unlock(mnt);
         }
         call_rcu(&n->rcu, node_free);
@@ -2033,6 +2063,7 @@ static int ex_mount_on(struct ex_mount *em, struct vfs_mount *mnt, block_device_
         readonly_why = "a second allocation bitmap";
     }
     em->writable = (flags & VFS_MS_RDONLY) == 0;
+    em->readonly_why = readonly_why;
     if (readonly_why) {
         klog(KLOG_WARN, "exfat", "mounted read-only: %s", readonly_why);
         em->writable = 0;
@@ -2045,11 +2076,7 @@ static int ex_mount_on(struct ex_mount *em, struct vfs_mount *mnt, block_device_
     em->mnt = mnt;
     em->alloc_hint = 2;
     if (em->writable && (le16(b + 106) & 2)) { /* VolumeDirty */
-        rc = ex_check_volume(em);
-        if (rc < 0) {
-            return rc;
-        }
-        if (rc > 0) {
+        if (ex_check_volume(em) != 0) {
             em->writable = 0;
             mnt->flags |= VFS_MS_RDONLY;
         }
@@ -4512,6 +4539,19 @@ static int ex_sync(struct vfs_mount *mnt)
     return rc;
 }
 
+/** Set VolumeDirty again after a failure to leave the volume clean, all of
+ * whose changes the sync before put on the medium. When that fails too the type
+ * takes no more changes, which the mark would not cover. */
+static void mark_again(struct ex_mount *em)
+{
+    if (write_boot_state(em, 1) == 0) {
+        em->dirty_set = 1;
+    } else {
+        em->writable = 0;
+        refused_end(em->dev);
+    }
+}
+
 /** The `prepare_unmount` of `vfs_ops`, the clean unmount of a mount that set
  * VolumeDirty: every dirty buffer written, the percent in use, then the
  * dirty bit cleared last. A failure leaves the volume marked dirty and the
@@ -4525,14 +4565,102 @@ static int ex_prepare_unmount(struct vfs_mount *mnt)
         return 0;
     }
     rc = sync_disk(em);
-    if (rc == 0) {
-        rc = write_boot_state(em, 0);
-    }
     if (rc != 0) {
         return rc;
     }
     em->dirty_set = 0;
-    return 0;
+    rc = write_boot_state(em, 0);
+    if (rc != 0) {
+        mark_again(em);
+    }
+    return rc;
+}
+
+/**
+ * Make the writable mount read-only, with no writer left and its namespace lock
+ * held: everything written, the volume marked clean as an unmount leaves it,
+ * and the disk flushed. A removed file or directory that is still held
+ * prevents it, since its last put frees its clusters: -EBUSY, as on Linux
+ * (`s_remove_count`, fs/namespace.c). 0, or -errno with the mount as it was, or
+ * with nothing more written to it (`mark_again`).
+ */
+static int become_readonly(struct vfs_mount *mnt, struct ex_mount *em)
+{
+    int rc = removed_held(em) ? -EBUSY : ex_prepare_unmount(mnt);
+
+    if (rc == 0) {
+        rc = bcache_flush(em->dev);
+        if (rc != 0) {
+            mark_again(em);
+        }
+    }
+    if (rc == 0) {
+        em->writable = 0;
+        refused_end(em->dev);
+    }
+    return rc;
+}
+
+/**
+ * Make the read-only mount writable, with its namespace lock held, as a mount
+ * to write is made: a volume marked dirty is checked first, and stays read-only
+ * when the check finds it bad or when it has something the driver does not
+ * write (`readonly_why`), -EROFS, or when the check has no memory, -ENOMEM. The
+ * free clusters are counted anew, since a tool may have repaired the volume
+ * meanwhile. VolumeDirty is on the medium before the first change. 0, or -errno
+ * with the mount read-only.
+ */
+static int become_writable(struct ex_mount *em)
+{
+    uint8_t flags = 0;
+    int rc;
+
+    if (em->readonly_why) {
+        klog(KLOG_WARN, "exfat", "remount: stays read-only: %s", em->readonly_why);
+        return -EROFS;
+    }
+    rc = ex_read_bytes(em, 106, &flags, 1);
+    em->free_known = 0;
+    if (rc == 0 && (flags & 2)) { /* VolumeDirty */
+        rc = ex_check_volume(em);
+        rc = rc > 0 ? -EROFS : rc;
+    }
+    if (rc == 0) {
+        rc = write_boot_state(em, 1);
+    }
+    if (rc == 0) {
+        rc = bcache_flush(em->dev);
+    }
+    if (rc == 0) {
+        em->dirty_set = 1;
+        em->writable = 1;
+        refused_begin(em->dev);
+    }
+    return rc;
+}
+
+/** The `remount` of `vfs_ops`: the mount made read-only or writable, by
+ * VFS_MS_RDONLY in `flags`. One that stays writable is synced, as Linux syncs a
+ * file system at each remount. -EINVAL, before anything changes, for an option
+ * that is unknown or not as the mount has it, as Linux's `exfat_reconfigure`
+ * answers. */
+static int ex_remount(struct vfs_mount *mnt, uint32_t flags, const char *options)
+{
+    struct ex_mount *em = em_of(mnt);
+    int rc = fat_options_kept(options, em->uid, em->gid, em->umask), writes;
+
+    if (rc != 0) {
+        return rc;
+    }
+    vfs_ns_lock(mnt);
+    writes = em->writable && !(mnt->flags & VFS_MS_RDONLY);
+    if (!(flags & VFS_MS_RDONLY)) {
+        rc = writes ? ex_sync(mnt) : become_writable(em);
+    } else if (writes) {
+        rc = become_readonly(mnt, em);
+    }
+    vfs_ns_unlock(mnt);
+    return rc;
 }
 
 /* ---- the check of a dirty volume at mount ----
@@ -4874,9 +5002,9 @@ static int check_dir(struct check_state *w, struct ex_node *d, uint32_t *resume,
  * and the tails just freed are marked and free, which is right; the free
  * count is recounted from the bitmap.
  *
- * Returns 0 when the volume is consistent or was repaired, or 1 when it must
- * mount read-only, with a record of why, a fault of the device or a walk
- * bitmap the heap cannot give among the reasons.
+ * Returns 0 when the volume is consistent or was repaired, 1 when it must be
+ * read-only, a fault of the device among the reasons, or -ENOMEM when the heap
+ * cannot give the walk's bitmap, the last two with a record of why.
  */
 K_NOINLINE static int ex_check_volume(struct ex_mount *em)
 {
@@ -4894,7 +5022,7 @@ K_NOINLINE static int ex_check_volume(struct ex_mount *em)
     if (fat_walk_acquire(em->clusters) != 0) {
         klog(KLOG_WARN, "exfat", "check: no memory for the walk's %d KiB bitmap; read-only",
              (int)(fat_walk_bytes(em->clusters) / 1024));
-        return 1;
+        return -ENOMEM;
     }
     klog(KLOG_INFO, "exfat", "check: the volume was not unmounted cleanly; checking");
     if (check_chain(&w, em->root, 0, 0) < 0 ||
@@ -5186,7 +5314,7 @@ static const struct vfs_ops exfat_ops = {
     0, /* mknod */
     0, /* pin: a hold keeps a node */
     0, /* unpin */
-    0, /* remount */
+    ex_remount,
     0, /* fallocate */
     0, /* fdatasync */
     0, /* lock_node */

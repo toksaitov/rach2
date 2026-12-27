@@ -1,0 +1,96 @@
+diff --git a/rach2/sys/mm/kheap.c b/rach2/sys/mm/kheap.c
+index e12b8ac650..6bc4d4035f 100644
+--- a/rach2/sys/mm/kheap.c
++++ b/rach2/sys/mm/kheap.c
+@@ -6,6 +6,7 @@
+ #include "../lib/spinlock.h"
+ #include "../arch/arch.h"
+ #include "kheap.h"
++#include "../cmdline.h"
+ 
+ #include "../klog.h"
+ #include "../panic.h"
+@@ -1596,6 +1597,20 @@ static void block_refused(void)
+     }
+ }
+ 
++/* A trial of dev-log/95-ext4/call-refused/handed.sh: the deliveries under way
++ * on each processor, whose requests for more than 256 bytes are refused with
++ * handed.refuse on the kernel's line. */
++static int trial_in[NR_CPUS];
++static int trial_on = -1;
++
++void kheap_trial(int in)
++{
++    if (trial_on < 0) {
++        trial_on = kcmdline_has("handed.refuse");
++    }
++    trial_in[arch_cpu_id()] += in;
++}
++
+ /** A size above the largest class takes whole pages, and the header's
+  * `used` has 32 bits for the size. */
+ void *kmalloc(size_t size)
+@@ -1607,6 +1622,10 @@ void *kmalloc(size_t size)
+     if (size == 0 || size > (size_t)heap_pages * PAGE_SIZE - PAGE_SIZE || size > 0xFFFFFFF0u) {
+         return NULL;
+     }
++    if (size > 256 && trial_on == 1 && trial_in[arch_cpu_id()]) {
++        block_refused();
++        return NULL;
++    }
+     if (size > class_size[KHEAP_CLASSES - 1]) {
+         return large_take(size);
+     }
+diff --git a/rach2/sys/mm/kheap.h b/rach2/sys/mm/kheap.h
+index c37a901d4b..017bc50af9 100644
+--- a/rach2/sys/mm/kheap.h
++++ b/rach2/sys/mm/kheap.h
+@@ -141,6 +141,7 @@ void kfree(void *p);
+ /** `size` bytes aligned to 16, or NULL, which is also the answer to 0;
+  * the memory is not zeroed. */
+ void *kmalloc(size_t size) KHEAP_MALLOC;
++void kheap_trial(int in);
+ 
+ /** `size` bytes zeroed, or NULL. */
+ void *kzalloc(size_t size) KHEAP_MALLOC;
+diff --git a/rach2/sys/network/driver/tap.c b/rach2/sys/network/driver/tap.c
+index 4969b272c2..42cd823b28 100644
+--- a/rach2/sys/network/driver/tap.c
++++ b/rach2/sys/network/driver/tap.c
+@@ -1220,6 +1220,7 @@ int32_t tap_inject(struct tap *t, const uint8_t *frame, uint32_t len, struct rx_
+         proto = (frame[0] >> 4) == 4 ? ETH_TYPE_IP : (frame[0] >> 4) == 6 ? ETH_TYPE_IPV6 : 0;
+     }
+     flags = net_lock();
++    kheap_trial(1);
+     if (tun && !pi && (n == 0 || (frame && n <= most && proto == 0))) {
+         t->nd.rx_dropped++; /* no IP version, as Linux's tun_get_user */
+         r = -EINVAL;
+@@ -1229,6 +1230,7 @@ int32_t tap_inject(struct tap *t, const uint8_t *frame, uint32_t len, struct rx_
+         r = tap_give_in(t, frame, n, proto, h, block);
+         r = r ? r : (int32_t)len;
+     }
++    kheap_trial(-1);
+     net_unlock(flags);
+     return r;
+ }
+diff --git a/rach2/sys/network/ip/ip.c b/rach2/sys/network/ip/ip.c
+index 3d7c7c291a..d960581c71 100644
+--- a/rach2/sys/network/ip/ip.c
++++ b/rach2/sys/network/ip/ip.c
+@@ -1792,6 +1792,7 @@ static void loop_deliver(struct loop_queue *q)
+ 
+     rx_block_begin(&outer, offered ? d : 0, d->size);
+ 
++    kheap_trial(1);
+     ip_rx_ifindex = 0;
+     ip_ns = d->ns;
+     ip_rx_mark = d->mark;
+@@ -1804,6 +1805,7 @@ static void loop_deliver(struct loop_queue *q)
+     } else if (d->len <= 0xFFFFu) {
+         ip_rx(dg, (uint16_t)d->len, 1);
+     }
++    kheap_trial(-1);
+     ip_ns = 0;
+     ip_rx_mark = 0;
+     ip_rx_ifindex = was;

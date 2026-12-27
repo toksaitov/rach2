@@ -262,6 +262,17 @@ void ip_hold_forget(struct netdev *nd);
 struct cgroup;
 struct netns;
 
+/* The blocks of the heap that a delivery may give to whoever keeps its packet
+ * (core/rxblock.h): `in`, which holds the packet, and `spare`, which the packet
+ * has been copied out of, or a list of blocks of one size, each of which begins
+ * with the address of the next. One of the two at most is there. */
+struct rx_blocks {
+    struct rx_block {
+        uint8_t *mem;  /* NULL for none */
+        uint32_t size; /* its bytes, the packet's and those before them */
+    } in, spare;
+};
+
 /*
  * What one processor's send or delivery works in, kept for each processor
  * so that sends on two processors need not share it once the stack's lock
@@ -304,7 +315,8 @@ struct netns;
  * PACKET_HOST: only such a datagram is forwarded. `rx_link` is, while
  * `ip6_loop_rx` delivers a datagram about a card's link (IP6_TXF_LINK), the
  * card's index, in whose scope an ICMPv6 error takes the link-local peer it
- * quotes; 0 otherwise.
+ * quotes; 0 otherwise. `rx` has the block of the heap that holds the packet
+ * being received.
  *
  * Each is set only with interrupts off, and back to what it was before
  * interrupts are on again.
@@ -321,6 +333,7 @@ struct ip_tx_context {
     int rx_link;
     uint16_t id;
     uint8_t tos;
+    struct rx_blocks rx;
 };
 
 /** The running processor's context. Called with interrupts off. */
@@ -383,10 +396,12 @@ int ip_loop_put_parts(const uint8_t *hdr, uint32_t hlen, const uint8_t *payload,
  * Put the Ethernet frame of `len` bytes at `frame`, at most a header and
  * ETH_MTU, on the loopback backlog for `ethernet_rx` to take on `to`, as
  * Linux's veth_xmit hands a frame to its peer through netif_rx: a send
- * never runs the receive of the frame inside itself. Returns 0, or -ENOBUFS
- * when no memory holds it, noted by `call_refused_note`, or when more than
- * `netdev_max_backlog` wait on the input queue, which counts as a receive drop
- * of `to`. Called with
+ * never runs the receive of the frame inside itself. A frame that is itself
+ * being received, which a bridge passes on, goes in the block it lies in, and
+ * one that a router passes on in the block it came in (core/rxblock.h), so
+ * that neither needs memory. Returns 0, or -ENOBUFS when no memory holds it,
+ * noted by `call_refused_note`, or when more than `netdev_max_backlog` wait on
+ * the input queue, which counts as a receive drop of `to`. Called with
  * interrupts off.
  */
 int ip_loop_put_frame(struct netdev *to, const uint8_t *frame, uint32_t len);

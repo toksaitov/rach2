@@ -177,8 +177,9 @@ A final
 .Pa /proc/PID/fd/N
 link supplies the node and mount held by the descriptor.
 The mount must be visible in the caller's mount namespace.
-On ext2, ext3 and ext4 it makes the mount read-only, synced and marked clean
-as an unmount leaves it, or writable, as a mount to write is made; tmpfs,
+On ext2, ext3, ext4, FAT32 and exFAT it makes the mount read-only, synced and
+marked clean as an unmount leaves it, or writable, as a mount to write is made;
+tmpfs,
 proc, sysfs, devpts and devtmpfs
 change between the two at once; every other type refuses a change
 between them with
@@ -188,7 +189,8 @@ A mount is not made read-only while a description is open on it for
 writing, one a shared mapping alone holds among them, or a swap file is on
 through it
 .Pq Xr swapon 2 ,
-or on ext2, ext3 and ext4 while a file removed from it is open,
+or on ext2, ext3, ext4, FAT32 and exFAT while a file or directory removed from
+it is in use,
 .Er EBUSY ,
 and an open for writing during the change is
 .Er EROFS ,
@@ -202,6 +204,9 @@ one, or on ext2, ext3 and ext4 when the volume has a feature the driver
 reads but does not write, which mounted it read-only, when the volume's
 check stops, or when it was mounted with
 .Ql noload ,
+or on FAT32 and exFAT when the check of a dirty volume, below, finds a fault it
+does not repair, or on exFAT when the volume has something the driver reads
+but does not write, which mounted it read-only,
 .Er EROFS .
 A volume with a journal is read again from the disk first, since
 .Xr e2fsck 8
@@ -669,6 +674,10 @@ describes, and after them the options of the file system that its type shows;
 the silent flag is not shown.
 KRFFS, mqueue and pstore ignore the option string; FAT32, exFAT,
 tmpfs and debugfs parse it.
+At a remount FAT32 ignores it too, and exFAT refuses an option that is unknown
+or not as the mount has it,
+.Er EINVAL ,
+as Linux's vfat and exfat do.
 ext2, ext3 and ext4 take
 .Ql errors=continue ,
 .Ql errors=remount-ro
@@ -792,12 +801,14 @@ After a failed write of the journal, or an error under
 nothing more is written to the volume, not by calls under way either, and an
 unmount alone ends that; the next mount replays what was committed.
 .Ss Dirty-volume checks
-Before a writable mount, FAT32 checks a dirty volume with limits of
-32 directory levels including the root and 16 surplus tails.
+Before a writable mount, or a remount that makes a mount writable, FAT32
+checks a dirty volume with limits of 32 directory levels including the root
+and 16 surplus tails.
 Duplicate-name comparison requires each ordinary short entry to lie
 within the first 4096 directory slots; long-name and deleted slots
 count toward that position.
-Exceeding any bound makes the mount read-only and logs the reason.
+Exceeding any bound makes the mount read-only, or keeps it so, and logs the
+reason.
 .Pp
 KRFFS repair rebuilds the backward links, puts a file a stopped rename
 left in no directory back in one, frees nameless nodes and resolves a
@@ -1032,8 +1043,8 @@ The target is covered, reserved, or in a mount undergoing a transition;
 the source overlaps a claimed range or an open raw writer;
 the source device is already mounted; an unmount is prevented by
 references, or would unmount the root; a remount read-only finds a description or a writable loop
-attachment open for writing, or another such remount of the mount under
-way.
+attachment open for writing, a removed file or directory in use, or another
+such remount of the mount under way.
 .It Bq Er EFAULT
 A required string pointer is null or a string cannot be read from
 user memory.
@@ -1070,7 +1081,8 @@ A target component does not exist, or the source device is not
 published.
 .It Bq Er ENOMEM
 Memory for path resolution, a mount record, or file-system state is
-unavailable, or the sector-claim table is full.
+unavailable, the check of a dirty FAT32 or exFAT volume that a remount would
+make writable among it, or the sector-claim table is full.
 A mount, a bind or a move for which no memory is free at the moment first
 waits for what the kernel can take back from its caches, for four seconds at
 most.
@@ -1120,9 +1132,10 @@ a user namespace inherits.
 The journal of an ext3 or ext4 volume holds changes to replay, and the device
 takes no write.
 A remount tried to make writable a file system whose device refuses
-writes or has failed a write, or an ext2, ext3 or ext4 volume mounted with
+writes or has failed a write, an ext2, ext3 or ext4 volume mounted with
 .Ql noload
-or read-only for a feature the driver does not write.
+or read-only for a feature the driver does not write, or a FAT32 or exFAT
+volume whose check found a fault or that the driver only reads.
 .It Bq Er ESRCH
 There is no current process.
 .It Bq Er EUCLEAN

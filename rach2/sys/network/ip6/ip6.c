@@ -19,6 +19,7 @@
 #include "nd6.h"
 #include "../ip/ip.h"
 #include "../core/byteorder.h"
+#include "../core/rxblock.h"
 #include "../ethernet/ethernet.h"
 #include "../driver/netdev.h"
 #include "../socket/raw.h"
@@ -331,6 +332,7 @@ static void ip6_input(struct netdev *nd, const uint8_t *data, uint32_t len, int 
     }
     len = (uint32_t)IP6_HDR_SIZE + plen;
     ct.looped = !nd || looped;
+    ct.own = rx_block_bytes(data);
     if (!ip6_hooks_rx(NET_HOOK_PRE_ROUTING, nd, &data, &len, &mark, &ct)) {
         goto done;
     }
@@ -682,6 +684,7 @@ static int32_t ip6_hooks_tx(struct netdev **out, uint8_t *via, uint8_t *dg, uint
     int32_t r;
 
     k_memcpy(dst, dg + 24, IP6_ADDR_LEN);
+    ct.own = dg;
     pkt.data = dg;
     pkt.len = len;
     pkt.room = room;
@@ -1040,6 +1043,8 @@ static void ip6_forward(struct netdev *in, const uint8_t *data, uint32_t len, ui
     }
     room = dg == ip6_fwd_buf ? (uint32_t)sizeof(ip6_fwd_buf) : len;
     k_memcpy(dg, data, len);
+    rx_block_done();
+    ct->own = dg;
     dg[7]--;
     pkt.data = dg;
     pkt.len = len;

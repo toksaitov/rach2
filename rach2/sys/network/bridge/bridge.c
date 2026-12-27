@@ -9,6 +9,7 @@
 
 #include "../../component.h"
 #include "../driver/netdev.h"
+#include "../core/rxblock.h"
 #include "../ethernet/ethernet.h"
 #include "../net.h"
 #include "../socket/netlink.h"
@@ -186,18 +187,39 @@ static void send_to(struct netdev *port, const uint8_t *frame, uint16_t len)
     (void)ethernet_tx_frame(port, frame, len);
 }
 
+/** `send_to` for a frame that is read again after it, which the port copies
+ * where it would else keep the frame's block (core/rxblock.h), as Linux's
+ * deliver_clone. */
+static void send_copy(struct netdev *port, const uint8_t *frame, uint16_t len)
+{
+    struct rx_block was = rx_block_hide();
+
+    send_to(port, frame, len);
+    rx_block_show(was);
+}
+
 /** Send the frame of `len` bytes at `frame` out of every port of `br` that
  * forwards but `from`, the port it came by, or NULL for a frame of the
- * bridge's own, as Linux's br_flood. */
-static void flood(struct bridge *br, const struct netdev *from, const uint8_t *frame, uint16_t len)
+ * bridge's own, as Linux's br_flood. The last port is given the frame itself,
+ * unless the bridge `keeps` it for what follows. */
+static void flood(struct bridge *br, const struct netdev *from, const uint8_t *frame, uint16_t len,
+                  int keeps)
 {
-    struct netdev *p;
+    struct netdev *p, *last = 0;
     int i = 0;
 
     while ((p = next_port(br, &i)) != 0) {
         if (p != from && forwards(br, p)) {
-            send_to(p, frame, len);
+            if (last) {
+                send_copy(last, frame, len);
+            }
+            last = p;
         }
+    }
+    if (last && keeps) {
+        send_copy(last, frame, len);
+    } else if (last) {
+        send_to(last, frame, len);
     }
 }
 
@@ -219,7 +241,7 @@ static int bridge_tx(void *dev, const uint8_t *data, uint16_t len)
     }
     net_link_leave(flags);
     if (!to) {
-        flood(br, 0, data, len);
+        flood(br, 0, data, len, 0);
     } else if (forwards(br, to)) {
         send_to(to, data, len);
     }
@@ -281,7 +303,7 @@ static void bridge_port_rx(struct netdev *nd, struct netdev *port, const uint8_t
     }
     net_unlock(flags);
     if (group || (!mine && !to)) {
-        flood(br, port, frame, len);
+        flood(br, port, frame, len, group);
     } else if (to && to != port && forwards(br, to)) {
         send_to(to, frame, len);
     }

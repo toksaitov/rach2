@@ -3434,6 +3434,35 @@ static void undo_check(const char *what)
 }
 
 #include "fat_undo_rows.h"
+
+/* What runs, once, at the next take of the namespace lock, or NULL. */
+static void (*ns_hook)(void);
+
+/** Whether the volume `img` is marked dirty, in either of the two places. */
+static int remount_marked(const unsigned char *img)
+{
+    uint32_t reserved = img[14] | ((uint32_t)img[15] << 8);
+
+    return (img[65] & 1) || !(img[reserved * 512 + 7] & 0x08);
+}
+
+#define REMOUNT_DIRTY     "--dirty"
+#define REMOUNT_TAIL      "--dirty-surplus"
+#define REMOUNT_TAIL_FILE "/BOOT/GRUB/GRUB.CFG"
+#define REMOUNT_BAD       "--dirty-cross"
+#include "fat_remount_rows.h"
+
+/** Every option is ignored at a remount, as Linux's vfat ignores it. */
+static void remount_options_row(void)
+{
+    struct vfs_stat st;
+
+    load("");
+    check(mount_rw("uid=5") == 0 && remount(VFS_MS_RDONLY, "uid=7,nonsense") == 0,
+          "a remount ignores its options");
+    check(OPS->getattr(&mnt, mnt.root, &st) == 0 && st.uid == 5, "and the owner stays");
+    unmount_image();
+}
 #include "fat_number_rows.h"
 
 /** The sector of cluster 2, from the image's boot sector. */
@@ -3713,6 +3742,12 @@ static int ns_locked;
  */
 void vfs_ns_lock(struct vfs_mount *mnt)
 {
+    void (*hook)(void) = ns_hook;
+
+    if (hook) {
+        ns_hook = 0;
+        hook();
+    }
     mnt->ns.holder = (int)current_proc->pid;
     mnt->ns.depth++;
     ns_locked++;
@@ -3804,6 +3839,13 @@ int main(int argc, char **argv)
         printf("fat32_hosttest: %s\n", fails == 0 ? "OK" : "failed");
         return fails != 0;
     }
+    if (argc > 1 && streq(argv[1], "--remount-only")) {
+        fill_pattern();
+        remount_rows();
+        remount_options_row();
+        printf("fat32_hosttest: %s\n", fails == 0 ? "OK" : "failed");
+        return fails != 0;
+    }
     if (argc > 1 && streq(argv[1], "--exchange-only")) {
         exchange_rows();
         exchange_undo_rows();
@@ -3833,6 +3875,8 @@ int main(int argc, char **argv)
     mkdir_fail_row(0);
     mkdir_fail_row(1);
     undo_rows();
+    remount_rows();
+    remount_options_row();
     number_rows();
     refused_all();
     check(sleep_locks_held == 0, "every lock is given back");

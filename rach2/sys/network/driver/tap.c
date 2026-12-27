@@ -3,9 +3,11 @@
  * descriptor's operations. */
 #include "tap.h"
 #include "netdev.h"
+#include "../core/rxblock.h"
 #include "../ethernet/ethernet.h"
 #include "../net.h"
 #include "../netconf.h"
+#include "../socket/socket.h"
 #include "../../fs/devfs.h"
 #include "../../fs/file.h"
 #include "../../io/poll.h"
@@ -63,8 +65,11 @@
  * virtio header a read puts in front of it. */
 #define TAP_HEAD (TAP_PI + TAP_VNET_MAX)
 
-/* A frame buffer: the room before a frame, then the longest frame. */
-#define TAP_BUF (TAP_HEAD + TAP_FRAME)
+/* A frame buffer: the room before a frame, then the longest frame. Its block
+ * has more, before what a write gives, for the record of a socket or of the
+ * loopback backlog that keeps the frame with its block (core/rxblock.h). */
+#define TAP_BUF   (TAP_HEAD + TAP_FRAME)
+#define TAP_BLOCK (RX_BLOCK_HEAD + TAP_BUF)
 
 /* The longest packet a write with the virtio header gives, one that TCP
  * segmentation cuts into frames: a TAP's Ethernet header, an IPv6 header
@@ -185,7 +190,7 @@ static struct tap *tap_file_of(const fd_entry_t *e)
  * frame is sent from interrupt handlers too. */
 static struct spinlock tap_lock = SPINLOCK_INIT_NAMED("tap_lock");
 
-/** A frame buffer of TAP_BUF bytes: a spare of `t`, or a new one; NULL
+/** A frame buffer of TAP_BLOCK bytes: a spare of `t`, or a new one; NULL
  * when the heap has none. */
 static uint8_t *buf_take(struct tap *t)
 {
@@ -198,7 +203,7 @@ static uint8_t *buf_take(struct tap *t)
         t->spare[i] = 0;
     }
     spin_unlock_irqrestore(&tap_lock, flags);
-    return b ? b : (uint8_t *)kmalloc(TAP_BUF);
+    return b ? b : (uint8_t *)kmalloc(TAP_BLOCK);
 }
 
 /** Give `b` back: kept as a spare of `t` when one is missing, else freed. */
@@ -217,16 +222,17 @@ static void buf_give(struct tap *t, uint8_t *b)
     kfree(b);
 }
 
-/** A buffer for a write of `len` bytes: `buf_take`'s up to TAP_BUF, else
- * one of TAP_BIG bytes, the kept one of `t` or a new one; NULL when the
- * heap has none. */
+/** A buffer for a write of `len` bytes: `buf_take`'s up to TAP_BUF, with
+ * RX_BLOCK_HEAD bytes of its block before it, else one of TAP_BIG bytes, the
+ * kept one of `t` or a new one; NULL when the heap has none. */
 static uint8_t *write_take(struct tap *t, uint32_t len)
 {
     uint32_t flags;
     uint8_t *b;
 
     if (len <= TAP_BUF) {
-        return buf_take(t);
+        b = buf_take(t);
+        return b ? b + RX_BLOCK_HEAD : 0;
     }
     flags = spin_lock_irqsave(&tap_lock);
     b = t->big;
@@ -241,7 +247,7 @@ static void write_give(struct tap *t, uint8_t *b, uint32_t len)
     uint32_t flags;
 
     if (len <= TAP_BUF) {
-        buf_give(t, b);
+        buf_give(t, b - RX_BLOCK_HEAD);
         return;
     }
     flags = spin_lock_irqsave(&tap_lock);
@@ -833,19 +839,35 @@ static uint32_t tap_most(const struct tap *t)
     return tap_before(t) + ((t->flags & TAP_IFF_TUN) ? (uint32_t)ETH_MTU : (uint32_t)TAP_FRAME);
 }
 
+/** Give the interface `t` the `len` bytes of a write in the buffer `b` of
+ * `write_take` (`tap_inject`), and give the buffer back unless who keeps the
+ * frame has it. */
+static int32_t write_inject(struct tap *t, uint8_t *b, uint32_t len)
+{
+    struct rx_block block;
+    int32_t r;
+
+    block.mem = b - RX_BLOCK_HEAD;
+    block.size = TAP_BLOCK;
+    r = tap_inject(t, b, len, len <= TAP_BUF ? &block : 0);
+    if (len > TAP_BUF || block.mem) {
+        write_give(t, b, len);
+    }
+    return r;
+}
+
 int32_t tap_writev(struct fd_entry *e, const struct kernel_iovec *iov, int count, uint32_t total)
 {
     struct tap *t = tap_file_of(e);
     uint8_t *b;
     uint32_t at = 0;
-    int32_t r;
     int i;
 
     if (!t) {
         return -EBADFD;
     }
     if (total < tap_least(t) || total > tap_most(t)) {
-        return tap_inject(t, 0, total);
+        return tap_inject(t, 0, total, 0);
     }
     b = write_take(t, total);
     if (!b) {
@@ -859,9 +881,7 @@ int32_t tap_writev(struct fd_entry *e, const struct kernel_iovec *iov, int count
         }
         at += (uint32_t)iov[i].iov_len;
     }
-    r = tap_inject(t, b, total);
-    write_give(t, b, total);
-    return r;
+    return write_inject(t, b, total);
 }
 
 struct tap *tap_of(const struct fd_entry *e)
@@ -962,7 +982,8 @@ static void tap_deliver(struct tap *t, const uint8_t *f, uint32_t n)
 
 /** Copy the packet of `n` bytes at `pkt` into `tap_rx` as `ethernet_rx`
  * reads it: a TAP's frame as it is, a TUN's datagram behind an Ethernet
- * header of zeros but for the EtherType `proto`. The frame's length, or 0
+ * header of zeros but for the EtherType `proto`. Its own block is then a spare
+ * one for who keeps the frame (`rx_block_done`). The frame's length, or 0
  * for one longer than the interface carries, counted as dropped. The
  * caller holds net_lock. */
 static uint32_t tap_copy(struct tap *t, const uint8_t *pkt, uint32_t n, uint16_t proto)
@@ -977,6 +998,7 @@ static uint32_t tap_copy(struct tap *t, const uint8_t *pkt, uint32_t n, uint16_t
     tap_rx[12] = (uint8_t)(proto >> 8);
     tap_rx[13] = (uint8_t)proto;
     k_memcpy(tap_rx + pad, pkt, n);
+    rx_block_done();
     return pad + n;
 }
 
@@ -1156,7 +1178,26 @@ static int32_t tap_give(struct tap *t, const uint8_t *pkt, uint32_t n, uint16_t 
     return 0;
 }
 
-int32_t tap_inject(struct tap *t, const uint8_t *frame, uint32_t len)
+/** `tap_give` of a packet that lies in `*block`, whose `mem` is NULL afterwards
+ * when who keeps the packet has taken it; NULL for one that lies elsewhere. */
+static int32_t tap_give_in(struct tap *t, const uint8_t *pkt, uint32_t n, uint16_t proto,
+                           const uint8_t *h, struct rx_block *block)
+{
+    static const struct rx_block none = {0, 0};
+    struct rx_block in = block ? *block : none;
+    struct rx_blocks outer;
+    int32_t r;
+
+    rx_block_begin(&outer, in.mem, in.size);
+    r = tap_give(t, pkt, n, proto, h);
+    in.mem = (uint8_t *)rx_block_end(&outer);
+    if (block) {
+        *block = in;
+    }
+    return r;
+}
+
+int32_t tap_inject(struct tap *t, const uint8_t *frame, uint32_t len, struct rx_block *block)
 {
     int tun = (t->flags & TAP_IFF_TUN) != 0;
     uint32_t pi = (t->flags & TAP_IFF_NO_PI) ? 0 : TAP_PI;
@@ -1185,7 +1226,7 @@ int32_t tap_inject(struct tap *t, const uint8_t *frame, uint32_t len)
     } else if (!frame || n > most) {
         t->nd.rx_dropped++;
     } else {
-        r = tap_give(t, frame, n, proto, h);
+        r = tap_give_in(t, frame, n, proto, h, block);
         r = r ? r : (int32_t)len;
     }
     net_unlock(flags);
@@ -1202,13 +1243,12 @@ static int32_t tap_write(fd_entry_t *e, const char __user *buf, uint32_t count)
 {
     struct tap *t = tap_file_of(e);
     uint8_t *b;
-    int32_t r;
 
     if (!t) {
         return -EBADFD;
     }
     if (count < tap_least(t) || count > tap_most(t)) {
-        return tap_inject(t, 0, count);
+        return tap_inject(t, 0, count, 0);
     }
     b = write_take(t, count);
     if (!b) {
@@ -1218,9 +1258,7 @@ static int32_t tap_write(fd_entry_t *e, const char __user *buf, uint32_t count)
         write_give(t, b, count);
         return -EFAULT;
     }
-    r = tap_inject(t, b, count);
-    write_give(t, b, count);
-    return r;
+    return write_inject(t, b, count);
 }
 
 /** A descriptor is readable with a frame queued and always writable; one
