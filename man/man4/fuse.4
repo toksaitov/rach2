@@ -76,6 +76,16 @@ request by the caller's identity it carries, unless the daemon takes
 .Dv FUSE_POSIX_ACL ,
 which has the kernel judge as with
 .Cm default_permissions .
+.Xr access 2 ,
+.Xr chdir 2 ,
+.Fn fchdir
+and
+.Xr chroot 2
+then send
+.Dv FUSE_ACCESS ,
+whose answer is the call's; the request carries the caller's real IDs for
+.Xr access 2
+and its file-system IDs for the others.
 .Ss The daemon's side
 A read or
 .Xr readv 2
@@ -172,6 +182,17 @@ from
 or
 .Dv FUSE_FSYNCDIR
 stops those requests on the mount the same way.
+After
+.Er ENOSYS
+from
+.Dv FUSE_ACCESS
+it is not sent again either, and each such check succeeds.
+.Pp
+A directory that was removed while a process has it open is empty to the
+kernel, which looks nothing up in it, makes nothing in it and lists nothing,
+each with
+.Er ENOENT ,
+and asks the daemon for none of these.
 .Ss Ring transport
 From protocol 7.42 a daemon can take
 .Dv FUSE_OVER_IO_URING

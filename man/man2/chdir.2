@@ -24,8 +24,8 @@ The target must be a directory.
 A final
 .Pa /proc/PID/fd/N
 link supplies the directory held by the descriptor, including a
-directory outside the caller's root, on the descriptor's own mount, a
-bind of
+directory outside the caller's root and one that has been removed, on the
+descriptor's own mount, a bind of
 .Pa /dev
 or
 .Pa /sys
@@ -132,11 +132,8 @@ and
 .Pa /proc
 take no reference.
 .Xr rmdir 2
-refuses a directory that is a process's working directory with
-.Er EBUSY
-on KRFFS.
-The other file systems remove it, as Linux does, and leave the working
-directory on the removed directory.
+removes a directory that is a process's working directory, as on Linux, and
+leaves the working directory on the removed directory.
 Changing the working directory releases the previous reference.
 .Pp
 .Fn getcwd

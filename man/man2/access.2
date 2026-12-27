@@ -1,4 +1,4 @@
-.Dd November 1, 2026
+.Dd December 27, 2026
 .Dt ACCESS 2
 .Os
 .Sh NAME
@@ -50,6 +50,10 @@ grants read access and directory search.
 grants the requested access, except that executing a regular file
 requires at least one execute bit.
 Both capabilities require the inode's owner and group to be mapped.
+On a FUSE file system whose daemon judges access the daemon is asked instead,
+as
+.Xr fuse 4
+says.
 For example, an existing
 .Pa /proc/PID/stat
 grants
@@ -280,4 +284,5 @@ its mode check succeeded.
 .Sh SEE ALSO
 .Xr chmod 2 ,
 .Xr open 2 ,
-.Xr stat 2
+.Xr stat 2 ,
+.Xr fuse 4

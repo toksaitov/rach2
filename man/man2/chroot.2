@@ -21,6 +21,11 @@ in the root stays in the root.
 .Fa path
 itself is resolved as any path is, from the old root or from the working
 directory.
+A final
+.Pa /proc/ Ns Ar pid Ns Pa /fd/ Ns Ar n
+link supplies the directory the descriptor holds, one that has been removed
+among them, as for
+.Xr chdir 2 .
 .Pp
 The root belongs to the process, and its threads share it, as they share
 the working directory.
@@ -120,9 +125,11 @@ fails with
 .Er ENOENT .
 It also checks that, while a process has its root there,
 .Xr umount2 2
-is refused, and
+is refused, and that
 .Xr rmdir 2
-is refused on KRFFS and leaves the process its root on tmpfs.
+leaves the process its root.
+.Pa tests/musl/proclinkmusl.c
+gives a child the directory of a descriptor's link for its root.
 .Sh ERRORS
 .Bl -tag -width "[ENAMETOOLONG]"
 .It Bq Er EACCES
