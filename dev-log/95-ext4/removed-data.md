@@ -1,6 +1,6 @@
 # The data of removed files
 
-Beside programs that make, rename and remove many small files, a `syncfs` on ext4 took five times as long as on Linux. Most of what it waited for was the data of files that were gone by then. The driver now leaves that data unwritten, as Linux does; [ext2.Readme.md](../../rach2/sys/fs/ext2.Readme.md#a-write-on-a-volume-with-a-journal) has the rules.
+Beside programs that make, rename and remove many small files, a `syncfs` on ext4 took five times as long as on Linux. Most of what it waited for was the data of files that were gone by then. The driver now leaves that data unwritten, as Linux does (#7287); [ext2.Readme.md](../../rach2/sys/fs/ext2.Readme.md#a-write-on-a-volume-with-a-journal) has the rules.
 
 ## Where the time went
 
