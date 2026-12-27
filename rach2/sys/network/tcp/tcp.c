@@ -597,32 +597,30 @@ void tcp_init(void)
 }
 
 /**
- * The bytes the receive ring of `tcb` offers the peer at most: the ring's
- * size, or half the socket's SO_RCVBUF when it was set and is smaller, as
- * Linux's tcp_full_space takes half the receive buffer for data with
- * tcp_adv_win_scale at 1, the rest going to its buffers' overhead.
+ * The window `wnd` of `tcb` as a segment can carry it, in whole units of the
+ * window scale: the next unit up, as Linux's __tcp_select_window rounds, so
+ * that a small receive buffer does not offer 0, unless the receive ring, which
+ * holds `held` bytes, has no places for it.
  */
-static uint32_t tcp_rcv_space(const struct tcb *tcb)
+static uint32_t tcp_window_whole(const struct tcb *tcb, uint32_t wnd, uint32_t held)
 {
-    const struct socket *s = tcb->sock;
+    uint32_t unit = 1u << tcb->rcv_wscale, up = (wnd + unit - 1u) & ~(unit - 1u);
 
-    if (s && (s->sockflags & SOCK_F_RCVBUF) && (uint32_t)s->rcvbuf / 2u < tcb->recv_size) {
-        return (uint32_t)s->rcvbuf / 2u;
-    }
-    return tcb->recv_size;
+    return held + up <= tcp_buf_reach(&tcb->recv) ? up : wnd & ~(unit - 1u);
 }
 
 /**
- * The window to offer, in bytes: the receive ring's free space, clamped to
- * what the 16-bit field carries at the connection's scale. An unscaled
- * ring of 64 KiB is one larger than the field, so a cast alone would offer
- * zero for an empty ring.
+ * The window to offer, in bytes: what the receive buffer has free
+ * (`tcp_rcv_space`), clamped to what the 16-bit field carries at the
+ * connection's scale. An unscaled buffer of 64 KiB is one larger than the
+ * field, so a cast alone would offer zero for an empty one.
  *
  * Under `tcp_delack` it is Linux's __tcp_select_window and tcp_select_window
  * besides: while less than half the largest window is free, less than a
- * sixteenth of it or than `rcv_mss` is offered as zero, and never less than
- * what the peer was offered already (`rcv_adv`), which the ring always has
- * room for, since data that came in has taken only space offered before.
+ * sixteenth of it or than `rcv_mss` is offered as zero; while the connections
+ * hold much memory at most four segments are, as Linux's
+ * tcp_adjust_rcv_ssthresh has it; and never less is than what the peer was
+ * offered already (`rcv_adv`).
  */
 static uint32_t tcp_rcv_window(const struct tcb *tcb)
 {
@@ -638,6 +636,10 @@ static uint32_t tcp_rcv_window(const struct tcb *tcb)
     if (wnd < clamp / 2u && (wnd < clamp / 16u || wnd < tcb->rcv_mss)) {
         wnd = 0;
     }
+    if (tcp_mem_tight() && wnd > 4u * TCP_MSS) {
+        wnd = 4u * TCP_MSS;
+    }
+    wnd = tcp_window_whole(tcb, wnd, held);
     left = tcb->rcv_adv - tcb->rcv_nxt;
     if ((int32_t)left > 0 && wnd < left) {
         wnd = left;
@@ -671,9 +673,10 @@ static uint16_t tcp_wnd_field(struct tcb *tcb, uint8_t flags)
     uint32_t field, edge, most = (uint32_t)TCP_WINDOW_SIZE << tcb->rcv_wscale;
 
     if (tcp_delack && !syn && (flags & TCP_ACK) && tcb->state != TCP_TIME_WAIT) {
+        uint32_t size = tcp_rcv_space(tcb), held = tcb->recv_tail - tcb->recv_head;
+
         tcb->rcv_wnd = tcp_rcv_window(tcb);
-        if (tcb->recv_size - (tcb->recv_tail - tcb->recv_head) <
-            (most > tcb->recv_size ? tcb->recv_size : most) / 2u) {
+        if ((size > held ? size - held : 0) < (most > size ? size : most) / 2u) {
             tcb->ack_quick = 0;
         }
     }
@@ -694,39 +697,21 @@ static uint16_t tcp_wnd_field(struct tcb *tcb, uint8_t flags)
 }
 
 /**
- * Give a connection its rings before its first SYN: the send ring, of
- * TCP_RING_SIZE bytes, and the receive ring, TCP_RECV_RING_LARGE when more
- * than TCP_BIG_RING_FRAMES frames are free, TCP_RECV_RING_SMALL otherwise or
- * when the heap has no room for the large one, and the window scale the
- * receive ring needs, which this side's SYN offers. Returns 0, or -1 when the
- * heap has no room for the send ring and a receive ring; `tcb_free` gives
- * back what was had.
+ * Give a connection of a socket with the options of `s` its rings before its
+ * first SYN, a block each, and the window that SYN offers, and the scale of
+ * the later ones (`tcp_wscale_for`). Returns 0, or -1 when the heap has no room
+ * for the two; `tcb_free` gives back what was had.
  */
-static int tcp_ring_alloc(struct tcb *tcb)
+static int tcp_ring_alloc(struct tcb *tcb, const struct socket *s)
 {
-    uint32_t size =
-        frame_free_count() > TCP_BIG_RING_FRAMES ? TCP_RECV_RING_LARGE : TCP_RECV_RING_SMALL;
-    uint8_t shift = 0;
+    uint32_t space = TCP_WIN_OF((uint32_t)s->rcvbuf);
 
-    tcb->send_buf = kmalloc(TCP_RING_SIZE);
-    if (!tcb->send_buf) {
+    if (tcp_buf_open(&tcb->send, tcp_wmem) != 0 || tcp_buf_open(&tcb->recv, tcp_rmem) != 0) {
         return -1;
     }
-    tcb->recv_buf = kmalloc(size);
-    if (!tcb->recv_buf && size != TCP_RECV_RING_SMALL) {
-        size = TCP_RECV_RING_SMALL;
-        tcb->recv_buf = kmalloc(size);
-    }
-    if (!tcb->recv_buf) {
-        return -1;
-    }
-    while ((size >> shift) > TCP_WINDOW_SIZE) {
-        shift++;
-    }
-    tcb->recv_size = size;
-    tcb->rcv_wscale = shift;
-    tcb->ws_offer = shift != 0;
-    tcb->rcv_wnd = tcp_rcv_window(tcb);
+    tcb->rcv_wscale = tcp_wscale_for(s);
+    tcb->ws_offer = tcb->rcv_wscale != 0;
+    tcb->rcv_wnd = space < TCP_WINDOW_SIZE ? space : TCP_WINDOW_SIZE;
     return 0;
 }
 
@@ -1206,14 +1191,8 @@ void tcb_free(struct tcb *tcb)
     tcb->in_use = 0;
     spin_unlock_irqrestore(&tcp_table_lock, flags);
     tcb->state = TCP_CLOSED;
-    if (tcb->send_buf) {
-        kfree(tcb->send_buf);
-        tcb->send_buf = NULL;
-    }
-    if (tcb->recv_buf) {
-        kfree(tcb->recv_buf);
-        tcb->recv_buf = NULL;
-    }
+    tcp_buf_close(&tcb->send);
+    tcp_buf_close(&tcb->recv);
     if (tcb->recv_seg_heap) {
         kfree(tcb->recv_seg_heap);
         tcb->recv_seg_heap = NULL;
@@ -1530,29 +1509,6 @@ static int tcp_emit_flags(struct tcb *tcb, uint8_t flags, uint32_t seq)
         tcb->ack_owed = 0;
     }
     return rc;
-}
-
-/**
- * Copy `n` bytes out of the ring of `size` bytes at the count `at` into
- * `dst`, in at most two calls.
- *
- * The size is a power of two and the index wraps through a mask, so a run
- * that crosses the end is two straight runs, each copied by `k_memcpy`, which
- * moves words; a byte loop would cost a load, a store and a mask for every
- * byte of every segment.
- */
-static void ring_get(uint8_t *dst, const uint8_t *ring, uint32_t size, uint32_t at, uint32_t n)
-{
-    uint32_t head = at & (size - 1);
-    uint32_t first = size - head;
-
-    if (first > n) {
-        first = n;
-    }
-    k_memcpy(dst, ring + head, first);
-    if (n > first) {
-        k_memcpy(dst + first, ring, n - first);
-    }
 }
 
 /** The runs of `tcb`'s send history, in `sent_more` when it has one. */
@@ -1996,13 +1952,17 @@ static int tcp_nagle_holds(struct tcb *tcb, uint32_t avail)
  * Less than a full segment may wait for more (`tcp_nagle_holds`); a short
  * segment sent is noted in `snd_sml`.
  *
+ * One call sends TCP_OUTPUT_MAX bytes, and has no more than TCP_LOOP_FLIGHT in
+ * flight to a peer on this machine; the acknowledgements of what is in flight
+ * then send the rest.
+ *
  * Returns 1 when it stopped on a refusal, 0 when it stopped for any other
- * reason: nothing queued, a window that allows no more, data Nagle's
- * algorithm or a cork holds, or a send history with no run free.
+ * reason: nothing queued, a window that allows no more, the bounds above, data
+ * Nagle's algorithm or a cork holds, or a send history with no run free.
  */
 static int tcp_output(struct tcb *tcb)
 {
-    uint32_t avail, in_flight, window, usable, send_len, probe, most;
+    uint32_t avail, in_flight, window, usable, send_len, probe, most, from = tcb->send_head;
     uint16_t seg_len;
 
     tcp_mss_clamp(tcb);
@@ -2017,6 +1977,10 @@ static int tcp_output(struct tcb *tcb)
         }
 
         in_flight = tcb->snd_nxt - tcb->snd_una;
+        if (tcb->send_head - from >= TCP_OUTPUT_MAX ||
+            (tcb->loop && in_flight >= TCP_LOOP_FLIGHT)) {
+            return 0;
+        }
 
         window = tcb->snd_wnd;
         usable = (window > in_flight) ? (window - in_flight) : 0;
@@ -2053,7 +2017,7 @@ static int tcp_output(struct tcb *tcb)
         write16be(tcp_tx_buf + 16, 0);
         tcp_put_urgent(tcb, tcb->snd_nxt);
 
-        ring_get(tcp_tx_buf + TCP_HDR_SIZE, tcb->send_buf, TCP_RING_SIZE, tcb->send_head, send_len);
+        tcp_buf_get(&tcb->send, tcb->send_head, tcp_tx_buf + TCP_HDR_SIZE, send_len);
 
         seg_len = (uint16_t)(TCP_HDR_SIZE + send_len);
         write16be(tcp_tx_buf + 16,
@@ -2119,7 +2083,7 @@ static int tcp_resend(struct tcb *tcb, uint32_t seq, uint32_t most)
 {
     uint32_t sent_end = tcb->snd_una + (tcb->send_head - tcb->send_ack);
     uint32_t from = tcb->send_ack + (seq - tcb->snd_una);
-    uint32_t send_len, i;
+    uint32_t send_len;
     uint16_t seg_len;
     int syn = tcb->syn_unacked && seq == tcb->snd_una;
     int rc;
@@ -2151,9 +2115,7 @@ static int tcp_resend(struct tcb *tcb, uint32_t seq, uint32_t most)
         write16be(tcp_tx_buf + 16, 0);
         tcp_put_urgent(tcb, seq);
 
-        for (i = 0; i < send_len; i++) {
-            tcp_tx_buf[TCP_HDR_SIZE + i] = tcb->send_buf[(from + i) & (TCP_RING_SIZE - 1)];
-        }
+        tcp_buf_get(&tcb->send, from, tcp_tx_buf + TCP_HDR_SIZE, send_len);
 
         seg_len = (uint16_t)(TCP_HDR_SIZE + send_len);
         write16be(tcp_tx_buf + 16,
@@ -2459,40 +2421,63 @@ static void tcp_pump(struct tcb *tcb)
 
 uint32_t tcp_send_room(const struct tcb *tcb)
 {
-    const struct socket *s = tcb->sock;
-    uint32_t limit = TCP_RING_SIZE, queued = tcb->send_tail - tcb->send_ack;
+    uint32_t limit = tcp_snd_limit(tcb->sk), queued = tcb->send_tail - tcb->send_ack;
+    uint32_t room = queued < limit ? limit - queued : 0;
 
-    if (s && (s->sockflags & SOCK_F_SNDBUF) && (uint32_t)s->sndbuf / 2u < limit) {
-        limit = (uint32_t)s->sndbuf / 2u;
+    return tcb->mem_due != 0 ? tcp_buf_ready(&tcb->send, tcb->send_tail, room) : room;
+}
+
+/**
+ * Have blocks for the `n` bytes a send puts at the end of the send ring of
+ * `tcb`, and return how many of them have one. When memory is refused the rest
+ * waits, as in Linux's sk_stream_wait_memory: the ring's room is what its
+ * blocks hold until an acknowledgement or the tick `mem_due`.
+ */
+static uint32_t tcp_send_back(struct tcb *tcb, uint32_t n)
+{
+    uint32_t queued = tcb->send_tail - tcb->send_ack, most = n;
+
+    if (!tcp_buf_extend(&tcb->send, tcb->send_ack, queued + n)) {
+        most = tcp_buf_reach(&tcb->send) - queued;
     }
-    return queued < limit ? limit - queued : 0;
+    most = tcp_buf_back(&tcb->send, tcb->send_tail, most < n ? most : n);
+    if (most < n) {
+        uint32_t flags = net_enter();
+
+        tcb->mem_due = tcp_due(tcb, TCP_MEM_TICKS);
+        socket_publish(tcb->sock);
+        net_unlock(flags);
+    }
+    return most;
 }
 
 /** Copy `n` bytes from the user buffer `buf` into the send ring of `tcb` at the
- * count `at`, in at most two runs as `ring_get` copies them out. Returns the
- * bytes copied, fewer when a page of the buffer cannot be read. */
+ * count `at`, a block at a time. Returns the bytes copied, fewer when a page of
+ * the buffer cannot be read. */
 static uint32_t ring_from_user(struct tcb *tcb, uint32_t at, const uint8_t __user *buf, uint32_t n)
 {
-    uint32_t head = at & (TCP_RING_SIZE - 1);
-    uint32_t first = TCP_RING_SIZE - head, left;
+    uint32_t done = 0;
 
-    if (first > n) {
-        first = n;
+    while (done < n) {
+        uint32_t run = n - done, left;
+        uint8_t *to = tcp_buf_run(&tcb->send, at + done, &run);
+
+        left = (uint32_t)copy_from_user_left(to, buf + done, run);
+        done += run - left;
+        if (left != 0) {
+            break;
+        }
     }
-    left = (uint32_t)copy_from_user_left(tcb->send_buf + head, buf, first);
-    if (left != 0) {
-        return first - left;
-    }
-    return n - (uint32_t)copy_from_user_left(tcb->send_buf, buf + first, n - first);
+    return done;
 }
 
-/** The bytes are copied before the bracket, since the copy may sleep for a
- * page: only the caller moves `send_tail`, and nobody reads the ring past
- * it. */
+/** The bytes go in steps of TCP_OUTPUT_MAX, each copied before its bracket,
+ * since the copy may sleep for a page: only the caller, which has the socket,
+ * moves `send_tail`, and nobody reads the ring past it. */
 int tcp_send(struct socket *sock, const uint8_t __user *buf, int len, int urgent)
 {
     struct tcb *tcb;
-    uint32_t n, room, flags;
+    uint32_t n, room, flags, done = 0, step, got;
 
     if (!sock || !sock->tcb || len < 0) {
         return -1;
@@ -2508,19 +2493,29 @@ int tcp_send(struct socket *sock, const uint8_t __user *buf, int len, int urgent
     if (n == 0) {
         return 0;
     }
-    n = ring_from_user(tcb, tcb->send_tail, buf, n);
+    n = tcp_send_back(tcb, n);
     if (n == 0) {
-        return -EFAULT;
+        return 0;
     }
-    flags = net_enter();
-    tcb->send_tail += n;
-    if (urgent == TCP_SEND_URGENT || (urgent == TCP_SEND_URGENT_SHORT && n < (uint32_t)len)) {
-        tcb->snd_up = tcb->snd_nxt + (tcb->send_tail - tcb->send_head);
-    }
-    tcp_output(tcb);
-    socket_publish(sock);
-    net_unlock(flags);
-    return (int)n;
+    do {
+        step = n - done < TCP_OUTPUT_MAX ? n - done : TCP_OUTPUT_MAX;
+        got = ring_from_user(tcb, tcb->send_tail, buf + done, step);
+        if (got == 0) {
+            break;
+        }
+        done += got;
+        flags = net_enter();
+        tcb->send_tail += got;
+        if ((done == n || got < step) &&
+            (urgent == TCP_SEND_URGENT ||
+             (urgent == TCP_SEND_URGENT_SHORT && done < (uint32_t)len))) {
+            tcb->snd_up = tcb->snd_nxt + (tcb->send_tail - tcb->send_head);
+        }
+        tcp_output(tcb);
+        socket_publish(sock);
+        net_unlock(flags);
+    } while (done < n && got == step);
+    return done != 0 ? (int)done : -EFAULT;
 }
 
 void tcp_push(struct socket *sock, int force)
@@ -2981,7 +2976,7 @@ static int tcp_send_byte(struct tcb *tcb, uint32_t seq, uint32_t at)
     write16be(tcp_tx_buf + 14, tcp_wnd_field(tcb, TCP_ACK));
     write16be(tcp_tx_buf + 16, 0);
     tcp_put_urgent(tcb, seq);
-    tcp_tx_buf[TCP_HDR_SIZE] = tcb->send_buf[at & (TCP_RING_SIZE - 1)];
+    tcp_buf_get(&tcb->send, at, tcp_tx_buf + TCP_HDR_SIZE, 1);
 
     write16be(tcp_tx_buf + 16, tcp_checksum(tcb->local_ip, tcb->remote_ip, tcp_tx_buf, seg_len));
     return tcp_tcb_tx(tcb, seg_len);
@@ -3570,6 +3565,7 @@ static void tcp_next(struct tcb *tcb)
 
     due = tcp_sooner(due, tcb->delack_due);
     due = tcp_sooner(due, tcb->cork_due);
+    due = tcp_sooner(due, tcb->mem_due);
     due = tcp_sooner(due, tcp_keep_next(tcb));
     if (!tcb->sock && tcb->state >= TCP_ESTABLISHED) {
         due = tcp_sooner(due, tcb->timewait_until);
@@ -3613,8 +3609,9 @@ static void tcp_cork_expire(struct tcb *tcb)
  * The retransmission timer runs as `tcp_rto_expire` says. The zero-window
  * probe timer, with nothing in flight, sends a probe while the peer's
  * window stays closed, backs off and gives up as `tcp_zwp_expire` says.
- * Then data a cork held past its limit goes (`tcp_cork_expire`), and the
- * keepalive runs (`tcp_keepalive`).
+ * Then data a cork held past its limit goes (`tcp_cork_expire`), a send that
+ * was refused memory asks again (`mem_due`), and the keepalive runs
+ * (`tcp_keepalive`).
  */
 static void tcp_serve(struct tcb *tcb)
 {
@@ -3647,6 +3644,10 @@ static void tcp_serve(struct tcb *tcb)
         return;
     }
     tcp_cork_expire(tcb);
+    if (tcb->mem_due != 0 && tcp_expired(tcb->mem_due)) {
+        tcb->mem_due = 0;
+        socket_tcp_writable(tcb->sock);
+    }
     tcp_keepalive(tcb);
     tcp_next(tcb);
 }
@@ -3913,7 +3914,7 @@ int tcp_connect(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port)
         return rc;
     }
     tcb = tcb_alloc();
-    if (tcb && tcp_ring_alloc(tcb) != 0) {
+    if (tcb && tcp_ring_alloc(tcb, sock) != 0) {
         tcb_free(tcb);
         tcb = 0;
     }
@@ -4126,21 +4127,16 @@ void tcp_forget_queued(struct socket *sock)
  * TIME_WAIT takes no more data, so the ring is never filled again, and a
  * block there keeps only itself, as Linux's TIME_WAIT keeps no buffers; a
  * burst of short connections would otherwise hold a ring each for
- * TCP_2MSL_TICKS and run the heap out. `recv_size` stays, for the window
- * the block's acknowledgements give.
+ * TCP_2MSL_TICKS and run the heap out.
  */
 static void tcp_time_wait_trim(struct tcb *tcb)
 {
     if (tcb->state != TCP_TIME_WAIT) {
         return;
     }
-    if (tcb->send_buf) {
-        kfree(tcb->send_buf);
-        tcb->send_buf = NULL;
-    }
-    if (tcb->recv_buf && (!tcb->sock || tcb->recv_tail == tcb->recv_head)) {
-        kfree(tcb->recv_buf);
-        tcb->recv_buf = NULL;
+    tcp_buf_close(&tcb->send);
+    if (tcb->recv.blocks != 0 && (!tcb->sock || tcb->recv_tail == tcb->recv_head)) {
+        tcp_buf_close(&tcb->recv);
         if (tcb->recv_seg_heap) {
             kfree(tcb->recv_seg_heap);
             tcb->recv_seg_heap = NULL;
@@ -4482,7 +4478,7 @@ int tcp_queue_bytes(struct socket *sock, int which, uint32_t *out)
     }
     if (tcb && tcb->state != TCP_SYN_SENT && tcb->state != TCP_SYN_RCVD) {
         if (which == TCP_QUEUE_IN) {
-            n = tcb->recv_buf ? tcb->recv_tail - tcb->recv_head : 0;
+            n = tcb->recv.blocks != 0 ? tcb->recv_tail - tcb->recv_head : 0;
             if (!(sock->sockflags & SOCK_F_OOBINLINE) && tcp_mark_from(tcb, tcb->recv_head) < n) {
                 n = tcp_mark_from(tcb, tcb->recv_head); /* a read stops there */
             }
@@ -4539,26 +4535,24 @@ static int tcp_read_acks(const struct tcb *tcb)
  * stay quiet. Under `tcp_delack` it is Linux's tcp_cleanup_rbuf: the
  * window as it stands, in whole units of the window scale, announced while
  * the peer has no more than half the largest window left and when it is at
- * least twice what the peer has, and never below `rcv_mss` or a sixteenth
- * of the largest window, as __tcp_select_window offers none smaller.
+ * least twice what the peer has, and never below `rcv_mss`.
  * Otherwise it is RFC 1122's rule of `rcvwnd_update`.
  */
 static uint32_t tcp_read_window(const struct tcb *tcb)
 {
-    uint32_t most = (uint32_t)TCP_WINDOW_SIZE << tcb->rcv_wscale;
+    uint32_t most = (uint32_t)TCP_WINDOW_SIZE << tcb->rcv_wscale, size = tcp_rcv_space(tcb);
     uint32_t wnd, left, clamp;
 
     if (!tcp_delack || !tcb->rcv_adv_set) {
-        return rcvwnd_update(tcb->rcv_wnd, tcb->recv_tail - tcb->recv_head, tcb->recv_size, most,
-                             TCP_MSS);
+        return rcvwnd_update(tcb->rcv_wnd, tcb->recv_tail - tcb->recv_head, size, most, TCP_MSS);
     }
     wnd = tcp_rcv_window(tcb) & ~((1u << tcb->rcv_wscale) - 1u);
     left = tcb->rcv_adv - tcb->rcv_nxt;
-    clamp = most > tcb->recv_size ? tcb->recv_size : most;
+    clamp = most > size ? size : most;
     if ((int32_t)left < 0) {
         left = 0;
     }
-    if (wnd < tcb->rcv_mss || wnd < clamp / 16u || 2u * left > clamp || wnd < 2u * left) {
+    if (wnd < tcb->rcv_mss || 2u * left > clamp || wnd < 2u * left) {
         return 0;
     }
     return wnd;
@@ -4603,6 +4597,7 @@ void tcp_window_update(struct socket *sock)
 
     if (tcb && (tcb->state == TCP_ESTABLISHED || tcb->state == TCP_FIN_WAIT_1 ||
                 tcb->state == TCP_FIN_WAIT_2)) {
+        tcp_rcv_adjust(tcb);
         tcp_cleanup_rbuf(sock, tcb);
     }
 }
@@ -4663,9 +4658,11 @@ int tcp_quickack_get(const struct socket *sock)
 static void tcp_ack_data(struct tcb *tcb, uint32_t ack_num)
 {
     uint32_t acked = ack_num - tcb->snd_una;
-    uint32_t ring = tcb->send_head - tcb->send_ack;
+    uint32_t ring = tcb->send_head - tcb->send_ack, was = tcb->send_ack;
 
     tcb->send_ack += (acked < ring) ? acked : ring;
+    tcp_buf_drop(&tcb->send, was, tcb->send_ack);
+    tcb->mem_due = 0; /* a send refused memory may ask again */
     tcb->snd_acked = acked > 0xFFFFFFFFu - tcb->snd_acked ? 0xFFFFFFFFu : tcb->snd_acked + acked;
     if (tcb->syn_unacked) {
         tcb->syn_unacked = 0;
@@ -4732,12 +4729,14 @@ static void tcp_rtt_us(struct tcb *tcb, uint32_t us)
  * (RFC 6582); in one with them, the pump sends the next holes as the pipe
  * allows (`tcp_sack_send`). The acknowledgement of a probe of a larger
  * size makes that size the connection's. The caller has checked that the
- * acknowledgement is inside (snd_una, snd_nxt]. The writers of the socket
+ * acknowledgement is inside (snd_una, snd_nxt]. The send buffer grows when
+ * it was what held the data (`tcp_snd_adjust`), and the writers of the socket
  * are woken, since the ring has room.
  */
 static void tcp_take_ack(struct tcb *tcb, uint32_t ack_num, uint32_t window)
 {
     uint32_t acked = ack_num - tcb->snd_una;
+    uint32_t queued = tcb->send_tail - tcb->send_ack;
     int was_fast = tcb->recovering == TCP_RECOVER_FAST;
 
     if (tcb->rtt_start != 0 && (int32_t)(ack_num - tcb->rtt_seq) >= 0) {
@@ -4801,6 +4800,7 @@ static void tcp_take_ack(struct tcb *tcb, uint32_t ack_num, uint32_t window)
     tcp_arm_zwp(tcb);
     tcp_pump(tcb);
     if (tcb->sock) {
+        tcp_snd_adjust(tcb, queued / 2u >= tcp_snd_limit(tcb->sock) / 3u);
         socket_tcp_writable(tcb->sock);
     }
 }
@@ -4958,6 +4958,7 @@ static int tcp_take_data(struct tcb *tcb, uint32_t seq, const uint8_t *payload, 
             took = socket_tcp_hold(tcb->sock, seq - tcb->rcv_nxt, payload, len);
             if (took > 0 && tcp_ooo_add(tcb, seq, seq + took)) {
                 tcp_sack_note(tcb, seq);
+                tcp_rcv_hole(tcb);
             }
         }
         return 1;
@@ -4976,6 +4977,9 @@ static int tcp_take_data(struct tcb *tcb, uint32_t seq, const uint8_t *payload, 
             tcb->bytes_received += n;
         }
         tcp_ooo_drop_first(tcb);
+    }
+    if (took > 0) {
+        tcp_rcv_measure(tcb);
     }
     return 1;
 }
@@ -5570,6 +5574,21 @@ static int tcp_rx_after_fin(struct tcb *tcb, uint8_t flags, uint32_t seq, uint32
 }
 
 /**
+ * Begin the growth of the buffers of `tcb` as its handshake ends
+ * (`tcp_buffers_begin`), by the size a segment of its path has on Linux: over
+ * the loopback, whose segments here are no longer than a card's, its MTU less
+ * the headers, so that a send buffer there holds as much as Linux's.
+ */
+static void tcp_buffers_start(struct tcb *tcb)
+{
+    uint32_t link;
+
+    (void)tcp_mtus(tcb, &link);
+    tcb->loop = link >= NETDEV_LOOPBACK_MTU;
+    tcp_buffers_begin(tcb, tcb->loop ? link - 40u : tcb->mss_max);
+}
+
+/**
  * Take `ack_num`, the acknowledgement that ends the handshake, and the
  * peer's window `window`, and enter ESTABLISHED. An acknowledgement of
  * this side's SYN ends the handshake's retransmission. The bytes
@@ -5596,6 +5615,7 @@ static void tcp_handshake_done(struct tcb *tcb, uint32_t ack_num, uint32_t windo
         tcp_keepalive_changed(tcb->sock);
     }
     tcb->retx_stamp = 0;
+    tcp_buffers_start(tcb);
     if (ack_num == tcb->snd_una && ack_num != tcb->snd_nxt) {
         tcb->syn_unacked = 1;
         tcb->send_ack--; /* the SYN's slot */
@@ -6183,7 +6203,7 @@ static struct tcb *tcp_passive_alloc(const struct tcb *tcb, uint16_t port, int *
         return NULL;
     }
     conn = tcb_alloc();
-    if (conn && tcp_ring_alloc(conn) != 0) {
+    if (conn && tcp_ring_alloc(conn, tcb->sock) != 0) {
         tcb_free(conn);
         conn = NULL;
     }
@@ -6719,7 +6739,9 @@ static void tcp_rx_late(struct sock_lock *l, struct sock_late *late)
 static void tcp_rx_leave(struct tcb *tcb, const struct tcp_seg *seg)
 {
     struct tcp_late_seg *s = kmalloc(sizeof(*s) + seg->len);
-    uint32_t limit = 2u * tcb->recv_size + (uint32_t)tcb->sk->sndbuf / 2u + 65536u;
+    uint32_t rcv =
+        (uint32_t)tcb->sk->rcvbuf < 0x40000000u ? (uint32_t)tcb->sk->rcvbuf : 0x40000000u;
+    uint32_t limit = 2u * rcv + (uint32_t)tcb->sk->sndbuf / 2u + 65536u;
 
     if (s) {
         s->late.run = tcp_rx_late;
@@ -6811,9 +6833,6 @@ void tcp_count(struct tcp_counts *c)
     k_memset(c, 0, sizeof(*c));
     flags = spin_lock_irqsave(&tcp_table_lock);
     for (t = tcbs; t; t = t->next) {
-        c->bytes += (uint32_t)sizeof(*t) + (t->send_buf ? TCP_RING_SIZE : 0) +
-                    (t->recv_buf ? t->recv_size : 0) +
-                    (t->sent_more ? t->sent_cap * (uint32_t)sizeof(*t->sent_more) : 0);
         if (t->state == TCP_TIME_WAIT) {
             c->tw++;
             continue;
@@ -7002,7 +7021,8 @@ void tcp_info_get(const struct socket *sock, uint8_t out[TCP_INFO_SIZE])
     info32(out, 80, t->cwnd / mss);
     info32(out, 84, t->mss_max ? t->mss_max : mss);
     info32(out, 88, TCP_DUP_ACKS);
-    info32(out, 96, t->rcv_wnd);
+    info32(out, 92, t->rcv_rtt_us >> 3);
+    info32(out, 96, t->rcvq_space);
     info32(out, 100, t->retransmits);
     info64(out, 112, ~(uint64_t)0);
     info64(out, 120, t->snd_acked);

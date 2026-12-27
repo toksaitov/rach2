@@ -163,6 +163,7 @@ struct net_counts {
      * again; and the segments dropped because a call had the socket and
      * too much was left to it already, or there was no memory to leave
      * them. */
+    uint32_t tcp_rcv_pruned; /* a segment's data dropped for want of memory */
     uint32_t tcp_delayed_ack_lost;
     uint32_t tcp_reno_recovery;
     uint32_t tcp_sack_recovery;
@@ -171,6 +172,7 @@ struct net_counts {
     uint32_t tcp_abort_on_data;
     uint32_t tcp_abort_on_close;
     uint32_t tcp_abort_on_timeout;
+    uint32_t tcp_memory_pressures; /* the times the connections came to hold much */
     uint32_t tcp_backlog_drop;
     uint32_t tcp_time_wait_overflow;
     uint32_t tcp_challenge_ack;

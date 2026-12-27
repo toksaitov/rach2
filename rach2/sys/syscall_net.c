@@ -3852,6 +3852,9 @@ static int32_t sock_value_set(struct socket *sock, int optname, uintptr_t optval
             sock->rcvbuf =
                 sock_buf_size(val, optname == SO_RCVBUFFORCE, SOCK_RCVBUF_MAX, SOCK_RCVBUF_MIN);
             sock->sockflags |= SOCK_F_RCVBUF;
+            if (sock->tcb) {
+                tcp_rcv_extend(sock->tcb);
+            }
         }
         net_unlock(flags);
         wq_wake(&sock->waiters,

@@ -138,12 +138,11 @@ int net_rxerror_fatal(const struct net_rxerror *e);
 #define SOCK_F_RXQ_OVFL  0x080
 #define SOCK_F_REUSEPORT 0x100
 
-/* Linux's default SO_SNDBUF of a datagram socket, `net.core.wmem_default`,
- * and of a stream, `tcp_wmem`'s middle value; the most SO_SNDBUF takes,
- * `wmem_max`, before it doubles it; and the least it leaves, Linux's
+/* Linux's default SO_SNDBUF of a datagram socket, `net.core.wmem_default`, a
+ * stream's being `tcp_wmem`'s middle value (tcp/tcpbuf.h); the most SO_SNDBUF
+ * takes, `wmem_max`, before it doubles it; and the least it leaves, Linux's
  * SOCK_MIN_SNDBUF. */
 #define SOCK_SNDBUF_DEFAULT 212992
-#define SOCK_SNDBUF_STREAM  16384
 #define SOCK_SNDBUF_MAX     212992
 #define SOCK_SNDBUF_MIN     4608
 

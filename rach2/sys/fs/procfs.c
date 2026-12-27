@@ -7394,9 +7394,9 @@ static int procfs_gen_netunix(struct procfs_text *t)
  * Render /proc/net/sockstat: the sockets in use, counted as Linux counts
  * them, which `ss -s` reads.
  *
- * `mem` is in pages: for TCP the control blocks and their receive rings, and
- * for UDP the datagrams queued to be read. Fragments are dropped on arrival,
- * so none is ever held.
+ * `mem` is in pages: for TCP the connections' buffers, which `tcp_mem` bounds,
+ * and for UDP the datagrams queued to be read. Fragments are dropped on
+ * arrival, so none is ever held.
  */
 static int procfs_gen_netsockstat(struct procfs_text *t)
 {
@@ -7425,7 +7425,7 @@ static int procfs_gen_netsockstat(struct procfs_text *t)
     ap_str(t, " alloc ");
     ap_int(t, tc.alloc);
     ap_str(t, " mem ");
-    ap_u32(t, (tc.bytes + PAGE_SIZE - 1) / PAGE_SIZE);
+    ap_u32(t, tcp_mem_pages());
     ap_str(t, "\nUDP: inuse ");
     ap_int(t, udp);
     ap_str(t, " mem ");
@@ -7526,15 +7526,16 @@ static int procfs_gen_netsnmp(struct procfs_text *t)
 /**
  * Render /proc/net/netstat: of the TcpExt counters Linux keeps, the ones this
  * stack has (`net_mib`), a line of names and a line of values, in Linux's
- * order, which `nstat` reads by name: the segments of data received again
- * whole, the fast recoveries without SACK and with it and the segments they
- * sent again, the retransmission timeouts, the connections ended by data no
- * program will read, by a close with data unread and by the timeouts, the
- * segments dropped while a call had their socket, the
- * connections that skipped TIME_WAIT for a full table of them, the challenge
- * acknowledgements and SYNs challenged, the SYNs and SYN-ACKs sent again, the
- * answers to unacceptable segments held back, the keepalive probes, and the
- * probes of a larger segment lost and taken. Of the IpExt counters,
+ * order, which `nstat` reads by name: the segments whose data was dropped for
+ * want of memory, the segments of data received again whole, the fast
+ * recoveries without SACK and with it and the segments they sent again, the
+ * retransmission timeouts, the connections ended by data no program will read,
+ * by a close with data unread and by the timeouts, the times the connections'
+ * buffers came to hold much memory, the segments dropped while a call had their
+ * socket, the connections that skipped TIME_WAIT for a full table of them, the
+ * challenge acknowledgements and SYNs challenged, the SYNs and SYN-ACKs sent
+ * again, the answers to unacceptable segments held back, the keepalive probes,
+ * and the probes of a larger segment lost and taken. Of the IpExt counters,
  * InNoRoutes, the datagrams this machine had no route to forward by.
  */
 static int procfs_gen_netnetstat(struct procfs_text *t)
@@ -7543,15 +7544,18 @@ static int procfs_gen_netnetstat(struct procfs_text *t)
     const struct net_counts *m = &sum;
 
     net_mib_read(&sum);
-    ap_str(t, "TcpExt: DelayedACKLost TCPRenoRecovery TCPSackRecovery TCPFastRetrans "
-              "TCPTimeouts TCPAbortOnData TCPAbortOnClose "
-              "TCPAbortOnTimeout TCPBacklogDrop TCPTimeWaitOverflow TCPChallengeACK "
-              "TCPSYNChallenge "
-              "TCPSynRetrans TCPACKSkippedSynRecv "
-              "TCPACKSkippedSeq TCPACKSkippedTimeWait TCPACKSkippedChallenge TCPKeepAlive "
-              "TCPMTUPFail "
-              "TCPMTUPSuccess\n"
-              "TcpExt:");
+    ap_str(
+        t,
+        "TcpExt: RcvPruned DelayedACKLost TCPRenoRecovery TCPSackRecovery TCPFastRetrans "
+        "TCPTimeouts TCPAbortOnData TCPAbortOnClose "
+        "TCPAbortOnTimeout TCPMemoryPressures TCPBacklogDrop TCPTimeWaitOverflow TCPChallengeACK "
+        "TCPSYNChallenge "
+        "TCPSynRetrans TCPACKSkippedSynRecv "
+        "TCPACKSkippedSeq TCPACKSkippedTimeWait TCPACKSkippedChallenge TCPKeepAlive "
+        "TCPMTUPFail "
+        "TCPMTUPSuccess\n"
+        "TcpExt:");
+    ap_mib(t, m->tcp_rcv_pruned);
     ap_mib(t, m->tcp_delayed_ack_lost);
     ap_mib(t, m->tcp_reno_recovery);
     ap_mib(t, m->tcp_sack_recovery);
@@ -7560,6 +7564,7 @@ static int procfs_gen_netnetstat(struct procfs_text *t)
     ap_mib(t, m->tcp_abort_on_data);
     ap_mib(t, m->tcp_abort_on_close);
     ap_mib(t, m->tcp_abort_on_timeout);
+    ap_mib(t, m->tcp_memory_pressures);
     ap_mib(t, m->tcp_backlog_drop);
     ap_mib(t, m->tcp_time_wait_overflow);
     ap_mib(t, m->tcp_challenge_ack);
@@ -11875,6 +11880,7 @@ static const struct {
     {SYNTH_SYS_OVERCOMMIT_MEMORY, &vm_overcommit_memory, SYSCTL_INT, 0, 2},
     {SYNTH_SYS_SWAPPINESS, &vm_swappiness, SYSCTL_INT, 0, 200},
     {SYNTH_SYS_PAGE_CLUSTER, &vm_page_cluster, SYSCTL_INT, 0, 31},
+    {SYNTH_SYS_TCP_MODERATE_RCVBUF, &tcp_moderate_rcvbuf, SYSCTL_UINT, 0, 255},
     {SYNTH_SYS_OVERFLOWGID, &ns_overflowgid, SYSCTL_INT, 0, 65535},
     {SYNTH_SYS_OVERFLOWUID, &ns_overflowuid, SYSCTL_INT, 0, 65535},
     {SYNTH_SYS_NR_OPEN, &fd_nr_open, SYSCTL_UINT, FD_NR_OPEN_MIN, FD_NR_OPEN_MAX},
@@ -12308,6 +12314,30 @@ static void boot_id_get(uint8_t out[16])
     spin_unlock_irqrestore(&lock, flags);
 }
 
+/** The numbers of net/ipv4/tcp_rmem or tcp_wmem, `entry`, or NULL for another
+ * file. */
+static int *sysctl_tcp_sizes(int entry)
+{
+    return entry == SYNTH_SYS_TCP_RMEM ? tcp_rmem : entry == SYNTH_SYS_TCP_WMEM ? tcp_wmem : NULL;
+}
+
+/** Append the three numbers of net/ipv4/tcp_rmem, tcp_wmem or tcp_mem, `entry`,
+ * with a tab between two, to `t`: 1, or 0 for another file. */
+static int sysctl_tcp_text(struct procfs_text *t, int entry)
+{
+    const int *sizes = sysctl_tcp_sizes(entry);
+    int i;
+
+    if (!sizes && entry != SYNTH_SYS_TCP_MEM) {
+        return 0;
+    }
+    for (i = 0; i < 3; i++) {
+        ap_ulong(t, sizes ? (unsigned long)sizes[i] : tcp_mem[i]);
+        ap_ch(t, i < 2 ? '\t' : '\n');
+    }
+    return 1;
+}
+
 /**
  * The text a read of the /proc/sys file `entry` gives, appended to `t`. A
  * value is a word, read once, or has a lock of its own, as the settings of the
@@ -12336,7 +12366,8 @@ static int procfs_sysctl_text(struct procfs_text *t, int entry, struct userns *u
     if (sysctl_ipv4_text(t, entry, &rc)) {
         return rc;
     }
-    if (sysctl_def_text(t, entry, uns) || sysctl_ns_text(t, entry, uns)) {
+    if (sysctl_def_text(t, entry, uns) || sysctl_ns_text(t, entry, uns) ||
+        sysctl_tcp_text(t, entry)) {
         return 0;
     } else if (entry >= SYNTH_SYS_WATCHDOG && entry <= SYNTH_SYS_NMI_WATCHDOG) {
         ap_int(t, watchdog_sysctl_value(entry - SYNTH_SYS_WATCHDOG));
@@ -12418,7 +12449,7 @@ static int sysctl_numeric(int entry)
  * `entry`, SYSCTL_INT, SYSCTL_UINT or SYSCTL_ULONG: a row's of
  * `sysctl_ints`; `proc_doulongvec_minmax` for fs/file-max, the pipe page
  * limits, vm's byte counts, user/max_mnt_namespaces and the hung-task
- * timeout and interval (`proc_dohung_task_timeout_secs`);
+ * timeout and interval (`proc_dohung_task_timeout_secs`), and net/ipv4/tcp_mem;
  * `proc_dopipe_max_size`, which is `proc_douintvec`'s, for
  * fs/pipe-max-size; `proc_douintvec_minmax` for net/ipv6/conf's
  * ra_defrtr_metric; and `proc_dointvec` or its `_minmax` for every other.
@@ -12445,6 +12476,7 @@ static int sysctl_kind(int entry)
     case SYNTH_SYS_MAX_MNT_NAMESPACES:
     case SYNTH_SYS_HUNG_TASK_TIMEOUT:
     case SYNTH_SYS_HUNG_TASK_INTERVAL:
+    case SYNTH_SYS_TCP_MEM:
         return SYSCTL_ULONG;
     case SYNTH_SYS_PIPE_MAX_SIZE:
         return SYSCTL_UINT;
@@ -12845,6 +12877,41 @@ static int sysctl_port_range_store(const char *text, uint32_t n, uint32_t *at)
 }
 
 /**
+ * Store the numbers written to net/ipv4/tcp_rmem, tcp_wmem or tcp_mem, `entry`,
+ * the text of `n` bytes at `text` from `*at`, as Linux's `proc_dointvec_minmax`
+ * and, for tcp_mem, `proc_doulongvec_minmax` take them: up to three, each
+ * stored as it is read, the first two files' from 1 to INT_MAX. `*at` is left
+ * past the last number read. Returns 0, or -EINVAL, which keeps the numbers
+ * stored before.
+ */
+static int sysctl_tcp_store(int entry, const char *text, uint32_t n, uint32_t *at)
+{
+    int *sizes = sysctl_tcp_sizes(entry);
+    unsigned long mag;
+    int i, neg, rc;
+
+    for (i = 0; i < 3; i++) {
+        sysctl_skip(text, n, at);
+        if (*at == n) {
+            break;
+        }
+        rc = sysctl_get_long(text, n, at, &mag, &neg);
+        if (rc != 0) {
+            return rc;
+        }
+        if (neg || (sizes && (mag < 1ul || mag > 0x7FFFFFFFul))) {
+            return -EINVAL;
+        }
+        if (sizes) {
+            sizes[i] = (int)mag;
+        } else {
+            tcp_mem[i] = mag;
+        }
+    }
+    return i == 0 ? -EINVAL : 0;
+}
+
+/**
  * Write the numeric /proc/sys file `entry` through `e`, `count` bytes at
  * `buf`, as Linux 6.12's handler of the file takes them.
  *
@@ -12853,9 +12920,9 @@ static int sysctl_port_range_store(const char *text, uint32_t n, uint32_t *at)
  * SYSCTL_WRITE_MAX bytes are read: spaces, which must not be all of them;
  * a number (`sysctl_get_long`), stored as the file's handler stores it
  * (`sysctl_num_store`), a file of user in the descriptor's user namespace,
- * or ip_local_port_range's one or two (`sysctl_port_range_store`); and the
- * spaces after it, while whatever follows
- * them is left. A SYSCTL_UINT file then returns `count` and leaves the
+ * ip_local_port_range's one or two (`sysctl_port_range_store`), or up to three
+ * of TCP's memory (`sysctl_tcp_store`); and the spaces after it, while whatever
+ * follows them is left. A SYSCTL_UINT file then returns `count` and leaves the
  * offset where it was (`do_proc_douintvec_w`), so that each write on one
  * descriptor is read from offset 0; any other returns the bytes up to the
  * end of the spaces after the number, and every byte past those read, and
@@ -12887,6 +12954,8 @@ static int32_t sysctl_num_write(fd_entry_t *e, int entry, const char __user *buf
     sysctl_skip(text, n, &at);
     if (entry == SYNTH_SYS_IP_LOCAL_PORT_RANGE) {
         rc = sysctl_port_range_store(text, n, &at);
+    } else if (sysctl_tcp_sizes(entry) || entry == SYNTH_SYS_TCP_MEM) {
+        rc = sysctl_tcp_store(entry, text, n, &at);
     } else {
         rc = at == n ? -EINVAL : sysctl_get_long(text, n, &at, &mag, &neg);
         if (rc == 0) {
