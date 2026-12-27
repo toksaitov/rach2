@@ -23072,13 +23072,15 @@ static int32_t rename_presence(const struct vfs_ref *opar, const char *oleaf,
 
 /**
  * Whether `oleaf` in `opar` and `nleaf` in `npar`, on one mount, are names of
- * one node: 1, or 0 when they are not or either is missing, as Linux's
- * `vfs_rename` does nothing for a source that is its own target.
+ * one node, or on a type with hard links, which may have a node for each name,
+ * of one inode number: 1, or 0 when they are not or either is missing, as
+ * Linux's `vfs_rename` does nothing for a source that is its own target.
  */
 static int rename_same_node(const struct vfs_ref *opar, const char *oleaf,
                             const struct vfs_ref *npar, const char *nleaf)
 {
     const struct vfs_ops *ops = opar->mnt->type->ops;
+    uint64_t of, nf;
     void *a, *b;
     int same = 0;
 
@@ -23086,7 +23088,8 @@ static int rename_same_node(const struct vfs_ref *opar, const char *oleaf,
         return 0;
     }
     if (ops->lookup(npar->mnt, npar->node, nleaf, &b) == 0) {
-        same = a == b;
+        same = a == b || (ops->link && vfs_node_ino(opar->mnt, a, &of) == 0 &&
+                          vfs_node_ino(npar->mnt, b, &nf) == 0 && of == nf);
         if (ops->put) {
             ops->put(npar->mnt, b);
         }
@@ -23215,30 +23218,36 @@ static int32_t rename_mounted_names(const struct vfs_ref *opar, const char *olea
     return rc;
 }
 
-/** The refusal of a rename when either of its names is a mount point, in the
+/** The answer of a rename when either of its names is a mount point, in the
  * order of Linux's `do_renameat2` and `vfs_rename` (fs/namei.c), which come to
- * the mount last: `rename_presence`'s -ENOENT or -EEXIST; the removal rules
- * for both names (`rename_removal`); but under RENAME_EXCHANGE -EISDIR or
- * -ENOTDIR for a new name of another kind than the old one; and -EBUSY. Or the
- * locks' error. */
+ * the mount last: `rename_presence`'s -ENOENT or -EEXIST; 0 for two names of
+ * one file, which change nothing, but for a path with a `slash` at its end and
+ * on a read-only mount; the removal rules for both names (`rename_removal`);
+ * but under RENAME_EXCHANGE -EISDIR or -ENOTDIR for a new name of another kind
+ * than the old one; and -EBUSY. Or the locks' error. */
 static int32_t rename_on_mount(const struct vfs_ref *opar, const char *oleaf,
-                               const struct vfs_ref *npar, const char *nleaf, int flags)
+                               const struct vfs_ref *npar, const char *nleaf, int flags, int slash)
 {
     struct vfs_rename_hold h;
     int32_t rc;
-    int is_dir, onto;
+    int is_dir, onto, same;
 
     rc = vfs_rename_lock(opar, oleaf, npar, nleaf, &h);
     if (rc != 0) {
         return rc;
     }
     rc = rename_presence(opar, oleaf, npar, nleaf, flags);
-    if (rc == 0) {
+    same = rc == 0 && !slash && !vfs_mount_rdonly(opar->mnt) &&
+           rename_same_node(opar, oleaf, npar, nleaf);
+    if (rc == 0 && !same) {
         rc = rename_removal(opar, oleaf, npar, nleaf);
     }
     is_dir = rc == 0 ? mount_point_is_dir(opar, oleaf) : rc;
     onto = is_dir >= 0 ? mount_point_is_dir(npar, nleaf) : is_dir;
     vfs_rename_unlock(&h);
+    if (is_dir < 0 || same) {
+        return is_dir < 0 ? is_dir : 0;
+    }
     if (onto < 0 && onto != -ENOENT) {
         return onto;
     }
@@ -23293,7 +23302,7 @@ static int32_t rename_in(const struct name_walk *from, const struct name_walk *t
     rc = vfs_leaf_mount_held(opar->mnt, opar->node, from->leaf, &moved);
     rc = rc == 0 ? vfs_leaf_mount_held(npar->mnt, npar->node, to->leaf, &covered) : rc;
     if (rc > 0) {
-        rc = rename_on_mount(opar, from->leaf, npar, to->leaf, flags);
+        rc = rename_on_mount(opar, from->leaf, npar, to->leaf, flags, slash);
     } else if (rc == 0) {
         vfs_name_lock_changes(opar->mnt);
         rc = rename_mounted_names(opar, from->leaf, npar, to->leaf, flags, slash, &from->st);
