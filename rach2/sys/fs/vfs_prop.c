@@ -304,10 +304,12 @@ static const char *inner_root(const struct vfs_mount *m)
 
 /** Put the place of `at` on the mount `r`, which shows the same file
  * system, in `*covered` and `*path`: 1, 0 when `r` does not show it, or
- * -ENOMEM. */
+ * -ENOMEM. The path of a place on a mount of the tree that moves begins with
+ * the place that mount is to have (`places_make`). */
 static int spot_on(const struct spot *at, struct vfs_mount *r, void **covered, const char **path)
 {
     const char *front = inner_root(r), *rest = at->inner;
+    const char *root = r->place_next ? r->place_next : r->covered_path;
     char *place;
     uint32_t n;
 
@@ -319,12 +321,12 @@ static int spot_on(const struct spot *at, struct vfs_mount *r, void **covered, c
         return 0;
     }
     *covered = !*rest ? r->root : r->type->ops->lookup_rest ? NULL : at->covered;
-    n = vfs_place_len(r);
+    n = root[1] == '\0' ? 0 : (uint32_t)k_strlen(root);
     place = kmalloc(n + 1);
     if (!place) {
         return -ENOMEM;
     }
-    k_memcpy(place, r->covered_path, n);
+    k_memcpy(place, root, n);
     place[n] = '\0';
     *path = vfs_text_join(place, rest);
     kfree(place);
@@ -353,28 +355,38 @@ static int ns_full(const struct vfs_mount *m)
  * `trees` from the tree attached. */
 struct spread {
     struct spot at;
-    struct vfs_mount *top; /* the tree attached, linked through `tree_next` */
+    struct vfs_mount *fresh; /* the tree attached, when it was detached, else NULL */
     struct vfs_mount *last;
     struct userns *owner; /* the caller's mount namespace's */
 };
 
 /**
- * Whether `r` is a mount of the tree `top` that a spread attaches, which
- * receives no copy of itself: a tree moved from a detached one, as
- * open_tree(2) gives it, is a peer of the mount it was copied from, which
- * may be in the group of its new parent. Linux leaves such a tree out of
- * the spread, being in no namespace until it is attached (`IS_MNT_NEW`).
+ * Whether `r` is a mount of the detached tree that `sp` attaches, which
+ * receives no copy of itself: such a tree, as open_tree(2) gives it, is a peer
+ * of the mount it was copied from, which may be in the group of its new parent,
+ * and Linux passes nothing on to a mount of a namespace without a process
+ * (`need_secondary`, fs/pnode.c). A mount of a tree that moves within a
+ * namespace receives its copy.
  */
-static int of_tree(const struct vfs_mount *top, const struct vfs_mount *r)
+static int of_fresh(const struct spread *sp, const struct vfs_mount *r)
 {
     const struct vfs_mount *t;
 
-    for (t = top; t; t = t->tree_next) {
+    for (t = sp->fresh; t; t = t->tree_next) {
         if (t == r) {
             return 1;
         }
     }
     return 0;
+}
+
+/** Whether `r` was shared before the attachment under way, which has put the
+ * mounts of its own tree in groups by now (`tree_share`). Linux marks those
+ * shared once the copies are made (`attach_recursive_mnt`, fs/namespace.c), so
+ * that a copy on one of them that only received is no shared one. */
+static int was_shared(const struct vfs_mount *r)
+{
+    return r->group && r->mark != MARK_GROUP;
 }
 
 /** The place of `c` in the tree `src` when that tree is put at `path`. */
@@ -389,11 +401,11 @@ static const char *twin_place(const struct vfs_mount *src, const struct vfs_moun
 /**
  * Copy the tree `src` onto the mount `r` at the spread's place: peers of the
  * mounts of `src` or, with `slave`, mounts that receive from them, each in a
- * new group when `r` is shared. `*made` has the copy, or NULL when `r` does
- * not show the place or is in a detached tree, which receives nothing, as
- * on Linux, until it has a place. A copy into a namespace of another user
- * namespace cannot be taken apart there (`locked`). 0, -ENOMEM, or -ENOSPC
- * for a namespace with too many mounts.
+ * new group when `r` was shared (`was_shared`). `*made` has the copy, or NULL
+ * when `r` does not show the place or is in a detached tree, which receives
+ * nothing, as on Linux, until it has a place. A copy into a namespace of
+ * another user namespace cannot be taken apart there (`locked`). 0, -ENOMEM,
+ * or -ENOSPC for a namespace with too many mounts.
  */
 static int tree_copy(struct spread *sp, struct vfs_mount *src, struct vfs_mount *r, int slave,
                      struct vfs_mount **made)
@@ -433,7 +445,7 @@ static int tree_copy(struct spread *sp, struct vfs_mount *src, struct vfs_mount 
         if (slave) {
             n->master = s->group;
             n->group = 0;
-            if (r->group && group_new(n) != 0) {
+            if (was_shared(r) && group_new(n) != 0) {
                 break;
             }
         }
@@ -452,14 +464,16 @@ struct level {
     struct vfs_mount *from;
 };
 
-/** Whether `r`, a mount in use in a group, is the first of it in the
- * table. */
-static int group_first(const struct vfs_mount *r)
+/** Whether `r`, a mount in use in a group, is the first of it in the table that
+ * may receive from the spread `sp`. */
+static int group_first(const struct spread *sp, const struct vfs_mount *r)
 {
     int i;
 
     for (i = 0; vfs_mount_at(i) != r; i++) {
-        if (in_use(vfs_mount_at(i)) && vfs_mount_at(i)->group == r->group) {
+        const struct vfs_mount *c = vfs_mount_at(i);
+
+        if (in_use(c) && c->group == r->group && !of_fresh(sp, c)) {
             return 0;
         }
     }
@@ -479,7 +493,7 @@ static int level_peers(struct spread *sp, uint32_t group, struct vfs_mount *from
     for (i = 0; rc == 0 && i < n; i++) {
         struct vfs_mount *r = vfs_mount_at(i), *made;
 
-        if (!in_use(r) || r->group != group || r == sp->at.parent || of_tree(sp->top, r)) {
+        if (!in_use(r) || r->group != group || r == sp->at.parent || of_fresh(sp, r)) {
             continue;
         }
         rc = tree_copy(sp, *first, r, slave && *first == from, &made);
@@ -500,12 +514,12 @@ static int level_slaves(struct spread *sp, struct level *lv, struct level **tail
         struct vfs_mount *r = vfs_mount_at(i), *made;
         struct level *next;
 
-        if (!in_use(r) || r->master != lv->group || of_tree(sp->top, r)) {
+        if (!in_use(r) || r->master != lv->group || of_fresh(sp, r)) {
             continue;
         }
-        if (!r->group) {
+        if (!was_shared(r)) {
             rc = tree_copy(sp, lv->from, r, 1, &made);
-        } else if (group_first(r)) {
+        } else if (group_first(sp, r)) {
             next = kzalloc(sizeof(*next));
             if (!next) {
                 return -ENOMEM;
@@ -547,10 +561,11 @@ static int tree_spread(struct spread *sp, struct vfs_mount *top)
 }
 
 /** Copy the tree `top`, gathered or just made, wherever what is mounted at
- * the place `path` of `parent` belongs too. The copies are linked after
- * `top` through `trees`. 0, or the error of `tree_copy`. */
+ * the place `path` of `parent` belongs too, but with `fresh`, for a tree that
+ * was detached, onto none of its own mounts. The copies are linked after `top`
+ * through `trees`. 0, or the error of `tree_copy`. */
 static int spread_from(struct vfs_mount *top, struct vfs_mount *parent, void *covered,
-                       const char *path)
+                       const char *path, int fresh)
 {
     struct spread sp;
     int rc;
@@ -568,7 +583,7 @@ static int spread_from(struct vfs_mount *top, struct vfs_mount *parent, void *co
     sp.at.parent = parent;
     sp.at.covered = covered;
     sp.at.path = path;
-    sp.top = top;
+    sp.fresh = fresh ? top : NULL;
     sp.at.inner = vfs_text_join(inner_root(parent), path + vfs_place_len(parent));
     sp.last = top;
     sp.owner = mntns_owner(proc_mntns(current_proc));
@@ -641,7 +656,7 @@ void vfs_tree_drop(struct vfs_mount *top)
 
 int vfs_tree_join(struct vfs_mount *top)
 {
-    int rc = spread_from(top, top->parent, top->covered, top->covered_path);
+    int rc = spread_from(top, top->parent, top->covered, top->covered_path, 0);
 
     if (rc != 0) {
         vfs_tree_drop(top);
@@ -937,7 +952,7 @@ int vfs_tree_move(struct vfs_mount *m, struct vfs_mount *parent, void *covered, 
 {
     const char *place = vfs_text_copy(m->covered_path);
     uint32_t id = (uint32_t)vfs_mount_ns_id(m);
-    int rc;
+    int rc, fresh = vfs_mount_detached(m);
 
     tree_gather(m, NULL, 0);
     rc = place ? places_make(m, path) : -ENOMEM;
@@ -947,7 +962,7 @@ int vfs_tree_move(struct vfs_mount *m, struct vfs_mount *parent, void *covered, 
         rc = tree_view(m, (uint32_t)vfs_mount_ns_id(parent));
     }
     if (rc == 0) {
-        rc = spread_from(m, parent, covered, path);
+        rc = spread_from(m, parent, covered, path, fresh);
     }
     if (rc != 0) {
         (void)tree_view(m, id);

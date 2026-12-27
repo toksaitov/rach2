@@ -951,8 +951,6 @@ One stays as it is, since Linux does the same harm there and only a person's own
 
 Another stays too: in a control group at its `memory.max` that may not swap, a program with several threads can be ended when almost no page is left for files. Linux does the same: a program that takes 16 MiB but for a few pages and whose threads then read 16 MiB of a file twice was ended on Linux 6.18 in 6 of 36 tries with 8, 16 or 24 pages left, here in 1 of 36 on x86-64 and in 6 of 36 on i686, and on neither in 48 tries with 40 pages or more ([the program](call-refused/threads.c)).
 
-A difference in the mounts stays, in which no harm was seen: when a tree of mounts is moved inside one mount namespace to a mount that passes its mounts on to the moved one, Linux puts a copy on the moved mount as well, and Rach2 leaves that copy out. It parted 2 of 900 random series of 36 turns.
-
 Differences in the walk of a path stay too, none of which lets a program reach a folder that Linux 6.18 keeps from it, by 22 lines of starts and events that were run on both: `chroot` moves a working folder outside the new root into it, where Linux leaves it outside; a relative path that reaches 4096 bytes once joined to its start is ENAMETOOLONG; `O_TMPFILE` in a removed folder is ENOENT; and a few calls answer another errno than Linux's for a path that both refuse.
 
 Two more are in comments of the kernel alone, `d217aa5248`. What the installed system has open besides, not found by this review, is in the record of the fix-up, [2026-12-23-leftovers.md](../fixups/2026-12-23-leftovers.md).

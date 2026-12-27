@@ -7524,6 +7524,7 @@
         {"assertion_id": "unmount-flags", "checks": "UMOUNT_NOFOLLOW refuses a symbolic link's target with EINVAL, MNT_FORCE unmounts, and an unknown flag is EINVAL", "source": "program"},
         {"assertion_id": "move", "checks": "MS_MOVE carries a tree to another place, with its open files and working directories", "source": "program"},
         {"assertion_id": "move-shared", "checks": "a tree moved into a shared mount is copied to its peers", "source": "program"},
+        {"assertion_id": "move-peer", "checks": "a mount moved onto its peer has a copy of itself on it, and one that only receives has a copy that only receives", "source": "program"},
         {"assertion_id": "move-refused", "checks": "a move out of a shared parent, below itself, of a place that is no mount, or of an unbindable tree into a shared mount is refused", "source": "program"},
         {"assertion_id": "move-root", "checks": "a root moved over / is the namespace's new root", "source": "program"},
         {"assertion_id": "namespace", "checks": "a new mount namespace's copies are peers of shared mounts and receive what they receive", "source": "program"},

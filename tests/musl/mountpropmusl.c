@@ -40,11 +40,11 @@ extern char **environ;
 
 /* The assertions, a check each, in the order the program makes them. */
 static const char *const assertion_id[] = {
-    "private",         "shared",        "slave",          "slave-shared",  "unbindable",
-    "late-bind",       "propagate-off", "unmount-passed", "unmount-busy",  "unmount-lazy",
-    "unmount-covered", "unmount-below", "bound-base",     "unmount-flags", "move",
-    "move-shared",     "move-refused",  "move-root",      "namespace",     "user-namespace",
-    "locked-copies",   "pivot-refused", "argument-errors"};
+    "private",         "shared",        "slave",          "slave-shared",   "unbindable",
+    "late-bind",       "propagate-off", "unmount-passed", "unmount-busy",   "unmount-lazy",
+    "unmount-covered", "unmount-below", "bound-base",     "unmount-flags",  "move",
+    "move-shared",     "move-peer",     "move-refused",   "move-root",      "namespace",
+    "user-namespace",  "locked-copies", "pivot-refused",  "argument-errors"};
 
 /** Report one failed check, end the report there, and return 1. */
 static int fail(const char *what)
@@ -428,6 +428,30 @@ static int check_move_shared(void)
     return 0;
 }
 
+/** A mount moved onto its peer has a copy of itself on it, as the peers that
+ * stay where they are, and one that only receives has a copy that only
+ * receives. */
+static int check_move_peer(void)
+{
+    if (fresh() != 0 || change(TOP "/a", MS_SHARED) != 0 || bind_on(TOP "/a", TOP "/b", 0) != 0 ||
+        bind_on(TOP "/a", TOP "/c", 0) != 0 ||
+        mount(TOP "/b", TOP "/a/x", NULL, MS_MOVE, NULL) != 0 || mounted(TOP "/b") ||
+        !mounted(TOP "/a/x/x") || mounted(TOP "/a/x/x/x") || !mounted(TOP "/c/x") ||
+        mounted(TOP "/c/x/x") || group_of(TOP "/a/x/x", "shared:") <= 0 ||
+        group_of(TOP "/a/x/x", "shared:") != group_of(TOP "/a", "shared:")) {
+        return fail("move-peer");
+    }
+    if (fresh() != 0 || change(TOP "/a", MS_SHARED) != 0 || bind_on(TOP "/a", TOP "/b", 0) != 0 ||
+        change(TOP "/b", MS_SLAVE) != 0 || mount(TOP "/b", TOP "/a/x", NULL, MS_MOVE, NULL) != 0 ||
+        !mounted(TOP "/a/x/x") || group_of(TOP "/a/x", "shared:") <= 0 ||
+        group_of(TOP "/a/x/x", "shared:") != 0 ||
+        group_of(TOP "/a/x/x", "master:") != group_of(TOP "/a/x", "shared:")) {
+        return fail("move-peer");
+    }
+    report_held();
+    return 0;
+}
+
 /** The moves Linux refuses. */
 static int check_move_refused(void)
 {
@@ -445,7 +469,7 @@ static int check_move_refused(void)
 /** MS_MOVE within the namespace. */
 static int moves(void)
 {
-    return check_move() || check_move_shared() || check_move_refused();
+    return check_move() || check_move_shared() || check_move_peer() || check_move_refused();
 }
 
 /** Wait for the child `pid`: whether it exited with 0. */
