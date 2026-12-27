@@ -62,6 +62,7 @@ static const struct sole {
       {"transport", "fuse: descriptor passing, owner gate and interprocess I/O passed"},
       {"control-abort", "fuse: descriptor passing, owner gate and interprocess I/O passed"},
       {"signals", "fuse: signals to clients that wait passed"},
+      {"aborted-open", "fuse: an open whose look-up a forced unmount ends passed"},
       {"fuseblk", "fuse: fuseblk sends DESTROY at the unmount"},
       {"outlast", "fuse: a look-up that outlasts an unmount ends the mount"},
       {"default-permissions", "fuse: an ordinary user's mount with default_permissions passed"},

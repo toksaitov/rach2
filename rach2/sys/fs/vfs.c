@@ -3890,10 +3890,20 @@ static int walk_lookup_big(struct walk *w, const char *comp, void **found)
                : dcache_lookup(base, w->cur.node, comp, found);
 }
 
+/** Whether `rc` is the error of a request to a server that an abort ended, as a
+ * forced unmount does, which is the walk's answer whatever has changed since:
+ * that unmount is itself a change, and a second walk would take the path to
+ * what the mount covered. Linux walks again for no error of a lookup but
+ * -ESTALE (`do_filp_open`, fs/namei.c). */
+static __inline__ int walk_aborted(int rc)
+{
+    return rc == -ECONNABORTED;
+}
+
 /** Look the name `comp` up where the walk stands, `walk_lookup_free` or
  * `walk_lookup_big`, with the walk gate's WALK_GATE_LOOKUP after it. In
  * WALK_BIG the answer is used only when nothing changed while the type
- * slept. */
+ * slept, or for an aborted request (`walk_aborted`). */
 static int walk_lookup(struct walk *w, const char *comp, void **found)
 {
     int rc =
@@ -3902,7 +3912,7 @@ static int walk_lookup(struct walk *w, const char *comp, void **found)
     if (rc == WALK_AGAIN || walk_event(w, rc == 0 ? *found : NULL, WALK_GATE_LOOKUP) != 0) {
         return WALK_AGAIN;
     }
-    if (w->mode == WALK_BIG && !walk_seen_calm(w->seen)) {
+    if (w->mode == WALK_BIG && !walk_aborted(rc) && !walk_seen_calm(w->seen)) {
         if (rc == 0) {
             walk_put(w, w->cur.mnt, *found);
         }
@@ -5116,7 +5126,8 @@ static void walk_close(struct walk *w, int answered)
  * in `w->cur`, held and its mount entered, and with `w->missing` for a missing
  * name; a negative errno; or WALK_AGAIN with nothing held, when something the
  * walk has read has changed or it could not go on. Each answer is checked and
- * leaves its stamp with the thread (`walk_answer`). May sleep.
+ * leaves its stamp with the thread (`walk_answer`), but the error of an aborted
+ * request, which stands unchecked (`walk_aborted`). May sleep.
  */
 static int walk_run(struct walk *w, const struct vfs_ref *start, const char *path, int big)
 {
@@ -5134,7 +5145,7 @@ static int walk_run(struct walk *w, const struct vfs_ref *start, const char *pat
     }
     rc = rc != 0 ? rc : walk_path(w);
     rc = rc != 0 ? rc : walk_end(w);
-    if (rc < 0 && (w->down || !walk_answer(w->seen))) {
+    if (rc < 0 && !walk_aborted(rc) && (w->down || !walk_answer(w->seen))) {
         rc = WALK_AGAIN;
     }
     if (rc != WALK_AGAIN) {
@@ -5194,20 +5205,20 @@ int vfs_walk_begin(struct walk_seen *seen)
  * crossed, as Linux crosses none there.
  *
  * Each attempt reads the root anew and notes the count of whatever else it
- * reads (`struct walk_seen`), and its answer, an error too, stands only while
- * none of it has changed: a mount, a name it came through, a chroot or chdir,
- * or a change of /dev or /sys. The first attempt asks of its own path alone, so
- * that no change elsewhere sends it round. When a change on its path did, or it
- * must read what no count tells of, a `..` above its start or more than
- * WALK_SEEN_NAMES names, or the caller's last stamp no longer held
- * (`vfs_stamp_failed`), the next begins in WALK_BIG, once no change is under
- * way anywhere, and asks the one sequence, as Linux's walk goes again with
- * references and then under `rename_lock`'s. The two take turns while each
- * loses, which the walk gate counts as WALK_GATE_RESTART, and a walk that loses
- * often keeps the changes of names back (`vfs_seq_lost`). The stamp of the
- * attempt that finishes, with a node or an error, is left with the thread
- * (`vfs_stamp_set`) for the call that consumes the answer, as a creation
- * consumes a missing name.
+ * reads (`struct walk_seen`), and its answer, an error too but that of an
+ * aborted request (`walk_aborted`), stands only while none of it has changed: a
+ * mount, a name it came through, a chroot or chdir, or a change of /dev or
+ * /sys. The first attempt asks of its own path alone, so that no change
+ * elsewhere sends it round. When a change on its path did, or it must read what
+ * no count tells of, a `..` above its start or more than WALK_SEEN_NAMES names,
+ * or the caller's last stamp no longer held (`vfs_stamp_failed`), the next
+ * begins in WALK_BIG, once no change is under way anywhere, and asks the one
+ * sequence, as Linux's walk goes again with references and then under
+ * `rename_lock`'s. The two take turns while each loses, which the walk gate
+ * counts as WALK_GATE_RESTART, and a walk that loses often keeps the changes of
+ * names back (`vfs_seq_lost`). The stamp of the attempt that finishes, with a
+ * node or an error, is left with the thread (`vfs_stamp_set`) for the call that
+ * consumes the answer, as a creation consumes a missing name.
  *
  * The walk is bounded as Linux's is, by the links it follows: each one, a jump
  * through a link of /proc to its object or program among them, counts toward

@@ -278,9 +278,8 @@ static int tag_mounted(void)
  * The host's daemon goes: run.sh stops virtiofsd when it reads the line
  * VIRTIOFS STOP, and answers on the console once it has. A lookup then waits
  * for an answer that cannot come, and a forced unmount ends it with
- * ECONNABORTED, or EBUSY when the walk the abort disturbed is tried again on
- * the mount being unmounted. The unmount resets the device, and a new mount
- * either fails or waits for an INIT that cannot come until SIGKILL ends it.
+ * ECONNABORTED. The unmount resets the device, and a new mount either fails or
+ * waits for an INIT that cannot come until SIGKILL ends it.
  */
 static void daemon_goes(void)
 {
@@ -297,11 +296,8 @@ static void daemon_goes(void)
     wait_asleep(pid, "request_wait_answer", "the reader waits for the gone daemon");
     require(umount2(PLACE, MNT_FORCE) == 0 || errno == EBUSY, "a forced unmount");
     require(waitpid(pid, &status, 0) == pid, "wait for the reader");
-    if (!WIFEXITED(status) || (WEXITSTATUS(status) != ECONNABORTED &&
-                               WEXITSTATUS(status) != ENOTCONN && WEXITSTATUS(status) != EBUSY)) {
-        errno = WIFEXITED(status) ? WEXITSTATUS(status) : 0;
-        require(0, "the reader ended by the forced unmount");
-    }
+    errno = WIFEXITED(status) ? WEXITSTATUS(status) : 0;
+    require(errno == ECONNABORTED, "the reader ended by the forced unmount");
     require(umount(PLACE) == 0 || errno == EINVAL, "unmount after the daemon went");
     require(!tag_mounted(), "the share unmounted");
     pid = fork();

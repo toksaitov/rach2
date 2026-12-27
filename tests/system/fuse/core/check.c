@@ -23,6 +23,7 @@
 
 #define PLACE          "/f"
 #define CONTROL        "/ctl"
+#define ASIDE          "/aside"
 #define FUSE_TEST_NODE 2u
 
 void require(int ok, const char *name)
@@ -426,6 +427,20 @@ static void ended(pid_t pid, int code, const char *name)
     require(WIFEXITED(status) && WEXITSTATUS(status) == code, name);
 }
 
+/** Answer INIT on `fd` as a daemon that takes one request at a time. */
+static void negotiate(int fd)
+{
+    struct fuse_init_out version = {0};
+    struct fuse_in in = next(fd, FUSE_INIT, NULL);
+
+    version.major = FUSE_MAJOR;
+    version.minor = 19;
+    version.max_background = 1;
+    version.congestion_threshold = 1;
+    version.max_write = 4096;
+    respond(fd, &in, &version, 24);
+}
+
 /** With this process the daemon, which reads nothing until its clients wait,
  * signal one that waits for INIT, one for room in a queue of one request, and
  * one for an answer: each goes on, the daemon gets the INTERRUPT after the
@@ -433,8 +448,6 @@ static void ended(pid_t pid, int code, const char *name)
  * the request back. */
 static void signals_exercise(void)
 {
-    struct fuse_init_out version = {0};
-    struct fuse_in in;
     struct pollfd p;
     char options[80];
     int status, fd = open("/dev/fuse", O_RDWR);
@@ -445,13 +458,7 @@ static void signals_exercise(void)
     require(mount("signals", PLACE, "fuse", 0, options) == 0, "the signalled clients' mount");
     first = asker("fuse_wait_init");
     signal_waiter(first, "fuse_wait_init");
-    in = next(fd, FUSE_INIT, NULL);
-    version.major = FUSE_MAJOR;
-    version.minor = 19;
-    version.max_background = 1;
-    version.congestion_threshold = 1;
-    version.max_write = 4096;
-    respond(fd, &in, &version, 24);
+    negotiate(fd);
     while (!sleeps_in(first, "request_wait_answer")) {
         require(waitpid(first, &status, WNOHANG) == 0, "a signal before INIT ends no call");
     }
@@ -478,6 +485,67 @@ static void signals_exercise(void)
     dprintf(1, "fuse: signals to clients that wait passed\n");
 }
 
+/** Serve the root alone, write a byte to `told` for each look-up, which gets no
+ * answer, and exit when the connection has ended. */
+static void serve_silent(int fd, int told)
+{
+    union {
+        struct fuse_in in;
+        char wire[FUSE_MESSAGE_MAX];
+    } request;
+    struct fuse_attr_out out = {0};
+
+    negotiate(fd);
+    while (read(fd, request.wire, sizeof(request)) > 0) {
+        if (request.in.opcode == FUSE_GETATTR) {
+            attrs(&out.attr, request.in.nodeid);
+            respond(fd, &request.in, &out, sizeof(out));
+        } else if (request.in.opcode == FUSE_LOOKUP) {
+            require(write(told, "L", 1) == 1, "tell of a look-up");
+        }
+    }
+    require(errno == ENODEV, "the silent daemon saw the end");
+    _exit(0);
+}
+
+/** End the look-up of an open by a forced unmount of a bind of the mount, once
+ * the mount itself has left the open's path, which then leads to a file of the
+ * same name below it: the open is ECONNABORTED and does not walk again to that
+ * file. */
+static void aborted_exercise(void)
+{
+    char options[80], byte;
+    int below, told[2], fd = open("/dev/fuse", O_RDWR);
+    pid_t server, opener;
+
+    below = open(PLACE "/late", O_WRONLY | O_CREAT, 0644);
+    require(fd >= 0 && below >= 0 && close(below) == 0, "a file below the mount");
+    require(pipe(told) == 0 && mkdir(ASIDE, 0755) == 0, "a pipe and a place for a bind");
+    snprintf(options, sizeof(options), "fd=%d,rootmode=40000,user_id=0,group_id=0", fd);
+    require(mount("aborted", PLACE, "fuse", 0, options) == 0, "the aborted open's mount");
+    server = fork();
+    require(server >= 0, "fork a silent daemon");
+    if (server == 0) {
+        serve_silent(fd, told[1]);
+    }
+    require(close(fd) == 0 && mount(PLACE, ASIDE, NULL, MS_BIND, NULL) == 0, "bind the mount");
+    opener = fork();
+    require(opener >= 0, "fork an opener");
+    if (opener == 0) {
+        _exit(open(PLACE "/late", O_RDONLY) < 0 ? errno : 0);
+    }
+    require(read(told[0], &byte, 1) == 1, "the opener's look-up");
+    require(umount2(PLACE, MNT_DETACH) == 0, "take the mount from the opener's path");
+    require(umount2(ASIDE, MNT_FORCE) == 0 || errno == EBUSY, "a forced unmount of the bind");
+    ended(opener, ECONNABORTED, "an open whose look-up a forced unmount ends");
+    ended(server, 0, "the silent daemon ends");
+    require(umount(ASIDE) == 0 || errno == EINVAL, "unmount the bind");
+    require(close(told[0]) == 0 && close(told[1]) == 0 && unlink(PLACE "/late") == 0 &&
+                rmdir(ASIDE) == 0,
+            "end the aborted open's mount");
+    dprintf(1, "fuse: an open whose look-up a forced unmount ends passed\n");
+}
+
 /** Boot the test as init and power off when both teardown paths and both
  * policies of an ordinary user's mount pass. */
 int main(void)
@@ -491,6 +559,7 @@ int main(void)
     exercise(0);
     exercise(1);
     signals_exercise();
+    aborted_exercise();
     blk_exercise();
     blk_outlast();
     user_exercise(1);
