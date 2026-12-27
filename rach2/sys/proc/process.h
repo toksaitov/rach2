@@ -1057,6 +1057,10 @@ struct process {
      * a worker that no signal reaches, that has the kernel's rights and that
      * runs none of the submitter's work. */
     uint32_t device_io;
+    /* Above 0 while kswapd writes a dirty buffer back (fs/bcache.c's
+     * `scan_dirty`): a loop device's transfer that would wait for its file's
+     * lock or for memory then answers -EAGAIN (`loop_tries`). */
+    uint32_t device_try;
     /* The name of the function its last sleep began in, a static string,
      * set before each block: /proc/PID/wchan gives it while the thread is
      * PROC_BLOCKED, and reads nothing from it in any other state. */

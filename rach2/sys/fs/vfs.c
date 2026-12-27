@@ -6523,6 +6523,15 @@ static int type_writeback(struct vfs_mount *m, uint64_t before)
     return m->type->ops->writeback ? m->type->ops->writeback(m, before) : 0;
 }
 
+/** Whether the flusher leaves the volume on `dev` to its next turn: with no
+ * frame to be had, a volume in an image whose file is locked, since whoever
+ * holds that lock may wait for memory, and the flusher behind it would write
+ * nothing for any other volume. */
+static int writeback_later(block_device_t *dev)
+{
+    return paging_frames_exhausted() && loop_file_busy(dev);
+}
+
 void vfs_writeback_all(uint64_t before, uint64_t since)
 {
     struct vfs_mount *m;
@@ -6530,6 +6539,10 @@ void vfs_writeback_all(uint64_t before, uint64_t since)
 
     for (i = 0; writeback_enter(i, &m); i++) {
         if (!m) {
+            continue;
+        }
+        if (writeback_later(m->dev)) {
+            vfs_leave_own(m);
             continue;
         }
         if (aged_take(m, before)) { /* before the writes, so an age kept meanwhile stays */

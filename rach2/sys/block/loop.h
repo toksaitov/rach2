@@ -91,6 +91,12 @@ int loop_detach(int index);
  * for each open on a type with a `handle_node`. */
 int loop_backs(struct vfs_mount *mnt, void *node);
 
+/** Whether `device` is a loop device whose file's lock somebody holds, as a
+ * writer of the device does while it waits for memory: a look, which may be
+ * over by the answer. For the flusher, which then leaves the volume on it to a
+ * later turn (`vfs_writeback_all`). */
+int loop_file_busy(block_device_t *device);
+
 /**
  * Take down every loop device standing on `device`, which has gone: nothing
  * can reach its file again, so the loop device is marked `BLOCK_GONE` with
