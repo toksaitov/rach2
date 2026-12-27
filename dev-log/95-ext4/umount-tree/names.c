@@ -185,6 +185,19 @@ static const struct scene scenes[] = {
     {"a copy apart",
      {{1, PRIVATE, "", "/t"}, {1, BIND, S1, A}, {0, UNLINK, "", B}, {0, RENAME, A, B}, {1, BIND, S2, DA},
       {0, RENAME, B, DB}, {0, UNLINK, "", DA}, {0, UNLINK, "", DB}, {1, UMOUNT, "", DB}}},
+    /* A bind of the second name still shows F when that name is removed, as a
+     * removed file. No bind is made of it then, a descriptor through it says
+     * that it is removed, and a new file of the old name is another name. */
+    {"a mount that shows a removed name",
+     {{0, BIND, B, C}, {0, UNLINK, "", B}, {0, BIND, C, DA}, {0, HOLD, "", C}, {0, MAKE, "", B},
+      {0, BIND, C, B}, {0, BIND, S1, B}, {0, UMOUNT, "", C}, {0, CLOSE, "", ""}, {0, UMOUNT, "", C},
+      {0, UMOUNT, "", B}}},
+    /* Two names have mounts that are peers, each with a mount on it. Another
+     * namespace renames a file over one name: the mounts there go, and those
+     * of the peer stay, since this unmount is passed on to nobody. */
+    {"taken away beside a peer",
+     {{0, PRIVATE, "", "/t"}, {0, BIND, S1, B}, {0, SHARED, "", B}, {0, BIND, B, DA}, {0, BIND, S2, DA},
+      {1, RENAME, C, DA}, {0, UMOUNT, "", B}, {0, UMOUNT, "", B}, {0, UMOUNT, "", B}}},
 };
 #define SCENES ((int)(sizeof scenes / sizeof scenes[0]))
 
