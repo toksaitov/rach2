@@ -4094,8 +4094,8 @@ int mem_ask_again(uint64_t *since)
 
 /** The clock starts before the look at the group's limit, so that no answer of
  * the group outlasts it. A run that the heap refused is asked of the heap, and
- * a frame of the caches (`mem_balance`), since `mem_call_wait` leaves the
- * frames below the reserve to kswapd, which may stand at the caller's lock. */
+ * a frame of the caches (`mem_balance`), once each, where `mem_call_wait` goes
+ * on until the caller may take a frame, however long that is. */
 int mem_held_wait(uint64_t *since)
 {
     process_t *p = current_proc;
