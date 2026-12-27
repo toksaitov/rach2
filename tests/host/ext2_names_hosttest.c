@@ -54,8 +54,9 @@
  * again and given to e2fsck.
  *
  * The groups run alone with --NAME-only: small, large, acls, file, strict,
- * load, apart, apart2, full, heap, reads, reads2, table, undo, counts, pages
- * and cut. The test includes no hosted header, as ext2_hosttest.c does not.
+ * load, apart, apart2, full, heap, reads, reads2, table, undo, counts, pages,
+ * cut and parent. The test includes no hosted header, as ext2_hosttest.c does
+ * not.
  */
 #include "ext2_volume_host.h"
 #include "command_host.h"
@@ -1828,6 +1829,23 @@ static void cut_rows(void)
     free(made);
 }
 
+#include "ext2_parent_rows.h"
+
+/** The `..` of a removed directory on a volume with a journal
+ * (`parent_rows`). */
+static void removed_parent_rows(void)
+{
+    uint8_t *made = volume_make(1024, "^orphan_file", 0, SMALL);
+    int rc = volume_mount(made, 1);
+
+    check(rc == 0, "parent: the mount: %d", rc);
+    parent_rows(0);
+    parent_rows(1);
+    volume_unmount();
+    (void)sound(disk, "parent");
+    free(made);
+}
+
 int main(int argc, char **argv)
 {
     static const struct {
@@ -1838,7 +1856,7 @@ int main(int argc, char **argv)
                   {"apart", apart_rows}, {"apart2", apart2_rows}, {"full", full_rows},
                   {"heap", heap_rows},   {"reads", reads_rows},   {"reads2", reads2_rows},
                   {"table", table_rows}, {"undo", undo_rows},     {"counts", counts_rows},
-                  {"pages", pages_rows}, {"cut", cut_rows}};
+                  {"pages", pages_rows}, {"cut", cut_rows},       {"parent", removed_parent_rows}};
     char flag[32];
     unsigned i;
 

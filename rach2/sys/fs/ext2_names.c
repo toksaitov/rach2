@@ -674,19 +674,34 @@ static void dir_lose_parent(struct ext2_mount *em, struct ext2_node *d, int lose
 }
 
 /**
- * Take a name from node `n`, whose lock the caller holds and whose entry is
- * gone in the caller's handle, on a volume with a journal: a directory's count
- * becomes 0, and any other's falls by one. An inode with no name left is noted
- * as an orphan in the same handle, so that a stop before its last put leaves it
- * to the next mount. That put frees it, in handles of its own and under no
- * directory's lock (`ext2_release_inode`). A note that fails is reported where
- * it arose and leaves a deleted inode for e2fsck.
+ * Say that the directory `c`, whose entry in `d` is gone, has no name, with
+ * both locks held: its count 0, and the generation of `d` kept, by which its
+ * `..` finds `d` and no inode that gets the number later (`ext2_lookup`).
  */
-static void name_lost(struct ext2_mount *em, struct ext2_node *n)
+static void dir_nameless(struct ext2_node *c, const struct ext2_node *d)
 {
-    int is_dir = (n->mode & S_IFMT_) == S_IFDIR_;
+    c->up_generation = d->generation;
+    ext2_node_nlink_set(c, 0);
+    ext2_node_unlinked_set(c, 1);
+}
 
-    ext2_node_nlink_set(n, is_dir || n->nlink == 0 ? 0 : n->nlink - 1);
+/**
+ * Take a name in directory `d` from node `n`, whose locks the caller holds and
+ * whose entry is gone in the caller's handle, on a volume with a journal: a
+ * directory loses its only one (`dir_nameless`), and any other's count falls by
+ * one. An inode with no name left is noted as an orphan in the same handle, so
+ * that a stop before its last put leaves it to the next mount. That put frees
+ * it, in handles of its own and under no directory's lock
+ * (`ext2_release_inode`). A note that fails is reported where it arose and
+ * leaves a deleted inode for e2fsck.
+ */
+static void name_lost(struct ext2_mount *em, const struct ext2_node *d, struct ext2_node *n)
+{
+    if ((n->mode & S_IFMT_) == S_IFDIR_) {
+        dir_nameless(n, d);
+    } else if (n->nlink != 0) {
+        ext2_node_nlink_set(n, n->nlink - 1);
+    }
     ext2_stamp(n, T_CTIME);
     if (n->nlink == 0) {
         ext2_node_unlinked_set(n, 1);
@@ -716,7 +731,7 @@ static int remove_logged(struct ext2_mount *em, struct ext2_node *d, struct ext2
     rc = ext2_dir_remove_at(em, d, at, prev, sc, 0);
     if (rc == 0) {
         dir_lose_parent(em, d, (n->mode & S_IFMT_) == S_IFDIR_);
-        name_lost(em, n);
+        name_lost(em, d, n);
     }
     names_tx_end(em, &tx, d);
     return rc;
@@ -1184,8 +1199,7 @@ int ext2_rmdir(struct vfs_mount *mnt, void *dir, const char *name, struct ext2_n
                   : ext2_dir_remove_at(em, d, at, prev, &sc, 0);
     }
     if (rc == 0) {
-        ext2_node_nlink_set(c, 0);
-        ext2_node_unlinked_set(c, 1);
+        dir_nameless(c, d);
         dir_lose_parent(em, d, 1);
         (void)child_unlinked(em, c);
         removal_secure(em, d, d->unstored || c->unstored);
@@ -1558,8 +1572,7 @@ static int rename_dir(const struct ext2_rename_names *r, struct ext2_node *n,
         if (rc != 0) {
             return rc;
         }
-        ext2_node_nlink_set(victim, 0);
-        ext2_node_unlinked_set(victim, 1);
+        dir_nameless(victim, nd);
         dir_lose_parent(em, nd, 1);
         (void)child_unlinked(em, victim);
         removal_secure(em, nd, nd->unstored || victim->unstored);
@@ -1796,7 +1809,7 @@ static void rename_inodes(const struct ext2_rename_names *r)
     int is_dir = is_dir_node(r->n), moves = is_dir && r->od != r->nd;
 
     if (r->victim) {
-        name_lost(em, r->victim);
+        name_lost(em, r->nd, r->victim);
     }
     ext2_stamp(r->n, T_CTIME);
     name_store(em, r->n);
