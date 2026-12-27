@@ -983,7 +983,9 @@ static void removed_row(void)
           "without a journal it goes");
 }
 
-/** The sync of a file that ends at a mark: its younger data stays. */
+/** The syncs that end at a mark: of a file, whose younger data stays; and of a
+ * volume, which leaves every file's, on a device with a journal alone, but none
+ * of the journal's blocks. */
 static void bounded_row(void)
 {
     uint64_t mark;
@@ -998,6 +1000,26 @@ static void bounded_row(void)
     check(bcache_sync_owned_upto(&disk, 7, mark) == 0 && on_disk(&disk, 5, 0, 4096, 0xE7) &&
               on_disk(&disk, 6, 0, 1024, 0xD7) && on_disk(&disk, 7, 0, 4096, OLD),
           "a file's data dirty since before it goes, as it is now");
+    data_write(&disk, 8, 0, 4096, 0xD8, 8);
+    data_write(&plain, 8, 0, 4096, 0xD8, 8);
+    mark = bcache_marks();
+    data_write(&disk, 9, 0, 4096, 0xD8, 8);
+    data_write(&disk, 11, 0, 1024, 0xD7, 7);
+    data_write(&disk, 11, 1024, 1024, 0xD8, 8);
+    data_write(&plain, 9, 0, 4096, 0xD8, 8);
+    tx_change(&disk, 10, 0, 4096, 0x5A);
+    tx_commit(&disk, 10, 0, 4096);
+    check(bcache_sync_volume(&disk, mark) == 0 && on_disk(&disk, 7, 0, 4096, 0xE7) &&
+              on_disk(&disk, 8, 0, 4096, 0xD8) && on_disk(&disk, 10, 0, 4096, 0x5A),
+          "a volume's older data and its own blocks go");
+    check(on_disk(&disk, 9, 0, 4096, OLD) && on_disk(&disk, 11, 0, 4096, OLD),
+          "its files' younger data stays");
+    check(bcache_sync_volume(&plain, mark) == 0 && on_disk(&plain, 8, 0, 4096, 0xD8) &&
+              on_disk(&plain, 9, 0, 4096, 0xD8),
+          "without a journal all of it goes");
+    check(bcache_sync(&disk) == 0 && on_disk(&disk, 9, 0, 4096, 0xD8) &&
+              on_disk(&disk, 11, 1024, 1024, 0xD8),
+          "and the next sync has it");
 }
 
 /** A write through writes what is marked and not kept, says when all of that is

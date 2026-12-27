@@ -589,6 +589,16 @@ int bcache_write_unflushed(struct bbuf *b);
 int bcache_sync(block_device_t *dev);
 
 /**
+ * `bcache_sync` for the end of a volume's sync, after its file system's own,
+ * which began at the mark `upto` (`bcache_marks`): on a device with a journal
+ * (`bcache_journal`) the files' data that went dirty since is left to the
+ * next, as Linux's `sync_filesystem` ends with the volume's own blocks
+ * (`sync_blockdev`). A sync beside a program that makes files would write them
+ * twice over. What the journal has in its care goes whenever it was dirtied.
+ */
+int bcache_sync_volume(block_device_t *dev, uint64_t upto);
+
+/**
  * Flush `dev`'s own cache to the medium (`block_flush`), and record a
  * failure as a failed write is: the device marked failed, and its mounts made
  * read-only with the error recorded once for each file system's syncs to

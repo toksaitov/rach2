@@ -6369,12 +6369,15 @@ static void mount_asks(struct vfs_mount *m, int on)
 
 /** Write what the file system of the base mount `m` holds in memory to its
  * medium, for a caller on it (`vfs_enter_sync`): the answer of the type's sync,
- * or the failure of the device's writes and flush after it. Holds no lock.
+ * or the failure of the device's writes and flush after it, which leave a file
+ * made meanwhile on a volume with a journal (`bcache_sync_volume`). Holds no
+ * lock.
  * Sleeps, on a file system that a program serves until that has answered or its
  * connection has ended. */
 static int mount_write(struct vfs_mount *m)
 {
     int served = vfs_served(m), rc, put = 0;
+    uint64_t upto = bcache_marks();
 
     if (served) {
         mount_asks(m, 1);
@@ -6384,7 +6387,7 @@ static int mount_write(struct vfs_mount *m)
         mount_asks(m, 0);
     }
     if (m->dev) {
-        put = bcache_sync(m->dev);
+        put = bcache_sync_volume(m->dev, upto);
         put = put == 0 ? bcache_flush(m->dev) : put;
     }
     return vfs_sync_told(rc, put);

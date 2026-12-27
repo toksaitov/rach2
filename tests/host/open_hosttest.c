@@ -5188,6 +5188,20 @@ int bcache_sync(block_device_t *dev)
     return 0;
 }
 
+/** The end of a volume's sync, likewise. */
+int bcache_sync_volume(block_device_t *dev, uint64_t upto)
+{
+    (void)dev;
+    (void)upto;
+    return 0;
+}
+
+/** No mark: the model has no cache. */
+uint64_t bcache_marks(void)
+{
+    return 0;
+}
+
 /** The clock of the works, which no row has run. */
 uint64_t rtc_ticks_now(void)
 {
