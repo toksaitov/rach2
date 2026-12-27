@@ -1675,11 +1675,42 @@ int32_t socket_owner_ioctl(fd_entry_t *entry, uint32_t request, uintptr_t arg, i
 }
 
 /**
+ * Send the `len` bytes at the user's `base` on the stream `sock` for
+ * `stream_writev`, whose call has queued `*total` bytes before them, and add to
+ * `*total` those queued here. Returns `len`, or less when the call ends with
+ * the bytes it has queued (`socket_tcp_goes_on`), or the error of the first
+ * send that queued none (`socket_tcp_send`).
+ */
+static int32_t stream_put(struct socket *sock, uintptr_t base, int len, int urgent,
+                          uint64_t deadline, int32_t *total)
+{
+    int done = 0;
+
+    while (done < len) {
+        int rc;
+
+        if (*total > 0 && !socket_tcp_goes_on(sock, deadline)) {
+            break;
+        }
+        rc = socket_tcp_send(sock, (const uint8_t __user *)(base + (uint32_t)done), len - done,
+                             urgent, deadline);
+        if (rc < 0) {
+            return rc;
+        }
+        done += rc;
+        *total += rc;
+    }
+    return done;
+}
+
+/**
  * The elements are sent in one hold of the socket, which is let go only in a
  * wait for room or for the handshake, as Linux's tcp_sendmsg holds lock_sock
  * across the whole vector (net/ipv4/tcp.c:1419-1428 in 6.18), so the bytes of
  * two sends do not mix but at such a wait. SO_SNDTIMEO's time is taken once.
- * With MSG_OOB the last byte of the whole message is the urgent one.
+ * With MSG_OOB the last byte of the whole message is the urgent one, and at
+ * each wait for room the last byte queued, as tcp_push marks it there
+ * (net/ipv4/tcp.c:758, 1373-1375).
  */
 int32_t stream_writev(fd_entry_t *entry, const struct kernel_iovec *iov, uint32_t count, int flags)
 {
@@ -1705,11 +1736,7 @@ int32_t stream_writev(fd_entry_t *entry, const struct kernel_iovec *iov, uint32_
         if (flags & MSG_OOB) {
             urgent = i == last ? TCP_SEND_URGENT : TCP_SEND_URGENT_SHORT;
         }
-        rc = socket_tcp_send(sock, (const uint8_t __user *)iov[i].iov_base, len, urgent, deadline);
-        if (rc < 0) {
-            break;
-        }
-        total += rc;
+        rc = stream_put(sock, iov[i].iov_base, len, urgent, deadline, &total);
         if (rc < len) {
             break;
         }

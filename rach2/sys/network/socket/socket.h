@@ -869,6 +869,16 @@ void socket_tcp_writable(struct socket *sock);
  */
 int socket_tcp_send(struct socket *sock, const uint8_t __user *buf, int len, int urgent,
                     uint64_t deadline);
+/**
+ * Whether a send on the stream `sock` that has queued some of its bytes goes on
+ * with the rest (`socket_tcp_send`): with the send ring full it waits for room
+ * until `deadline`. 0 when the send ends with the count it has: there is no
+ * room and no wait (SOCK_TIMEO_NOW), the time ran out, a signal is pending, or
+ * the connection no longer sends, whose error is left for the next call. The
+ * caller has the socket, which is let go for the wait, so that another send may
+ * queue its bytes between the two parts.
+ */
+int socket_tcp_goes_on(struct socket *sock, uint64_t deadline);
 /** Copy in-order stream bytes into the receive ring and wake a reader;
  * returns the count taken, less than `len` when the ring was nearly full, so
  * that the caller advances `rcv_nxt` by only what fit and the peer sends the

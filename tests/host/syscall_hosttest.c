@@ -2522,9 +2522,15 @@ int packet_send(struct socket *s, int ifindex, struct packet_dest dst, uint16_t 
 }
 
 /* What `socket_tcp_send` answers to the calls of a row, the bytes sent or
- * -errno, the calls made, and what each was told of its last byte. */
+ * -errno, the calls made, what each was told of its last byte, and the bytes
+ * it was given: the place of the first in user memory and their count. */
 static int32_t stream_answer[2];
-static int stream_sends, stream_urgent[2];
+static int stream_sends, stream_urgent[2], stream_len[2];
+static uintptr_t stream_from[2];
+
+/* Whether a send that has queued some of its bytes goes on with the rest, as
+ * `socket_tcp_goes_on` answers. */
+static int stream_goes_on;
 
 /** Answer the row's next call from `stream_answer`, no more than `len`
  * bytes, and -EPIPE past its two. */
@@ -2533,14 +2539,23 @@ int socket_tcp_send(struct socket *s, const uint8_t *buf, int len, int urgent, u
     int32_t answer;
 
     (void)s;
-    (void)buf;
     (void)deadline;
     if (stream_sends >= 2) {
         return -EPIPE;
     }
     stream_urgent[stream_sends] = urgent;
+    stream_from[stream_sends] = (uintptr_t)buf;
+    stream_len[stream_sends] = len;
     answer = stream_answer[stream_sends++];
     return answer > len ? len : answer;
+}
+
+/** Answer `stream_goes_on`. */
+int socket_tcp_goes_on(struct socket *s, uint64_t deadline)
+{
+    (void)s;
+    (void)deadline;
+    return stream_goes_on;
 }
 
 /** Copy the vector of `count` elements at the offset `uvec` of user memory,
@@ -2584,17 +2599,21 @@ static void stream_vector(const unsigned long *lens, uint32_t n)
  * posts it, but under MSG_NOSIGNAL; and a vector with no byte, of empty
  * elements or of none, is a send of 0 bytes, which fails after a shutdown
  * as any send does, with the signal. MSG_OOB marks the last byte of the whole
- * vector.
+ * vector. An element that goes in parts is sent on from the first byte not yet
+ * queued for as long as the send goes on, and then ends the call with what
+ * went.
  */
 static void stream_sendmsg(void)
 {
     static const unsigned long two[2] = {4, 4}, tail[2] = {4, 0}, empty[2] = {0, 0};
+    static const unsigned long parts[2] = {12, 4};
 
     sock.type = SOCK_STREAM;
     entry.type = FD_TYPE_SOCKET;
     entry.sock = &sock;
     entry.ofd = &description;
     description.status_flags = 0;
+    stream_goes_on = 1;
     stream_vector(two, 2);
     stream_answer[0] = 4;
     stream_answer[1] = -EPIPE;
@@ -2623,6 +2642,27 @@ static void stream_sendmsg(void)
     CHECK(sendmsg_stream(&entry, 512, 2, MSG_OOB) == 4 && stream_sends == 1 &&
               stream_urgent[0] == TCP_SEND_URGENT,
           "or of the last that is not empty");
+    stream_vector(parts, 1);
+    stream_answer[1] = 8;
+    stream_sends = 0;
+    CHECK(sendmsg_stream(&entry, 512, 1, 0) == 12 && stream_sends == 2 && stream_from[0] == 600 &&
+              stream_len[0] == 12 && stream_from[1] == 604 && stream_len[1] == 8,
+          "a sendmsg whose element finds room for a part sends the rest after it");
+    stream_answer[1] = -EPIPE;
+    stream_sends = 0;
+    CHECK(sendmsg_stream(&entry, 512, 1, 0) == 4 && stream_sends == 2 && sigpipes == 1,
+          "one whose rest fails returns the part's count with no SIGPIPE");
+    stream_goes_on = 0;
+    stream_vector(parts, 2);
+    stream_answer[1] = 8;
+    stream_sends = 0;
+    CHECK(sendmsg_stream(&entry, 512, 2, 0) == 4 && stream_sends == 1,
+          "one that may not wait for the rest returns the part's count");
+    stream_vector(two, 2);
+    stream_sends = 0;
+    CHECK(sendmsg_stream(&entry, 512, 2, 0) == 4 && stream_sends == 1,
+          "and so does one whose first element filled the ring");
+    stream_goes_on = 1;
     stream_answer[0] = -EPIPE;
     stream_vector(empty, 2);
     stream_sends = 0;

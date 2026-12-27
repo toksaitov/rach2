@@ -155,6 +155,9 @@ of
 .Dv SO_SNDBUF
 once that is set, as Linux counts its queue against the doubled value,
 and leaves as the peer's window and the congestion window allow.
+A blocking write longer than the room in the ring waits as the peer
+acknowledges, and returns once its last byte is queued
+.Pq Xr send 2 .
 A segment shorter than a full one waits while an earlier short one is
 unacknowledged, Nagle's algorithm in the form Minshall gave it, which
 Linux keeps: a program that writes a request in pieces sends the first

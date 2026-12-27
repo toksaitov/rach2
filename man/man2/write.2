@@ -179,10 +179,15 @@ Otherwise, in an orphaned process group, it fails with
 as on Linux.
 .Ss Sockets
 A stream socket queues bytes for TCP transmission.
-If no send space is available, it waits unless
+A blocking write waits for send space until every byte is queued, as on
+Linux, and one with
 .Dv O_NONBLOCK
-is set.
-A short return counts only the bytes queued.
+set queues what fits.
+A blocking write returns a short count, of the bytes queued, only when a
+signal, the socket's
+.Dv SO_SNDTIMEO ,
+the end of the connection or a page that cannot be read stops it after
+some bytes.
 A connection no longer able to send returns its recorded error, or
 .Er EPIPE
 when no error was recorded.

@@ -1105,6 +1105,28 @@ int socket_tcp_send(struct socket *sock, const uint8_t __user *buf, int len, int
     }
 }
 
+/**
+ * A signal ends a send that finds the ring full before any sleep, as in Linux's
+ * sk_stream_wait_memory (net/core/stream.c:141-144 in 6.18), so that a peer
+ * that reads fast does not carry a long send past it. The error a connection
+ * ended with stays recorded, as tcp_sendmsg_locked returns what it copied and
+ * takes sk_err only when that is nothing (net/ipv4/tcp.c:1397-1406). A
+ * connection once established keeps its block until the socket's close, so the
+ * rest cannot go to another peer.
+ */
+int socket_tcp_goes_on(struct socket *sock, uint64_t deadline)
+{
+    const struct tcb *tcb;
+
+    if (!send_space_ready(sock) &&
+        (signal_pending() || socket_stream_wait(sock, send_space_ready, sock, deadline) < 0)) {
+        return 0;
+    }
+    tcb = sock->tcb;
+    return tcb && !tcb->fin_pending &&
+           (tcb->state == TCP_ESTABLISHED || tcb->state == TCP_CLOSE_WAIT);
+}
+
 /** Copy the `n` bytes at `src` into the receive ring of `tcb` at the count
  * `at`, in at most two calls: the ring's size is a power of two and its index
  * wraps through a mask, so a run that crosses the end is two straight runs. */

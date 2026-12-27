@@ -613,14 +613,15 @@ int32_t stream_readv(fd_entry_t *entry, const struct kernel_iovec *iov, uint32_t
 /**
  * Send the `count` elements of the copied vector `iov`, which iov_import has
  * checked and cut, on the stream socket of `entry`, for write(2), writev(2),
- * send(2), sendto(2) and sendmsg(2). Waits for room in the send ring, and for a
- * handshake under way, for at most SO_SNDTIMEO, unless MSG_DONTWAIT in `flags`
- * or O_NONBLOCK, and stops at the first element that goes short. A vector of no
- * bytes is a send of none, which a socket that cannot send fails. With MSG_OOB
- * the last byte of the vector is sent as urgent. Returns the bytes sent, or
- * -errno when none was (`socket_tcp_send`); -EPIPE posts SIGPIPE to the calling
- * thread unless `flags` has MSG_NOSIGNAL. Takes the stream's lock for the call.
- * May sleep.
+ * send(2), sendto(2) and sendmsg(2). Waits for a handshake under way, and for
+ * room in the send ring until every byte is queued, for at most SO_SNDTIMEO in
+ * all, unless MSG_DONTWAIT in `flags` or O_NONBLOCK, which queue what fits. A
+ * vector of no bytes is a send of none, which a socket that cannot send fails.
+ * With MSG_OOB the last byte of the vector is sent as urgent. Returns the bytes
+ * sent, fewer than asked of a call that may wait only after a signal, the time
+ * limit, the end of the connection or a page that cannot be read, or -errno
+ * when none was (`socket_tcp_send`); -EPIPE posts SIGPIPE to the calling thread
+ * unless `flags` has MSG_NOSIGNAL. Has the stream but for the waits. May sleep.
  */
 int32_t stream_writev(fd_entry_t *entry, const struct kernel_iovec *iov, uint32_t count, int flags);
 

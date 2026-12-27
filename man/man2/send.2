@@ -154,18 +154,24 @@ ignores
 and
 .Fa addrlen
 for a stream.
-A send copies as many bytes as fit into the send buffer and may return
-a short count.
-When the buffer is full, a nonzero send waits for space unless
+A send copies its bytes into the send buffer, and each time the buffer is
+full waits for space, until every byte is queued, as Linux's
+.Fn tcp_sendmsg
+does.
+With
 .Dv MSG_DONTWAIT
-is set in
+in
 .Fa flags
-or the descriptor has
-.Dv O_NONBLOCK ,
-for at most the socket's
+or
+.Dv O_NONBLOCK
+on the descriptor it does not wait: it queues what fits and returns that
+count, or fails with
+.Er EAGAIN
+when nothing fits.
+The waits of one call last at most the socket's
 .Dv SO_SNDTIMEO
-when it has one, after which the send returns the bytes it queued, or
-fails with
+together, when it has one, after which the send returns the bytes it
+queued, or fails with
 .Er EAGAIN
 when it queued none.
 .Dv MSG_OOB
@@ -173,7 +179,12 @@ makes the last byte of the message urgent, which
 .Xr tcp 7
 describes.
 Other flag bits are ignored.
-A signal can interrupt the wait.
+A signal ends the wait in the same way, with the bytes queued or
+.Er EINTR ,
+and so does the end of the connection, whose error the next call returns.
+Another thread's send on the socket may queue its bytes during such a wait,
+so the bytes of two sends that wait may mix there, as on Linux; two sends
+that find room do not mix.
 When the bytes leave is
 .Xr tcp 7 Ns 's
 to decide: a short segment waits under Nagle's algorithm unless
@@ -181,11 +192,11 @@ to decide: a short segment waits under Nagle's algorithm unless
 is set, and under
 .Dv TCP_CORK
 while it is set.
-The payload buffer is checked again when the wait ends, since another
+The payload buffer is checked again when a wait ends, since another
 thread may have unmapped it meanwhile; a buffer that can no longer be
-read fails the send with
-.Er EFAULT ,
-and nothing is queued.
+read ends the send with the bytes queued before, or
+.Er EFAULT
+when there are none.
 .Pp
 A stream must be in the established or close-wait state.
 If it cannot send, a pending TCP error is returned and cleared.
@@ -385,7 +396,9 @@ return the number of bytes accepted, and
 .Fn sendmmsg
 the number of messages sent, with each message's count of bytes in its
 .Va msg_len .
-A stream may return fewer bytes than requested.
+A stream returns fewer bytes than requested when it may not wait, or when a
+signal, the time limit, the end of the connection or an unreadable buffer
+stops it after some bytes.
 A successful datagram send returns
 .Fa len .
 Success does not establish delivery to the peer.
@@ -438,7 +451,8 @@ the signed 32-bit range, or the
 .Fn socketcall
 argument array cannot be read.
 .It Bq Er EINTR
-A signal interrupted a stream send waiting for buffer space.
+A signal interrupted a stream send waiting for buffer space before it
+queued a byte.
 .It Bq Er EINVAL
 A supplied UDP or raw address is shorter than eight bytes, a packet address
 is shorter than 20 bytes or than the hardware address it claims, or

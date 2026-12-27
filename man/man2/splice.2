@@ -45,7 +45,8 @@ bytes between two descriptors of which at least one is a pipe.
 From a pipe to a pipe the bytes go from ring to ring.
 From a pipe to anything else they are written as
 .Xr write 2
-writes them, and only the bytes written leave the pipe, so a short or
+writes them, waiting until a blocking stream socket has taken them all, and
+only the bytes written leave the pipe, so a short or
 failed write leaves the rest there.
 From a regular file to a pipe it reads what fits in the pipe.
 A pipe of
@@ -196,7 +197,8 @@ A non-null
 .Fa offset
 gives the offset to read at and is moved past the bytes sent; a null one
 uses the input's offset and moves it.
-A pipe takes what fits in it.
+A pipe takes what fits in it, and a blocking stream socket is waited on until
+it has taken all.
 .Pp
 .Fn copy_file_range
 copies up to

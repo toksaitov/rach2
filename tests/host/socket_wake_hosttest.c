@@ -35,7 +35,9 @@
  * took waits on for the next; and a closing listener resets each queued
  * connection before releasing it, as inet_csk_listen_stop. A close with
  * SO_LINGER waits for the peer in a program's thread, and not in a kernel
- * thread. The protocol layers are substitutes.
+ * thread. A send that has queued a part waits for room and goes on, unless it
+ * may not wait, a signal is pending or the connection ends (`goes_on_rows`).
+ * The protocol layers are substitutes.
  *
  * The word a poll reads, `ready`, is checked through a stream's life, and at
  * every wake: a stream's word must already say what its state answers when
@@ -189,11 +191,14 @@ void wait_queue_init(wait_queue_t *wq)
  * 1 between the wake and the sleeper's next look. NULL for nothing. */
 static void (*meanwhile)(int woken);
 
+static int waits; /* the waits so far */
+
 /** Return 0 when `cond` holds, once `meanwhile` had its turn; otherwise fail
  * the row and return -EINTR, since nothing else ends the wait in this model. */
 int wq_wait_event(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 {
     (void)wq;
+    waits++;
     if (meanwhile) {
         meanwhile(0);
     }
@@ -322,6 +327,14 @@ void tcp_forget_queued(struct socket *sock)
 uint32_t tcp_send_room(const struct tcb *tcb)
 {
     return TCP_RING_SIZE - (tcb->send_tail - tcb->send_ack);
+}
+
+static int signalled; /* whether a signal waits for the row's thread */
+
+/** Whether a signal waits for the row's thread. */
+int signal_pending(void)
+{
+    return signalled;
 }
 
 static int lingers; /* the closes that sent a FIN to wait for its answer */
@@ -728,6 +741,93 @@ static void linger_rows(void)
     socket_unref(sock);
 }
 
+/* The connection of `goes_on_rows`, and what becomes of it in a wait: the state
+ * it moves to, and the bytes acknowledged. */
+static struct tcb sending;
+static tcp_state_t wait_state;
+static uint32_t wait_acked;
+
+/** The peer acknowledges `wait_acked` bytes, or the connection leaves
+ * ESTABLISHED for `wait_state`, with ECONNRESET, or with its FIN put off when
+ * that is ESTABLISHED too and nothing was acknowledged. */
+static void sending_changes(int woken)
+{
+    if (woken) {
+        return;
+    }
+    sending.send_ack += wait_acked;
+    sending.state = wait_state;
+    if (wait_state == TCP_CLOSED) {
+        sending.so_error = ECONNRESET;
+        socket_tcp_error(sending.sock);
+    } else if (wait_acked == 0) {
+        sending.fin_pending = 1;
+        socket_tcp_closed(sending.sock);
+    } else {
+        socket_tcp_writable(sending.sock);
+    }
+}
+
+/** Whether a send on `sock` that has queued some of its bytes goes on, with its
+ * ring full, when the wait ends in the state `state` with `acked` bytes
+ * acknowledged. */
+static int goes_on(struct socket *sock, tcp_state_t state, uint32_t acked, uint64_t deadline)
+{
+    int rc;
+
+    k_memset(&sending, 0, sizeof(sending));
+    sending.state = TCP_ESTABLISHED;
+    sending.send_tail = TCP_RING_SIZE;
+    sending.sock = sock;
+    sock->tcb = &sending;
+    wait_state = state;
+    wait_acked = acked;
+    waits = 0;
+    socket_lock(sock);
+    rc = socket_tcp_goes_on(sock, deadline);
+    socket_unlock(sock);
+    return rc;
+}
+
+/** The rest of a send whose first bytes are queued: it goes on at once while
+ * the ring has room, waits for room with a full one unless it may not or a
+ * signal is pending, and ends when the connection does, whose error stays for
+ * the next call, as Linux's sk_stream_wait_memory and tcp_sendmsg_locked have
+ * it. */
+static void goes_on_rows(void)
+{
+    static struct process sender;
+    struct socket *sock = socket_alloc(SOCK_STREAM);
+
+    CHECK(sock, "a stream can be made");
+    if (!sock) {
+        return;
+    }
+    current_proc = &sender;
+    meanwhile = sending_changes;
+    CHECK(goes_on(sock, TCP_ESTABLISHED, 1, 0) == 1 && waits > 0,
+          "a send with its ring full waits for room and goes on");
+    CHECK(goes_on(sock, TCP_CLOSE_WAIT, 1, 0) == 1, "after the peer's FIN too");
+    CHECK(goes_on(sock, TCP_ESTABLISHED, 1, SOCK_TIMEO_NOW) == 0 && waits == 0,
+          "one that may not wait ends");
+    signalled = 1;
+    CHECK(goes_on(sock, TCP_ESTABLISHED, 1, 0) == 0 && waits == 0,
+          "one with a signal pending ends before it sleeps");
+    sending.send_ack++;
+    socket_lock(sock);
+    CHECK(socket_tcp_goes_on(sock, SOCK_TIMEO_NOW) == 1 && waits == 0,
+          "with room in the ring it goes on, signal or no wait");
+    socket_unlock(sock);
+    signalled = 0;
+    CHECK(goes_on(sock, TCP_CLOSED, 0, 0) == 0 && sending.so_error == ECONNRESET,
+          "a reset during the wait ends it, and its error stays for the next call");
+    CHECK(goes_on(sock, TCP_ESTABLISHED, 0, 0) == 0, "and so does a shutdown for sending");
+    meanwhile = NULL;
+    current_proc = NULL;
+    sock->tcb = NULL;
+    socket_unref(sock);
+}
+
 /** Run the rows; return 0 when every one passes and 1 otherwise. */
 int main(void)
 {
@@ -789,6 +889,7 @@ int main(void)
     shutdown_rows();
     ready_rows();
     linger_rows();
+    goes_on_rows();
     printf("socket-wake-hosttest: result: %s: %d failures\n", failures ? "fail" : "pass", failures);
     return failures ? 1 : 0;
 }
