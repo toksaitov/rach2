@@ -26,6 +26,10 @@
  *                 a worker is found to stand
  *   n.still=N     seconds after which a worker that does not move is a fault, 10
  *   n.spare       no process may be ended for want of memory
+ *   n.vmstat      all of /proc/vmstat at the end, and what each source of reclaim
+ *                 gave (debugfs's reclaim)
+ *   n.dirty=N     N per cent of memory for data not yet written, with the
+ *                 periodic writing off
  *
  * /dev/disk0 is an ext2 volume with the file big, /dev/disk2 swap. A worker that
  * stands while the kernel refuses everything is no fault; one that stands
@@ -506,8 +510,22 @@ int main(void)
     alone = strstr(line, "n.alone") != NULL;
     single = strstr(line, "n.single") != NULL;
     fs = strstr(line, "n.fs=ext2") ? "ext2" : "ext4";
+    if (access("/dev/disk0", F_OK) != 0) { /* Linux, with its virtio disks */
+        mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
+        symlink("vda", "/dev/disk0");
+        symlink("vdb", "/dev/disk1");
+        symlink("vdc", "/dev/disk2");
+    }
     put("/proc/sys/kernel/hung_task_timeout_secs", "8");
     put("/proc/sys/kernel/hung_task_warnings", "40");
+    i = option("n.dirty=", 0);
+    if (i) {
+        snprintf(number, sizeof(number), "%d", i);
+        put("/proc/sys/vm/dirty_ratio", number);
+        snprintf(number, sizeof(number), "%d", i - 1);
+        put("/proc/sys/vm/dirty_background_ratio", number);
+        put("/proc/sys/vm/dirty_writeback_centisecs", "0");
+    }
     if (mount("/dev/disk0", "/mnt", "ext2", MS_RDONLY, NULL) != 0 ||
         (!strstr(line, "n.noswap") && swapon("/dev/disk2", 0) != 0)) {
         bad("the disks");
@@ -577,7 +595,15 @@ int main(void)
                all->w[i].longest, all->w[i].call ? " in " : "",
                all->w[i].call ? (const char *)all->w[i].call : "");
     }
-    show("/proc/vmstat", "pswpout pageoutrun pgscan_kswapd pgscan_direct oom_kill ");
+    if (strstr(line, "n.vmstat")) {
+        mkdir("/tmp/debug", 0755);
+        mount("debugfs", "/tmp/debug", "debugfs", 0, NULL);
+        show("/tmp/debug/reclaim", NULL);
+        umount("/tmp/debug");
+    }
+    show("/proc/vmstat", strstr(line, "n.vmstat")
+                             ? NULL
+                             : "pswpout pageoutrun pgscan_kswapd pgscan_direct oom_kill ");
     for (i = single ? 1 : 2; i >= 0; i--) {
         char at[8];
 
