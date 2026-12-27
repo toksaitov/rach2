@@ -8,8 +8,8 @@
 .Nm /sbin/init
 .Sh DESCRIPTION
 .Nm
-is process 1 of a NixOS system whose root is an ext2 image on the data
-partition, booted with
+is process 1 of a NixOS system whose root is an image of an ext4 volume, or
+of an older ext2 one, on the data partition, booted with
 .Ql rach2.rootimage=SPEC:/PATH ,
 under which the kernel leaves the partition mounted at
 .Pa /data .

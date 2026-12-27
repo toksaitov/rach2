@@ -18,7 +18,8 @@
 # a machine beside this computer, shows the time it is there. The image has it
 # as NixOS does, /etc/localtime a link to /etc/zoneinfo/ZONE.
 #
-# NIX_ROOT_TYPE is the image's type, ext2 unless it is ext3 or ext4.
+# NIX_ROOT_TYPE is the image's type, ext4 unless it is ext2 or ext3, whatever
+# OUTPUT is called.
 #
 # The image is the state of a machine as well as its first program, so it is
 # built once, for an installation; a switch of generations writes a record in
@@ -72,7 +73,7 @@ case $zone in
 esac
 
 . "$(dirname "$0")/../../tools/image/extprofile.sh"
-profile=$(ext_profile "${NIX_ROOT_TYPE:-ext2}") || exit 2
+profile=$(ext_profile "${NIX_ROOT_TYPE:-ext4}") || exit 2
 
 work=
 trap 'rm -rf ${work:+"$work"} "$out.new"' EXIT

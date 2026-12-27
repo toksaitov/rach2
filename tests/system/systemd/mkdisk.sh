@@ -13,7 +13,7 @@
 # line. A boot writes to the disk, so check.py boots a qcow2 overlay of it.
 #
 # NIX_ROOT_TYPE is the type of the partition's file system and the image's,
-# ext2 unless it is ext3 or ext4.
+# ext4 unless it is ext2 or ext3.
 #
 # Runs without root: the files belong to the caller on the host and to root in
 # the image, through a user namespace. Needs Nix, and the mke2fs, debugfs and
@@ -32,7 +32,7 @@ guid=6e697873-7973-4d31-8000-000000000001
 data_mib=$((gib * 1024 - 2))
 
 . "$repo/tools/image/extprofile.sh"
-profile=$(ext_profile "${NIX_ROOT_TYPE:-ext2}") || exit 2
+profile=$(ext_profile "${NIX_ROOT_TYPE:-ext4}") || exit 2
 
 work=
 trap '[ -z "$work" ] || { chmod -R u+w "$work"; rm -rf "$work"; }' EXIT

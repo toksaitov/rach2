@@ -1,11 +1,12 @@
 # mk/gnu-image.mk: the GNU system's root (vendor/gnu/Readme.md), the os-real
 # system of krffs/manifests/os-real-gnu.manifest with the GNU layer installed
-# over it by vendor/gnu/install_root.sh, as an ext2 volume the kernel boots
-# with rach2.root=ext2. It is not part of `all`. 16384 MiB: the desktop,
-# Proton and WebGL sources share the root with the compiler and ports,
-# with room for profiles and shader caches. The root has the agents GNU_AGENTS
-# names (mk/gnu-agents.mk); os-real-gnu-agents.ext2, the root of `tests/run
-# agents`, has every package the layer has.
+# over it by vendor/gnu/install_root.sh, as an ext4 volume the kernel boots
+# with rach2.root=ext2, the name of the driver of all three types. It is not
+# part of `all`. 16384 MiB: the desktop, Proton and WebGL sources share the
+# root with the compiler and ports, with room for profiles and shader caches.
+# The root has the agents GNU_AGENTS names (mk/gnu-agents.mk);
+# os-real-gnu-agents.ext2, the root of `tests/run agents`, has every package
+# the layer has.
 #
 # On an x86-64 Linux host the image is built where the GNU layer is. Its
 # prerequisites are those of os-real's ext2 image, less Dropbear, with the
@@ -81,9 +82,9 @@ $(GNU_DESKTOP_OPTION): gnu-desktop-check
 	@if cmp -s $@.new $@; then rm -f $@.new; else mv $@.new $@; fi
 GNU_TOOLING ?= $(if $(filter Linux_x86_64,$(shell uname -s)_$(shell uname -m)),,yes)
 # The type of os-real-gnu.ext2, the machine's root, whatever the file is
-# called: ext2, ext3 or ext4. It stays ext2 for as long as the installed
-# machines have that on partition 3, over which an update writes this image.
-GNU_ROOT_TYPE = ext2
+# called: ext2, ext3 or ext4. An update writes this image over a machine's
+# partition 3, which has its type from then on.
+GNU_ROOT_TYPE = ext4
 OS_REAL_GNU_EXT2 = $(IMAGES_DIR)/os-real-gnu.ext2
 OS_REAL_GNU_AGENTS_EXT2 = $(IMAGES_DIR)/os-real-gnu-agents.ext2
 GNU_TEST_EXT2 = $(IMAGES_DIR)/gnu-test.ext2

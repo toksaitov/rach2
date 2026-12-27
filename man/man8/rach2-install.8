@@ -1092,7 +1092,7 @@ The NixOS system of
 .Pa nix/
 is installed beside the GNU root and not by
 .Nm :
-its root is an ext2 image on the data partition, which
+its root is an image of an ext4 volume on the data partition, which
 .Xr nix-init 8
 starts, and the GNU root on the root partition stays the fallback.
 From the GNU root, with Nix on its
