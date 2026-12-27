@@ -10,9 +10,16 @@
 # 6e697869, which the case's boot line names. The store has a made-up
 # generation, whose /init is a script of BUSYBOX's shell that prints its
 # process ID, its arguments, the mounts and the homes, and powers the machine
-# off. CASE says what is wrong with the disk:
+# off. CASE says what is wrong with the disk, or how the generation ends:
 #
 #   good          nothing; the record names the generation
+#   leftrestart   nothing; the generation leaves the root image for a root in
+#                 memory, unmounts the image, has the loop device let go of its
+#                 file, unmounts the data partition, as systemd's last stage
+#                 does, and restarts the machine
+#   leftoff       the same, and it powers the machine off
+#   leftbusy      the same but that a file of the image stays open, so that the
+#                 image and the partition stay mounted, and it restarts
 #   norecord      there is no record
 #   badrecord     the record is cut short of its newline, as a torn write
 #                 leaves it
@@ -61,7 +68,9 @@ mkdir -p "$root/sbin" "$root/etc/rach2" "$root/data" "$data/nixos" "$data/home/a
 cp "$nixinit" "$root/sbin/init"
 record=$root/etc/rach2/generation
 case $kind in
-    good | nostore | nomount | initrd | nostart) printf '%s\n' "$GEN" > "$record" ;;
+    good | leftrestart | leftoff | leftbusy | nostore | nomount | initrd | nostart)
+        printf '%s\n' "$GEN" > "$record"
+        ;;
     norecord) ;;
     badrecord) printf '%s' "$GEN" > "$record" ;;
     nogeneration) printf '%s\n' "$MISSING" > "$record" ;;
@@ -79,9 +88,59 @@ echo "gen-init: done"
 \$b poweroff -f
 EOF
 chmod 755 "$data$GEN/init"
+
+# leave END LAST: have the generation leave its root before it ends the machine
+# by the applet END. What runs from the store or has a file of the image open
+# keeps them mounted, so a shell and a script in memory do the last part, whose
+# lines LAST deal with the image at /old and the partition at /data.
+leave() {
+    sed -i '$d' "$data$GEN/init"
+    cat >> "$data$GEN/init" << 'EOF'
+set -e
+new=/run/left
+$b mkdir $new
+$b mount -t tmpfs none $new
+$b mkdir $new/bin $new/dev $new/proc $new/data $new/old
+$b cp "$b" $new/bin/busybox
+$b ln -s busybox $new/bin/sh
+$b mount -o bind /dev $new/dev
+$b mount -o bind /proc $new/proc
+$b mount -o move /data $new/data
+$b cp "${0%/*}/leave" $new/leave
+$b pivot_root $new $new/old
+exec /bin/sh /leave < /dev/console > /dev/console 2>&1
+EOF
+    cat > "$data$GEN/leave" << EOF
+set -e
+cd /
+b=/bin/busybox
+old=
+while read -r _ at _; do
+    case \$at in /old/*) old="\$at \$old" ;; esac
+done < /proc/mounts
+for at in \$old; do \$b umount "\$at"; done
+$2
+while read -r line; do echo "gen-left: mount \$line"; done < /proc/mounts
+echo "gen-left: done"
+\$b $1 -f
+EOF
+}
+
+# What LAST is when nothing keeps either of them.
+# shellcheck disable=SC2016 # for the generation's shell to expand
+gone='$b umount /old
+echo "detach 0" > /dev/loop-control
+$b umount /data'
 cp "$busybox" "$data$SHELLDIR/bin/busybox"
 ln -s busybox "$data$SHELLDIR/bin/sh"
 case $kind in
+    leftrestart) leave reboot "$gone" ;;
+    leftoff) leave poweroff "$gone" ;;
+    leftbusy)
+        # shellcheck disable=SC2016 # for the generation's shell to expand
+        leave reboot 'exec 3< /old/etc/rach2/generation
+! $b umount /old'
+        ;;
     nostore) rm -rf "${data:?}/nix" ;;
     nomount) rm -rf "${data:?}/home" ;;
     initrd) cp "$data$GEN/init" "$data$GEN/prepare-root" ;;

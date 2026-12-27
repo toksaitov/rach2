@@ -4,7 +4,8 @@
  *
  * Each case boots a disk of tests/system/nixinit_disk.sh, which says what is
  * wrong with it. The generation on it prints lines that begin `gen-init: `,
- * so the console tells whether nix-init started it and what it found.
+ * so the console tells whether nix-init started it and what it found, and
+ * lines that begin `gen-left: ` once it has left the root image.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +34,18 @@ static const struct fault {
     {"machine.nix-init.initrd-generation",
      "bad generation: " GEN ": built for an initrd, so its init is systemd"},
     {"machine.nix-init.no-interpreter", "cannot start: " GEN "/init: " ENOENT_},
+};
+
+/* A case whose generation leaves the root image, the end it asks for, and
+ * whether the image and its volume stay mounted. */
+static const struct leaving {
+    const char *id;
+    enum etude_end end;
+    int busy;
+} leavings[] = {
+    {"machine.nix-init.left-restart", ETUDE_END_RESET, 0},
+    {"machine.nix-init.left-off", ETUDE_END_SHUTDOWN, 0},
+    {"machine.nix-init.left-busy", ETUDE_END_RESET, 1},
 };
 
 /**
@@ -141,8 +154,33 @@ static void judge_started(struct lc *l, const char *text, const struct etude_ter
         snprintf(why, sizeof(why), "%d lines of progress%s%s", progress,
                  other[0] != '\0' ? ", the first wrong one: " : "", other);
     lc_assert(l, "quiet", faults == 0 && progress == 1 && other[0] == '\0', why);
+    lc_assert(l, "volumes",
+              strstr(text, "shutdown: /dev/disk0p1: unmounted") != NULL &&
+                  strstr(text, "shutdown: root: unmounted") != NULL,
+              "the shutdown did not unmount the root and the volume of its image");
     lc_assert(l, "end", end->end == ETUDE_END_SHUTDOWN && has_line(text, "gen-init: done"),
               "the generation did not reach its power-off");
+}
+
+/** Judge the case `v`, whose generation leaves the root image before it ends
+ * the machine. */
+static void judge_left(struct lc *l, const char *text, const struct leaving *v,
+                       const struct etude_termination *end)
+{
+    const char *image = strstr(text, "shutdown: /dev/loop0: unmounted");
+    const char *volume = strstr(text, "shutdown: /dev/disk0p1: unmounted");
+
+    lc_assert(l, "left",
+              has_line(text, "gen-left: done") &&
+                  (strstr(text, "gen-left: mount /dev/loop0 /old ") != NULL) == v->busy &&
+                  (strstr(text, "gen-left: mount /dev/disk0p1 /data ") != NULL) == v->busy,
+              "the root image and its volume were not left as the case leaves them");
+    if (v->busy)
+        lc_assert(l, "volumes", image != NULL && volume != NULL && image < volume,
+                  "the shutdown did not unmount the root image and then its volume");
+    lc_assert(l, "shut-down", strstr(text, "shutdown: Stopping the system. Goodbye!") != NULL,
+              "the shutdown did not reach its end");
+    lc_assert(l, "end", end->end == v->end, "the machine did not end as it was asked to");
 }
 
 /** Judge a damaged disk's case by the line `said`. */
@@ -163,9 +201,13 @@ static void judge_refused(struct lc *l, const char *text, const char *said,
  * every other exit. */
 int etude_scenario(struct etude_case *c)
 {
-    static const char *const started[] = {"process-1", "mounts", "homes", "quiet", "end", NULL};
+    static const char *const started[] = {"process-1", "mounts", "homes", "quiet",
+                                          "volumes",   "end",    NULL};
     static const char *const refused[] = {"line", "not-started", "end", NULL};
+    static const char *const left[] = {"left", "shut-down", "end", NULL};
+    static const char *const busy[] = {"left", "volumes", "shut-down", "end", NULL};
     const struct fault *f = NULL;
+    const struct leaving *v = NULL;
     struct etude_termination end;
     struct etude_case_machine *m;
     struct lc l;
@@ -175,11 +217,16 @@ int etude_scenario(struct etude_case *c)
     for (i = 0; i < sizeof(faults) / sizeof(faults[0]); i++)
         if (strcmp(etude_case_id(c), faults[i].id) == 0)
             f = &faults[i];
-    lc_begin(&l, c, f != NULL ? refused : started);
+    for (i = 0; i < sizeof(leavings) / sizeof(leavings[0]); i++)
+        if (strcmp(etude_case_id(c), leavings[i].id) == 0)
+            v = &leavings[i];
+    lc_begin(&l, c, f != NULL ? refused : v == NULL ? started : v->busy ? busy : left);
     if (lc_step(&l, "boot") && (m = lc_boot(&l, "nixos")) != NULL && lc_step(&l, "end") &&
         lc_end(&l, m, &end) && (text = lc_console(&l, "nixos", 0, end.console_offset)) != NULL) {
         if (f != NULL)
             judge_refused(&l, text, f->said, &end);
+        else if (v != NULL)
+            judge_left(&l, text, v, &end);
         else
             judge_started(&l, text, &end);
         free(text);

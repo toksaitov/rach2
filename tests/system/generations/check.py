@@ -108,6 +108,9 @@ RUNNING = "systemctl is-system-running --wait || { systemctl --failed --no-legen
 # The red line of a unit that failed to start, stop or unmount, with or without
 # the colour around its word.
 UNIT_FAILED = r"FAILED(?:\x1b\[[0-9;]*m)?\] .*"
+# The line of a kernel that has stopped. It restarts the machine by itself after
+# 30 seconds, so the boot that a case waits for comes all the same.
+PANIC = r"panic: stopped: .*"
 
 # Typed once at a root shell: `cut N COMMAND...` runs COMMAND with the machine
 # stopped before the N-th step that reaches the disk, a sync or a call of
@@ -289,6 +292,12 @@ class Machine:
                 self.text += got
                 self.heard = time.monotonic()
 
+    def panicked(self):
+        """Fail if the kernel has stopped with a panic, whichever boot it was."""
+        found = re.search(PANIC, self.text)
+        if found:
+            raise Failed("the kernel stopped: " + found.group())
+
     def gave_up(self, before):
         """The failure of a machine that was silent before `before`: read it
         first, into `stopped` beside the console, and say what was found."""
@@ -302,6 +311,7 @@ class Machine:
         Machine.waiting = want
         while True:
             ended = self.qemu.poll() is not None
+            self.panicked()
             text = self.text[self.seen:]
             found = re.search(want, text)
             bad = re.search(never, text) if never else None
@@ -424,6 +434,7 @@ class Machine:
         """Switch the NixOS system off and wait for the end."""
         self.type("systemctl poweroff")
         while self.qemu.poll() is None:
+            self.panicked()
             if self.stuck():
                 raise self.gave_up("the power went off")
             time.sleep(0.05)
@@ -498,6 +509,7 @@ class Machine:
     def ended(self):
         """Wait until the machine has stopped, by itself or by a cut."""
         while self.qemu.poll() is None:
+            self.panicked()
             if self.stuck():
                 raise self.gave_up("the machine stopped")
             time.sleep(0.05)
@@ -1242,6 +1254,7 @@ def check(name, f, top, made, work):
         base = os.path.join(top, "l1.disk" if name == "trial" else "g1.disk")
         m = Machine(work, base, made["generations"], cache)
         f(m)
+        m.panicked()
     except Failed as e:
         return str(e)
     finally:

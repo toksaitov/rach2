@@ -2290,10 +2290,14 @@ build/tests/cases/overlay/backing.ext2 build/tests/cases/overlay/backing.ext3:
 # `tests/run nix-init`: nix-init, the first program of a NixOS root, started by
 # the kernel from a root image on a data partition: the generation that the
 # record names started as process 1 with /run, /run/keys, /nix and /home
-# mounted; and, for each of no record, a record cut short, no store, a
-# generation that is not there, a bind that fails, a generation built for an
-# initrd and an interpreter that is not there, one line that names the fault,
-# then a restart, with no generation started. They are the cases of
+# mounted; one that leaves the root image for a root in memory and unmounts the
+# image and its volume, as systemd's last stage does, before a restart and
+# before a power off, which must end without a panic, and one that leaves the
+# image busy, which the shutdown must unmount before its volume; and, for each
+# of no record, a record cut short, no store, a generation that is not there, a
+# bind that fails, a generation built for an initrd and an interpreter that is
+# not there, one line that names the fault, then a restart, with no generation
+# started. They are the cases of
 # tests/cases/machine.nix-init.json, each with its disk from this rule.
 $(IMAGES_DIR)/nix-init/%.disk: tests/system/nixinit_disk.sh $(NIXINIT_BIN) $(BUSYBOX_BIN) $(MKMBR)
 	@mkdir -p $(@D)

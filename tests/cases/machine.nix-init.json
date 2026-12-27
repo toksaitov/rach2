@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "family_id": "machine.nix-init",
-  "summary": "nix-init, the first program of a NixOS root, starting a generation and refusing seven damaged inputs",
+  "summary": "nix-init, the first program of a NixOS root, starting a generation, one that leaves its root image, and refusing seven damaged inputs",
   "cases": [
     {
       "case_id": "machine.nix-init.generation",
@@ -24,6 +24,7 @@
         {"assertion_id": "mounts", "checks": "/run, /run/keys, /nix and /home are mounted as the generation's init runs", "source": "scenario"},
         {"assertion_id": "homes", "checks": "/home holds the data partition's homes", "source": "scenario"},
         {"assertion_id": "quiet", "checks": "nix-init says the line of its progress, `nix-init: starting PATH/init`, once, and no other line", "source": "scenario"},
+        {"assertion_id": "volumes", "checks": "the shutdown says that it unmounted the root and /dev/disk0p1, the volume of its image", "source": "scenario"},
         {"assertion_id": "end", "checks": "the generation powers the machine off", "source": "scenario"}
       ],
       "branches": [],
@@ -34,6 +35,109 @@
       "prepare": [
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
         {"name": "disk", "node": "images/nix-init/good.disk", "per_architecture": true},
+        {"name": "nixinit_scenario", "node": "tests/cases/machine/nixinit_scenario", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "boot", "reason": "nix-init is process 1 of a root of its own, and each case ends the machine"}
+    },
+    {
+      "case_id": "machine.nix-init.left-restart",
+      "behavior": "The generation leaves the root image for a root in memory, unmounts it and its volume as systemd's last stage does, and restarts: the kernel shuts down with neither mounted",
+      "units": ["nix-init", "rach2/kernel.c", "rach2/sys/fs/vfs.c", "rach2/sys/block/loop.c"],
+      "domain": "machine",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": [], "inputs": {"disk": "leftrestart"}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}},
+      "execution": {"program": "nixinit_scenario", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}, {"fixture": "disk", "names": ["disk"]}], "children": "none", "cleanup": "libetude-case stops the machine and removes the disk copy, which it keeps after a failure"},
+      "steps": [
+        {"step_id": "boot", "stage": "boot", "machine": "nixos", "does": "boot the disk whose generation leaves the root image"},
+        {"step_id": "end", "stage": "execute", "machine": "nixos", "does": "wait for the machine's end and read its console"}
+      ],
+      "machines": [
+        {"machine_id": "nixos", "qemu": {"kernel": "kernel", "initrd": null, "disks": ["disk"], "cpu": "max", "processors": 1, "memory_bytes": 536870912, "firmware": "direct", "devices": [], "boot_options": ["rach2.rootimage=MBRID=6e697869,1:/nixos/root.ext2"]}, "console": "serial", "qmp": true, "helper": false}
+      ],
+      "assertions": [
+        {"assertion_id": "left", "checks": "the generation says that it has left the image, with neither /dev/loop0 nor /dev/disk0p1 mounted", "source": "scenario"},
+        {"assertion_id": "shut-down", "checks": "the shutdown reaches its last line", "source": "scenario"},
+        {"assertion_id": "end", "checks": "the machine restarts", "source": "scenario"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "stage", "kind": "step", "means": "a step of the manifest has ended", "limit": 2}],
+      "bounds": {"case": {"floor_us": 5000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "stages": {"prepare": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}, "boot": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "cleanup": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 671088640, "disk_bytes": 67108864, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "disk", "node": "images/nix-init/leftrestart.disk", "per_architecture": true},
+        {"name": "nixinit_scenario", "node": "tests/cases/machine/nixinit_scenario", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "boot", "reason": "nix-init is process 1 of a root of its own, and each case ends the machine"}
+    },
+    {
+      "case_id": "machine.nix-init.left-off",
+      "behavior": "The generation leaves the root image for a root in memory, unmounts it and its volume as systemd's last stage does, and powers off: the kernel shuts down with neither mounted",
+      "units": ["nix-init", "rach2/kernel.c", "rach2/sys/fs/vfs.c", "rach2/sys/block/loop.c"],
+      "domain": "machine",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": [], "inputs": {"disk": "leftoff"}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}},
+      "execution": {"program": "nixinit_scenario", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}, {"fixture": "disk", "names": ["disk"]}], "children": "none", "cleanup": "libetude-case stops the machine and removes the disk copy, which it keeps after a failure"},
+      "steps": [
+        {"step_id": "boot", "stage": "boot", "machine": "nixos", "does": "boot the disk whose generation leaves the root image"},
+        {"step_id": "end", "stage": "execute", "machine": "nixos", "does": "wait for the machine's end and read its console"}
+      ],
+      "machines": [
+        {"machine_id": "nixos", "qemu": {"kernel": "kernel", "initrd": null, "disks": ["disk"], "cpu": "max", "processors": 1, "memory_bytes": 536870912, "firmware": "direct", "devices": [], "boot_options": ["rach2.rootimage=MBRID=6e697869,1:/nixos/root.ext2"]}, "console": "serial", "qmp": true, "helper": false}
+      ],
+      "assertions": [
+        {"assertion_id": "left", "checks": "the generation says that it has left the image, with neither /dev/loop0 nor /dev/disk0p1 mounted", "source": "scenario"},
+        {"assertion_id": "shut-down", "checks": "the shutdown reaches its last line", "source": "scenario"},
+        {"assertion_id": "end", "checks": "the machine powers off", "source": "scenario"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "stage", "kind": "step", "means": "a step of the manifest has ended", "limit": 2}],
+      "bounds": {"case": {"floor_us": 5000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "stages": {"prepare": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}, "boot": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "cleanup": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 671088640, "disk_bytes": 67108864, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "disk", "node": "images/nix-init/leftoff.disk", "per_architecture": true},
+        {"name": "nixinit_scenario", "node": "tests/cases/machine/nixinit_scenario", "per_architecture": false}
+      ],
+      "timing": [],
+      "native": {"plan": "none", "class": "boot", "reason": "nix-init is process 1 of a root of its own, and each case ends the machine"}
+    },
+    {
+      "case_id": "machine.nix-init.left-busy",
+      "behavior": "The generation leaves the root image for a root in memory, where a file it has open keeps the image and its volume mounted, and restarts: the kernel unmounts both, the image first",
+      "units": ["nix-init", "rach2/kernel.c", "rach2/sys/fs/vfs.c", "rach2/sys/block/loop.c"],
+      "domain": "machine",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": [], "inputs": {"disk": "leftbusy"}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}},
+      "execution": {"program": "nixinit_scenario", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}, {"fixture": "disk", "names": ["disk"]}], "children": "none", "cleanup": "libetude-case stops the machine and removes the disk copy, which it keeps after a failure"},
+      "steps": [
+        {"step_id": "boot", "stage": "boot", "machine": "nixos", "does": "boot the disk whose generation leaves the root image"},
+        {"step_id": "end", "stage": "execute", "machine": "nixos", "does": "wait for the machine's end and read its console"}
+      ],
+      "machines": [
+        {"machine_id": "nixos", "qemu": {"kernel": "kernel", "initrd": null, "disks": ["disk"], "cpu": "max", "processors": 1, "memory_bytes": 536870912, "firmware": "direct", "devices": [], "boot_options": ["rach2.rootimage=MBRID=6e697869,1:/nixos/root.ext2"]}, "console": "serial", "qmp": true, "helper": false}
+      ],
+      "assertions": [
+        {"assertion_id": "left", "checks": "the generation says that it has left the image, with /dev/loop0 mounted at /old and /dev/disk0p1 at /data", "source": "scenario"},
+        {"assertion_id": "volumes", "checks": "the shutdown says that it unmounted /dev/loop0 and after it /dev/disk0p1", "source": "scenario"},
+        {"assertion_id": "shut-down", "checks": "the shutdown reaches its last line", "source": "scenario"},
+        {"assertion_id": "end", "checks": "the machine restarts", "source": "scenario"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [{"witness_id": "stage", "kind": "step", "means": "a step of the manifest has ended", "limit": 2}],
+      "bounds": {"case": {"floor_us": 5000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "stages": {"prepare": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}, "boot": {"floor_us": 1000000, "initial_us": 90000000, "ceiling_us": 300000000}, "cleanup": {"floor_us": 100000, "initial_us": 30000000, "ceiling_us": 120000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 671088640, "disk_bytes": 67108864, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "disk", "node": "images/nix-init/leftbusy.disk", "per_architecture": true},
         {"name": "nixinit_scenario", "node": "tests/cases/machine/nixinit_scenario", "per_architecture": false}
       ],
       "timing": [],
