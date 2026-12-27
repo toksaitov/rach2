@@ -1246,6 +1246,15 @@ void vfs_desc_hold(const struct vfs_ref *r)
     }
 }
 
+/** vfs.c's hold of the machine's root, the root mount's directory. */
+void vfs_root_open(struct vfs_ref *r)
+{
+    r->mnt = vfs_root_mount();
+    r->node = r->mnt->root;
+    vfs_ref_hold(r);
+    vfs_desc_open(r->mnt);
+}
+
 /** `proc_dir_of`, held and counted, as pathbuf.c gives it. */
 int proc_dir_hold(const struct process *p, int root, struct vfs_ref *out)
 {

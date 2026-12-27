@@ -178,10 +178,6 @@ void vfs_mount_leave(struct vfs_mount *m, int slave)
     (void)slave;
 }
 
-/** vfs_prop.c's; no row has a mount that a pivot_root hid. */
-void vfs_hidden_loosen(void)
-{}
-
 /** vfs.c's clone, as far as the views go: a record in the first free slot
  * past the permanent ones, being made, seen by `id` alone, with the flags of
  * `c`. */
@@ -220,6 +216,13 @@ void vfs_mount_get(struct vfs_mount *m)
 void vfs_desc_drop(struct vfs_mount *m)
 {
     m->visits_shared.given++;
+}
+
+/** vfs.c's put of a counted mount, which no row's is the last of. */
+int vfs_mount_put(struct vfs_mount *m)
+{
+    m->visits_shared.given++;
+    return 0;
 }
 
 /** The moves of a process into a new namespace, of its root and of its working

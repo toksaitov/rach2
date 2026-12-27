@@ -1010,7 +1010,7 @@ static void loose_cases(void)
     records[5].loose = 0;
     check(vfs_do_umount("/mnt/a/b", 0) == 0 && records[4].state == VFS_ACTIVE &&
               records[4].hidden == 2 && records[5].parent == &records[4] && !syncs && !waits,
-          "a mount that a pivot hid on the volume keeps it, out of view");
+          "a mount on the volume that no unmount took keeps it, out of view");
 }
 
 /** The cases of an unmount whose sync failed, or whose device's earlier

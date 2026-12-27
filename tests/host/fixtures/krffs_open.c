@@ -939,7 +939,16 @@ static void drain_wake(wait_queue_t *wq)
 #define wq_wake_all drain_wake
 
 /* The kernel keeps slot 0's record apart from the table, which may move. */
-#define root_record (mounts[0])
+#define root_record  (mounts[0])
+/* No row makes a memfd, whose mount no path reaches. */
+#define memfd_record ((struct vfs_mount *)NULL)
+
+/** The refusal of a new name in /dev, /proc or /sys, which no row asks for. */
+static int32_t synth_make_refused(const struct vfs_ref *parent)
+{
+    (void)parent;
+    return -EROFS;
+}
 
 /** Both fixture processes make system calls; neither is a kernel thread. */
 int proc_is_kthread(const process_t *p)
