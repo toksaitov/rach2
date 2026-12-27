@@ -1383,7 +1383,9 @@ congestion window taken back as needless, at the end of a recovery, within
 one, for the peer's reports of data received twice, and after a timeout;
 TCPDSACKRecv and TCPDSACKOfoRecv, those reports, of data below the
 acknowledgement and past it;
-TCPTimeouts, the retransmission timeouts; TCPAbortOnData, the
+TCPTimeouts, the retransmission timeouts; TCPDSACKOldSent and
+TCPDSACKOfoSent, the reports to the peer of data that came a second time,
+below the next byte expected and past a hole; TCPAbortOnData, the
 connections ended by data no program will read, past the peer's FIN or
 after this side's close; TCPAbortOnClose, those a close with data unread
 ended; TCPAbortOnTimeout, those a timeout ended; TCPBacklogDrop, the
