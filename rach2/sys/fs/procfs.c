@@ -2035,6 +2035,20 @@ static int fd_mount_taken(const struct vfs_mount *mnt, int how)
            (how == PROCFS_FD_TREE && vfs_mount_detached(mnt));
 }
 
+/** The mount-table path of the held node `at` of the descriptor `fd`, for
+ * `how`, into `path` of VFS_PATH_MAX bytes, or for chdir an empty one for a
+ * directory that was removed: 0, or the error of `mount_fd_path`. */
+static int fd_ref_path(const fd_entry_t *fd, const struct vfs_ref *at, char *path, int how)
+{
+    int rc = mount_fd_path(fd, at, path, VFS_PATH_MAX, how == PROCFS_FD_SOURCE);
+
+    if (rc == -ENOENT && how == PROCFS_FD_DIR && vfs_dir_removed(at->mnt, at->node)) {
+        path[0] = '\0';
+        rc = 0;
+    }
+    return rc;
+}
+
 /** The part of `procfs_fd_ref` after the descriptor is found: the node of its
  * copy `copy`, which this takes over. */
 static int fd_ref_of(fd_entry_t *copy, struct vfs_ref *out, char *path, int how,
@@ -2060,7 +2074,7 @@ static int fd_ref_of(fd_entry_t *copy, struct vfs_ref *out, char *path, int how,
                 fd_object(file, out); /* a write may move a KRFFS node meanwhile */
                 vfs_ref_hold(out);
                 if (path) {
-                    rc = mount_fd_path(fd, out, path, VFS_PATH_MAX, how == PROCFS_FD_SOURCE);
+                    rc = fd_ref_path(fd, out, path, how);
                 }
                 if (rc != 0) {
                     vfs_ref_release(out);

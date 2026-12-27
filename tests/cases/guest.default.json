@@ -7959,6 +7959,7 @@
         {"assertion_id": "removed-create", "checks": "The removed directory takes no new name.", "source": "program"},
         {"assertion_id": "removed-cwd", "checks": "`..` climbs from the removed directory as the working directory.", "source": "program"},
         {"assertion_id": "removed-dot", "checks": "`.` relative to the descriptor opens the removed directory, and fchdir enters it.", "source": "program"},
+        {"assertion_id": "removed-link", "checks": "chdir through the descriptor's /proc link enters the removed directory, and chroot makes it, and one with a name, a child's root.", "source": "program"},
         {"assertion_id": "removed-dotdot", "checks": "`..` of a removed working directory is the directory it was in, under its new name.", "source": "program"},
         {"assertion_id": "file-notdir", "checks": "A file used as a directory through its link is ENOTDIR.", "source": "program"},
         {"assertion_id": "pipe-notdir", "checks": "A pipe used as a directory through its link is ENOTDIR.", "source": "program"},

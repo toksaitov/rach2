@@ -11472,9 +11472,13 @@ static int cwd_enter_fd(const struct vfs_ref *ref, char *path)
     return rc != 0 ? rc : cwd_enter(path, ref->mnt, ref->node);
 }
 
+/* `via_fd` of `chdir_mounted` for a removed directory. */
+#define CHDIR_LAST 2
+
 /**
  * Enter the directory `ref` holds, a node of a mounted type, for `do_chdir`,
- * `path` being its mount-table path if `via_fd`, or the request as the walk
+ * `path` being its mount-table path if `via_fd`, with CHDIR_LAST the one that
+ * stands for a removed directory (`dir_last_path`), or the request as the walk
  * took it. The node must be a directory
  * the caller may search (-ENOTDIR, -EACCES). The working directory is named
  * by the type when it can name it, so a walk through a link records where it
@@ -11497,7 +11501,8 @@ static int32_t chdir_mounted(const struct vfs_ref *ref, char *path, int via_fd)
         return rc;
     }
     if (via_fd) {
-        return cwd_enter_fd(ref, path);
+        return via_fd == CHDIR_LAST ? cwd_enter(path, ref->mnt, ref->node)
+                                    : cwd_enter_fd(ref, path);
     }
     rc = path_expand_links(path);
     named = path_buf_get();
@@ -11622,11 +11627,12 @@ static int32_t chdir_held(struct vfs_ref *ref, char *path, int via_fd);
  * path page, which this may write over.
  *
  * The working directory keeps a canonical path from the process's root
- * (`path_in_root`), so each kind of directory is named its own way: a
- * synthetic one by its kind, with /proc/self resolved to the caller's pid so
- * that a later relative name classifies right; one of another type as
- * `chdir_mounted` names it. Entering a directory takes search permission on it;
- * anything else is -ENOTDIR.
+ * (`path_in_root`), so each kind of directory is named its own way: a synthetic
+ * one by its kind, with /proc/self resolved to the caller's pid so that a later
+ * relative name classifies right; one of another type as `chdir_mounted` names
+ * it. Entering a directory takes search permission on it; anything else is
+ * -ENOTDIR. A descriptor's link in /proc leads to the directory it holds, a
+ * removed one too, whose path is the last it had.
  *
  * The working directory is stored only while the walk's stamp holds
  * (`cwd_enter`); otherwise the call runs again from the start
@@ -11649,9 +11655,18 @@ static int32_t do_chdir(char *path)
         return via_fd;
     }
     vfs_stamp_get(&st);
-    current_proc->walk_consume = &st;
-    rc = chdir_held(&ref, path, via_fd);
-    current_proc->walk_consume = NULL;
+    rc = 0;
+    if (via_fd && path[0] == '\0') {
+        rc = dir_last_path(kept->e.ofd, path, VFS_PATH_MAX);
+        via_fd = CHDIR_LAST;
+    }
+    if (rc == 0) {
+        current_proc->walk_consume = &st;
+        rc = chdir_held(&ref, path, via_fd);
+        current_proc->walk_consume = NULL;
+    } else {
+        vfs_ref_release(&ref);
+    }
     fd_unkeep(kept);
     return rc == CALL_AGAIN ? vfs_call_again() : rc;
 }
@@ -12083,15 +12098,17 @@ static int32_t chroot_unlocked(const struct vfs_ref *ref, struct walk_seen *seen
 }
 
 /** chroot(2) to the directory of the absolute canonical path in the page
- * `path`, which this writes over: the second try. */
+ * `path`, which this writes over, or to the one a descriptor holds when `path`
+ * is its link in /proc: the second try. */
 static int32_t chroot_locked(char *path)
 {
     struct vfs_stamp st;
     struct vfs_ref ref;
-    int32_t rc = vfs_resolve(0, path, 0, &ref, 0, 0);
+    struct fd_kept *kept;
+    int32_t rc = vfs_resolve_fd(path, 0, &ref, NULL, &kept);
 
     vfs_stamp_get(&st);
-    if (rc == 0) {
+    if (rc >= 0) {
         rc = root_check(&ref);
         if (rc == 0 && vfs_synth_vpath(ref.mnt, ref.node) && ref.node != ref.mnt->root) {
             struct vfs_ref empty;
@@ -12104,6 +12121,7 @@ static int32_t chroot_locked(char *path)
         }
         vfs_ref_release(&ref);
     }
+    fd_unkeep(kept);
     return rc == CALL_AGAIN ? vfs_call_again() : rc;
 }
 

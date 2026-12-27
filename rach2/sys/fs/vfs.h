@@ -1238,10 +1238,10 @@ struct fd_kept;
  * held node. Return 1 for that link, with the descriptor's copy kept in `*kept`
  * until the caller has released the node and every lock and gives it to
  * `fd_unkeep` (`procfs_fd_ref`), and, if `fd_path` is given, its mount-table
- * path in VFS_PATH_MAX bytes. Return 0 for other paths, with `*kept` NULL, or a
- * negative errno with no reference, copy or lock held. Flags are the VFS_WALK_
- * ones for descriptor links above. The caller does not hold the tree lock; may
- * sleep.
+ * path in VFS_PATH_MAX bytes, empty for a removed directory. Return 0 for other
+ * paths, with `*kept` NULL, or a negative errno with no reference, copy or lock
+ * held. Flags are the VFS_WALK_ ones for descriptor links above. The caller
+ * does not hold the tree lock; may sleep.
  */
 int vfs_resolve_fd(const char *path, int flags, struct vfs_ref *out, char *fd_path,
                    struct fd_kept **kept);

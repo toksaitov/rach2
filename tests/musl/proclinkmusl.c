@@ -14,12 +14,13 @@
  * unlinked that path and " (deleted)", as Linux's `d_path` gives. A directory
  * removed while open is still a directory with no names and no links, takes
  * no new name, opens again by "." relative to its descriptor, and is entered
- * by fchdir, and `..` climbs from it as the working directory, to the
- * directory it was in under that one's new name and not to a new directory
- * that has the old one. A child's
- * working directory and root are reached through /proc/PID/cwd and root, and
- * ".." after cwd climbs from the directory. A child of uid 1000 holds a
- * directory open, dumpable again after its setuid: root and another process
+ * by fchdir, by chdir through its descriptor's link and by chroot through it,
+ * as a directory with a name is, and `..` climbs from it as the working
+ * directory, to the directory it was in under that one's new name and not to a
+ * new directory that has the old one. A child's working directory and root are
+ * reached through /proc/PID/cwd and root, and ".." after cwd climbs from the
+ * directory. A child of uid 1000 holds a directory open, dumpable again after
+ * its setuid: root and another process
  * of uid 1000 reach it through /proc/PID/fd/N, and a process of uid 1001 is
  * refused with EACCES. Its /proc/PID/fd, mode 0500 and owned by uid and
  * gid 1000, is entered by chdir and by fchdir through an O_PATH descriptor
@@ -60,12 +61,12 @@
  * `fd-directory`, `lookup`, `dots`, `create`, `mkdir`, `rename`, `unlink`,
  * `renamed-lookup`, `renamed-mkdir`, `renamed-chdir`, `renamed-file-link`,
  * `moved-file-link`, `deleted-file-link`, `removed-lookup`, `removed-links`,
- * `removed-create`, `removed-cwd`, `removed-dot`, `removed-dotdot`,
- * `file-notdir`, `pipe-notdir`, `closed-enoent`, `dev-through`,
- * `fd-own-device`, `cwd-root-other`, `cwd-root-self`, `fd-other-root`,
- * `fd-other-same-uid`, `fd-other-eacces`, `fd-dir-owner`, `fd-dir-eacces`,
- * `fd-dir-ended`, `long-link`, `long-removal`, `thread-self`, `self-inodes`,
- * `self-other-ns`, `bind-above-renamed`, `bind-above-swapped`,
+ * `removed-create`, `removed-cwd`, `removed-dot`, `removed-link`,
+ * `removed-dotdot`, `file-notdir`, `pipe-notdir`, `closed-enoent`,
+ * `dev-through`, `fd-own-device`, `cwd-root-other`, `cwd-root-self`,
+ * `fd-other-root`, `fd-other-same-uid`, `fd-other-eacces`, `fd-dir-owner`,
+ * `fd-dir-eacces`, `fd-dir-ended`, `long-link`, `long-removal`, `thread-self`,
+ * `self-inodes`, `self-other-ns`, `bind-above-renamed`, `bind-above-swapped`,
  * `bind-root-shown`, `cwd-above-renamed`, `cwd-mount-moved`, `cwd-unmounted`,
  * `cwd-outside-root` and `cleanup`. The first failure fails its assertion and
  * leaves the rest not run.
@@ -439,6 +440,55 @@ static int removed_dot(void)
     return 0;
 }
 
+/** Whether a child that calls chroot through the link of the descriptor `fd`
+ * has the directory `fd` refers to for its root, from where ".." leads no
+ * further.
+ */
+static int roots_by_link(int fd)
+{
+    struct stat was, st;
+    char a[96];
+    pid_t child = fork();
+
+    if (child == 0) {
+        snprintf(a, sizeof(a), "/proc/self/fd/%d", fd);
+        _exit(fstat(fd, &was) == 0 && chroot(a) == 0 && chdir("/") == 0 && stat("/", &st) == 0 &&
+                      st.st_ino == was.st_ino && stat("/..", &st) == 0 && st.st_ino == was.st_ino
+                  ? 0
+                  : 1);
+    }
+    return child > 0 && child_status(child) == 0;
+}
+
+/**
+ * Check that chdir and chroot through the /proc link of a descriptor enter the
+ * directory it refers to: chdir one that was removed, where getcwd is then
+ * ENOENT, no name can be made and `..` is the directory it was in, and chroot
+ * one with a name and one without. Returns 0, or 1 after printing the failure.
+ */
+static int removed_link(void)
+{
+    char a[96], buf[256];
+    int e, m, ok;
+
+    if (mkdir(TOP "/m", 0755) != 0 || mkdir(TOP "/m/h", 0755) != 0 ||
+        (m = open(TOP "/m", O_RDONLY | O_DIRECTORY)) < 0 ||
+        (e = open(TOP "/m/h", O_RDONLY | O_DIRECTORY)) < 0 || rmdir(TOP "/m/h") != 0) {
+        return fail("the removed directory with a link");
+    }
+    snprintf(a, sizeof(a), "/proc/self/fd/%d", e);
+    ok = chdir(a) == 0 && syscall(SYS_getcwd, buf, sizeof(buf)) == -1 && errno == ENOENT &&
+         refused(mkdir("x", 0755), ENOENT) && chdir("..") == 0 && cwd_is(TOP "/m") &&
+         chdir("/") == 0 && roots_by_link(m) && roots_by_link(e);
+    close(e);
+    close(m);
+    if (chdir("/") != 0 || rmdir(TOP "/m") != 0 || !ok) {
+        return fail("chdir or chroot by a descriptor's link");
+    }
+    report_held();
+    return 0;
+}
+
 /**
  * Check that `..` of a removed working directory is the directory it was in,
  * by a path relative to the working directory and to a descriptor of it, once
@@ -471,7 +521,7 @@ static int removed_dotdot(void)
  * first that fails. */
 static int removed_rows(void)
 {
-    return removed() || removed_dot() || removed_dotdot();
+    return removed() || removed_dot() || removed_link() || removed_dotdot();
 }
 
 /**
@@ -1301,6 +1351,7 @@ static void plan(void)
                                       "removed-create",
                                       "removed-cwd",
                                       "removed-dot",
+                                      "removed-link",
                                       "removed-dotdot",
                                       "file-notdir",
                                       "pipe-notdir",

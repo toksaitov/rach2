@@ -332,12 +332,12 @@ struct fd_kept;
  * Return 0 with the node held and its mount entered, and the descriptor's
  * copy kept in `*kept` (`fd_keep`), which the caller releases with
  * `fd_unkeep` once it has released the node and every lock. If `path` is
- * given, write the node's mount-table path there, of VFS_PATH_MAX bytes. For a
- * mount operation, return -EINVAL if the descriptor has no node or its
- * mount is outside the caller's namespace, and -ENOENT for a file whose
- * name was removed unless `how` is PROCFS_FD_SOURCE. For chdir, return
- * -ENOTDIR if the descriptor holds no directory node. On an error nothing
- * is held. May sleep.
+ * given, write the node's mount-table path there, of VFS_PATH_MAX bytes, or for
+ * chdir an empty one for a directory that was removed. For a mount operation,
+ * return -EINVAL if the descriptor has no node or its mount is outside the
+ * caller's namespace, and -ENOENT for a file whose name was removed unless
+ * `how` is PROCFS_FD_SOURCE. For chdir, return -ENOTDIR if the descriptor
+ * holds no directory node. On an error nothing is held. May sleep.
  */
 int procfs_fd_ref(const struct vpath *vp, struct vfs_ref *out, char *path, int how,
                   struct fd_kept **kept);
