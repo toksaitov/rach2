@@ -6935,17 +6935,22 @@ static int dir_named(struct vfs_mount *mnt, void *dir, const char *name, void *n
  * -ENOMEM, with which the caller fails before it has changed anything: once
  * the entry is gone nothing may wait for memory, under locks that reclaim may
  * need. The caller holds the lock of the directory that goes until the change
- * has ended, so an open that marks it after this look, on a file system with a
- * watch, has made its record before the change or walks again
- * (`open_dir_placed` in syscall_fs.c).
+ * has ended, and passes `*leaving`, the node or NULL, to `fd_dir_leaving` then
+ * or when it fails, so an open that marks the directory after this look learns
+ * of the removal and walks again, or on a file system with a watch may have
+ * made its record before the change (`open_dir_placed` in syscall_fs.c).
  */
-static int dir_opened(struct vfs_mount *mnt, void *dir, const char *name)
+static int dir_opened(struct vfs_mount *mnt, void *dir, const char *name, const void **leaving)
 {
     void *found;
     int rc, opened;
 
     rcu_read_lock();
     rc = entry_rcu(mnt, dir, name, &found);
+    if (rc == 0) {
+        *leaving = found;
+        fd_dir_leaving(found, 1);
+    }
     opened = rc == 0 ? fd_dir_opens(found) : rc == -EAGAIN;
     rcu_read_unlock();
     if (!opened || !mnt->type->ops->lookup) {
@@ -6954,6 +6959,10 @@ static int dir_opened(struct vfs_mount *mnt, void *dir, const char *name)
     rc = mnt->type->ops->lookup(mount_base(mnt), dir, name, &found);
     if (rc != 0) {
         return rc == -ENOMEM ? rc : 0;
+    }
+    if (!*leaving) {
+        *leaving = found;
+        fd_dir_leaving(found, 1);
     }
     rc = fd_dir_opens(found) ? dir_named(mnt, dir, name, found) : 0;
     node_put(mnt, found);
@@ -7502,6 +7511,7 @@ int vfs_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode)
 /** The body of `vfs_rmdir`, inside `change_begin`. */
 static int rmdir_change(struct vfs_mount *mnt, void *dir, const char *name, struct vfs_ref *child)
 {
+    const void *leaving = NULL;
     struct vfs_stat was, parent;
     void *victim;
     int watched;
@@ -7515,8 +7525,9 @@ static int rmdir_change(struct vfs_mount *mnt, void *dir, const char *name, stru
         return rc != 0 ? rc : -EPERM; /* may_delete's rule */
     }
     watched = removal_watched(mnt, dir, name, &was, NULL, &parent);
-    rc = watched < 0 ? watched : dir_opened(mnt, dir, name);
+    rc = watched < 0 ? watched : dir_opened(mnt, dir, name, &leaving);
     if (rc != 0) {
+        fd_dir_leaving(leaving, -1);
         return rc;
     }
     name_begin(mnt, dir, name, 1);
@@ -7532,6 +7543,7 @@ static int rmdir_change(struct vfs_mount *mnt, void *dir, const char *name, stru
     }
     name_end(mnt, dir, name);
     names_end(mnt, WALK_COUNTED);
+    fd_dir_leaving(leaving, -1);
     if (rc == 0 && watched) {
         watch_removed(mnt, parent.ino, name, IN_ISDIR, child);
     }
@@ -8101,6 +8113,7 @@ static int rename_change(const struct vfs_ref *opar, const char *oldname,
     int same;
     int swap = (flags & VFS_RENAME_EXCHANGE) != 0;
     struct vfs_rename_hold *moves;
+    const void *leaving = NULL;
     void *victim;
     int users = 0;
     int rc;
@@ -8118,9 +8131,10 @@ static int rename_change(const struct vfs_ref *opar, const char *oldname,
     rc = rename_moves_dir(opar, oldname, npar, newname, swap, h);
     moves = rc > 0 ? h : NULL;
     rc = rc > 0 ? 0 : rc;
-    rc = rc == 0 && !swap ? dir_opened(mnt, newdir, newname) : rc;
+    rc = rc == 0 && !swap ? dir_opened(mnt, newdir, newname, &leaving) : rc;
     rc = rc == 0 ? rename_watched(opar, oldname, npar, newname, &watch) : rc;
     if (rc != 0) {
+        fd_dir_leaving(leaving, -1);
         return rc;
     }
     name_begin(mnt, olddir, oldname, 1);
@@ -8151,6 +8165,7 @@ static int rename_change(const struct vfs_ref *opar, const char *oldname,
     name_end(mnt, newdir, newname);
     name_end(mnt, olddir, oldname);
     names_end(mnt, WALK_RENAME);
+    fd_dir_leaving(leaving, -1);
     if (rc == 0 && watch.told) {
         rename_told(mnt, oldname, newname, swap, users, &watch);
     }

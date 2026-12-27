@@ -926,6 +926,17 @@ void fd_ofd_watched(struct open_file *ofd, uint32_t flags);
  * no lock. */
 int fd_dir_opens(const void *node);
 
+/** Say with `by` 1, before `fd_dir_opens` is asked, that the directory `node`
+ * is being removed, and with -1 that its removal has ended. Both this and
+ * `fd_ofd_watched` count in one locked step before they look at the other's
+ * count, so of an open and a removal at the same moment one finds the other.
+ * Nothing for NULL. `node` is not read. */
+void fd_dir_leaving(const void *node, int by);
+
+/** Whether a removal of the directory `node` may be under way: 0 is sure. Takes
+ * no lock. */
+int fd_dir_leaves(const void *node);
+
 /** Give `ofd`, which has no `place`, the record `place`, with the caller's
  * reference: 1, or 0 with nothing taken when it has one by now. */
 int fd_ofd_place(struct open_file *ofd, struct vfs_name *place);

@@ -685,6 +685,14 @@ struct vfs_mount *inotify_desc_file(struct open_file *ofd, uint64_t *ino)
     return NULL;
 }
 
+/** No directory of the model loses its name. */
+int vfs_dir_removed(const struct vfs_mount *mnt, const void *dir)
+{
+    (void)mnt;
+    (void)dir;
+    return 0;
+}
+
 /** No node of the model is in /dev, /proc or /sys: NULL. */
 const struct vpath *vfs_synth_vpath(struct vfs_mount *mnt, void *node)
 {

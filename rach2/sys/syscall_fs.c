@@ -6931,13 +6931,39 @@ static void open_record_place(struct open_file *ofd, const char *name)
 }
 
 /**
+ * Whether the directory that the description `ofd`, just marked, is open on may
+ * have been removed with no look at the mark, and has so no record of its
+ * entry. A removal says that it begins before it looks for marks
+ * (`fd_dir_leaving`), so one that is not seen here finds this one, and one that
+ * is seen is waited for by the lock of the directory, which it holds to its
+ * end. The open takes no lock otherwise. May sleep.
+ */
+static int open_dir_missed(const struct open_file *ofd)
+{
+    const struct vfs_ops *ops = vfs_mount_base(ofd->vmnt)->type->ops;
+    int leaves = fd_dir_leaves(ofd->vnode);
+    struct vfs_ref dir;
+
+    if (leaves) {
+        dir.mnt = ofd->vmnt;
+        dir.node = ofd->vnode;
+        vfs_node_lock(&dir);
+        vfs_node_unlock(&dir);
+    }
+    return !ofd->place && (vfs_dir_removed(ofd->vmnt, ofd->vnode) || (leaves && !ops->dir_removed));
+}
+
+/**
  * Mark the description `ofd` open on a directory (`fd_ofd_watched`), whose open
  * nobody was told of yet, and, while a watch is on its file system, make the
  * record of its entry (`open_record_place`). 0; or CALL_AGAIN for a directory
  * without one that may have been removed since the walk of the stamp `st`, NULL
  * for a walk that is not made again: no later look finds the directory it was
- * in. The root of a file system has no entry, and a type that counts no holds
- * has no records.
+ * in. With no watch there the open makes no record, and a removal that finds
+ * the mark does; an open whose mark one missed walks again
+ * (`open_dir_missed`), so that a watch that comes later hears of what is done
+ * through every open that succeeds. The root of a file system has no entry, and
+ * a type that counts no holds has no records.
  *
  * The first try of an open leaves every such directory to the second, since
  * the counts it asks are those of the nodes above, and a type may free those
@@ -6955,11 +6981,14 @@ static int open_dir_placed(struct open_file *ofd, const char *name, const struct
     struct vfs_ref dir;
 
     fd_ofd_watched(ofd, ofd->watch_flags | OFD_WATCH_DIR);
-    if (!inotify_mount_watched(ofd->vmnt) || ofd->vnode == base->root || !base->type->ops->hold ||
-        !base->type->ops->put) {
+    if (ofd->vnode == base->root || !base->type->ops->hold || !base->type->ops->put) {
         return 0;
     }
-    open_record_place(ofd, name);
+    if (inotify_mount_watched(ofd->vmnt)) {
+        open_record_place(ofd, name);
+    } else if (!open_dir_missed(ofd)) {
+        return 0;
+    }
     if (ofd->place || !st) {
         return 0;
     }

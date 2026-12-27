@@ -83,10 +83,15 @@ static struct ofd_list ofd_lists[NR_CPUS];
 
 /* How many descriptions are open on a directory, by a hash of its node
  * (`dir_slot`), so that the removal of one that nobody has open, as nearly
- * every one is, reads no list of descriptions. */
+ * every one is, reads no list of descriptions; and how many removals of it are
+ * under way, so that an open that one of them did not find learns of it. */
 #define DIR_SLOTS 1024u
 
-static uint32_t dir_opens[DIR_SLOTS];
+struct dir_slot {
+    uint32_t opens;
+    uint32_t leaving;
+};
+static struct dir_slot dir_slots[DIR_SLOTS];
 
 /* Guards the access counts, a spinlock taken with interrupts off below a
  * table's lock. An open that only reads takes it nowhere. */
@@ -672,26 +677,37 @@ int fd_node_named(struct vfs_mount *mnt, void *node, const struct vfs_name *but)
     return named && !same;
 }
 
-/** The count of the descriptions open on the directory `node`, and on others of
- * its slot. */
-static uint32_t *dir_slot(const void *node)
+/** The counts of the directory `node`, and of others of its slot. */
+static struct dir_slot *dir_slot(const void *node)
 {
     uint32_t h = (uint32_t)((uintptr_t)node >> 4) * 2654435761u;
 
-    return &dir_opens[(h >> 16) & (DIR_SLOTS - 1u)];
+    return &dir_slots[(h >> 16) & (DIR_SLOTS - 1u)];
 }
 
 void fd_ofd_watched(struct open_file *ofd, uint32_t flags)
 {
     if (ofd->vmnt && (flags & ~ofd->watch_flags & OFD_WATCH_DIR)) {
-        count_add(dir_slot(ofd->vnode), 1);
+        count_add(&dir_slot(ofd->vnode)->opens, 1);
     }
     ofd->watch_flags = flags;
 }
 
 int fd_dir_opens(const void *node)
 {
-    return *(const volatile uint32_t *)dir_slot(node) != 0;
+    return *(const volatile uint32_t *)&dir_slot(node)->opens != 0;
+}
+
+void fd_dir_leaving(const void *node, int by)
+{
+    if (node) {
+        count_add(&dir_slot(node)->leaving, by);
+    }
+}
+
+int fd_dir_leaves(const void *node)
+{
+    return *(const volatile uint32_t *)&dir_slot(node)->leaving != 0;
 }
 
 /** Whether `ofd` is open on the directory `node` of the file system of the base
@@ -884,7 +900,7 @@ void fd_ofd_unref(struct open_file *ofd)
             spin_unlock_irqrestore(&rec->list->lock, flags);
             ofd_name_left(ofd);
             if (ofd->vmnt && (ofd->watch_flags & OFD_WATCH_DIR)) {
-                count_add(dir_slot(ofd->vnode), -1);
+                count_add(&dir_slot(ofd->vnode)->opens, -1);
             }
             if (ofd->vmnt) {
                 struct vfs_mount *mnt = ofd->vmnt;
