@@ -54,9 +54,9 @@ extern char **environ;
 
 /* The assertions, a check each, in the order the program makes them. */
 static const char *const assertion_id[] = {
-    "other-namespace", "other-root",    "held-table",   "poll-quiet",   "poll-change",
-    "poll-wakes",      "poll-other",    "epoll-change", "epoll-nested", "long-fields",
-    "escapes",         "environ-whole", "environ-at",   "identity",     "inodes"};
+    "other-namespace", "other-root", "held-table",   "renamed-root", "poll-quiet",  "poll-change",
+    "poll-wakes",      "poll-other", "epoll-change", "epoll-nested", "long-fields", "escapes",
+    "environ-whole",   "environ-at", "identity",     "inodes"};
 
 static char table[65536];
 
@@ -193,6 +193,33 @@ static int tables(void)
         return fail("held-table");
     }
     close(fd);
+    report_held();
+    return 0;
+}
+
+/** A child's work: a root that is no mount's, below which one mount is. */
+static int plain_root(void)
+{
+    return chroot(TOP "/p/r") != 0 || chdir("/") != 0;
+}
+
+/** The table of a process whose root is a directory of a file system, held open
+ * over the rename of the directory above that root: it has the mount below the
+ * root still, at the same place. */
+static int renamed_root(void)
+{
+    struct held h;
+    int fd;
+
+    if (mkdir(TOP "/p", 0755) != 0 || mkdir(TOP "/p/r", 0755) != 0 ||
+        mkdir(TOP "/p/r/m", 0755) != 0 || tmpfs(TOP "/p/r/m") != 0 ||
+        held_start(&h, plain_root) != 0 || (fd = table_open(h.pid, "mountinfo")) < 0 ||
+        table_of(fd) <= 0 || strstr(table, " /m ") == NULL || rename(TOP "/p", TOP "/q") != 0 ||
+        table_of(fd) <= 0 || strstr(table, " /m ") == NULL || strstr(table, TOP) != NULL ||
+        shows(getpid(), "mountinfo", TOP "/q/r/m") != 1 || close(fd) != 0 || held_end(&h) != 0 ||
+        umount(TOP "/q/r/m") != 0) {
+        return fail("renamed-root");
+    }
     report_held();
     return 0;
 }
@@ -623,8 +650,8 @@ int main(int argc, char **argv)
         for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
             mkdir(names[i], 0755);
         }
-        rc =
-            tables() || notices() || epoll_notices() || fields() || process_files("/proc/self/exe");
+        rc = tables() || renamed_root() || notices() || epoll_notices() || fields() ||
+             process_files("/proc/self/exe");
         umount2(TOP, MNT_DETACH);
     }
     if (rc) {

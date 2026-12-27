@@ -7514,6 +7514,7 @@
         {"assertion_id": "other-namespace", "checks": "mountinfo and mounts of a process in another mount namespace show its mounts, and the reader's do not", "source": "program"},
         {"assertion_id": "other-root", "checks": "the tables of a process with a root of its own give places from that root and leave out the mounts outside it", "source": "program"},
         {"assertion_id": "held-table", "checks": "an open table goes on showing its namespace after the process has gone", "source": "program"},
+        {"assertion_id": "renamed-root", "checks": "an open table of a process whose root is a plain directory goes on showing the mount below it when a directory above the root is renamed", "source": "program"},
         {"assertion_id": "poll-quiet", "checks": "a poll of the table is readable, and has no POLLPRI while nothing changes", "source": "program"},
         {"assertion_id": "poll-change", "checks": "a mount, a remount and an unmount each give POLLERR and POLLPRI to one poll", "source": "program"},
         {"assertion_id": "poll-wakes", "checks": "a mount wakes a poll that waits", "source": "program"},

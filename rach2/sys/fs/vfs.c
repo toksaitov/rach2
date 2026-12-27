@@ -7514,15 +7514,15 @@ static int place_hold(int i, const struct vfs_mount *base, struct vfs_ref *at)
  * VFS_COVERED_PATH_MAX bytes to work in: whether a place was moved, with
  * `*refused` set when one stays for want of memory. The path may sleep, so the
  * covered node is held over it and the slot read again after it: whatever mount
- * is over that node then has the path for its place. A place whose path cannot
- * be had stays.
+ * is over that node then has the path for its place, and owes it no longer
+ * (`place_owed`). A place whose path cannot be had stays.
  */
 static int places_pass(const struct vfs_mount *base, char *now, int *refused)
 {
     int i, moved = 0;
 
     for (i = 0; i < vfs_mount_slots(); i++) {
-        const struct vfs_mount *c;
+        struct vfs_mount *c;
         struct vfs_ref at;
         int rc;
 
@@ -7535,10 +7535,14 @@ static int places_pass(const struct vfs_mount *base, char *now, int *refused)
         rc = vfs_node_path(at.mnt, at.node, now, VFS_COVERED_PATH_MAX);
         vfs_tree_lock();
         c = vfs_mount_at(i);
-        if (rc == 0 && place_on(c, base) && c->parent == at.mnt && c->covered == at.node &&
-            !streq(now, c->covered_path)) {
-            rc = place_moved(c, now);
-            moved |= rc > 0;
+        if (place_on(c, base) && c->parent == at.mnt && c->covered == at.node) {
+            if (rc == 0 && !streq(now, c->covered_path)) {
+                rc = place_moved(c, now);
+                moved |= rc > 0;
+            }
+            if (rc != -ENOMEM) {
+                c->place_owed = 0;
+            }
         }
         vfs_tree_unlock();
         vfs_ref_release(&at);
@@ -11142,48 +11146,74 @@ struct vfs_mount *vfs_mount_off(struct vfs_mount *c, struct vfs_mount *off)
 
 int vfs_places_owed;
 
-/** The base of a file system on which mounts with `place_owed` set lie, with a
- * reference and their marks taken back, or NULL for none left. */
-static struct vfs_mount *place_owed_take(void)
+/** The base, with a reference, of the file system that the first mount with
+ * `place_owed` set from the slot `*slot` on lies on, whose slot `*slot` gets;
+ * NULL for none there. The mark stays until the place is right, so that all
+ * who come meanwhile find it; one of a mount that covers nothing any more is
+ * taken back. */
+static struct vfs_mount *place_owed_base(int *slot)
 {
     struct vfs_mount *base = NULL;
-    int i;
+    int i, any = 0;
 
     vfs_tree_lock();
     for (i = 0; i < mount_slots; i++) {
         struct vfs_mount *m = mounts[i];
 
-        if (m && m->place_owed && (!base || !m->parent || mount_base(m->parent) == base)) {
+        if (!m || !m->place_owed) {
+            continue;
+        }
+        if (!m->parent || !place_on(m, mount_base(m->parent))) {
             m->place_owed = 0;
-            base = m->parent ? mount_base(m->parent) : base;
+            continue;
+        }
+        any = 1;
+        if (!base && i >= *slot) {
+            base = mount_base(m->parent);
+            *slot = i;
         }
     }
+    vfs_places_owed = any;
     if (base) {
         vfs_mount_get(base);
-    } else {
-        vfs_places_owed = 0;
     }
     vfs_tree_unlock();
     return base;
 }
 
-void vfs_places_settle(void)
+/** `vfs_places_settle`, or `vfs_places_look` without `wait`. */
+static void places_settle(int wait)
 {
     struct vfs_mount *base;
     struct call_marks was;
-    uint64_t since = 0;
-    int waits = 1;
+    int slot = 0, goes_on = 1;
 
     if (!*(const volatile int *)&vfs_places_owed) {
         return;
     }
     call_marks_keep(&was);
-    while (waits && (base = place_owed_take()) != NULL) {
+    while (goes_on && (base = place_owed_base(&slot)) != NULL) {
+        int rc;
+
         refusals_forget();
-        waits = !vfs_places_follow(base) || refusal_wait_work(&since);
+        rc = vfs_places_follow(base, wait);
         vfs_mount_put(base);
+        slot += rc == -EBUSY;
+        goes_on = rc != -ENOMEM || refusal_wait_made();
     }
     call_marks_put(&was);
+}
+
+void vfs_places_settle(void)
+{
+    places_settle(1);
+}
+
+void vfs_places_look(void)
+{
+    if (!vfs_ns_held_by_caller()) {
+        places_settle(0);
+    }
 }
 
 void vfs_places_put(struct vfs_mount *off)

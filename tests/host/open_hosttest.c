@@ -3791,6 +3791,10 @@ void vfs_binds_renamed(struct vfs_rename_hold *h)
 void vfs_places_settle(void)
 {}
 
+/** As above. */
+void vfs_places_look(void)
+{}
+
 /** Fail the row: the model has no mount below a directory, so its renames
  * note none. */
 int vfs_places_renamed(struct vfs_mount *base)
@@ -5413,6 +5417,13 @@ void sleep_lock_take(struct sleep_lock *l)
 
 /** Reclaim's try of a lock: refused, as no row reclaims. */
 int sleep_lock_try(struct sleep_lock *l)
+{
+    (void)l;
+    return 0;
+}
+
+/** A reader's try of the rename lock: refused, as no row owes a place. */
+int sleep_lock_try_seen(struct sleep_lock *l)
 {
     (void)l;
     return 0;

@@ -2348,6 +2348,7 @@ static int fd_synth_dir_path(fd_entry_t *entry, char *out, uint32_t cap, int *ou
         const char *place;
         uint32_t prefix;
 
+        vfs_places_look();
         rcu_read_lock(); /* a move gives the mount another place */
         place = rcu_dereference(const char, mnt->covered_path);
         prefix = place[1] == '\0' ? 0 : (uint32_t)k_strlen(place);

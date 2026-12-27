@@ -2277,6 +2277,10 @@ int vfs_ns_held_by_caller(void)
     return 0;
 }
 
+/** The model never owes a place. */
+void vfs_places_look(void)
+{}
+
 /** The inode number of /proc/cpuinfo, which no row reads: 0. */
 uint32_t procfs_ino_cpuinfo(void)
 {
