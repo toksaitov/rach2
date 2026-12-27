@@ -105,7 +105,7 @@
         {"assertion_id": "repaired-root-commit", "checks": "bootctl commit then says committed: the candidate is the saved default", "source": "scenario"},
         {"assertion_id": "menu-staged", "checks": "bootctl config of a menu with the entry sealedone says staged: as a menu in a slot", "source": "scenario"},
         {"assertion_id": "menu-shown", "checks": "the next boot's console has sealedone, the staged entry in GRUB's menu", "source": "scenario"},
-        {"assertion_id": "menu-on-disk", "checks": "binfind finds the staged entry's line on the copy", "source": "scenario"},
+        {"assertion_id": "menu-on-disk", "checks": "the sector of the copy that bootctl status names for boot.cfg begins with the staged entry's line", "source": "scenario"},
         {"assertion_id": "torn-error", "checks": "with the menu truncated mid-entry and its size kept, the boot's console has a loader error, in any case", "source": "scenario"},
         {"assertion_id": "torn-candidate", "checks": "and bootctl status at that boot says booted: candidate", "source": "scenario"},
         {"assertion_id": "grubcore-published", "checks": "the kernel says devfs: /dev/grubcore: BIOS boot partition 4, 2014 sectors at LBA 34", "source": "scenario"},

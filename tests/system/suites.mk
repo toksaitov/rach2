@@ -515,10 +515,10 @@ $(BOOTORDER_CASE_DISK): $(DEMO_CREDS) tools/image/mkdisk_grub.sh tools/image/gru
 # through `bootctl config` with a grubenv key round-tripped and the candidate
 # kernel destroyed; a boot proving both staged entries reached the menu and
 # that the fallback number still named the stub's own entry rather than a
-# staged one; that file torn mid-entry from the host, after which the machine
-# must still boot through the stub with GRUB's parse error in the log; and the
-# slot's extent read back to prove bootctl overwrote bytes in place rather
-# than rewriting a file.
+# staged one; that file cut mid-entry from the host, after which the machine
+# must still boot through the stub with GRUB's parse error in the log, and its
+# system must put the file back from the copy bootctl keeps; and a boot with
+# both staged entries in the menu again.
 # `tests/run seabios`: the screen of a GRUB disk that SeaBIOS boots, on a
 # framebuffer by default and in the VGA's text mode from the menu's text entry.
 # It is the case of tests/cases/machine.seabios.json, which etude runs, and has

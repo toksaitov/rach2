@@ -831,15 +831,18 @@ static void repair(struct sealed *s)
     stop(s);
 }
 
-/** A menu staged and shown, and then truncated mid-entry on the host: the
- * file keeps its size, and the stub must survive a menu it cannot parse. */
+/** A menu staged and shown, and then truncated mid-entry on the host, where
+ * bootctl status says that boot.cfg is, since its kept copy has the same text:
+ * the file keeps its size, and the stub must survive a menu it cannot parse. */
 static void menu(struct sealed *s)
 {
-    unsigned char torn[MENU_BYTES];
+    char torn[MENU_BYTES];
     struct net_run r;
     char line[160], *text;
-    long long at;
+    const char *extent;
+    unsigned long long at = 0;
     size_t n;
+    int found;
 
     net_step(&s->u, "menu");
     up(s);
@@ -855,14 +858,22 @@ static void menu(struct sealed *s)
     up(s);
     net_assert(&s->u, "menu-shown", console_has(s, "sealedone"),
                "the staged entry never reached the menu");
+    ask(s, "bootctl status", "status", &r);
+    extent = net_find(r.out, "bootctl: boot.cfg: first sector #");
+    if (extent != NULL)
+        at = (s->boot_lba +
+              strtoul(strstr(extent, "first sector ") + strlen("first sector "), NULL, 10)) *
+             512;
+    net_run_free(&r);
     stop(s);
 
-    at = find_in_disk(s, MENU_ENTRY, "menu.offset");
-    net_assert(&s->u, "menu-on-disk", at >= 0, "the staged menu is not on the disk");
-    if (at >= 0) {
-        n = (size_t)snprintf((char *)torn, sizeof(torn), "%s {\n", MENU_ENTRY);
+    found = at > 0 && disk_io(s, s->disk, 0, at, torn, sizeof(torn)) == 0 &&
+            strncmp(torn, MENU_ENTRY, strlen(MENU_ENTRY)) == 0;
+    net_assert(&s->u, "menu-on-disk", found, "the staged menu is not in boot.cfg's sectors");
+    if (found) {
+        n = (size_t)snprintf(torn, sizeof(torn), "%s {\n", MENU_ENTRY);
         memset(torn + n, '#', sizeof(torn) - n);
-        disk_io(s, s->disk, 1, (unsigned long long)at, torn, sizeof(torn));
+        disk_io(s, s->disk, 1, at, torn, sizeof(torn));
     }
     up(s);
     text = console(s);
