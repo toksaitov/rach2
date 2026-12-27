@@ -63,6 +63,7 @@ CHECK_ROOT = (
     f"mkdir -p /tmp/v && mount -o ro /dev/disk0p{PART} /tmp/v && "
     "{ e2fsck -fn /tmp/v/nixos/root.ext2; s=$?; umount /tmp/v && (exit $s); }"
 )
+MAKES = ("list", "root", "new", "ours", "start")  # volmake's commands
 PHASES = ("volume", "machine", "out", "in", "back", "stops", "upgrade")
 generations.NAMES, generations.SERVED = ("g1", "g2"), ("g2",)
 
@@ -163,19 +164,21 @@ class Bench:
 
     def words(self, command):
         """volmove's or volmake's command line, with the notes and the guest."""
-        if command[0] in ("list", "root", "new", "ours", "start"):
+        quick = [sys.executable, HERE + "/quick.py", "-n", self.notes]
+        if command[0] in MAKES:
             sparse = {}
             if command[0] in ("root", "new"):
                 sparse[command[0]] = machine.holes(command[-1] + ".making")
             extra = ("--extra", json.dumps(sparse))
-            return [TOP + "/volmake", "-n", self.notes, "-g", self.guest, *extra, *command]
-        return [sys.executable, HERE + "/quick.py", "-n", self.notes, "-g", "300", *command]
+            return [*quick, "-g", self.guest, *extra, *command]
+        return [*quick, "-g", "300", *command]
 
     def popen(self, command, **env):
+        program = "volmake" if command[0] in MAKES else "volmove"
         with open(self.at("said"), "wb") as said:
             return subprocess.Popen(
                 self.words(command),
-                env={**os.environ, "SPARSE": "1", **env},
+                env={**os.environ, "SPARSE": "1", "PROGRAM": program, **env},
                 stdout=said,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
