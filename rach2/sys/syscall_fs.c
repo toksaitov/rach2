@@ -6674,7 +6674,7 @@ long sys_umount2(isr_params_t *params)
  * are stored together, and only in the record they were read from: a process
  * that changed either meanwhile keeps what it has, and `pivot_next` finds it
  * again while its root is the old one. The mounts have changed, so a long path
- * that is refused memory waits for reclaim here (`refusal_wait`), and only
+ * that is refused memory waits for reclaim here (`refusal_wait_work`), and only
  * after a wait in vain does the working directory go to the new root.
  */
 static void pivot_one(struct fs_struct *fs, const struct vfs_ref *nref, const struct pivot_old *old,
@@ -6716,7 +6716,7 @@ static void pivot_one(struct fs_struct *fs, const struct vfs_ref *nref, const st
     refusals_forget();
     do {
         rc = vfs_dirs_store(fs, &to, NULL);
-    } while (rc == -ENOMEM && refusal_wait(&waited));
+    } while (rc == -ENOMEM && refusal_wait_work(&waited));
     if (rc == -ENOMEM) {
         to.path = "/";
         to.cwd = nref;

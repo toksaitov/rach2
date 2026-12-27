@@ -7534,8 +7534,8 @@ static int places_pass(const struct vfs_mount *base, char *now, int *refused)
  * mount namespace copied while the pass slept may have the old place in a
  * slot the pass had left behind. A place that stayed for want of memory would
  * be wrong for as long as its mount lasts, and the rename is made, so the pass
- * waits for reclaim and is made again (`refusal_wait`). Linux, too, holds the
- * rename lock while an allocation of the rename waits.
+ * waits for reclaim and is made again (`refusal_wait_work`). Linux, too, holds
+ * the rename lock while an allocation of the rename waits.
  */
 void vfs_places_renamed(struct vfs_mount *base)
 {
@@ -7548,7 +7548,7 @@ void vfs_places_renamed(struct vfs_mount *base)
         refused = 0;
         now = now ? now : kmalloc(VFS_COVERED_PATH_MAX);
         moved = now ? places_pass(base, now, &refused) : 0;
-    } while (moved || ((refused || !now) && refusal_wait(&since)));
+    } while (moved || ((refused || !now) && refusal_wait_work(&since)));
     kfree(now);
 }
 
@@ -7656,7 +7656,7 @@ void vfs_binds_renamed(const struct vfs_rename_hold *h)
         rc = was && now ? name_inner(h->at[0], h->name[0], was) : -ENOMEM;
         rc = rc == 0 ? name_inner(h->at[1], h->name[1], now) : rc;
         rc = rc == 0 ? binds_pass(base, was, now, h->swap) : rc;
-    } while (rc == -ENOMEM && refusal_wait(&since));
+    } while (rc == -ENOMEM && refusal_wait_work(&since));
     kfree(was);
     kfree(now);
 }

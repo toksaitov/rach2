@@ -4099,3 +4099,18 @@ int mem_core_wait(uint64_t *since)
     return !(p->sig_pending & KSIG_BIT(SIGKILL)) && !(p->mm && p->mm->oom_victim) &&
            timed_turn(since);
 }
+
+int mem_work_wait(uint64_t *since)
+{
+    int kernel = proc_is_kthread(current_proc);
+
+    if (!kernel && mem_call_wait(since)) {
+        return 1;
+    }
+    if (!(kernel || call_wait_ended()) || ask_over(since)) {
+        return 0;
+    }
+    kswapd_wake();
+    mem_reclaim_turn();
+    return 1;
+}

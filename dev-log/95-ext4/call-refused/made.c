@@ -5,11 +5,13 @@
  * its own, and fuse a FUSE file system that a child serves from memory. An
  * overlay has no exchange of names and no O_TMPFILE, so two calls of each round
  * fail there. The FUSE one also counts the lookups and handles that the kernel
- * never gave back.
+ * never gave back, forty programs that end with files open among their owners.
  *
  * An init mounts /proc, /sys and /dev and runs it, on a kernel that refuses
  * each request for memory once (loop a's trial kernel of #7242). */
 #define _GNU_SOURCE
+#include <sys/wait.h>
+#include <signal.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <mqueue.h>
@@ -344,6 +346,31 @@ static void serve(int fd)
     }
     _exit(0);
 }
+/* Programs that end with a file and a directory open, by themselves or by
+ * SIGKILL, whose RELEASEs the end of the program sends. */
+static void ended(const char *d)
+{
+    char f[64];
+    int i, st;
+    pid_t p;
+
+    snprintf(f, sizeof(f), "%s/kept", d);
+    close(open(f, O_CREAT | O_WRONLY, 0644));
+    for (i = 0; i < 40; i++) {
+        p = fork();
+        if (p == 0) {
+            (void)open(f, O_RDWR);
+            (void)open(d, O_RDONLY | O_DIRECTORY);
+            if (i % 2)
+                _exit(0);
+            raise(SIGKILL);
+        }
+        if (p > 0)
+            waitpid(p, &st, 0);
+    }
+    unlink(f);
+}
+
 static void fuse(void)
 {
     char o[100];
@@ -362,6 +389,7 @@ static void fuse(void)
         serve(fd);
     close(fd);
     names("/fu", 2, 1);
+    ended("/fu");
     usleep(300000); /* the last ones are sent with nobody waiting */
     printf("made: /fu: never given back: %ld lookups, %ld handles\n", owed[0], owed[1]);
     umount2("/fu", MNT_DETACH);

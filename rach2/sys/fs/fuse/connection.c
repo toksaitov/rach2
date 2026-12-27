@@ -324,9 +324,10 @@ static int gives_back(uint32_t op)
 /** `size` zeroed bytes for the request `op`, or NULL. One whose loss nobody
  * makes good, those that give back and the DESTROY that has a volume written
  * back before its unmount returns, waits for reclaim here when it is refused
- * them (`refusal_wait`), with the connection's lock, as Linux has the memory of
- * these at the open or the lookup or forces it (`args->force`). The marks of
- * the call stay as they were, for it goes on. */
+ * them (`refusal_wait_work`), in a program that is ending too, with the
+ * connection's lock, as Linux has the memory of these at the open or the lookup
+ * or forces it (`args->force`). The marks of the call stay as they were, for it
+ * goes on. */
 static struct fuse_request *request_new(uint32_t op, size_t size)
 {
     struct fuse_request *r;
@@ -338,7 +339,7 @@ static struct fuse_request *request_new(uint32_t op, size_t size)
     if (r || !(gives_back(op) || op == FUSE_DESTROY)) {
         return r;
     }
-    while (!r && refusal_wait(&since)) {
+    while (!r && refusal_wait_work(&since)) {
         r = kzalloc(size);
     }
     call_marks_put(&was);

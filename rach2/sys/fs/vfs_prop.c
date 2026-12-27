@@ -839,10 +839,10 @@ static int cwd_follow(process_t *p, struct fs_struct *fs, const struct tree_move
     return vfs_dirs_store(fs, &next, NULL);
 }
 
-/** `cwd_follow` for every process with its working directory in the tree
- * `top`, moved from `was`. A process whose root is in the tree too, or whose
- * root's path cannot be had, keeps its path. The mount has moved, so what is
- * refused memory waits for reclaim and is done again (`refusal_wait`). With no
+/** `cwd_follow` for every process with its working directory in the tree `top`,
+ * moved from `was`. A process whose root is in the tree too, or whose root's
+ * path cannot be had, keeps its path. The mount has moved, so what is refused
+ * memory waits for reclaim and is done again (`refusal_wait_work`). With no
  * lock held. May sleep. */
 static void cwds_follow(struct vfs_mount *top, const char *was)
 {
@@ -861,13 +861,13 @@ static void cwds_follow(struct vfs_mount *top, const char *was)
         m.text = m.text ? m.text : path_buf_get();
         m.from = m.from ? m.from : path_buf_get();
         m.to = m.to ? m.to : path_buf_get();
-    } while (!(m.text && m.from && m.to) && refusal_wait(&since));
+    } while (!(m.text && m.from && m.to) && refusal_wait_work(&since));
     while (m.text && m.from && m.to && (p = cwd_next(top, pid)) != NULL) {
         pid = p->pid;
         fs = proc_fs_hold(p);
         do {
             rc = fs ? cwd_follow(p, fs, &m) : 0;
-        } while (rc == -EAGAIN || (rc == -ENOMEM && refusal_wait(&since)));
+        } while (rc == -EAGAIN || (rc == -ENOMEM && refusal_wait_work(&since)));
         proc_fs_unhold(fs);
         proc_ref_put(p);
     }

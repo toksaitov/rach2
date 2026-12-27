@@ -200,6 +200,16 @@ int mem_ask_again(uint64_t *since);
  */
 int mem_core_wait(uint64_t *since);
 
+/**
+ * `mem_call_wait` for work whose loss outlasts its thread, as a mount's place
+ * or the message that gives a daemon a file back: a thread that is ending, or
+ * one of the kernel's, whom the other waits send away, sleeps a tick at a time
+ * for four seconds at most, as Linux's allocator ends a thread's wait for a
+ * page neither for SIGKILL nor for its exit. With no spinlock held and no lock
+ * that reclaim takes. May sleep.
+ */
+int mem_work_wait(uint64_t *since);
+
 /** Have the group of the calling process, a call of which was just refused a
  * page for the file cache, give pages back when it is at its memory.max: 1
  * when it has room now, and the caller asks again, 0 when it is not at its

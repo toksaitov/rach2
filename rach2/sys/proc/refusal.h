@@ -127,4 +127,18 @@ static __inline__ int refusal_wait(uint64_t *since)
     return again;
 }
 
+/** `refusal_wait` for work whose loss outlasts its thread, which waits in one
+ * that is ending and in the kernel's own too (`mem_work_wait`). */
+static __inline__ int refusal_wait_work(uint64_t *since)
+{
+    int again;
+
+    if (!current_proc || !current_proc->call_refused) {
+        return 0;
+    }
+    again = mem_work_wait(since) != 0;
+    refusals_forget();
+    return again;
+}
+
 #endif
