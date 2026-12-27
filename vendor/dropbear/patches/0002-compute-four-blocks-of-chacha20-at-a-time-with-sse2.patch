@@ -1,0 +1,89 @@
+libtomcrypt: compute four blocks of ChaCha20 at a time with SSE2
+
+chacha_crypt computes one block of 64 bytes at a time in plain C, which
+takes more than half of the processor's time of a session that receives,
+and the session has one processor. With SSE2, which every x86-64 processor
+has, four blocks go through the rounds together, a word of each in one
+register, in about a quarter of the time. The last block, whose rest is
+kept for the next call, and four blocks in which the 32-bit counter would
+wrap go through the old loop, and so does everything on i686, which is
+compiled without SSE2.
+
+--- a/libtomcrypt/src/stream/chacha/chacha_crypt.c
++++ b/libtomcrypt/src/stream/chacha/chacha_crypt.c
+@@ -43,6 +43,58 @@
+    }
+ }
+ 
++#ifdef __SSE2__
++/* Four words, one of each of four blocks. */
++typedef ulong32 chacha_v4 __attribute__((vector_size(16)));
++typedef ulong32 chacha_v4u __attribute__((vector_size(16), aligned(1), may_alias));
++
++#define ROLV(x, n) ((x) << (n) | (x) >> (32 - (n)))
++#define QUARTERROUNDV(a,b,c,d) \
++  x[a] += x[b]; x[d] ^= x[a]; x[d] = ROLV(x[d], 16); \
++  x[c] += x[d]; x[b] ^= x[c]; x[b] = ROLV(x[b], 12); \
++  x[a] += x[b]; x[d] ^= x[a]; x[d] = ROLV(x[d],  8); \
++  x[c] += x[d]; x[b] ^= x[c]; x[b] = ROLV(x[b],  7);
++#define XORV(k, v) *(chacha_v4u *)(out + (k)) = *(const chacha_v4u *)(in + (k)) ^ (v)
++
++/* Encrypt 256 bytes with the four blocks from the counter in input[12],
++ * which must not wrap in them. */
++static void _chacha_blocks4(const ulong32 *input, int rounds, const unsigned char *in, unsigned char *out)
++{
++   chacha_v4 s[16], x[16], a, b, c, d;
++   int i;
++   for (i = 0; i < 16; ++i) {
++      s[i] = (chacha_v4){ input[i], input[i], input[i], input[i] };
++   }
++   s[12] += (chacha_v4){ 0, 1, 2, 3 };
++   XMEMCPY(x, s, sizeof(x));
++   for (i = rounds; i > 0; i -= 2) {
++      QUARTERROUNDV(0, 4, 8,12)
++      QUARTERROUNDV(1, 5, 9,13)
++      QUARTERROUNDV(2, 6,10,14)
++      QUARTERROUNDV(3, 7,11,15)
++      QUARTERROUNDV(0, 5,10,15)
++      QUARTERROUNDV(1, 6,11,12)
++      QUARTERROUNDV(2, 7, 8,13)
++      QUARTERROUNDV(3, 4, 9,14)
++   }
++   for (i = 0; i < 16; i += 4) {
++      /* Words i to i + 3 of each block, from the words of the four blocks. */
++      x[i] += s[i];
++      x[i + 1] += s[i + 1];
++      x[i + 2] += s[i + 2];
++      x[i + 3] += s[i + 3];
++      a = __builtin_shuffle(x[i], x[i + 1], (chacha_v4){ 0, 4, 1, 5 });
++      b = __builtin_shuffle(x[i], x[i + 1], (chacha_v4){ 2, 6, 3, 7 });
++      c = __builtin_shuffle(x[i + 2], x[i + 3], (chacha_v4){ 0, 4, 1, 5 });
++      d = __builtin_shuffle(x[i + 2], x[i + 3], (chacha_v4){ 2, 6, 3, 7 });
++      XORV(4 * i, __builtin_shuffle(a, c, (chacha_v4){ 0, 1, 4, 5 }));
++      XORV(4 * i + 64, __builtin_shuffle(a, c, (chacha_v4){ 2, 3, 6, 7 }));
++      XORV(4 * i + 128, __builtin_shuffle(b, d, (chacha_v4){ 0, 1, 4, 5 }));
++      XORV(4 * i + 192, __builtin_shuffle(b, d, (chacha_v4){ 2, 3, 6, 7 }));
++   }
++}
++#endif
++
+ /**
+    Encrypt (or decrypt) bytes of ciphertext (or plaintext) with ChaCha
+    @param st      The ChaCha state
+@@ -71,6 +123,16 @@
+       out += j;
+       in  += j;
+    }
++#ifdef __SSE2__
++   /* The last block, and four in which the counter would wrap, go below. */
++   while (inlen > 256 && st->input[12] < 0xFFFFFFFCu) {
++     _chacha_blocks4(st->input, st->rounds, in, out);
++     st->input[12] += 4;
++     inlen -= 256;
++     out += 256;
++     in  += 256;
++   }
++#endif
+    for (;;) {
+      _chacha_block(buf, st->input, st->rounds);
+      if (st->ivlen == 8) {
