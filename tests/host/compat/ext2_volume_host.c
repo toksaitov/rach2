@@ -242,11 +242,14 @@ void vfs_ino_forget(struct vfs_mount *m, uint64_t ino)
     (void)ino;
 }
 
-/** Nothing: no file is watched. */
+int last_puts, last_puts_counted;
+
+/** Count a last put of a removed inode, which nobody watches. */
 void inotify_gone(struct vfs_mount *m, uint64_t ino)
 {
-    (void)m;
     (void)ino;
+    last_puts++;
+    last_puts_counted += ext2_em_of(m)->writers != 0;
 }
 
 void filemap_evict_unlinked(struct vfs_mount *m, uint64_t ino, void *node)
@@ -396,6 +399,7 @@ long leaves_left = -1, leaves_asked;
 int leaves_new, leaves_error = -ENOMEM;
 int tx_ended, tx_short, tx_none, tx_refused, tx_forgot, data_told;
 int tx_loose, tx_noted, tx_waits, tx_holds;
+uint32_t tx_writers;
 static uint32_t tx_serial; /* the handles ended, never set back */
 uint8_t *tx_watch;
 struct ext2_mount *em;
@@ -463,6 +467,7 @@ int ext2_tx_begin(struct ext2_mount *em, struct ext2_tx *t, uint32_t blocks, uin
         return 0;
     }
     if (tx.depth++ == 0) {
+        tx_writers = em->writers;
         tx_compare();
         tx.room = blocks;
         tx.revokes = revokes;

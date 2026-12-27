@@ -5043,6 +5043,10 @@ static uint64_t node_table_lba(void *node, uint32_t *slot)
 }
 #include "ext2_write_rows.h"
 #include "ext2_names_rows.h"
+/* The last puts of removed inodes, and those made while the mount counted a
+ * writer (`inotify_gone`). */
+static int last_puts, last_puts_counted;
+
 #include "ext2_parent_rows.h"
 
 /** The `..` of a removed directory on a volume without a journal
@@ -5054,6 +5058,7 @@ static void removed_parent_row(void)
     check(mount_rw() == 0, "the removed directory's volume mounts writable");
     parent_rows(0);
     parent_rows(1);
+    parent_deep();
     check(unmount_rw() == 0 && e2fsck_clean(wimg), "and the volume is clean after it");
 }
 
@@ -9981,11 +9986,12 @@ int inotify_mount_watched(const struct vfs_mount *mnt)
     return 0;
 }
 
-/** Do nothing: no row watches a file that is removed. */
+/** Count a last put of a removed inode, which no row watches. */
 void inotify_gone(struct vfs_mount *mnt, uint64_t ino)
 {
-    (void)mnt;
     (void)ino;
+    last_puts++;
+    last_puts_counted += ext2_em_of(mnt)->writers != 0;
 }
 
 /** No row's description has an event a watch wants. */

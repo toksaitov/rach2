@@ -1,8 +1,12 @@
 /*
  * ext2_parent_rows.h: the `..` of a removed directory of ext2, included by
  * ext2_hosttest.c for a volume without a journal and by ext2_names_hosttest.c
- * for one with it. A removed directory names the one it was in by number alone,
- * so its `..` must find that directory while it lives, and nothing after.
+ * for one with it. A removed directory holds the one it was in, as Linux's
+ * dentry does, so its `..` finds that directory also once it is removed, and
+ * the last put of the first gives back the inodes and the blocks of both. The
+ * includer has `last_puts` and `last_puts_counted`, which its `inotify_gone`
+ * counts: the last puts of removed inodes, and those made while another
+ * caller's free, or the same one's, was still counted in the mount's writers.
  */
 
 #ifndef EXT2_PARENT_ROWS_H_
@@ -85,14 +89,26 @@ static int parent_reused(struct ext2_node *top, char letter, uint32_t ino)
     return got;
 }
 
+/** The free inodes of the volume mounted at `mnt`, above its free blocks. */
+static uint64_t parent_free(void)
+{
+    struct vfs_statfs st;
+
+    (void)PARENT_OPS->statfs(&mnt, &st);
+    return st.ffree << 32 | st.bfree;
+}
+
 /** The `..` of a held directory from its removal, by rmdir or with `over` by a
- * rename, until the number of the one it was in is another's, on the volume
- * mounted at `mnt`, which counts no damage. */
+ * rename, on the volume mounted at `mnt`, which counts no damage: the one it
+ * was in, removed too and held by nobody else, whose own `..` is the one
+ * above. The put of the first frees both. */
 static void parent_rows(int over)
 {
     struct ext2_node *top = mnt.root;
+    uint64_t was = parent_free();
     struct ext2_node *up = parent_mkdir(top, over ? "over" : "up");
     struct ext2_node *in = up ? parent_mkdir(up, "in") : 0;
+    void *found = 0;
     uint32_t ino;
 
     check(in != 0, "two directories, one in the other, are made and held");
@@ -105,11 +121,67 @@ static void parent_rows(int over)
     check(parent_rmdir(top, over ? "over" : "up") == 0 && parent_number(in) == (long)ino,
           "and is so when that one is removed too, and held");
     PARENT_OPS->put(&mnt, up);
-    check(parent_number(in) == -ENOENT, "a .. that is freed is ENOENT");
-    check(parent_reused(top, over ? 'o' : 'n', ino), "a new directory gets its number");
-    check(parent_number(in) == -ENOENT, "and the .. does not find that one");
-    check(!(ext2_em_of(&mnt)->state & EXT2_ERROR_FS), "and none of it is taken for damage");
+    check(parent_number(in) == (long)ino, "and when only the inner one holds it");
+    check(PARENT_OPS->lookup(&mnt, in, "x", &found) == -ENOENT, "no other name is in it");
+    if (PARENT_OPS->lookup(&mnt, in, "..", &found) == 0) {
+        check(((struct ext2_node *)found)->nlink == 0 && parent_number(found) == (long)top->ino,
+              "the outer one has no name, and its .. is the one above");
+        PARENT_OPS->put(&mnt, found);
+    }
+    check(ext2_node_there(ext2_em_of(&mnt), ino), "the outer one is in memory until then");
     PARENT_OPS->put(&mnt, in);
+    check(!ext2_node_there(ext2_em_of(&mnt), ino), "and leaves it with the inner one");
+    check(parent_free() == was, "whose put gives back the inodes and the blocks of both");
+    check(parent_reused(top, over ? 'o' : 'n', ino), "a new directory gets its number");
+    check(!(ext2_em_of(&mnt)->state & EXT2_ERROR_FS), "and none of it is taken for damage");
+}
+
+#define PARENT_DEEP 150 /* the directories of `parent_deep` */
+
+/** A row of directories, each in the one before, all removed while the
+ * innermost alone is held: `..` climbs from it through all of them, and its put
+ * frees all, the end of each beginning before that of the one below it has left
+ * the mount's writers. */
+static void parent_deep(void)
+{
+    static uint32_t numbers[PARENT_DEEP];
+    static struct ext2_node *dirs[PARENT_DEEP + 1];
+    uint64_t was = parent_free();
+    struct ext2_node *at;
+    void *up;
+    int i, made = 0, gone = 0, wrong = 0;
+
+    dirs[0] = mnt.root;
+    for (i = 0; i < PARENT_DEEP && (dirs[i + 1] = parent_mkdir(dirs[i], "d")) != 0; i++) {
+        numbers[i] = dirs[i + 1]->ino;
+        made++;
+    }
+    check(made == PARENT_DEEP, "a row of directories is made");
+    for (i = made; i > 0; i--) {
+        gone += parent_rmdir(dirs[i - 1], "d") == 0;
+        if (i < made) {
+            PARENT_OPS->put(&mnt, dirs[i]);
+        }
+    }
+    check(gone == made, "and removed from the innermost on");
+    at = dirs[made];
+    PARENT_OPS->hold(&mnt, at);
+    for (i = made - 1; i >= 0 && !wrong; i--) {
+        wrong =
+            at->ino != numbers[i] || at->nlink != 0 || PARENT_OPS->lookup(&mnt, at, "..", &up) != 0;
+        if (!wrong) {
+            PARENT_OPS->put(&mnt, at);
+            at = up;
+        }
+    }
+    check(!wrong && at == mnt.root, ".. climbs from the innermost through all of them");
+    PARENT_OPS->put(&mnt, at);
+    last_puts = last_puts_counted = 0;
+    PARENT_OPS->put(&mnt, dirs[made]);
+    check(last_puts == made, "the put of the innermost is the last of every one");
+    check(last_puts_counted == made - 1, "each but the first while the one below is a writer");
+    check(ext2_em_of(&mnt)->writers == 0, "and no writer is left");
+    check(parent_free() == was, "which gives back the inodes and the blocks of all");
 }
 
 #endif

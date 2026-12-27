@@ -103,6 +103,13 @@ extern int leaves_new, leaves_error;
  * ID a node is given is the number of its handle, of all since the start. */
 extern int tx_noted, tx_waits;
 
+/* The writers that the mount counted when the last handle began. */
+extern uint32_t tx_writers;
+
+/* The last puts of removed inodes, and those made while the mount counted a
+ * writer. */
+extern int last_puts, last_puts_counted;
+
 /* A block released in a handle may be given out again after that handle, or
  * with `tx_holds` only after a wait for a commit, as when one transaction has
  * many handles. */

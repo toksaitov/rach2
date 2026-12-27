@@ -1831,6 +1831,75 @@ static void cut_rows(void)
 
 #include "ext2_parent_rows.h"
 
+/** The hold that a removed directory gives back may be the last on a live one
+ * but its name's in memory, which is then stored: as a writer of its own, once
+ * the free of the first is none any more, since a remount may have closed the
+ * gate at which it is admitted and wait for that one. */
+static void parent_stored(void)
+{
+    struct ext2_node *up = parent_mkdir(mnt.root, "live");
+    struct ext2_node *in = up ? parent_mkdir(up, "in") : 0;
+
+    check(in != 0 && parent_rmdir(up, "in") == 0, "parent: a removed directory in a live one");
+    if (!in) {
+        return;
+    }
+    ext2_name_held(up, 1, 1); /* the hold of `up` is its name's from here on */
+    ext2_node_lock(up);
+    ext2_node_dirty(up);
+    ext2_node_unlock(up);
+    ext2_put(&mnt, in);
+    check(up->unstored == 0, "parent: the live one is stored at the put of the removed one");
+    check(tx_writers == 1, "parent: with %u writers", (unsigned)tx_writers);
+    check(em->writers == 0, "parent: %u writers are left", (unsigned)em->writers);
+    ext2_name_held(up, -1, 0);
+    ext2_put(&mnt, up);
+}
+
+/** A stop at the end of each handle, from the removal of a held directory and
+ * of the one it was in to the end of the put that frees both, on a copy of
+ * `made`: the next mount frees what had no name, inodes and blocks. */
+static void parent_stops(const uint8_t *made)
+{
+    struct ext2_node *up, *in;
+    uint8_t *held;
+    uint32_t was[2], ino[2];
+    int i, rc = volume_mount(made, 1);
+
+    check(rc == 0, "parent stop: the mount: %d", rc);
+    volume_unmount();
+    was[0] = rd32(disk + SB + 12); /* the free blocks and inodes */
+    was[1] = rd32(disk + SB + 16);
+    (void)volume_mount(made, 1);
+    up = parent_mkdir(mnt.root, "up");
+    in = up ? parent_mkdir(up, "in") : 0;
+    check(in != 0, "parent stop: two directories");
+    ino[0] = up->ino;
+    ino[1] = in->ino;
+    check(parent_rmdir(up, "in") == 0, "parent stop: the inner one is not removed");
+    shots_of = 1;
+    check(parent_rmdir(mnt.root, "up") == 0, "parent stop: the outer one is not removed");
+    ext2_put(&mnt, up);
+    check(shot_count == 1, "parent stop: %d handles before the last put", shot_count);
+    held = disk_copy();
+    ext2_put(&mnt, in);
+    shots_of = 0;
+    check(shot_count > 3, "parent stop: %d handles", shot_count);
+    volume_unmount();
+    (void)sound(disk, "parent stop: the unmount");
+    for (i = -1; i < shot_count; i++) {
+        recovered(i < 0 ? held : shots[i].bytes, "parent stop");
+        check(rd32(disk + SB + 12) == was[0] && rd32(disk + SB + 16) == was[1],
+              "parent stop %d: %u blocks and %u inodes are free, not %u and %u", i,
+              (unsigned)rd32(disk + SB + 12), (unsigned)rd32(disk + SB + 16), (unsigned)was[0],
+              (unsigned)was[1]);
+        check(!v_taken(disk, ino[0], 0) && !v_taken(disk, ino[1], 0),
+              "parent stop %d: a removed directory is taken", i);
+    }
+    free(held);
+    shots_clear();
+}
+
 /** The `..` of a removed directory on a volume with a journal
  * (`parent_rows`). */
 static void removed_parent_rows(void)
@@ -1841,8 +1910,11 @@ static void removed_parent_rows(void)
     check(rc == 0, "parent: the mount: %d", rc);
     parent_rows(0);
     parent_rows(1);
+    parent_deep();
+    parent_stored();
     volume_unmount();
     (void)sound(disk, "parent");
+    parent_stops(made);
     free(made);
 }
 
