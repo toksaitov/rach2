@@ -12,13 +12,18 @@
  * last object goes gives its frames back.
  *
  * A page in the pool has a record, its entry: its slot, its object or the
- * word it repeats, its compressed length and its place in the order of age.
+ * word it repeats, its compressed length and its place in the order of age of
+ * its memory group. Each group has two such orders, as Linux's zswap keeps a
+ * list for each: one of its pages that have an object, and one of those of one
+ * word, whose write-back gives a group no memory. The groups that have a page
+ * here are a ring, along which the write-backs of a full pool go in turn.
  * The entries, and the zspages' descriptors, are kept in tables of heap
  * pages. A record is taken from the lowest page of its table that has one
  * free, so that a table stays packed, and a page whose records are all free
  * goes back to the heap. The index finds a slot's entry: for each area, a
  * heap page for each 1024 slots that have a page in the pool, holding the
- * number of each one's entry.
+ * number of each one's entry. The groups' orders lie in heap pages by the
+ * group's id, each there while one of its groups has a page in the pool.
  */
 
 #include "zswap.h"
@@ -49,6 +54,21 @@
 /* The slots of one page of an area's index. */
 #define INDEX_SLOTS 1024u
 
+/* The memory groups of one page of orders, and the pages that all ids, of 16
+ * bits, take. */
+#define GROUP_IDS   128u
+#define GROUP_PAGES (65536u / GROUP_IDS)
+
+/* The orders of age of a group: its pages with an object and those of one
+ * word. */
+#define ORDER_OBJECTS 0
+#define ORDER_WORDS   1
+#define ORDERS        2
+
+/* The bit of an object's length that no write-back for its group has come to it
+ * yet, Linux's zswap_entry.referenced: the first passes it by (`looked_at`). */
+#define VALUE_NEW 0x80000000u
+
 /* A handle names an object: its zspage's number and its own below it. */
 #define HANDLE(z, o)     (((uint32_t)(z) << 7) | (uint32_t)(o))
 #define HANDLE_ZSPAGE(h) ((h) >> 7)
@@ -58,8 +78,8 @@
 struct zentry {
     swap_slot_t slot;        /* 0 for a free record */
     uint32_t handle;         /* its object, or 0 for a page of one word */
-    uint32_t value;          /* the bytes of the object, or the word */
-    uint32_t older, younger; /* its neighbours in the order of age, or 0 */
+    uint32_t value;          /* the bytes of the object and VALUE_NEW, or the word */
+    uint32_t older, younger; /* its neighbours in its order of age, or 0 */
 };
 
 /* A zspage of objects of one class. */
@@ -84,6 +104,13 @@ struct ztable {
     uint32_t low;   /* no page below it has a free record */
 };
 
+/* A memory group's pages in the pool. */
+struct zgroup {
+    uint32_t youngest[ORDERS], oldest[ORDERS]; /* the ends of its orders, or 0 */
+    uint32_t stored;                           /* the entries on both */
+    uint16_t prev, next;                       /* its neighbours in the ring, by id */
+};
+
 /* An area's index: the number of the entry of each slot in the pool. */
 struct zindex {
     uint32_t **page; /* the entries of each INDEX_SLOTS slots, or NULL */
@@ -99,6 +126,7 @@ static struct spinlock zswap_lock = SPINLOCK_INIT_NAMED("zswap_lock");
 
 static struct lz4_state _lz4;
 static uint8_t _buf[MAX_OBJECT];
+static uint8_t _copy[PAGE_SIZE]; /* the page that `zswap_admits` tries */
 
 static uint8_t class_frames[CLASSES];
 static uint8_t class_objects[CLASSES];
@@ -110,10 +138,13 @@ static struct ztable _zspages = {
     NULL, NULL, 0, PAGE_SIZE / sizeof(struct zspage), sizeof(struct zspage), 0};
 static struct zindex _index[SWAP_AREAS];
 
-static uint32_t _youngest, _oldest; /* the ends of the order of age */
-static size_t _pool_frames;         /* frames of the zspages */
-static size_t _meta_pages;          /* heap pages of the tables and the index */
-static int _full;                   /* refusing stores until down to the threshold */
+static struct zgroup *_groups[GROUP_PAGES]; /* the groups' orders, or NULL */
+static uint16_t _group_live[GROUP_PAGES];   /* the groups of each page with an entry */
+static uint32_t _ring_groups;               /* the groups on the ring */
+static uint16_t _turn;                      /* the group whose turn is next, if any is */
+static size_t _pool_frames;                 /* frames of the zspages */
+static size_t _meta_pages;                  /* heap pages of the tables and the index */
+static int _full;                           /* refusing stores until down to the threshold */
 static int _ready;
 static struct zswap_counts _c; /* but stored, same_filled and pool_pages */
 static uint64_t _stored, _same_filled;
@@ -447,31 +478,124 @@ static void obj_copy(uint32_t h, uint8_t *buf, uint32_t len, int in)
 
 /* ---- the entries ---- */
 
-/** Make entry `n` the youngest. */
-static void age_link(uint32_t n, struct zentry *e)
+/** The orders of group `id`, which has an entry here or `group_room` for one.
+ * */
+static struct zgroup *group_at(int id)
 {
-    e->older = _youngest;
-    e->younger = 0;
-    if (_youngest) {
-        entry(_youngest)->younger = n;
-    } else {
-        _oldest = n;
-    }
-    _youngest = n;
+    return &_groups[(uint32_t)id / GROUP_IDS][(uint32_t)id % GROUP_IDS];
 }
 
-/** Take entry `e` out of the order of age. */
-static void age_unlink(struct zentry *e)
+/** Make the page of orders that group `id` lies in: 0, or -ENOMEM. */
+static int group_room(int id)
 {
+    uint32_t p = (uint32_t)id / GROUP_IDS;
+
+    if (!_groups[p]) {
+        _groups[p] = kalloc_pages_try(1, NULL);
+        if (!_groups[p]) {
+            return -ENOMEM;
+        }
+        k_memset(_groups[p], 0, PAGE_SIZE);
+        _meta_pages++;
+    }
+    return 0;
+}
+
+/** Free the page of orders of group `id` when no group of it has an entry. */
+static void group_trim(int id)
+{
+    uint32_t p = (uint32_t)id / GROUP_IDS;
+
+    if (_groups[p] && _group_live[p] == 0) {
+        kfree_pages(_groups[p], 1);
+        _groups[p] = NULL;
+        _meta_pages--;
+    }
+}
+
+/** The order of its group that entry `e` belongs to. */
+static int order_of(const struct zentry *e)
+{
+    return e->handle ? ORDER_OBJECTS : ORDER_WORDS;
+}
+
+/** The bytes that entry `e` has in the pool, none for a page of one word. */
+static uint32_t entry_bytes(const struct zentry *e)
+{
+    return e->handle ? e->value & ~VALUE_NEW : 0;
+}
+
+/** Make entry `n` the youngest of its order. */
+static void age_link(struct zgroup *g, uint32_t n, struct zentry *e)
+{
+    int o = order_of(e);
+
+    e->older = g->youngest[o];
+    e->younger = 0;
+    if (e->older) {
+        entry(e->older)->younger = n;
+    } else {
+        g->oldest[o] = n;
+    }
+    g->youngest[o] = n;
+}
+
+/** Take entry `e` out of its order. */
+static void age_unlink(struct zgroup *g, struct zentry *e)
+{
+    int o = order_of(e);
+
     if (e->older) {
         entry(e->older)->younger = e->younger;
     } else {
-        _oldest = e->younger;
+        g->oldest[o] = e->younger;
     }
     if (e->younger) {
         entry(e->younger)->older = e->older;
     } else {
-        _youngest = e->older;
+        g->youngest[o] = e->older;
+    }
+}
+
+/** Add entry `n` to its group's order, and a group with no other to the ring,
+ * the last of the turns. */
+static void group_add(uint32_t n, struct zentry *e)
+{
+    int id = swap_slot_group(e->slot);
+    struct zgroup *g = group_at(id);
+
+    age_link(g, n, e);
+    if (g->stored++ == 0) {
+        if (_ring_groups++ == 0) {
+            g->prev = (uint16_t)id;
+            _turn = (uint16_t)id;
+        } else {
+            g->prev = group_at(_turn)->prev;
+            group_at(g->prev)->next = (uint16_t)id;
+            group_at(_turn)->prev = (uint16_t)id;
+        }
+        g->next = _turn;
+        _group_live[(uint32_t)id / GROUP_IDS]++;
+    }
+}
+
+/** Take entry `e` from its group's order, and a group with no other from the
+ * ring. */
+static void group_remove(struct zentry *e)
+{
+    int id = swap_slot_group(e->slot);
+    struct zgroup *g = group_at(id);
+
+    age_unlink(g, e);
+    if (--g->stored == 0) {
+        group_at(g->prev)->next = g->next;
+        group_at(g->next)->prev = g->prev;
+        if (_turn == (uint16_t)id) {
+            _turn = g->next;
+        }
+        _ring_groups--;
+        _group_live[(uint32_t)id / GROUP_IDS]--;
+        group_trim(id);
     }
 }
 
@@ -480,8 +604,8 @@ static void entry_drop(uint32_t n)
 {
     struct zentry *e = entry(n);
 
-    age_unlink(e);
-    mem_pool_charge(swap_slot_group(e->slot), -1, e->handle ? -(int32_t)e->value : 0);
+    group_remove(e);
+    mem_pool_charge(swap_slot_group(e->slot), -1, -(int32_t)entry_bytes(e));
     if (e->handle) {
         obj_free(e->handle);
     } else {
@@ -556,22 +680,50 @@ static int same_filled(const void *p, uint32_t *word)
     return 1;
 }
 
-int zswap_store(swap_slot_t s, uintptr_t phys)
+/** `check_limits` for a caller without the pool's lock. */
+static int pool_refuses(void)
+{
+    uint32_t flags = spin_lock_irqsave(&zswap_lock);
+    int full = check_limits();
+
+    spin_unlock_irqrestore(&zswap_lock, flags);
+    return full;
+}
+
+int zswap_admits(uintptr_t phys)
+{
+    uint32_t cflags, mflags, word;
+    void *src;
+    int fits;
+
+    if (!zswap_enabled() || pool_refuses()) {
+        return 0;
+    }
+    cflags = spin_lock_irqsave(&comp_lock);
+    src = kmap_cpu(phys, &mflags);
+    k_memcpy(_copy, src, PAGE_SIZE);
+    kunmap_cpu(src, mflags);
+    fits = same_filled(_copy, &word) || lz4_compress(&_lz4, _copy, PAGE_SIZE, _buf, MAX_OBJECT) > 0;
+    spin_unlock_irqrestore(&comp_lock, cflags);
+    if (!fits) {
+        cflags = spin_lock_irqsave(&zswap_lock);
+        _c.reject_compress_poor++;
+        spin_unlock_irqrestore(&zswap_lock, cflags);
+    }
+    return fits;
+}
+
+int zswap_store(swap_slot_t s, uintptr_t phys, int admitted)
 {
     uint32_t cflags, flags, mflags, len = 0, word = 0, n, h = 0;
+    int id = swap_slot_group(s), same, rc = 0;
     void *src;
-    int same, rc = 0;
 
     if (!zswap_enabled()) {
         return -EAGAIN;
     }
-    if (!mem_pool_room(swap_slot_group(s))) {
-        return -ENOSPC;
-    }
     cflags = spin_lock_irqsave(&comp_lock);
-    flags = spin_lock_irqsave(&zswap_lock);
-    rc = check_limits() ? -ENOSPC : 0;
-    spin_unlock_irqrestore(&zswap_lock, flags);
+    rc = !admitted && pool_refuses() ? -ENOSPC : 0;
     if (rc != 0) {
         spin_unlock_irqrestore(&comp_lock, cflags);
         return rc;
@@ -594,6 +746,11 @@ int zswap_store(swap_slot_t s, uintptr_t phys)
         klog(KLOG_WARN, "zswap", "store: slot %u of area %d is in the pool already",
              (unsigned)SWAP_PAGE_OF(s), SWAP_AREA_OF(s));
         entry_drop(n);
+    }
+    if (group_room(id) != 0) {
+        _c.reject_kmemcache_fail++;
+        rc = -ENOMEM;
+        goto out;
     }
     n = ztable_take(&_entries);
     if (n == 0) {
@@ -621,16 +778,19 @@ int zswap_store(swap_slot_t s, uintptr_t phys)
     }
     entry(n)->slot = s;
     entry(n)->handle = h;
-    entry(n)->value = same ? word : len;
-    age_link(n, entry(n));
+    entry(n)->value = same ? word : len | VALUE_NEW;
+    group_add(n, entry(n));
     _stored++;
-    mem_pool_charge(swap_slot_group(s), 1, (int32_t)len);
-    mem_swap_count(swap_slot_group(s), MEM_POOL_OUT, 1);
+    mem_pool_charge(id, 1, (int32_t)len);
+    mem_swap_count(id, MEM_POOL_OUT, 1);
     if (same) {
         _same_filled++;
     }
     _c.zswpout++;
 out:
+    if (rc == -ENOMEM) {
+        group_trim(id);
+    }
     spin_unlock_irqrestore(&zswap_lock, flags);
     spin_unlock_irqrestore(&comp_lock, cflags);
     return rc;
@@ -655,7 +815,7 @@ int zswap_load(swap_slot_t s, uintptr_t phys, int writeback)
         return 0;
     }
     h = entry(n)->handle;
-    value = entry(n)->value;
+    value = entry(n)->handle ? entry_bytes(entry(n)) : entry(n)->value;
     if (h) {
         obj_copy(h, _buf, value, 0);
     }
@@ -724,10 +884,47 @@ int zswap_holds(swap_slot_t s)
     return n != 0;
 }
 
+/** Whether entry `e` was looked at for a write-back before; it has been now. */
+static int looked_at(struct zentry *e)
+{
+    int before = !(e->value & VALUE_NEW);
+
+    e->value &= ~VALUE_NEW;
+    return before;
+}
+
+/**
+ * The oldest entry of the order `o` of the next group in turn that `in` answers
+ * nonzero for, any with none given, and whose pages may go to an area
+ * (`mem_pool_only`), or 0. The entry becomes the youngest and the group's turn
+ * is over, so that one that cannot be written back now is not taken again at
+ * once.
+ */
+static struct zentry *oldest_of(int o, int (*in)(int group, const void *arg), const void *arg)
+{
+    uint32_t i, n;
+    int id = _turn;
+
+    for (i = 0; i < _ring_groups; i++) {
+        struct zgroup *g = group_at(id);
+
+        n = g->oldest[o];
+        if (n && (!in || in(id, arg)) && !mem_pool_only(id)) {
+            age_unlink(g, entry(n));
+            age_link(g, n, entry(n));
+            _turn = g->next;
+            return entry(n);
+        }
+        id = g->next;
+    }
+    return NULL;
+}
+
 swap_slot_t zswap_oldest(void)
 {
-    uint32_t flags, n;
-    swap_slot_t s = 0;
+    struct zentry *e = NULL;
+    uint32_t flags;
+    swap_slot_t s;
 
     if (!_ready) {
         return 0;
@@ -736,16 +933,39 @@ swap_slot_t zswap_oldest(void)
     if (_full && under_threshold()) {
         _full = 0;
     }
-    n = _oldest;
-    if (_full && n) {
-        struct zentry *e = entry(n);
+    if (_full) {
+        e = oldest_of(ORDER_OBJECTS, NULL, NULL);
+        e = e ? e : oldest_of(ORDER_WORDS, NULL, NULL);
+    }
+    s = e ? e->slot : 0;
+    spin_unlock_irqrestore(&zswap_lock, flags);
+    return s;
+}
 
-        s = e->slot;
-        age_unlink(e);
-        age_link(n, e);
+swap_slot_t zswap_oldest_in(int (*in)(int group, const void *arg), const void *arg, int any,
+                            uint32_t *len)
+{
+    struct zentry *e;
+    uint32_t flags;
+    swap_slot_t s = 0;
+
+    *len = 0;
+    if (!_ready) {
+        return 0;
+    }
+    flags = spin_lock_irqsave(&zswap_lock);
+    e = oldest_of(ORDER_OBJECTS, in, arg);
+    if (e) {
+        *len = entry_bytes(e);
+        s = looked_at(e) || any ? e->slot : 0;
     }
     spin_unlock_irqrestore(&zswap_lock, flags);
     return s;
+}
+
+int zswap_full(void)
+{
+    return _full;
 }
 
 void zswap_writeback_failed(void)

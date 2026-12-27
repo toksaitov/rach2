@@ -30,7 +30,10 @@
  * from the moment the page has it until its entry goes, whoever holds the frame
  * by then; a group at its memory.swap.max keeps its page mapped, with no slot
  * taken; and a page that the pool refuses is one of the group's on its way to
- * the area, and of no other's.
+ * the area, and of no other's. A group whose pages may go to the pool alone
+ * keeps a page that the pool would refuse, mapped and with no slot; and one
+ * refused after its entry went waits in the cache, where the writer offers it
+ * to the pool again and never writes it to the area, which would end the test.
  *
  * Returns 0 when every row passes, 1 otherwise.
  */
@@ -70,6 +73,9 @@ static int charged;     /* the slots charged to GROUP */
 static int at_limit;    /* GROUP is at its memory.swap.max */
 static int refusals;    /* the pages it was refused a slot for */
 static int pool_full;   /* the pool takes no page */
+static int pool_only;   /* GROUP's pages may not go to the area */
+static int pool_room;   /* what the group's limits in the pool leave (`mem_pool_room`) */
+static int admits;      /* the pool would take the page before its entry goes */
 
 /** Report `what` as failed unless `ok`. */
 static void check(int ok, const char *what)
@@ -146,6 +152,16 @@ void mem_swap_count(int id, int what, int32_t n)
     (void)id;
     (void)what;
     (void)n;
+}
+
+int mem_pool_room(int id)
+{
+    return id == GROUP ? pool_room : 1;
+}
+
+int mem_pool_only(int id)
+{
+    return id == GROUP && pool_only;
 }
 
 /** Whether `id` is the group `*arg`, for `swap_pending_in`. */
@@ -283,11 +299,38 @@ int zswap_enabled(void)
     return 1;
 }
 
-int zswap_store(swap_slot_t s, uintptr_t phys)
+int zswap_admits(uintptr_t phys)
+{
+    (void)phys;
+    return admits;
+}
+
+int zswap_store(swap_slot_t s, uintptr_t phys, int admitted)
 {
     (void)s;
     (void)phys;
+    (void)admitted;
     return pool_full ? -ENOSPC : 0;
+}
+
+int zswap_full(void)
+{
+    return 0;
+}
+
+swap_slot_t zswap_oldest(void)
+{
+    return 0;
+}
+
+swap_slot_t zswap_oldest_in(int (*in)(int id, const void *arg), const void *arg, int any,
+                            uint32_t *len)
+{
+    (void)in;
+    (void)arg;
+    (void)any;
+    *len = 0;
+    return 0;
 }
 
 int zswap_holds(swap_slot_t s)
@@ -336,7 +379,8 @@ static void row(void)
     entry = anon = 1;
     out = 0;
     kept = batched = entry_goes = flush_goes = given = 0;
-    group = charged = at_limit = refusals = pool_full = 0;
+    group = charged = at_limit = refusals = pool_full = pool_only = _kept = 0;
+    pool_room = admits = 1;
     host_spin_hook = NULL;
 }
 
@@ -391,6 +435,60 @@ static void group_rows(void)
     check(swap_reclaim(PHYS, &freed) == RMAP_UNMAPPED && freed == 0 && swap_cache_has(PHYS),
           "a page the pool refuses waits in the cache for the writer");
     check(pending(GROUP) && !pending(GROUP + 1), "and its group waits with it, but no other");
+
+    row();
+    group = GROUP;
+    pool_room = 0;
+    check(swap_reclaim(PHYS, &freed) == RMAP_UNMAPPED && freed == 0 && pending(GROUP),
+          "a page of a group at its memory.zswap.max goes to the area");
+}
+
+/** The rows of a page that may go to the pool alone. */
+static void pool_rows(void)
+{
+    int freed = 0;
+
+    row();
+    group = GROUP;
+    pool_only = 1;
+    admits = 0;
+    check(swap_reclaim(PHYS, &freed) == RMAP_KEEP && entry && refs[PAGE] == 1,
+          "a page kept from the area stays mapped when the pool would refuse it");
+    check(!swap_cache_has(PHYS) && swap_areas[0].inuse == 0 && charged == 0,
+          "with no slot taken or charged");
+    admits = 1;
+    pool_room = 0;
+    check(swap_reclaim(PHYS, &freed) == RMAP_KEEP && entry,
+          "and when its group is at its memory.zswap.max");
+    pool_room = 1;
+    check(swap_reclaim(PHYS, &freed) == RMAP_UNMAPPED && freed == 1 && refs[PAGE] == 0,
+          "and is freed when the pool takes it");
+
+    row();
+    group = GROUP;
+    pool_only = pool_full = 1;
+    check(swap_reclaim(PHYS, &freed) == RMAP_UNMAPPED && freed == 0 && swap_cache_has(PHYS),
+          "one that the pool refuses after its entry went waits in the cache");
+    check(!pending(GROUP) && _kept, "but off the ring, for the writer to offer again");
+    kept_offer();
+    check(pending(GROUP) && !_kept, "which it does with each such page");
+    check(writer_pass() == 1 && refs[PAGE] == 1 && swap_cache_has(PHYS) && _kept,
+          "and one that the pool refuses again stays in the cache");
+    check(_pswpout == 0 && _write_errors == 0, "neither written nor counted as a failed write");
+    pool_full = 0;
+    kept_offer();
+    check(writer_pass() == 1 && refs[PAGE] == 0 && !swap_cache_has(PHYS),
+          "until the pool takes it");
+    check(out != 0 && swap_areas[0].inuse == 1, "with its slot in use, which its entry names");
+
+    row();
+    group = GROUP;
+    pool_full = 1;
+    (void)swap_reclaim(PHYS, &freed);
+    pool_only = 1;
+    pool_full = 0;
+    check(writer_pass() == 1 && refs[PAGE] == 0 && _pswpout == 0,
+          "one on its way to the area when its group is kept from it goes to the pool");
 }
 
 int main(void)
@@ -455,6 +553,7 @@ int main(void)
     check(swap_cache_ready(out), "where mincore finds it in memory");
 
     group_rows();
+    pool_rows();
 
     if (failures) {
         dprintf(2, "swap-hosttest: result: fail: %d rows\n", failures);
@@ -648,6 +747,11 @@ int signal_pending(void)
     UNREACHED;
 }
 
+int signal_kill_pending(void)
+{
+    UNREACHED;
+}
+
 uint64_t tick_count(void)
 {
     UNREACHED;
@@ -694,11 +798,6 @@ int zswap_load(swap_slot_t s, uintptr_t phys, int writeback)
     (void)s;
     (void)phys;
     (void)writeback;
-    UNREACHED;
-}
-
-swap_slot_t zswap_oldest(void)
-{
     UNREACHED;
 }
 
