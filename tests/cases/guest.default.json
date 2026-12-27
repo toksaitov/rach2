@@ -7336,6 +7336,7 @@
         {"assertion_id": "ended", "checks": "the peer's end in the middle of a write gives the bytes sent, and the next write its error", "source": "program"},
         {"assertion_id": "shut", "checks": "another thread's shutdown for sending in the middle of a write gives the bytes sent with no SIGPIPE, and the next write EPIPE with it", "source": "program"},
         {"assertion_id": "nowait", "checks": "O_NONBLOCK and MSG_DONTWAIT give what fits, and EAGAIN once nothing does", "source": "program"},
+        {"assertion_id": "room", "checks": "once poll, select or an edge-triggered epoll says that the socket is writable, a write of 8 KiB is taken whole, and a sender that sleeps for each room gets 1 MiB across", "source": "program"},
         {"assertion_id": "killed", "checks": "SIGKILL ends a write to a peer that reads nothing", "source": "program"},
         {"assertion_id": "second", "checks": "two threads that write 1 MiB each at once to one socket both answer 1 MiB, and the peer reads all of both", "source": "program"}
       ],

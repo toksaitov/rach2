@@ -16,6 +16,10 @@
  *   shut     a shutdown for sending by another thread: the bytes queued, with
  *            no SIGPIPE, and EPIPE from the next write
  *   nowait   O_NONBLOCK and MSG_DONTWAIT answer what fits, and then EAGAIN
+ *   room     once poll, select or an edge-triggered epoll says that a slow
+ *            reader's socket is writable, a write of 8 KiB without a wait is
+ *            taken whole, and a sender that fills the socket and sleeps for
+ *            the next room each time gets its 1 MiB across
  *   killed   SIGKILL ends a write to a peer that reads nothing
  *   second   two threads write 1 MiB each at once: both answer 1 MiB and the
  *            peer reads 2 MiB; the row says how often the two streams mixed,
@@ -39,7 +43,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/mman.h>
+#include <sys/select.h>
 #include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -53,6 +59,8 @@
 #define WHOLE (1u << 20)  /* the bytes of a send */
 #define MANY  (16u << 20) /* a send no kernel holds for a peer that reads nothing */
 #define PIECE 16384u      /* the bytes of a read of the slow peer */
+#define SMALL 8192u       /* a write of a relay after its poll, as socat's */
+#define FILL  3000u       /* a write that fills the socket, so that one read frees less */
 
 static unsigned char *data; /* WHOLE bytes, each a function of its offset */
 static char *many;          /* MANY zeros */
@@ -424,6 +432,66 @@ static void nowait_rows(int tcp, const char *kind)
     }
 }
 
+/** Sleep until `s` is writable by `poll`, `select` or the edge-triggered set
+ * `ep` that watches it, as `way` is 0, 1 or 2; 0, or -1 on an error. */
+static int await_room(int way, int s, int ep)
+{
+    struct epoll_event got;
+    struct pollfd p;
+    fd_set out;
+
+    if (way == 0) {
+        p.fd = s;
+        p.events = POLLOUT;
+        return poll(&p, 1, -1) == 1 ? 0 : -1;
+    }
+    if (way == 1) {
+        FD_ZERO(&out);
+        FD_SET(s, &out);
+        return select(s + 1, NULL, &out, NULL, NULL) == 1 ? 0 : -1;
+    }
+    return epoll_wait(ep, &got, 1, -1) == 1 ? 0 : -1;
+}
+
+/** The rows `room`. */
+static void room_rows(int tcp, const char *kind)
+{
+    static const char *ways[] = {"room, poll", "room, select", "room, epoll"};
+    int way;
+
+    for (way = 0; way < 3; way++) {
+        struct epoll_event ev;
+        size_t at = 0;
+        long cut = 0;
+        int fd[2], ep = epoll_create1(0), st;
+        pid_t pid;
+
+        connected(tcp, fd);
+        fcntl(fd[0], F_SETFL, O_NONBLOCK);
+        pid = slow_reader(fd, WHOLE);
+        memset(&ev, 0, sizeof(ev));
+        ev.events = EPOLLOUT | EPOLLET;
+        epoll_ctl(ep, EPOLL_CTL_ADD, fd[0], &ev);
+        while (at < WHOLE && await_room(way, fd[0], ep) == 0) {
+            size_t want = WHOLE - at < SMALL ? WHOLE - at : SMALL;
+            ssize_t n = send(fd[0], data + at, want, MSG_NOSIGNAL);
+
+            cut += n != (ssize_t)want;
+            while (n > 0) {
+                at += (size_t)n;
+                n = send(fd[0], data + at, WHOLE - at < FILL ? WHOLE - at : FILL, MSG_NOSIGNAL);
+            }
+            if (n < 0 && errno != EAGAIN) {
+                break;
+            }
+        }
+        close(ep);
+        close(fd[0]);
+        st = ended(pid);
+        row(kind, ways[way], at == WHOLE && cut == 0 && st == 0, cut, 0);
+    }
+}
+
 /** The row `killed`. */
 static void killed_row(int tcp, const char *kind)
 {
@@ -550,9 +618,9 @@ static void speed(int seconds, size_t size)
 static const struct {
     const char *id;
     void (*run)(int tcp, const char *kind);
-} parts[] = {{"whole", whole_rows},  {"signal", signal_rows}, {"limit", limit_rows},
-             {"ended", ended_rows},  {"shut", shut_rows},     {"nowait", nowait_rows},
-             {"killed", killed_row}, {"second", second_row}};
+} parts[] = {{"whole", whole_rows}, {"signal", signal_rows}, {"limit", limit_rows},
+             {"ended", ended_rows}, {"shut", shut_rows},     {"nowait", nowait_rows},
+             {"room", room_rows},   {"killed", killed_row},  {"second", second_row}};
 
 int main(int argc, char **argv)
 {
