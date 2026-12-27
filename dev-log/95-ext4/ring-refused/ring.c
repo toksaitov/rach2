@@ -11,9 +11,10 @@
  *                 registered buffer while the buffers of the disk hold the
  *                 kernel heap's addresses, which i686 has few of
  *   r.load=none   a process of root that may not be ended takes every frame
- *                 with pipes it fills; then a request of each kind is timed,
- *                 a write to tmpfs and a user's poll are held against write(2)
- *                 and pipe(2), and each is made again once the frames are back
+ *                 with pipes it fills; then others make a request of each kind,
+ *                 a write to tmpfs and a user's poll beside write(2) and
+ *                 pipe(2) too. What still waits after eight seconds is ended,
+ *                 and each is made again once the frames are back
  *   r.time=N      the rounds of the first, 6 unless given
  *
  * /dev/disk0 is the ext2 volume with the file big, and the machine has two
@@ -355,134 +356,172 @@ static void heap(void)
            i, bad, field("/proc/meminfo", "Buffers"), field("/proc/meminfo", "Cached"));
 }
 
-/* Submit requests of `kind` until one does not have the memory it needs, and
- * say how long that one took. */
-static void until_refused(struct user *u, int kind)
-{
-    int n, rc = 0, most = kind < POLL ? 16 : DEPTH; /* a read reclaims for itself */
-    double t = 0;
-
-    for (n = 0; n < most && rc != -ENOMEM; n++) {
-        t = now();
-        rc = ask(u, kind);
-        t = now() - t;
-        if (rc < 0 && rc != -ENOMEM) {
-            break;
-        }
-    }
-    printf("RING %s, request %d with no memory: %s after %.2f s\n", names[kind], n,
-           rc < 0 ? strerror(-rc) : "made", t);
-    if (kind >= POLL) {
-        cancel_all(u);
-    }
-}
-
-/* Take every frame with pipes, whose calls then wait four seconds and fail. */
+/* Take every frame with pipes, whose calls then wait four seconds and fail,
+ * again until a whole pass gets none, since reclaim gives back some of what the
+ * caches hold only during the first. */
 static void take_all(void)
 {
     struct rlimit files = {100000, 100000};
-    int fd[2];
+    int fd[2], got;
 
     setrlimit(RLIMIT_NOFILE, &files);
-    while (pipe2(fd, O_NONBLOCK) == 0 && write(fd[1], block, PIECE) > 0) {
-    }
+    do {
+        for (got = 0; pipe2(fd, O_NONBLOCK) == 0 && write(fd[1], block, PIECE) > 0; got++) {
+        }
+    } while (got > 0);
 }
 
-/* One of the four that ask for memory once every frame is taken: two of root
- * for the pages of a file in memory and two of the user 1000 for a record of
- * the kernel's, by the ring, or with `plain` by write(2) and pipe(2). Stop at
- * the first that fails. */
-static void asker(struct seen *s, volatile int *full, uid_t uid, int plain, int n)
+#define PLAIN KINDS /* write(2) for root and pipe(2) for the user, by no ring */
+#define ASKED 8     /* seconds that a request has, twice what a call waits */
+
+/* What is asked for once every frame is taken, each by a process of its own,
+ * since a request may wait without end for its page (`none`). */
+static const struct {
+    const char *name;
+    uid_t uid;
+    int kind;
+} asks[] = {
+    {"root's read of a file", 0, READ},
+    {"root's write to a file in memory", 0, WRITE},
+    {"root's write to a file in memory, by write(2)", 0, PLAIN},
+    {"root's write of 1 MiB from the registered buffer", 0, FIXED},
+    {"root's writev to the disk", 0, VECTOR},
+    {"root's fsync", 0, SYNC},
+    {"root's poll", 0, POLL},
+    {"root's timeout", 0, TIMEOUT},
+    {"root's command", 0, COMMAND},
+    {"the user's poll", 1000, POLL},
+    {"the user's pipe(2)", 1000, PLAIN},
+};
+#define ASKS ((int)(sizeof(asks) / sizeof(asks[0])))
+
+/* What a process of `asks` and the first process tell each other. */
+struct asked {
+    volatile int ready, done, error;
+    volatile unsigned long made;
+    volatile double took; /* its last request */
+};
+
+/* The process of `asks[n]`: once every frame is taken it makes its request
+ * until one fails, or as often as shows that there is memory for it. */
+static void asker(struct asked *a, const volatile int *full, int n)
 {
     static struct user u;
     struct timespec tick = {0, 10000000};
-    struct rlimit lock = {64u << 20, 64u << 20};
-    int rc, fd[2];
+    struct rlimit lock = {64u << 20, 64u << 20}, files = {100000, 100000};
+    int kind = asks[n].kind, rc, fd[2];
+    unsigned long most = kind == WRITE || kind == PLAIN ? 100000 : kind < POLL ? 16 : DEPTH;
     double t;
 
     setrlimit(RLIMIT_MEMLOCK, &lock);
-    open_user(&u, n);
-    require(uid == 0 || (setgid(uid) == 0 && setuid(uid) == 0), "become the user");
-    mlockall(MCL_CURRENT);
+    setrlimit(RLIMIT_NOFILE, &files);
+    open_user(&u, 1 + n);
+    require(asks[n].uid == 0 || (setgid(asks[n].uid) == 0 && setuid(asks[n].uid) == 0),
+            "become the user");
+    require(mlockall(MCL_CURRENT) == 0, "keep the pages of a process that asks");
+    a->ready = 1;
     while (!*full) {
         nanosleep(&tick, NULL);
     }
     do {
         t = now();
-        if (plain) {
-            rc = uid ? pipe(fd) + 1 : (int)write(u.memory, block, PIECE);
-            rc = rc > 0 ? rc : -errno;
+        if (kind == PLAIN) {
+            rc = asks[n].uid ? pipe(fd) : (int)write(u.memory, block, PIECE);
+            rc = rc < 0 ? -errno : rc;
         } else {
-            rc = ask(&u, uid ? POLL : WRITE);
+            rc = ask(&u, kind);
         }
-        s->made[0] += rc > 0;
-        s->worst = now() - t;
-        s->failed[0] = rc > 0 ? 0 : (unsigned long)-rc;
-    } while (rc > 0);
+        a->took = now() - t;
+        a->made += rc >= 0;
+    } while (rc >= 0 && a->made < most);
+    a->error = rc < 0 ? -rc : 0;
+    a->done = 1;
     for (;;) {
         nanosleep(&tick, NULL);
     }
 }
 
-/* Take every frame from one process, then time requests that need some, see
- * what four that ask then do, and make each request once the frames are back.
- * Nobody may be ended, so there is no memory to be had. */
+/* The seconds until process `pid` has ended, `most` at most: -1 for one that
+ * has not. */
+static double ends(pid_t pid, double most)
+{
+    struct timespec tick = {0, 10000000};
+    double t = now();
+    int st;
+
+    while (waitpid(pid, &st, WNOHANG) == 0) {
+        if (now() - t >= most) {
+            return -1;
+        }
+        nanosleep(&tick, NULL);
+    }
+    return now() - t;
+}
+
+/* Take every frame from one process, see what those of `asks` then do, and make
+ * each request once the frames are back. Nobody may be ended, so there is no
+ * memory to be had. The one that holds the frames asks for nothing, and what
+ * still waits after ASKED seconds is ended: a request for a page of the
+ * program's waits until there is one, and one that may not fail, as for a block
+ * of the disk, until the frames are back, whatever signal comes. */
 static void none(void)
 {
     static struct user u;
-    volatile int *full = (volatile int *)(seen + 8);
+    volatile int *full = (volatile int *)seen;
+    struct asked *a = (struct asked *)(seen + 1);
     struct timespec tick = {0, 10000000};
     int fd = open("/proc/self/oom_score_adj", O_WRONLY), i, k, st;
-    static const char *who[4] = {"root's write to a file in memory, by the ring",
-                                 "root's write to a file in memory, by write(2)",
-                                 "the user's poll, by the ring", "the user's pipe(2)"};
-    pid_t holder, late[4];
-    double t;
+    double killed[ASKS], freed[ASKS];
+    pid_t holder, pids[ASKS];
 
     require(fd >= 0 && write(fd, "-1000", 5) == 5, "oom_score_adj");
+    open_user(&u, 0);
+    require(mlockall(MCL_CURRENT) == 0, "keep the pages of the first process");
+    for (i = 0; i < ASKS; i++) {
+        pids[i] = fork();
+        if (pids[i] == 0) {
+            asker(&a[i], full, i);
+        }
+        while (!a[i].ready && waitpid(pids[i], &st, WNOHANG) == 0) {
+            nanosleep(&tick, NULL);
+        }
+        require(a[i].ready, asks[i].name);
+    }
     holder = fork();
     if (holder == 0) {
-        open_user(&u, 0);
-        mlockall(MCL_CURRENT);
+        require(mlockall(MCL_CURRENT) == 0, "keep the pages of the holder");
         take_all();
-        for (i = 0; i < KINDS; i++) {
-            if (i != WRITE) {
-                until_refused(&u, i);
-            }
-        }
-        fflush(stdout);
         *full = 1;
         for (;;) {
             nanosleep(&tick, NULL);
         }
     }
-    for (i = 0; i < 4; i++) {
-        late[i] = fork();
-        if (late[i] == 0) {
-            asker(&seen[i], full, i < 2 ? 0 : 1000, i % 2, 1 + i);
-        }
-    }
-    open_user(&u, 5);
-    mlockall(MCL_CURRENT);
     while (!*full) {
         nanosleep(&tick, NULL);
     }
-    sleep(8);
-    for (i = 0; i < 4; i++) {
-        t = now();
-        kill(late[i], SIGKILL);
-        waitpid(late[i], &st, 0);
-        require(WIFSIGNALED(st), who[i]);
-        t = now() - t;
-        printf("RING %s, after %lu made: ", who[i], seen[i].made[0]);
-        if (seen[i].failed[0]) {
-            printf("%s after %.2f s\n", strerror((int)seen[i].failed[0]), seen[i].worst);
-        } else {
-            printf("waits after 8 s, and ends %.2f s after SIGKILL\n", t);
-        }
+    sleep(ASKED);
+    for (i = 0; i < ASKS; i++) {
+        kill(pids[i], SIGKILL);
+        killed[i] = ends(pids[i], 1);
     }
     kill(holder, SIGKILL);
     waitpid(holder, &st, 0);
+    for (i = 0; i < ASKS; i++) {
+        freed[i] = killed[i] < 0 ? ends(pids[i], 30) : 0;
+    }
+    for (i = 0; i < ASKS; i++) {
+        printf("RING %s with no memory, after %lu made: ", asks[i].name, a[i].made);
+        if (a[i].done) {
+            printf("%s after %.2f s\n", a[i].error ? strerror(a[i].error) : "the last made",
+                   a[i].took);
+        } else if (killed[i] >= 0) {
+            printf("waits after %d s, and ends %.2f s after SIGKILL\n", ASKED, killed[i]);
+        } else if (freed[i] >= 0) {
+            printf("waits past SIGKILL, and ends %.2f s after the frames are back\n", freed[i]);
+        } else {
+            printf("NOT ENDED 30 s after the frames are back\n");
+        }
+    }
     for (i = 0; i < KINDS; i++) {
         k = ask(&u, i);
         printf("RING %s with the frames back: %s\n", names[i], k < 0 ? strerror(-k) : "made");
