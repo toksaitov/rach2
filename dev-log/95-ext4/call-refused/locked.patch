@@ -1,0 +1,371 @@
+diff --git a/rach2/sys/block/loop.c b/rach2/sys/block/loop.c
+index 2ad4858..400be96 100644
+--- a/rach2/sys/block/loop.c
++++ b/rach2/sys/block/loop.c
+@@ -364,7 +364,7 @@ static int loop_count_ok(uint32_t count)
+  * attached, so a transfer that does not move every byte means the file is not
+  * what it was. The same holds for `loop_write`.
+  */
+-static int loop_read(block_device_t *device, uint64_t lba, uint32_t count, void *buffer)
++static int loop_read_in(block_device_t *device, uint64_t lba, uint32_t count, void *buffer)
+ {
+     struct loop_device *loop = loop_of(device);
+     uint32_t bytes = count * BLOCK_SECTOR_SIZE;
+@@ -392,6 +392,16 @@ static int loop_read(block_device_t *device, uint64_t lba, uint32_t count, void
+     return 0;
+ }
+ 
++static int loop_read(block_device_t *device, uint64_t lba, uint32_t count, void *buffer)
++{
++    int rc;
++
++    rl_in();
++    rc = loop_read_in(device, lba, count, buffer);
++    rl_out();
++    return rc;
++}
++
+ /**
+  * Sync the file `node` of `mnt`, whose number was `ino` when it was attached,
+  * open as `handle`, by `sync`, `vfs_fsync` or
+@@ -466,7 +476,7 @@ static uint32_t loop_write_bytes(const struct loop_device *loop, const struct lo
+  * there is to say of it: the flush does not say so again, which the file system
+  * above would take for a failed flush.
+  */
+-static int loop_write(block_device_t *device, uint64_t lba, uint32_t count, const void *buffer)
++static int loop_write_in(block_device_t *device, uint64_t lba, uint32_t count, const void *buffer)
+ {
+     struct loop_device *loop = loop_of(device);
+     uint32_t bytes = count * BLOCK_SECTOR_SIZE, wrote;
+@@ -505,6 +515,16 @@ static int loop_write(block_device_t *device, uint64_t lba, uint32_t count, cons
+     return 0;
+ }
+ 
++static int loop_write(block_device_t *device, uint64_t lba, uint32_t count, const void *buffer)
++{
++    int rc;
++
++    rl_in();
++    rc = loop_write_in(device, lba, count, buffer);
++    rl_out();
++    return rc;
++}
++
+ /**
+  * Sync the file, in the call; `request` is always NULL for this device. The
+  * device is marked flushed only when no write was answered while the sync
+diff --git a/rach2/sys/fs/sysfs.c b/rach2/sys/fs/sysfs.c
+index 054df14..554ab0d 100644
+--- a/rach2/sys/fs/sysfs.c
++++ b/rach2/sys/fs/sysfs.c
+@@ -150,7 +150,7 @@ void *sysfs_memory(size_t size)
+     call_marks_keep(&was);
+     do {
+         refusals_forget();
+-        p = kzalloc(size);
++        p = trial_refuse(1) ? NULL : kzalloc(size);
+     } while (!p && refusal_wait_work(&since));
+     call_marks_put(&was);
+     return p;
+diff --git a/rach2/sys/fs/vfs.c b/rach2/sys/fs/vfs.c
+index e94741e..91e7d49 100644
+--- a/rach2/sys/fs/vfs.c
++++ b/rach2/sys/fs/vfs.c
+@@ -6708,7 +6708,8 @@ static int dir_named(struct vfs_mount *mnt, void *dir, const char *name, void *n
+ 
+     parent.node = dir ? dir : mount_base(mnt)->root;
+     while (more && (parent.mnt = fd_dir_unplaced(mnt, node)) != NULL) {
+-        rc = deleted ? vfs_name_capture_deleted(&parent, name, &place)
++        place = NULL;
++        rc = !deleted && trial_refuse(9) ? -ENOMEM : deleted ? vfs_name_capture_deleted(&parent, name, &place)
+                      : vfs_name_capture(&parent, name, &place);
+         more = place != NULL; /* refused, or a type whose names have no record */
+         if (place) {
+@@ -7553,7 +7554,7 @@ static int places_pass(const struct vfs_mount *base, char *now, int *refused)
+  */
+ int vfs_places_renamed(struct vfs_mount *base)
+ {
+-    char *now = kmalloc(VFS_COVERED_PATH_MAX);
++    char *now = trial_refuse(5) ? NULL : kmalloc(VFS_COVERED_PATH_MAX);
+     int i, moved, owed;
+ 
+     do {
+@@ -7639,7 +7640,7 @@ int vfs_binds_ready(struct vfs_rename_hold *h, const struct vfs_ref *opar, const
+     if (!found) {
+         return 0;
+     }
+-    h->was = kmalloc(VFS_COVERED_PATH_MAX);
++    h->was = trial_refuse(4) ? NULL : kmalloc(VFS_COVERED_PATH_MAX);
+     h->now = kmalloc(VFS_COVERED_PATH_MAX);
+     rc = h->was && h->now ? name_inner(opar, oleaf, h->was) : -ENOMEM;
+     rc = rc == 0 ? name_inner(npar, nleaf, h->now) : rc;
+diff --git a/rach2/sys/lib/lockdep.c b/rach2/sys/lib/lockdep.c
+index bd345d4..4da4805 100644
+--- a/rach2/sys/lib/lockdep.c
++++ b/rach2/sys/lib/lockdep.c
+@@ -1,5 +1,6 @@
+ /* The lock-order checker of the debug build, after Linux's lockdep. */
+ #include "lockdep.h"
++#include "../mm/pressure.h"
+ 
+ #ifdef RACH2_LOCKDEP
+ 
+@@ -1030,6 +1031,9 @@ void lockdep_acquire(struct lockdep_map *map, unsigned int subclass, int how, ui
+     unsigned int c, want;
+     int on = kirq_enabled(), irq, n, waits = how != LOCKDEP_TRY && how != LOCKDEP_SLEEP_TRY;
+ 
++    if (how == LOCKDEP_SLEEPING) {
++        rl_saw(map, ip);
++    }
+     if (!ld_enter(&flags)) {
+         return;
+     }
+diff --git a/rach2/sys/mm/paging.c b/rach2/sys/mm/paging.c
+index 7340183..307e96a 100644
+--- a/rach2/sys/mm/paging.c
++++ b/rach2/sys/mm/paging.c
+@@ -149,6 +149,12 @@ int paging_framefail_arm(uint32_t count)
+     if (!_framefail_on) {
+         return -1;
+     }
++    if (count >= 1000000u) {
++        trial_mode = (int)(count - 1000000u);
++        trial_done = 0;
++        return 0;
++    }
++    trial_mode = 0;
+     _framefail_left = count;
+     return 0;
+ }
+diff --git a/rach2/sys/mm/pressure.c b/rach2/sys/mm/pressure.c
+index 59a6092..507afd8 100644
+--- a/rach2/sys/mm/pressure.c
++++ b/rach2/sys/mm/pressure.c
+@@ -2,6 +2,7 @@
+  * pressure.c: the targets, the reserve and reclaim, as pressure.h says.
+  */
+ 
++#include "../lib/lockdep.h"
+ #include "../lib/kirq.h"
+ #include "pressure.h"
+ 
+@@ -692,6 +693,102 @@ size_t mem_available(void)
+     return frames > kept ? frames - kept : 0;
+ }
+ 
++int trial_mode;
++uint32_t trial_done;
++static uintptr_t rl_ip(const void *at)
++{
++    return (uintptr_t)at;
++}
++
++static struct lockdep_map rl_map = LOCKDEP_MAP_STATIC("reclaim");
++static struct lockdep_map direct_map = LOCKDEP_MAP_STATIC("direct reclaim");
++static struct { const char *name; uintptr_t ip; int told; } rl_seen[128];
++static uintptr_t rl_waits[128];
++static uint32_t rl_nseen, rl_nwaits;
++
++void rl_saw(const struct lockdep_map *map, uintptr_t ip)
++{
++    uint32_t i;
++
++    if (!current_proc || !current_proc->rl || map == &rl_map) {
++        return;
++    }
++    for (i = 0; i < rl_nseen; i++) {
++        if (rl_seen[i].name == map->name && rl_seen[i].ip == ip) {
++            return;
++        }
++    }
++    if (i < 128) {
++        rl_seen[i].name = map->name;
++        rl_seen[i].ip = ip;
++        rl_nseen = i + 1;
++    }
++}
++
++void rl_in(void)
++{
++    if (current_proc && current_proc->rl++ == 0) {
++        lockdep_acquire(&rl_map, 0, LOCKDEP_SLEEPING, rl_ip(__builtin_return_address(0)));
++    }
++}
++
++void rl_out(void)
++{
++    uint32_t i;
++
++    if (!current_proc || --current_proc->rl != 0) {
++        return;
++    }
++    lockdep_release(&rl_map, rl_ip(__builtin_return_address(0)));
++    for (i = 0; i < rl_nseen; i++) {
++        if (!rl_seen[i].told) {
++            rl_seen[i].told = 1;
++            klog(KLOG_WARN, "trial", "reclaim takes %s at %lx", rl_seen[i].name ? rl_seen[i].name : "?",
++                 (unsigned long)rl_seen[i].ip);
++        }
++    }
++}
++
++void rl_wait(uintptr_t ip)
++{
++    struct lockdep_held *h;
++    char line[200];
++    uint32_t i, n = 0;
++    uintptr_t key = ip;
++    const char *t;
++
++    if (!current_proc || current_proc->rl) {
++        return;
++    }
++    h = &current_proc->lockdep;
++    for (i = 0; i < h->depth; i++) {
++        for (t = h->locks[i].map->name ? h->locks[i].map->name : "?"; *t && n < 190; t++) {
++            line[n++] = *t;
++            key = (key ^ (uint8_t)*t) * 16777619u;
++        }
++        line[n++] = ' ';
++    }
++    line[n] = 0;
++    for (i = 0; i < rl_nwaits && rl_waits[i] != key; i++) {
++    }
++    if (i == rl_nwaits && i < 128) {
++        rl_waits[rl_nwaits++] = key;
++        klog(KLOG_WARN, "trial", "wait at %lx of %s holds: %s", (unsigned long)ip, current_proc->comm, line);
++    }
++    lockdep_acquire(&rl_map, 0, LOCKDEP_SLEEPING, ip);
++    lockdep_release(&rl_map, ip);
++}
++
++int trial_refuse(int site)
++{
++    if (!trial_mode || !current_proc || (trial_mode == 1 && (trial_done & (1u << site)))) {
++        return 0;
++    }
++    trial_done |= 1u << site;
++    current_proc->call_refused = CALL_NO_FRAME;
++    return 1;
++}
++
+ /** Mark the current thread's system call as refused a frame, for
+  * `mem_call_wait`, unless it reads pages back for swapoff, whose shortage
+  * fails the swapoff (`process.h`, `swapoff`). */
+@@ -1279,7 +1376,7 @@ static void names_ask(void)
+  * kswapd goes on past its rounds that give nothing (`reclaim_to`). The name
+  * cache is asked first in a round that may write, kswapd's (`names_ask`).
+  */
+-static uint32_t sources_round(uint32_t want, struct reclaim_ask *a)
++static uint32_t sources_round_in(uint32_t want, struct reclaim_ask *a)
+ {
+     struct mem_shrinker *s;
+     size_t size[CACHE_SOURCES], caches = 0, lists;
+@@ -1327,6 +1424,22 @@ static uint32_t sources_round(uint32_t want, struct reclaim_ask *a)
+     return got;
+ }
+ 
++static uint32_t sources_round(uint32_t want, struct reclaim_ask *a)
++{
++    uint32_t rc;
++
++    if (a->can_write) { /* kswapd, which waits for the locks of what it writes to */
++        rl_in();
++        rc = sources_round_in(want, a);
++        rl_out();
++    } else {
++        lockdep_acquire(&direct_map, 0, LOCKDEP_SLEEPING, rl_ip(__builtin_return_address(0)));
++        rc = sources_round_in(want, a);
++        lockdep_release(&direct_map, rl_ip(__builtin_return_address(0)));
++    }
++    return rc;
++}
++
+ /** The `scan`s of short rounds, added up, after which the sources have
+  * looked at each entry of the file cache and of the page lists they scan
+  * twice, as a page an entry reached is judged again before it goes: a round
+@@ -4081,6 +4194,7 @@ int mem_call_wait(uint64_t *since)
+ {
+     uint32_t kind = current_proc->call_refused & CALL_KIND;
+ 
++    rl_wait(rl_ip(__builtin_return_address(0)));
+     if (kind == CALL_NO_FRAME) {
+         return ask_turn(since);
+     }
+@@ -4104,6 +4218,7 @@ int mem_work_wait(uint64_t *since)
+ {
+     int kernel = proc_is_kthread(current_proc);
+ 
++    rl_wait(rl_ip(__builtin_return_address(0)));
+     if (!kirq_enabled() || in_interrupt()) {
+         return 0;
+     }
+diff --git a/rach2/sys/mm/pressure.h b/rach2/sys/mm/pressure.h
+index eff74b1..d732893 100644
+--- a/rach2/sys/mm/pressure.h
++++ b/rach2/sys/mm/pressure.h
+@@ -340,6 +340,14 @@ int mem_would_take(int user_page);
+  * for the rule of a sustained stall (`stall_note`), and mark the process's
+  * system call as refused (`mem_call_wait`). Any context. */
+ void mem_frames_ran_out(void);
++extern int trial_mode;
++extern uint32_t trial_done;
++struct lockdep_map;
++void rl_in(void);
++void rl_out(void);
++void rl_wait(uintptr_t ip);
++void rl_saw(const struct lockdep_map *map, uintptr_t ip);
++int trial_refuse(int site);
+ 
+ /**
+  * Mark the current thread's system call as one that found no frame for the
+diff --git a/rach2/sys/mm/swap.c b/rach2/sys/mm/swap.c
+index 317c7ae..6b59f3a 100644
+--- a/rach2/sys/mm/swap.c
++++ b/rach2/sys/mm/swap.c
+@@ -1480,9 +1480,11 @@ static void writer_main(void)
+         current_proc->in_syscall = 1;
+         sched_mb();
+         psi_memstall_enter(&pflags);
++        rl_in();
+         while (writer_pass() > 0) {
+             sched_give_way();
+         }
++        rl_out();
+         psi_memstall_leave(&pflags);
+         current_proc->in_syscall = 0;
+         sched_mb();
+diff --git a/rach2/sys/proc/process.h b/rach2/sys/proc/process.h
+index 6ec4d47..03cde26 100644
+--- a/rach2/sys/proc/process.h
++++ b/rach2/sys/proc/process.h
+@@ -655,6 +655,7 @@ struct process {
+      * it was refused there, since the call began: a call that gives back what
+      * it had as it fails, and needs more than is free (`heap_wait`). */
+     uint32_t heap_tries;
++    uint32_t rl; /* trial: depth of reclaim */
+     /* A device object or a file had no page for this thread's access, or a
+      * page could not be read from its file or from swap, since its last page
+      * fault began (`device_fault`, `file_fault`, `share_failed`,
+diff --git a/rach2/sys/syscall_fs.c b/rach2/sys/syscall_fs.c
+index 80577e0..e83dbef 100644
+--- a/rach2/sys/syscall_fs.c
++++ b/rach2/sys/syscall_fs.c
+@@ -5724,7 +5724,7 @@ static int getattr_made(const struct vfs_ref *ref, struct vfs_stat *st, int made
+     int rc;
+ 
+     do {
+-        rc = vfs_getattr(ref->mnt, ref->node, st);
++        rc = made && trial_refuse(2) ? -ENOMEM : vfs_getattr(ref->mnt, ref->node, st);
+     } while (made && rc == -ENOMEM && refusal_wait(&since));
+     return rc;
+ }
+@@ -5738,7 +5738,7 @@ static int open_node_made(struct open_file *ofd, const struct vfs_ref *ref, int
+     int rc;
+ 
+     do {
+-        rc = vfs_open_node(ref->mnt, ref->node, flags, &ofd->fhandle);
++        rc = (ofd->watch_flags & OFD_WATCH_MADE) && trial_mode == 1 && trial_refuse(3) ? -ENOMEM : vfs_open_node(ref->mnt, ref->node, flags, &ofd->fhandle);
+     } while ((ofd->watch_flags & OFD_WATCH_MADE) && rc == -ENOMEM && refusal_wait(&since));
+     return rc;
+ }
