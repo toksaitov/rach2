@@ -53,11 +53,12 @@ LONG = "x.pad=" + "a" * (269 - len("x.pad= " + LAST)) + " " + LAST
 
 
 class Machine(rc.Machine):
-    """The release check's machine, with a monitor, whose disk may be there."""
+    """The release check's machine, with a monitor, whose disk may be there. Its
+    volumes are ext2, the one type that every older system mounts."""
 
     def __init__(self, work, port):
         self.monitor = os.path.join(work, "monitor")
-        super().__init__(work, port)
+        super().__init__(work, port, ("ext2", "ext2"))
 
     def build(self):
         if not os.path.exists(self.disk):

@@ -2289,6 +2289,8 @@ $(IMAGES_DIR)/nix-init/%.disk: tests/system/nixinit_disk.sh $(NIXINIT_BIN) $(BUS
 # rollback and a health record, with what may then start and stand on the
 # disk; power cut under a load on volumes of ext2, ext3, ext4 and a mix of
 # them, and volumes with the error bit set or a journal that does not replay;
+# the installer's update of the root to ext4 from recovery, over one of ext2 and
+# one of ext4, through a power cut in the middle of its write;
 # the hour between two checks and the volumes a check left; a record that is
 # not written and a boot line that does not read; and a root in memory. They
 # are the cases of tests/cases/host.nix-boot.json, each a case of
@@ -2303,7 +2305,8 @@ $(IMAGES_DIR)/nix-init/%.disk: tests/system/nixinit_disk.sh $(NIXINIT_BIN) $(BUS
 # checks or a native case; the reboot after the commit does not come up, each
 # with the machine back on the GNU root and master unmoved; and a release
 # stopped before or after its commit and started again, a later one with what
-# it collects, one with a command of the milestone's own, and one that does not
+# it collects, the same with the small root still ext2 beside volumes of ext4,
+# one with a command of the milestone's own, and one that does not
 # name the system. They are the cases of tests/cases/host.nix-release.json,
 # each a case of nix/boot/release_check.py.
 
