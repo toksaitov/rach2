@@ -1366,8 +1366,9 @@ static int walk_attrs(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
  * runs. With `mode` given, record the directory mode used for the check.
  * `want` is 1, with VFS_MAY_NOT_BLOCK for a caller that may not sleep, for
  * whom an ACL that must be read is -ECHILD, and so is every directory of a
- * file system that a program serves, whose attributes are asked of it once
- * the time it gave for them is over.
+ * file system that a program serves. Its attributes are asked of it once the
+ * time it gave for them is over, but where it judges access itself
+ * (`vfs_server_judges`): it has its say at the lookup that follows.
  */
 static int may_search_as(struct vfs_mount *mnt, void *node, int want, int use_real, uint32_t *mode)
 {
@@ -1390,10 +1391,10 @@ static int may_search_as(struct vfs_mount *mnt, void *node, int want, int use_re
     if (!mnt->type->ops->getattr) {
         return 0;
     }
-    if (!vfs_served(mnt)) {
-        rc = walk_attrs(mnt, node, &st);
-    } else if (want & VFS_MAY_NOT_BLOCK) {
+    if (vfs_served(mnt) && (want & VFS_MAY_NOT_BLOCK)) {
         rc = -ECHILD;
+    } else if (!vfs_served(mnt) || vfs_server_judges(mnt)) {
+        rc = walk_attrs(mnt, node, &st);
     } else {
         rc = mnt->type->ops->getattr(mount_base(mnt), node, &st);
     }
@@ -1427,6 +1428,10 @@ int vfs_may_access(struct vfs_mount *mnt, void *node, const struct vfs_stat *st,
     int rc;
 
     want &= ~VFS_MAY_NOT_BLOCK;
+    if (vfs_server_judges(mnt)) {
+        return mount_base(mnt)->permission(mount_base(mnt), node, want, use_real);
+    }
+    want &= ~VFS_MAY_ACCESS;
     if (mount_base(mnt)->permission) {
         return mount_base(mnt)->permission(mount_base(mnt), node, want, use_real);
     }
@@ -4061,10 +4066,10 @@ static int walk_keep_last(struct walk *w, void *found, const char *leaf, const s
         rc = rc == -EAGAIN ? WALK_AGAIN : rc;
     }
     if (rc == 0 && r->dir) {
-        rc = vfs_getattr(mnt, w->cur.node, r->dir);
+        rc = vfs_kept_attrs(mnt, w->cur.node, r->dir);
     }
     if (rc == 0 && w->cached && (w->flags & VFS_WALK_CREATE) && (w->dir_mode & 01000u)) {
-        rc = vfs_getattr(mnt, w->cur.node, &own);
+        rc = vfs_kept_attrs(mnt, w->cur.node, &own);
         w->seen->dir_mode = own.mode;
         w->seen->dir_uid = own.uid;
     }
@@ -6842,6 +6847,37 @@ int vfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
         return -EINVAL;
     }
     return mnt->type->ops->getattr(mount_base(mnt), node, st);
+}
+
+int vfs_server_judges(const struct vfs_mount *mnt)
+{
+    return vfs_served(mnt) && vfs_mount_base(mnt)->permission;
+}
+
+int vfs_kept_attrs(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
+{
+    const struct vfs_ops *ops = mnt->type->ops;
+
+    if (vfs_served(mnt) && ops->walk_attrs && ops->known_ino) {
+        k_memset(st, 0, sizeof(*st));
+        ops->walk_attrs(node, st);
+        if (ops->known_ino(node, &st->ino) == 0) {
+            return 0;
+        }
+    }
+    return vfs_getattr(mnt, node, st);
+}
+
+int vfs_check_attrs(struct vfs_mount *mnt, void *node, int want, struct vfs_stat *st)
+{
+    if (vfs_server_judges(mnt)) {
+        int rc = vfs_kept_attrs(mnt, node, st);
+
+        if (rc != 0 || !(want & 1) || (st->mode & VFS_S_IFMT) != VFS_S_IFREG) {
+            return rc;
+        }
+    }
+    return vfs_getattr(mnt, node, st);
 }
 
 int vfs_node_ino(struct vfs_mount *mnt, void *node, uint64_t *ino)

@@ -3473,7 +3473,7 @@ static int32_t file_walk_entry(int dirfd, const char *raw, int follow, int flags
     if (w->dir && vfs_synth_vpath(w->ref.mnt, w->ref.node)) {
         rc = CALL_LOCKED;
     } else if (w->dir) {
-        rc = vfs_getattr(w->ref.mnt, w->ref.node, &st);
+        rc = vfs_kept_attrs(w->ref.mnt, w->ref.node, &st);
         rc = rc != 0 ? rc : (st.mode & S_IFMT) == S_IFDIR ? 0 : -ENOTDIR;
     }
     if (rc != 0) {
@@ -4026,7 +4026,8 @@ int32_t cred_access_attrs(const struct vfs_ref *r, const struct vfs_stat *st, in
     if (r->mnt->type == &vfs_procfs_type) {
         const struct synth_owner *own = vfs_proc_dir_owner(r);
         if (own)
-            return proc_held_dir_permission(vfs_synth_vpath(r->mnt, r->node), own, want, use_real);
+            return proc_held_dir_permission(vfs_synth_vpath(r->mnt, r->node), own,
+                                            want & ~VFS_MAY_ACCESS, use_real);
     }
     return vfs_may_access(r->mnt, r->node, st, want, use_real);
 }
@@ -4034,7 +4035,7 @@ int32_t cred_access_attrs(const struct vfs_ref *r, const struct vfs_stat *st, in
 int32_t cred_access_ref(const struct vfs_ref *r, int want, int use_real)
 {
     struct vfs_stat st;
-    int rc = vfs_getattr(r->mnt, r->node, &st);
+    int rc = vfs_check_attrs(r->mnt, r->node, want, &st);
 
     return rc == 0 ? cred_access_attrs(r, &st, want, use_real) : rc;
 }
@@ -5644,11 +5645,12 @@ static int open_special(struct vfs_ref *ref, int fd, int flags, struct vfs_name 
         *result = open_nsfs(ref, fd, flags);
         return 1;
     }
-    if (vfs_getattr(mnt, ref->node, &st) != 0) {
+    if (vfs_kept_attrs(mnt, ref->node, &st) != 0) {
         return 0;
     }
     type = st.mode & S_IFMT;
-    if (type != S_IFIFO && type != S_IFSOCK && type != S_IFCHR && type != S_IFBLK) {
+    if ((type != S_IFIFO && type != S_IFSOCK && type != S_IFCHR && type != S_IFBLK) ||
+        (vfs_served(mnt) && vfs_getattr(mnt, ref->node, &st) != 0)) {
         return 0;
     }
     rc = open_special_refused(ref, type, flags);
@@ -5725,7 +5727,7 @@ static int open_mounted_check(const struct vfs_ref *ref, const struct vfs_stat *
 static int open_mounted_node(struct vfs_ref *ref, int flags)
 {
     struct vfs_stat st;
-    int rc = vfs_getattr(ref->mnt, ref->node, &st);
+    int rc = vfs_check_attrs(ref->mnt, ref->node, 0, &st);
 
     if (rc == 0) {
         rc = open_mounted_check(ref, &st, flags);
@@ -5793,17 +5795,17 @@ static int open_direct_refused(struct vfs_mount *mnt, uint32_t mode, int flags)
     return !((mode & S_IFMT) == S_IFDIR && how == VFS_DIRECT_SECTOR);
 }
 
-/** `vfs_getattr` of the file `ref`. With `made`, for a file the call has just
- * made, one that was refused memory waits for it here, however long there is
- * none, and is asked again alone (`refusal_wait_made`): the call's second run
- * would find the file there, and an error would leave it behind. The caller
+/** `vfs_kept_attrs` of the file `ref`. With `made`, for a file the call has
+ * just made, one that was refused memory waits for it here, however long there
+ * is none, and is asked again alone (`refusal_wait_made`): the call's second
+ * run would find the file there, and an error would leave it behind. The caller
  * holds no lock. May sleep. */
 static int getattr_made(const struct vfs_ref *ref, struct vfs_stat *st, int made)
 {
     int rc;
 
     do {
-        rc = vfs_getattr(ref->mnt, ref->node, st);
+        rc = vfs_kept_attrs(ref->mnt, ref->node, st);
     } while (made && rc == -ENOMEM && refusal_wait_made());
     return rc;
 }
@@ -5824,7 +5826,7 @@ static int open_node_made(struct open_file *ofd, const struct vfs_ref *ref, int 
 /**
  * Give the description `ofd` of the file `ref` names its inode number and the
  * path `name`, and `*type` whether the file is a directory, for
- * `open_install`. Returns 0, or what the file system's getattr answers.
+ * `open_install`. Returns 0, or the error of `vfs_kept_attrs`.
  */
 static int open_install_kind(const struct vfs_ref *ref, struct open_file *ofd, const char *name,
                              fd_type_t *type)
@@ -6100,7 +6102,7 @@ static int32_t may_create_in_sticky(const struct vfs_ref *ref, uint32_t dir_mode
     if (!(dir_mode & 01000u)) {
         return 0;
     }
-    rc = vfs_getattr(ref->mnt, ref->node, &st);
+    rc = vfs_kept_attrs(ref->mnt, ref->node, &st);
     if (rc != 0) {
         return rc;
     }
@@ -6795,7 +6797,7 @@ static int cred_remove_ref(const struct vfs_ref *parent, const char *leaf)
 {
     struct vfs_stat pst, est;
     void *node;
-    int rc = vfs_getattr(parent->mnt, parent->node, &pst);
+    int rc = vfs_kept_attrs(parent->mnt, parent->node, &pst);
 
     if (rc != 0 || !(pst.mode & 01000u) || pst.uid == current_fsuid()) {
         return rc;
@@ -6804,7 +6806,7 @@ static int cred_remove_ref(const struct vfs_ref *parent, const char *leaf)
     if (rc != 0) {
         return rc == -ENOENT ? 0 : rc;
     }
-    rc = vfs_getattr(parent->mnt, node, &est);
+    rc = vfs_kept_attrs(parent->mnt, node, &est);
     if (parent->mnt->type->ops->put) {
         parent->mnt->type->ops->put(parent->mnt, node);
     }
@@ -7344,7 +7346,7 @@ static int open_cached_check(const struct vfs_ref *ref, const struct vfs_name *e
     int create = (flags & O_CREAT) != 0;
     int rc;
 
-    if (((flags & O_TRUNC) && acc == 0) || vfs_getattr(ref->mnt, ref->node, st) != 0 ||
+    if (((flags & O_TRUNC) && acc == 0) || vfs_check_attrs(ref->mnt, ref->node, 0, st) != 0 ||
         ((st->mode & S_IFMT) != S_IFREG &&
          ((st->mode & S_IFMT) != S_IFDIR || acc != 0 || create)) ||
         ((st->mode & S_IFMT) == S_IFREG && type_binds_opens(type)) || (create && !entry)) {
@@ -9312,7 +9314,7 @@ static int xattr_access(const struct vfs_ref *ref, const struct vfs_xattr *arg)
     if (xattr_prefix(arg->name, "trusted."))
         return cred_privileged() ? 0 : write ? -EPERM : -ENODATA;
     if (xattr_prefix(arg->name, "user.")) {
-        rc = vfs_getattr(ref->mnt, ref->node, &st);
+        rc = vfs_kept_attrs(ref->mnt, ref->node, &st);
         if (rc)
             return rc;
         if ((st.mode & 0170000u) != 0100000u && (st.mode & 0170000u) != 0040000u)
@@ -11483,13 +11485,13 @@ static int32_t chdir_mounted(const struct vfs_ref *ref, char *path, int via_fd)
 {
     struct vfs_stat vst;
     char *named;
-    int32_t rc = vfs_getattr(ref->mnt, ref->node, &vst);
+    int32_t rc = vfs_kept_attrs(ref->mnt, ref->node, &vst);
 
     if (rc == 0 && (vst.mode & 0170000u) != 0040000u) {
         rc = -ENOTDIR;
     }
     if (rc == 0) {
-        rc = (int)cred_access_ref(ref, CRED_X, 0);
+        rc = (int)cred_access_ref(ref, CRED_X | VFS_MAY_ACCESS, 0);
     }
     if (rc != 0) {
         return rc;
@@ -11702,9 +11704,10 @@ static int32_t chdir_unlocked(const struct vfs_ref *ref, struct walk_seen *seen)
     if (!dir_tells_path(ref)) {
         return CALL_LOCKED;
     }
-    rc = vfs_getattr(ref->mnt, ref->node, &vst);
+    rc = vfs_kept_attrs(ref->mnt, ref->node, &vst);
     if (rc == 0) {
-        rc = (vst.mode & S_IFMT) == S_IFDIR ? cred_access_ref(ref, CRED_X, 0) : -ENOTDIR;
+        rc = (vst.mode & S_IFMT) == S_IFDIR ? cred_access_ref(ref, CRED_X | VFS_MAY_ACCESS, 0)
+                                            : -ENOTDIR;
     }
     if (rc != 0) {
         return rc;
@@ -11861,7 +11864,7 @@ static int32_t fchdir_locked(fd_entry_t *entry)
     } else if (rc == 0) {
         ref.mnt = entry->ofd->vmnt;
         ref.node = entry->ofd->vnode;
-        rc = cred_access_ref(&ref, CRED_X, 0);
+        rc = cred_access_ref(&ref, CRED_X | VFS_MAY_ACCESS, 0);
         if (rc == 0) {
             rc = cwd_enter(path, ref.mnt, ref.node);
         }
@@ -11951,12 +11954,12 @@ static int32_t root_check(const struct vfs_ref *ref)
     if (vp) {
         rc = synth_vp_is_dir(vp) ? 0 : -ENOTDIR;
     } else {
-        rc = vfs_getattr(ref->mnt, ref->node, &vst);
+        rc = vfs_kept_attrs(ref->mnt, ref->node, &vst);
         if (rc == 0 && (vst.mode & S_IFMT) != S_IFDIR) {
             rc = -ENOTDIR;
         }
         if (rc == 0) {
-            rc = cred_access_ref(ref, CRED_X, 0);
+            rc = cred_access_ref(ref, CRED_X | VFS_MAY_ACCESS, 0);
         }
     }
     if (rc == 0 && vp && vfs_proc_dir_owner(ref))
@@ -13191,7 +13194,7 @@ static int32_t ref_dir_check(const struct vfs_ref *r, int follow)
         rc = synth_stat(vp, &kst, follow);
         dir = rc == 0 && (kst.st_mode & S_IFMT) == S_IFDIR;
     } else {
-        rc = vfs_getattr(r->mnt, r->node, &vst);
+        rc = vfs_kept_attrs(r->mnt, r->node, &vst);
         dir = rc == 0 && (vst.mode & S_IFMT) == S_IFDIR;
     }
     return rc != 0 ? rc : dir ? 0 : -ENOTDIR;
@@ -13622,7 +13625,7 @@ static int32_t path_install(struct vfs_ref *ref, struct vfs_name *name_entry, co
     struct vfs_stat vst;
     int is_dir = 0;
     int fd = -1;
-    int rc = vfs_getattr(ref->mnt, ref->node, &vst);
+    int rc = vfs_kept_attrs(ref->mnt, ref->node, &vst);
 
     if (rc == 0) {
         is_dir = (vst.mode & S_IFMT) == S_IFDIR;
@@ -16036,7 +16039,7 @@ static int32_t access_precheck(struct vfs_mount *mnt, const struct vfs_stat *st,
  * of an immutable file -EPERM; then the nine-bit check, or the POSIX ACL
  * of the node `node` of `mnt` where its type keeps one (`vfs_may_access`),
  * with X_OK of anything but a directory needing an execute bit even for
- * root, -EACCES;
+ * root, -EACCES, but where the server judges, whose word is the last;
  * and last W_OK of anything but a device, FIFO or socket through a mount
  * made read-only alone -EROFS (`__mnt_is_readonly`). The halted KRFFS root
  * is a read-only file system.
@@ -16051,9 +16054,10 @@ static int32_t access_judge(struct vfs_mount *mnt, void *node, const struct vfs_
     rc = access_precheck(mnt, st, mode);
     if (rc != 0)
         return rc;
-    rc = mnt && node ? vfs_may_access(mnt, node, st, mode, real)
+    rc = mnt && node ? vfs_may_access(mnt, node, st, mode | VFS_MAY_ACCESS, real)
                      : cred_access_bits(st->uid, st->gid, fmode, mode, real);
-    if (rc == 0 && (mode & X_OK) && (fmode & S_IFMT) != S_IFDIR && !(fmode & 0111u)) {
+    if (rc == 0 && (mode & X_OK) && (fmode & S_IFMT) != S_IFDIR && !(fmode & 0111u) &&
+        !(mnt && vfs_server_judges(mnt))) {
         rc = -EACCES;
     }
     if (rc == 0 && mnt && write && vfs_mount_rdonly(mnt)) {
@@ -16071,7 +16075,7 @@ static int32_t access_ref(const struct vfs_ref *ref, int mode, int real)
     struct vfs_stat st;
     int32_t rc;
 
-    rc = vfs_getattr(ref->mnt, ref->node, &st);
+    rc = vfs_check_attrs(ref->mnt, ref->node, mode, &st);
     return rc != 0 ? rc : access_judge(ref->mnt, ref->node, &st, mode, real);
 }
 
@@ -16328,7 +16332,7 @@ static int32_t watch_node(int fd, const struct vfs_ref *ref, int dir, uint32_t m
         if (vp) {
             rc = watch_synth(ref, follow, dir, &ino, &isdir);
         } else {
-            rc = vfs_getattr(ref->mnt, ref->node, &st);
+            rc = vfs_check_attrs(ref->mnt, ref->node, CRED_R, &st);
             ino = st.ino;
             isdir = (st.mode & S_IFMT) == S_IFDIR;
             rc = rc != 0 ? rc : dir && !isdir ? -ENOTDIR : cred_access_attrs(ref, &st, CRED_R, 0);
@@ -16546,6 +16550,13 @@ static int32_t access_fd(fd_entry_t *entry, int mode, int flags, int dir)
     rc = access_proc_dir(entry, mode, flags, &handled);
     if (handled)
         return rc;
+    if (ofd && ofd->vmnt && ofd->vnode &&
+        (entry->type == FD_TYPE_FILE || entry->type == FD_TYPE_DIR)) {
+        file.mnt = ofd->vmnt;
+        file.node = ofd->vnode;
+        return dir && entry->type != FD_TYPE_DIR ? -ENOTDIR
+                                                 : access_ref(&file, mode, !(flags & AT_EACCESS));
+    }
     rc = fstat_fill(entry, &st);
     if (rc != 0) {
         return rc;
@@ -16555,8 +16566,7 @@ static int32_t access_fd(fd_entry_t *entry, int mode, int flags, int dir)
     vst.uid = (uint32_t)st.st_uid;
     vst.gid = (uint32_t)st.st_gid;
     file.mnt = NULL;
-    if (ofd && ofd->vmnt && ofd->vnode && entry->type != FD_TYPE_FILE &&
-        entry->type != FD_TYPE_DIR) {
+    if (ofd && ofd->vmnt && ofd->vnode) {
         file.mnt = ofd->vmnt; /* a named FIFO */
         file.node = ofd->vnode;
     } else if (ofd && !ofd->vmnt && ofd->dev_mnt && ofd->dev_node) {
@@ -16567,13 +16577,6 @@ static int32_t access_fd(fd_entry_t *entry, int mode, int flags, int dir)
         rc = vfs_getattr(file.mnt, file.node, &vst);
         if (rc != 0) {
             return rc;
-        }
-    } else if (ofd && ofd->vmnt && ofd->vnode) {
-        struct vfs_stat fst; /* a file's: its immutable flag, which fstat leaves out */
-
-        if (vfs_getattr(ofd->vmnt, ofd->vnode, &fst) == 0) {
-            vst.flags_known = fst.flags_known;
-            vst.flags = fst.flags;
         }
     }
     if (dir && (vst.mode & S_IFMT) != S_IFDIR) {

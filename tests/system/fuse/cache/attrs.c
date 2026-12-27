@@ -201,7 +201,7 @@ static void do_fallocate(const struct fuse_in *in)
  * asked, and answer with the new node, CREATE and TMPFILE with an open
  * handle too. CREATE of "signal" sends the process one first. CREATE of
  * "node" is ENOSYS, which stands for the rest of the mount, and MKNOD, whose
- * input begins as CREATE's does, sends the signal. */
+ * input begins as CREATE's does, sends the signal, but for "mute". */
 static void do_make(const struct fuse_in *in)
 {
     const uint32_t *body = (const uint32_t *)(in + 1);
@@ -216,8 +216,10 @@ static void do_make(const struct fuse_in *in)
         return;
     }
     if (in->opcode == FUSE_MKNOD) {
-        entry(NODE_S, &out.entry);
-        require(kill((pid_t)in->pid, SIGUSR1) == 0, "signal the process that makes a node");
+        int mute = !strcmp((const char *)(body + 4), "mute");
+
+        entry(mute ? NODE_U : NODE_S, &out.entry);
+        require(mute || kill((pid_t)in->pid, SIGUSR1) == 0, "signal the process that makes a node");
         answer(in, 0, &out.entry, sizeof(out.entry));
         return;
     }
@@ -229,8 +231,6 @@ static void do_make(const struct fuse_in *in)
         if (in->opcode == FUSE_CREATE && !strcmp((const char *)(body + 4), "signal")) {
             entry(NODE_S, &out.entry);
             require(kill((pid_t)in->pid, SIGUSR1) == 0, "signal the process that makes a file");
-        } else if (in->opcode == FUSE_CREATE && !strcmp((const char *)(body + 4), "mute")) {
-            entry(NODE_U, &out.entry);
         }
         out.open.fh = MADE_HANDLE;
         answer(in, 0, &out, sizeof(out));
@@ -280,7 +280,8 @@ int attrs_hold(const struct fuse_in *in)
     static struct fuse_attr_out before;
     struct fuse_entry_out e;
 
-    if (in->opcode == FUSE_GETATTR && in->nodeid == NODE_U) {
+    sh->made_asked |= in->opcode == FUSE_GETATTR && in->nodeid == NODE_S;
+    if (in->opcode == FUSE_OPEN && in->nodeid == NODE_U) {
         sh->muted = 1;
         return 1;
     }
@@ -585,9 +586,9 @@ static void made_signalled(const char *path, const char *name)
     close(fd);
 }
 
-/** An open that has made its file and waits for the attributes, which the
- * daemon never gives, goes on past a signal with a handler and ends by
- * SIGKILL. */
+/** An open that has made its file with MKNOD and waits for the answer to its
+ * OPEN, which the daemon never gives, goes on past a signal with a handler and
+ * ends by SIGKILL. */
 static void made_killed(void)
 {
     int status;
@@ -607,9 +608,10 @@ static void made_killed(void)
     require(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL, "SIGKILL ends the open's wait");
 }
 
-/** No signal but SIGKILL ends an open that has made its file, though the file's
- * attributes are to be asked for each time, with CREATE and, last here since a
- * daemon without CREATE is asked for none again, with MKNOD and OPEN. */
+/** No signal but SIGKILL ends an open that has made its file, with CREATE and,
+ * last here since a daemon without CREATE is asked for none again, with MKNOD
+ * and OPEN. The file's attributes stand for no time, and yet the open asks for
+ * none beside those that came with the file, as on Linux. */
 static void check_signalled(void)
 {
     struct sigaction act;
@@ -618,8 +620,9 @@ static void check_signalled(void)
     act.sa_handler = on_signal;
     require(sigaction(SIGUSR1, &act, NULL) == 0, "take a signal");
     made_signalled(PLACE "/signal", "an open that a signal meets makes its file");
-    made_killed();
     made_signalled(PLACE "/node", "an open that a signal meets makes its file with MKNOD");
+    require(!sh->made_asked, "a made file's attributes are not asked for");
+    made_killed();
     dprintf(1, "fuse cache: a signal while an open makes its file passed\n");
 }
 

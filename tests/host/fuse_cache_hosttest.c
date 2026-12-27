@@ -1934,7 +1934,7 @@ int main(void)
     fs.conn = (struct fuse_conn *)&fs; /* never looked into */
     fs.max_read = 4 * FUSE_PAGE;
     fs.mnt = &mnt;
-    root = fuse_root(&fs);
+    root = fuse_root(&fs, 0755);
     CHECK(fuse_mount_register() == 0, "the types and the shrinker of the pages");
     mnt.root = root;
     mnt.priv = &fs;

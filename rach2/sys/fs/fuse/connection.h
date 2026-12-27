@@ -142,6 +142,7 @@ struct fuse_args {
     void *fill_argument;
     void *out;
     uint32_t min, max; /* success reply body size */
+    int real;          /* carry the caller's real IDs, for access(2) */
     int out_user;      /* copy out in the client's address space */
     /* Take the connection's spare when the heap has no room for a request that
      * fits it (`FUSE_SPARE_DATA`), as a write-back's always does: the sender

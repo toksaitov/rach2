@@ -158,23 +158,33 @@ int fuse_permission(struct fuse_fs *fs)
 }
 
 /** The judgement of access to a file of a mount without
- * default_permissions, which Linux leaves to the daemon at each request:
- * every mode and ACL check of the VFS passes, unless the daemon took
- * FUSE_POSIX_ACL, which turns default_permissions on, as Linux's
- * `process_init_reply` does. The owner check of `fuse_permission` still
- * applies at each request, and an execute bit is still needed to run a
- * regular file, which the VFS asks first. */
+ * default_permissions, as Linux's `fuse_permission` makes it: whoever may use
+ * the mount passes (`fuse_node_permission`), since each request that follows
+ * has the daemon judge the caller, and where none need follow, with
+ * VFS_MAY_ACCESS in `want`, the daemon is asked now (`fuse_ask_access`). A
+ * daemon that took FUSE_POSIX_ACL has the kernel judge
+ * (`fuse_may_access`), as Linux's `process_init_reply` turns
+ * default_permissions on for it, so that the answer to INIT is waited for
+ * first. An execute bit is still needed to run a regular file, which the VFS
+ * asks for. */
 static int daemon_judges(struct vfs_mount *mnt, void *node, int want, int use_real)
 {
     const struct fuse_fs *fs = mnt->priv;
+    struct fuse_node *n = node ? node : mnt->root;
+    int rc = fuse_node_permission(n);
 
-    int rc = 0;
-
-    if (fuse_conn_flags(fs->conn, 0) & FUSE_POSIX_ACL) {
-        fuse_conn_enter(fs->conn);
-        rc = fuse_may_access(mnt, node, want, use_real);
-        fuse_conn_leave(fs->conn);
+    if (rc != 0 || (fuse_conn_minor(fs->conn) && !(want & VFS_MAY_ACCESS) &&
+                    !(fuse_conn_flags(fs->conn, 0) & FUSE_POSIX_ACL))) {
+        return rc;
     }
+    fuse_conn_enter(fs->conn);
+    rc = fuse_conn_ready(fs->conn);
+    if (rc == 0 && (fuse_conn_flags(fs->conn, 0) & FUSE_POSIX_ACL)) {
+        rc = fuse_may_access(mnt, node, want & ~VFS_MAY_ACCESS, use_real);
+    } else if (rc == 0 && (want & VFS_MAY_ACCESS)) {
+        rc = fuse_ask_access(n, want, use_real);
+    }
+    fuse_conn_leave(fs->conn);
     return rc;
 }
 
@@ -288,7 +298,7 @@ static int fuse_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags
         rc = assign_owner(fs, &o);
     }
     fs->destroy = dev != NULL;
-    if (!rc && (!(mnt->root = fuse_root(fs)) ||
+    if (!rc && (!(mnt->root = fuse_root(fs, o.rootmode)) ||
                 (fs->destroy && !(fs->destroying = fuse_request_ahead(0))))) {
         rc = -ENOMEM;
     }
@@ -342,7 +352,7 @@ int fuse_mount_conn(struct vfs_mount *mnt, struct fuse_conn *fc)
     fs->destroy = 1;
     fs->max_read = FUSE_IO_MAX;
     fs->destroying = fuse_request_ahead(0);
-    mnt->root = fs->destroying ? fuse_root(fs) : NULL;
+    mnt->root = fs->destroying ? fuse_root(fs, 0) : NULL;
     if (!mnt->root) {
         fuse_request_drop(fs->destroying);
         fuse_conn_abort(fc);

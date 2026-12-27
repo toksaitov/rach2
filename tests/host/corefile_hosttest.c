@@ -775,6 +775,26 @@ int vfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
     return 0;
 }
 
+/** The attributes `vfs_getattr` gives, as on a mount no program serves. */
+int vfs_kept_attrs(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
+{
+    return vfs_getattr(mnt, node, st);
+}
+
+/** The same for a check of an access. */
+int vfs_check_attrs(struct vfs_mount *mnt, void *node, int want, struct vfs_stat *st)
+{
+    (void)want;
+    return vfs_getattr(mnt, node, st);
+}
+
+/** No program serves the model's file system, so none judges access to it. */
+int vfs_server_judges(const struct vfs_mount *mnt)
+{
+    (void)mnt;
+    return 0;
+}
+
 /** The mode's judgement alone, since no row's mount keeps POSIX ACLs. */
 int vfs_may_access(struct vfs_mount *mnt, void *node, const struct vfs_stat *st, int want,
                    int use_real)

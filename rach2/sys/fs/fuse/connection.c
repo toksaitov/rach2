@@ -308,8 +308,10 @@ static void queue_request(struct fuse_conn *fc, struct fuse_request *r, uint32_t
     r->in.unique = ++fc->unique;
     r->in.nodeid = node;
     if (current_proc && op != FUSE_INIT) {
-        r->in.uid = ns_uid_from_kernel(fc->userns, current_fsuid());
-        r->in.gid = ns_gid_from_kernel(fc->userns, current_fsgid());
+        const struct cred *c = current_proc->cred;
+
+        r->in.uid = ns_uid_from_kernel(fc->userns, args->real ? c->ruid : current_fsuid());
+        r->in.gid = ns_gid_from_kernel(fc->userns, args->real ? c->rgid : current_fsgid());
         r->in.pid = wire_pid(fc);
     }
     wire = (char *)(&r->in + 1);
@@ -884,7 +886,7 @@ static void init_flags(struct fuse_conn *fc, const struct fuse_init_out *out, ui
 {
     uint32_t offered2 = FUSE_OFFERED2;
 
-    if (fc->devices && fc->minor >= FUSE_RING_MINOR && !fc->init_retried) {
+    if (fc->devices && out->minor >= FUSE_RING_MINOR && !fc->init_retried) {
         offered2 |= FUSE_OVER_IO_URING;
     }
     fc->flags = out->flags & FUSE_OFFERED;
@@ -913,7 +915,7 @@ static void init_limits(struct fuse_conn *fc, const struct fuse_init_out *out, u
     fc->max_readahead =
         out->max_readahead < FUSE_READAHEAD_MAX ? out->max_readahead & ~4095u : FUSE_READAHEAD_MAX;
     fc->max_write = 4096u;
-    if (fc->minor >= 9 && (out->flags & FUSE_BIG_WRITES) && out->max_write >= 4096u) {
+    if (out->minor >= 9 && (out->flags & FUSE_BIG_WRITES) && out->max_write >= 4096u) {
         fc->max_write =
             out->max_write < fc->max_pages * 4096u ? out->max_write : fc->max_pages * 4096u;
     }
@@ -953,8 +955,9 @@ static void init_reply(struct fuse_conn *fc, const void *body, uint32_t len, int
         abort_with(fc, -EPROTO);
         return;
     }
-    fc->minor = out.minor < FUSE_MINOR ? out.minor : FUSE_MINOR;
     init_limits(fc, &out, len);
+    k_barrier();
+    fc->minor = out.minor < FUSE_MINOR ? out.minor : FUSE_MINOR;
     fc->state = FUSE_READY;
     wq_wake_all(&fc->clients);
 }

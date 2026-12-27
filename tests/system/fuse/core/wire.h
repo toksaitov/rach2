@@ -130,6 +130,10 @@ struct fuse_mkdir_in {
     uint32_t mode, umask;
 };
 
+struct fuse_access_in {
+    uint32_t mask, padding;
+};
+
 struct fuse_rename2_in {
     uint64_t newdir;
     uint32_t flags, padding;

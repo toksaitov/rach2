@@ -1385,6 +1385,26 @@ int vfs_served(const struct vfs_mount *mnt)
     return 0;
 }
 
+/** Nor is access to its files judged by one. */
+int vfs_server_judges(const struct vfs_mount *mnt)
+{
+    (void)mnt;
+    return 0;
+}
+
+/** The attributes the file system gives, as on a mount no program serves. */
+int vfs_kept_attrs(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
+{
+    return vfs_getattr(mnt, node, st);
+}
+
+/** The same for a check of an access. */
+int vfs_check_attrs(struct vfs_mount *mnt, void *node, int want, struct vfs_stat *st)
+{
+    (void)want;
+    return vfs_getattr(mnt, node, st);
+}
+
 /** No synthetic link is opened in these rows. */
 static int synth_is_link(const struct vpath *vp)
 {

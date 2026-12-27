@@ -5,7 +5,8 @@
  * read and readv in turn, and the daemon walks its backing paths while the
  * kernel waits for it to create and rename. With default_permissions it
  * serves CREATE, and only mknod(2) sends MKNOD; without, it refuses CREATE,
- * so that every file comes by MKNOD.
+ * so that every file comes by MKNOD, and judges with ACCESS who enters a
+ * directory.
  */
 
 #define _GNU_SOURCE
@@ -54,7 +55,7 @@ static unsigned int nodes = 2;
 
 /* How often the daemon has refused a request that the kernel must not send
  * again once refused. */
-static unsigned int refused_open, refused_opendir, refused_flush, refused_create;
+static unsigned int refused_open, refused_opendir, refused_flush, refused_create, refused_access;
 
 /* Whether the daemon serves CREATE, or refuses it so that the kernel makes
  * files with MKNOD. */
@@ -596,6 +597,31 @@ static void do_nothing(int fd, const struct fuse_in *in, size_t bytes)
     (void)bytes;
 }
 
+/** ACCESS, which the kernel sends, without default_permissions alone, for
+ * access(2), chdir(2) and fchdir(2). The directory "shut" is closed to all, in
+ * spite of its mode, and that of "unasked" is ENOSYS, after which the kernel
+ * must not ask again. A directory that was removed is ENOENT, but for "kept".
+ */
+static void do_access(int fd, const struct fuse_in *in, size_t bytes)
+{
+    struct fuse_access_in ask;
+    struct fuse_attr attr;
+    const char *rel = node_path(in);
+    int rc;
+
+    require(bytes == sizeof(*in) + sizeof(ask), "ACCESS body");
+    memcpy(&ask, in + 1, sizeof(ask));
+    require(!serve_create && ask.mask == X_OK && in->uid == USER && in->gid == USER,
+            "ACCESS of the user where the daemon judges");
+    require(!refused_access, "a refused ACCESS is not sent again");
+    rc = strcmp(rel, "shut") == 0 ? -EACCES : strcmp(rel, "kept") == 0 ? 0 : attrs(rel, &attr);
+    if (strcmp(rel, "unasked") == 0) {
+        refused_access = 1;
+        rc = -ENOSYS;
+    }
+    answer(fd, in, rc, NULL, 0);
+}
+
 /** Refuse a request this daemon does not serve with ENOSYS. */
 static void do_enosys(int fd, const struct fuse_in *in, size_t bytes)
 {
@@ -610,7 +636,7 @@ static void do_unexpected(int fd, const struct fuse_in *in, size_t bytes)
     (void)bytes;
     dprintf(2, "fuse: unexpected request %u\n", in->opcode);
     errno = EPROTO;
-    require(0, "no release, access or other unexpected request");
+    require(0, "no release or other unexpected request");
 }
 
 /** The handler of each request this daemon takes, by opcode. */
@@ -621,7 +647,7 @@ static handler *handler_of(uint32_t op)
         do_enosys,  do_mknod,      do_mkdir,   do_remove,  do_remove,  do_rename,   do_link,
         do_refuse,  do_read,       do_write,   do_statfs,  do_release, do_enosys,   do_enosys,
         do_enosys,  do_enosys,     do_enosys,  do_enosys,  do_refuse,  do_init,     do_refuse,
-        do_readdir, do_unexpected, do_enosys,  do_enosys,  do_enosys,  do_enosys,   do_unexpected,
+        do_readdir, do_unexpected, do_enosys,  do_enosys,  do_enosys,  do_enosys,   do_access,
         do_create,  do_nothing,    do_enosys,  do_enosys,  do_enosys,  do_enosys,   do_enosys,
         do_nothing, do_enosys,     do_enosys,  do_rename};
 
@@ -802,6 +828,61 @@ static void removed_dot(void)
     require(close(d) == 0, "close it");
 }
 
+/** Require that access(2), chdir(2) and fchdir(2) to the directory `name`, open
+ * as `d`, fail with `error`, or succeed for 0. */
+static void enters(const char *name, int d, int error, const char *what)
+{
+    int want = error ? -1 : 0;
+
+    require(access(name, X_OK) == want && (!error || errno == error), what);
+    require(chdir(name) == want && (!error || errno == error), what);
+    require(fchdir(d) == want && (!error || errno == error) && chdir("/") == 0, what);
+}
+
+/** Hold a directory that is removed and that the daemon knows no more. It is
+ * asked first by a kernel that judges, `policy`, and has the last word there.
+ * Otherwise only the request itself could tell, and an open by "." needs none
+ * here, since OPENDIR is refused, ".." none anywhere, and what would be made in
+ * a removed directory is refused without one. */
+static void forgotten_dir(int policy)
+{
+    struct stat st, root;
+    int d, again, want = policy ? -1 : 0;
+
+    require(mkdir(POINT "/gone", 0755) == 0, "make the directory to forget");
+    d = open(POINT "/gone", O_RDONLY | O_DIRECTORY);
+    require(d >= 0 && rmdir(POINT "/gone") == 0, "remove it while it is open");
+    again = openat(d, ".", O_RDONLY | O_DIRECTORY);
+    require(policy ? again == -1 && errno == ENOENT : again >= 0 && close(again) == 0,
+            "open a directory that the daemon knows no more");
+    require(stat(POINT, &root) == 0 && fstatat(d, "..", &st, 0) == want &&
+                (policy ? errno == ENOENT : st.st_ino == root.st_ino),
+            "the directory it was in");
+    require(mkdirat(d, "x", 0755) == -1 && errno == ENOENT, "make nothing in it");
+    require(fchdir(d) == -1 && errno == ENOENT, "the daemon's word on entering it");
+    require(close(d) == 0, "close it");
+}
+
+/** A directory whose mode lets everyone in and whose daemon does not is closed
+ * where the daemon judges, and open under default_permissions, `policy`. A
+ * daemon that refuses ACCESS with ENOSYS lets everyone in from then on. */
+static void daemon_shuts(int policy)
+{
+    int d, other;
+
+    require(mkdir(POINT "/shut", 0755) == 0 && mkdir(POINT "/unasked", 0755) == 0,
+            "make the directories to enter");
+    d = open(POINT "/shut", O_RDONLY | O_DIRECTORY);
+    other = open(POINT "/unasked", O_RDONLY | O_DIRECTORY);
+    require(d >= 0 && other >= 0, "open them");
+    enters(POINT "/shut", d, policy ? 0 : EACCES, "a directory that the daemon shuts");
+    enters(POINT "/unasked", other, 0, "a daemon without ACCESS lets the user in");
+    enters(POINT "/shut", d, 0, "and is not asked again");
+    require(close(d) == 0 && close(other) == 0 && rmdir(POINT "/shut") == 0 &&
+                rmdir(POINT "/unasked") == 0,
+            "remove them");
+}
+
 /** Make a file named `name` with one byte in it. */
 static void make_file(const char *name)
 {
@@ -890,6 +971,8 @@ static void client_checks(int policy)
 
     client_names();
     removed_dot();
+    forgotten_dir(policy);
+    daemon_shuts(policy);
     client_watches();
     require(statfs(POINT, &fs) == 0 && fs.f_type == FUSE_SUPER_MAGIC, "statfs");
     make_file(POINT "/open");

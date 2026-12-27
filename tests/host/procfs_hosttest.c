@@ -1350,6 +1350,12 @@ int vfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
     }
     return 0;
 }
+
+/** The attributes `vfs_getattr` gives, as on a mount no program serves. */
+int vfs_kept_attrs(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
+{
+    return vfs_getattr(mnt, node, st);
+}
 /* What another thread does at the next hold of a description, run once,
  * as the target may end while a reading of maps sleeps for the program's
  * path, or NULL. */

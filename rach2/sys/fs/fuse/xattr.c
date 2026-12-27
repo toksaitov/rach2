@@ -344,6 +344,9 @@ int fuse_may_access(struct vfs_mount *mnt, void *node, int want, int use_real)
     if (rc != 0) {
         return rc;
     }
+    if ((want & 1) && (st.mode & FUSE_MODE_TYPE) == FUSE_MODE_REG && !(st.mode & 0111u)) {
+        return -EACCES;
+    }
     uid = use_real ? current_proc->cred->ruid : current_fsuid();
     if (uid != st.uid && (st.mode & 0070u)) {
         rc = fuse_check_acl(mnt, node, want, use_real);

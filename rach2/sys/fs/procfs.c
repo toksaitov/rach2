@@ -1515,11 +1515,12 @@ static char *exe_file_path(struct open_file *file, int *deleted, int *err)
     } else {
         lock_mount = path_ns_lock(file->vmnt, 0);
         k_memset(&st, 0, sizeof(st));
-        rc = vfs_getattr(file->vmnt, file->vnode, &st);
+        rc = vfs_kept_attrs(file->vmnt, file->vnode, &st);
         if (lock_mount) {
             vfs_ns_unlock(file->vmnt);
         }
-        *deleted = rc == 0 && st.nlink == 0;
+        *deleted = rc == 0 && (vfs_served(file->vmnt) ? vfs_dir_removed(file->vmnt, file->vnode)
+                                                      : st.nlink == 0);
         if (!path_error(rc) && (!*deleted || gone)) {
             path = kmalloc(VFS_PATH_MAX);
             rc = path ? node_path_of(file, &st, path, &seen) : -ENOMEM;

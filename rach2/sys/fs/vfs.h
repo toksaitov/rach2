@@ -499,6 +499,7 @@ struct vfs_ops {
      * mount whose `sb_posixacl` is set; NULL for a type that keeps none. */
     int (*check_acl)(struct vfs_mount *mnt, void *node, int want, int use_real);
 #define VFS_MAY_NOT_BLOCK 0x80 /* in `want`: -ECHILD in place of a sleep, Linux's MAY_NOT_BLOCK */
+#define VFS_MAY_ACCESS    0x10 /* in `want`: Linux's MAY_ACCESS and MAY_CHDIR (`vfs_may_access`) */
     /* Read the mode, the owner IDs and the inode flags of a node, held or kept
      * by an RCU read section, for a cached path walk and for the guards of a
      * change of a name. Fill only mode, uid, gid, flags and flags_known. NULL
@@ -1074,8 +1075,9 @@ struct vfs_mount {
      * bits of the held node `node` that `vfs_may_access` asks of a file of the
      * mount in place of its mode, as FUSE without default_permissions leaves
      * the decision to its daemon, and as tmpfs reads the mode, the owner and
-     * the ACL in one hold of a lock, for the cached walk. `use_real` is
-     * access(2)'s real ids. 0 or a negative errno. */
+     * the ACL in one hold of a lock, for the cached walk. `want` has
+     * VFS_MAY_ACCESS too on a mount that a program serves (`vfs_served`).
+     * `use_real` is access(2)'s real ids. 0 or a negative errno. */
     int (*permission)(struct vfs_mount *mnt, void *node, int want, int use_real);
 };
 
@@ -1893,6 +1895,25 @@ int vfs_ns_keep_until(struct vfs_mount *mnt, uint64_t until);
  * type may wait for ever, and only for SIGKILL, so no lock that others need is
  * held across one. */
 int vfs_served(const struct vfs_mount *mnt);
+
+/** Whether the program that serves `mnt` judges the access to its files, as
+ * FUSE's without default_permissions: each request carries the caller's IDs for
+ * it, and the kernel checks no mode (`permission` of struct vfs_mount). */
+int vfs_server_judges(const struct vfs_mount *mnt);
+
+/** The type, the mode, the owner and the number of the held node `node` of
+ * `mnt`, and on a mount that no program serves its other attributes too, for a
+ * caller that needs no more of them. A program that serves the mount is not
+ * asked, and what it gave last is the answer, so a server that no longer knows
+ * the file has its say at the request that follows, as on Linux. 0 or a
+ * negative errno. */
+int vfs_kept_attrs(struct vfs_mount *mnt, void *node, struct vfs_stat *st);
+
+/** The attributes that a check of the `want` bits of the held node `node` of
+ * `mnt` goes by: `vfs_kept_attrs` where the server judges
+ * (`vfs_server_judges`), which Linux too asks for nothing before the check but
+ * the mode of a regular file to be run; and otherwise `vfs_getattr`'s. */
+int vfs_check_attrs(struct vfs_mount *mnt, void *node, int want, struct vfs_stat *st);
 
 /**
  * Whether `mnt`, or the file system a bind shows, locks each file on its own
@@ -3127,8 +3148,11 @@ struct vfs_mount *vfs_memfd_mount(void);
  * are not 0, else by the group or other bits; then the DAC capabilities for
  * a node whose ids are mapped. A mount whose type judges access itself
  * (`permission` of struct vfs_mount) is asked in place of all of these.
- * `use_real` judges by the real ids, for access(2). 0, -EACCES, or the
- * error of reading the ACL or of the type's judgement.
+ * `want` has VFS_MAY_ACCESS for access(2), chdir(2), fchdir(2) and chroot(2),
+ * after which no request need follow that a server could refuse, so that one
+ * that judges is asked by this check itself. `use_real` judges by the real ids,
+ * for access(2). 0, -EACCES, or the error of reading the ACL or of the type's
+ * judgement.
  */
 int vfs_may_access(struct vfs_mount *mnt, void *node, const struct vfs_stat *st, int want,
                    int use_real);

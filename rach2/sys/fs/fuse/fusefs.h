@@ -52,10 +52,10 @@ struct fuse_fs {
     /* Set once the daemon has answered ENOSYS to the request, which Linux
      * then never sends again: an open or a directory's open needs no
      * handle, and its release is not sent; a flush or a sync succeeds; a
-     * creation makes the file with MKNOD and opens it with OPEN; the
-     * extended attribute calls, fallocate(2) and O_TMPFILE are
-     * EOPNOTSUPP. */
-    int no_open, no_opendir, no_flush, no_fsync, no_fsyncdir, no_create;
+     * creation makes the file with MKNOD and opens it with OPEN; an access
+     * check that the daemon judges succeeds; the extended attribute calls,
+     * fallocate(2) and O_TMPFILE are EOPNOTSUPP. */
+    int no_open, no_opendir, no_flush, no_fsync, no_fsyncdir, no_create, no_access;
     int no_getxattr, no_setxattr, no_listxattr, no_removexattr, no_fallocate, no_tmpfile;
     /* Counts the changes of attributes, as Linux's `fc->attr_version`: a
      * node changed here takes the next count, and a reply to a request
@@ -237,8 +237,10 @@ int fuse_permission(struct fuse_fs *fs);
  * would reach in its place. */
 int fuse_node_permission(const struct fuse_node *n);
 
-/** Allocate a root, with one hold returned to the mount. */
-struct fuse_node *fuse_root(struct fuse_fs *fs);
+/** Allocate a root, with one hold returned to the mount. Until the daemon gives
+ * its attributes it has the permission bits of `mode`, root for its owner and
+ * the number 1, as Linux's `fuse_get_root_inode` makes it. */
+struct fuse_node *fuse_root(struct fuse_fs *fs, uint32_t mode);
 
 /** Take and drop VFS node holds. A final put returns the daemon's holds. The
  * last put takes the lock itself, and `mnt` is not used. */
@@ -277,7 +279,7 @@ void fuse_walk_attrs(void *node, struct vfs_stat *st);
 
 /** The inode number the daemon last gave for `node`, into `*ino`, without the
  * lock and without a request (`known_ino` of vfs_ops): 0, or -1 before the
- * first answer. */
+ * first answer for any node but the root (`fuse_root`). */
 int fuse_known_ino(const void *node, uint64_t *ino);
 
 /** Whether the held directory `dir` has lost its name, by a removal made here
@@ -388,9 +390,17 @@ int fuse_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg);
  * VFS_MAY_NOT_BLOCK, which the caller may ask without the lock. */
 int fuse_check_acl(struct vfs_mount *mnt, void *node, int want, int use_real);
 
+/** Ask the daemon with ACCESS whether the caller may have the `want` bits of
+ * `n`, 0 for whether it is there at all, as Linux's `fuse_access` asks for
+ * access(2), chdir(2), fchdir(2) and chroot(2): 0 or its error, and 0 with
+ * nothing sent once it has answered ENOSYS. The request carries the caller's
+ * real IDs with `use_real`. */
+int fuse_ask_access(struct fuse_node *n, int want, int use_real);
+
 /** Judge access to `node` by its attributes and access ACL, as the VFS
  * judges it for any file system, for a mount without default_permissions
- * whose daemon took FUSE_POSIX_ACL, which Linux takes to ask for it. */
+ * whose daemon took FUSE_POSIX_ACL, which Linux takes to ask for it: a
+ * regular file with no execute bit is run by nobody, root among them. */
 int fuse_may_access(struct vfs_mount *mnt, void *node, int want, int use_real);
 
 /** Send the close-time flush and the two sync operations. */

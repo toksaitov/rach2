@@ -41,8 +41,9 @@
  * directory "d" of ENTRIES files "e000" on, the link "l" to "f", the file
  * "acl" with an ACL, the file O_TMPFILE makes, the directory "m" and the
  * file "new" CREATE makes, "signal", which it makes as a signal comes, as MKNOD
- * makes "node", "mute", whose attributes the daemon never gives, and "reused",
- * whose number the daemon gives to one file after another. */
+ * makes "node", "mute", which MKNOD makes and whose OPEN the daemon never
+ * answers, and "reused", whose number the daemon gives to one file after
+ * another. */
 #define NODE_F     2u
 #define NODE_G     3u
 #define NODE_D     4u
@@ -98,7 +99,8 @@ struct shared {
     uint32_t hold_change;    /* hold the next request of this opcode for a GETATTR */
     uint32_t change_held;    /* it is held */
     uint32_t changes;        /* the held ones carried out, the change time of "g" */
-    uint32_t muted;          /* the attributes of "mute" were asked for */
+    uint32_t made_asked;     /* a GETATTR of "signal" or "node" came */
+    uint32_t muted;          /* the OPEN of "mute" came */
     uint32_t reused;         /* the generation of "reused", a directory from 3 on */
     uint32_t write_at[8];    /* each one's offset */
     uint32_t write_len[8];   /* and length */
@@ -138,7 +140,7 @@ int attrs_serve(const struct fuse_in *in);
 
 /** Hold a change of "g" that init has asked for (`hold_change`) until the next
  * GETATTR, whose answer, good for long, has the attributes of before it and
- * goes out only with the request after; and a GETATTR of "mute" for good: 1
+ * goes out only with the request after; and the OPEN of "mute" for good: 1
  * when `in` was held, or 0. */
 int attrs_hold(const struct fuse_in *in);
 

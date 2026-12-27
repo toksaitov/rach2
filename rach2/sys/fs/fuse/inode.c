@@ -98,15 +98,21 @@ static struct fuse_node *node_new(struct fuse_fs *fs, uint64_t id, uint32_t type
     return n;
 }
 
-struct fuse_node *fuse_root(struct fuse_fs *fs)
+struct fuse_node *fuse_root(struct fuse_fs *fs, uint32_t mode)
 {
     struct fuse_room room = {NULL, NULL};
+    struct fuse_node *n;
 
     if (fuse_room_make(&room) != 0) {
         fuse_room_free(&room);
         return NULL;
     }
-    return node_new(fs, FUSE_ROOT, FUSE_MODE_DIR, &room);
+    n = node_new(fs, FUSE_ROOT, FUSE_MODE_DIR, &room);
+    n->attr.mode = FUSE_MODE_DIR | (mode & ~FUSE_MODE_TYPE);
+    n->attr.ino = FUSE_ROOT;
+    n->attr.nlink = 1;
+    n->attr_known = 1;
+    return n;
 }
 
 void fuse_hold(struct vfs_mount *mnt, void *node)
@@ -909,6 +915,27 @@ int fuse_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
         return 0;
     }
     return attr_get(n, st);
+}
+
+int fuse_ask_access(struct fuse_node *n, int want, int use_real)
+{
+    struct fuse_args args = {0};
+    uint32_t in[2] = {0, 0};
+    int rc;
+
+    if (n->fs->no_access) {
+        return 0;
+    }
+    in[0] = (uint32_t)want & 7u;
+    args.in = in;
+    args.len = sizeof(in);
+    args.real = use_real;
+    rc = fuse_call(n->fs->conn, FUSE_ACCESS, n->id, &args);
+    if (rc == -ENOSYS) {
+        n->fs->no_access = 1;
+        rc = 0;
+    }
+    return rc;
 }
 
 /** Translate the selected VFS attributes to FUSE validity bits and IDs. */

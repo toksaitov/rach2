@@ -1217,6 +1217,26 @@ int vfs_getattr(struct vfs_mount *mnt, void *at, struct vfs_stat *st)
     return getattr_error;
 }
 
+/** The attributes `vfs_getattr` gives, as on a mount no program serves. */
+int vfs_kept_attrs(struct vfs_mount *mnt, void *at, struct vfs_stat *st)
+{
+    return vfs_getattr(mnt, at, st);
+}
+
+/** The same for a check of an access. */
+int vfs_check_attrs(struct vfs_mount *mnt, void *at, int want, struct vfs_stat *st)
+{
+    (void)want;
+    return vfs_getattr(mnt, at, st);
+}
+
+/** No program serves the model's file system, so none judges access to it. */
+int vfs_server_judges(const struct vfs_mount *mnt)
+{
+    (void)mnt;
+    return 0;
+}
+
 /** The rows have a root. */
 int vfs_root_mounted(void)
 {

@@ -547,7 +547,8 @@ static void statx_asks(int fd, const char *path, uint32_t asks, int root, const 
 
 /** A statx asks the daemon for the attributes of the file once, and for none to
  * learn whether it is the mount's root. The daemon's attributes stand for no
- * time, so a walk to "w" also asks for those of the directory it searches. */
+ * time, and yet a walk to "w" asks for none of the directory it searches, since
+ * the daemon judges there (no default_permissions). */
 static void check_statx(void)
 {
     int w = open(WPLACE "/w", O_RDONLY), dir = open(WPLACE, O_RDONLY | O_DIRECTORY);
@@ -555,7 +556,7 @@ static void check_statx(void)
     require(w >= 0 && dir >= 0, "open w and the root");
     statx_asks(w, "", 1, 0, "statx of an open file");
     statx_asks(dir, "", 1, 1, "statx of the open root");
-    statx_asks(AT_FDCWD, WPLACE "/w", 2, 0, "statx of a path");
+    statx_asks(AT_FDCWD, WPLACE "/w", 1, 0, "statx of a path");
     statx_asks(AT_FDCWD, WPLACE, 1, 1, "statx of the root's path");
     require(close(w) == 0 && close(dir) == 0, "close w and the root");
     dprintf(1, "fuse io: a statx that asks once passed\n");
