@@ -48,13 +48,17 @@ extern long kheap_host_fail_in;          /* and the kmalloc that fails, counted 
 
 volatile uint64_t kernel_ticks;
 
+/* Microseconds the clock below is ahead of the tick, for a row that needs
+ * two moments within one tick; such a row sets it back to 0. */
+static uint32_t clock_us_ahead;
+
 /**
  * Return the microsecond clock TCP times its round trips by, for `ss -i`:
- * TICK_US to a tick.
+ * TICK_US to a tick, and `clock_us_ahead` more.
  */
 uint32_t timer_now_us(void)
 {
-    return (uint32_t)(kernel_ticks * TICK_US);
+    return (uint32_t)(kernel_ticks * TICK_US) + clock_us_ahead;
 }
 
 #define MAX_SEGS 64
@@ -4409,6 +4413,103 @@ static void window_growth_rows(void)
 }
 
 /**
+ * Check that a slow start ends when the round trip grows, before anything is
+ * lost: a round of twenty segments acknowledged 20 ms after it went ends
+ * nothing, and a second round acknowledged `grown` ms later than that ends
+ * the slow start at its ninth acknowledgement, with the window as the
+ * threshold, when `grown` is 8, more than the 4 ms a round trip may grow
+ * by, and not when it is 4.
+ */
+static void hystart_rows(unsigned grown)
+{
+    static uint8_t bytes[40000];
+    struct socket sock;
+    struct tcb *conn;
+    uint32_t peer_seq = 51000, s0;
+    uint16_t lport;
+    unsigned k;
+
+    reset_all();
+    conn = open_conn(&sock, 133, &peer_seq, &lport);
+    conn->cwnd = 20u * TCP_MSS;
+    s0 = conn->snd_una;
+    (void)tcp_send(&sock, bytes, 20 * TCP_MSS, TCP_SEND_PLAIN);
+    kernel_ticks += TCP_MS(20);
+    for (k = 1; k <= 20; k++) {
+        rx(133, lport, peer_seq, s0 + k * TCP_MSS, F_ACK, 65535, (const char *)0, 0);
+    }
+    CHECK("a round at the least round trip doubles the window and ends no slow start",
+          conn->cwnd == 40u * TCP_MSS && conn->ssthresh == TCP_SSTHRESH_NONE &&
+              conn->hs_min_us == 20000);
+    s0 = conn->snd_una;
+    (void)tcp_send(&sock, bytes, 27 * TCP_MSS, TCP_SEND_PLAIN);
+    kernel_ticks += TCP_MS(20 + grown);
+    for (k = 1; k <= 8; k++) {
+        rx(133, lport, peer_seq, s0 + k * TCP_MSS, F_ACK, 65535, (const char *)0, 0);
+    }
+    CHECK("eight acknowledgements of a slower round end none either",
+          conn->ssthresh == TCP_SSTHRESH_NONE && conn->cwnd == 48u * TCP_MSS);
+    rx(133, lport, peer_seq, s0 + 9 * TCP_MSS, F_ACK, 65535, (const char *)0, 0);
+    if (grown > 4) {
+        CHECK("the ninth ends the slow start, the round trip having grown by more than 4 ms",
+              conn->hs_found && conn->ssthresh == 48u * TCP_MSS && conn->cwnd < 49u * TCP_MSS);
+    } else {
+        CHECK("and the ninth does not, the round trip having grown by 4 ms and no more",
+              !conn->hs_found && conn->ssthresh == TCP_SSTHRESH_NONE &&
+                  conn->cwnd == 49u * TCP_MSS);
+    }
+    reset_all();
+}
+
+/**
+ * Check that a slow start ends by the length of a round's acknowledgements:
+ * after a round of twenty segments at a round trip of 20 ms, the
+ * acknowledgements of the next come `gap` microseconds apart. At 2000 they
+ * are one train, and the seventh, more than half the round trip after the
+ * first, ends the slow start with the window as the threshold; at 3000 no
+ * two belong together, and none does.
+ */
+static void hystart_train_rows(uint32_t gap)
+{
+    static uint8_t bytes[40000];
+    struct socket sock;
+    struct tcb *conn;
+    uint32_t peer_seq = 52000, s0;
+    uint16_t lport;
+    unsigned k;
+
+    reset_all();
+    conn = open_conn(&sock, 134, &peer_seq, &lport);
+    conn->cwnd = 20u * TCP_MSS;
+    s0 = conn->snd_una;
+    (void)tcp_send(&sock, bytes, 20 * TCP_MSS, TCP_SEND_PLAIN);
+    kernel_ticks += TCP_MS(20);
+    for (k = 1; k <= 20; k++) {
+        rx(134, lport, peer_seq, s0 + k * TCP_MSS, F_ACK, 65535, (const char *)0, 0);
+    }
+    s0 = conn->snd_una;
+    (void)tcp_send(&sock, bytes, 27 * TCP_MSS, TCP_SEND_PLAIN);
+    kernel_ticks += TCP_MS(20);
+    for (k = 1; k <= 6; k++) {
+        rx(134, lport, peer_seq, s0 + k * TCP_MSS, F_ACK, 65535, (const char *)0, 0);
+        clock_us_ahead += gap;
+    }
+    CHECK("acknowledgements that came for half the round trip end no slow start",
+          conn->ssthresh == TCP_SSTHRESH_NONE && conn->cwnd == 46u * TCP_MSS);
+    rx(134, lport, peer_seq, s0 + 7 * TCP_MSS, F_ACK, 65535, (const char *)0, 0);
+    if (gap <= TCP_HYSTART_ACK_DELTA) {
+        CHECK("a train of them longer than half the round trip ends it",
+              conn->hs_found && conn->ssthresh == 46u * TCP_MSS && conn->cwnd < 47u * TCP_MSS);
+    } else {
+        CHECK("and those too far apart to be a train end none, however long they come",
+              !conn->hs_found && conn->ssthresh == TCP_SSTHRESH_NONE &&
+                  conn->cwnd == 47u * TCP_MSS);
+    }
+    clock_us_ahead = 0;
+    reset_all();
+}
+
+/**
  * Check that the receive MSS is learned from two shorter segments of one
  * length with their headers counted, as Linux's tcp_measure_rcv_mss counts
  * them, when the options vary between them: the second, 12 bytes of NOPs
@@ -4480,6 +4581,10 @@ static void ack_rows(void)
     joined_rows();
     joined_late_rows();
     window_growth_rows();
+    hystart_rows(8);
+    hystart_rows(4);
+    hystart_train_rows(2000);
+    hystart_train_rows(3000);
 }
 
 /** The urgent pointer of the segment this stack sent last, or -1. */
