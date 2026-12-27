@@ -247,11 +247,36 @@ int mem_call_wait(uint64_t *since)
     return 0;
 }
 
-/** Nor does a transfer. */
+/* The turns for which the open of a file just made finds no memory, of which
+ * each wait takes one, the waits so far, and whether the refusals mark the
+ * call, as the heap's do and a daemon's answer does not (`made_waits`). */
+static uint32_t no_memory, memory_waits;
+static int memory_marks = 1;
+
+static void check(int ok, const char *what);
+
+/** The wait of an open that has made its file: without a limit, and in vain
+ * for a victim of the OOM killer alone. No transfer of the model asks for
+ * it. */
 int mem_work_wait(uint64_t *since)
 {
-    (void)since;
-    return 0;
+    check(since == NULL, "an open that has made its file waits without a limit");
+    if (current_proc->mm && current_proc->mm->oom_victim) {
+        return 0;
+    }
+    memory_waits++;
+    no_memory -= no_memory != 0;
+    return 1;
+}
+
+/** Whether an operation of the made file finds no memory now, with the mark of
+ * such a refusal on the call. */
+static int memory_none(void)
+{
+    if (no_memory != 0 && memory_marks) {
+        current_proc->call_refused = CALL_NO_FRAME;
+    }
+    return no_memory != 0;
 }
 
 /** No file of the model passes through to another. */
@@ -1188,6 +1213,9 @@ int vfs_open_node(struct vfs_mount *mnt, void *at, int flags, void **out)
                              fd_slot(proc.fds, installing)->type == FD_TYPE_NONE &&
                              fd_slot(proc.fds, installing)->ofd),
           "an open's descriptor is a reservation while the file system opens it");
+    if (memory_none()) {
+        return -ENOMEM;
+    }
     if (open_error) {
         return open_error;
     }
@@ -3896,6 +3924,45 @@ static void row_begin(void)
     locking = 1;
     lock_closes = 0;
     lock_closer = 0;
+}
+
+/**
+ * The opening of a file that the open has just made waits for memory however
+ * long there is none, 10,000 turns here, since an error would leave the file
+ * behind; one that was there before does not. An ENOMEM that marked nothing is
+ * a FUSE daemon's own answer and stands, and a victim of the OOM killer waits
+ * for nothing.
+ */
+static void made_waits(void)
+{
+    struct vfs_ref ref = {&mount, &node};
+    struct open_file ofd = {0};
+    static struct mm victim;
+    struct mm *was = proc.mm;
+
+    ofd.watch_flags = OFD_WATCH_MADE;
+    memory_waits = 0;
+    no_memory = 10000;
+    check(open_node_made(&ofd, &ref, 2) == 0 && memory_waits == 10000 && proc.call_refused == 0,
+          "the open of a file just made waits until there is memory");
+    ofd.watch_flags = 0;
+    no_memory = 1;
+    check(open_node_made(&ofd, &ref, 2) == -ENOMEM && memory_waits == 10000,
+          "the open of a file that was there leaves the wait to the call");
+    ofd.watch_flags = OFD_WATCH_MADE;
+    proc.call_refused = 0;
+    memory_marks = 0;
+    check(open_node_made(&ofd, &ref, 2) == -ENOMEM && memory_waits == 10000,
+          "a daemon's own ENOMEM ends the open of a file just made");
+    memory_marks = 1;
+    victim.oom_victim = 1;
+    proc.mm = &victim;
+    check(open_node_made(&ofd, &ref, 2) == -ENOMEM && memory_waits == 10000,
+          "a victim of the OOM killer waits for no memory");
+    proc.mm = was;
+    proc.call_refused = 0;
+    no_memory = 0;
+    opens = 0;
 }
 
 /** Free what the row left open and require every allocation back. */
@@ -6659,6 +6726,7 @@ int main(int argc, char **argv)
         printf("open-hosttest: files cut and grown: %s\n", failures ? "fail" : "pass");
         return failures != 0;
     }
+    made_waits();
     mounted_queue();
     extent_seeks();
     birth_times();

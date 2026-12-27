@@ -5711,17 +5711,17 @@ static int open_direct_refused(struct vfs_mount *mnt, uint32_t mode, int flags)
 }
 
 /** `vfs_getattr` of the file `ref`. With `made`, for a file the call has just
- * made, one that was refused memory waits for reclaim here and is asked again
- * alone (`refusal_wait`): the call's second run would find the file there.
- * The caller holds no lock. May sleep. */
+ * made, one that was refused memory waits for it here, however long there is
+ * none, and is asked again alone (`refusal_wait_made`): the call's second run
+ * would find the file there, and an error would leave it behind. The caller
+ * holds no lock. May sleep. */
 static int getattr_made(const struct vfs_ref *ref, struct vfs_stat *st, int made)
 {
-    uint64_t since = 0;
     int rc;
 
     do {
         rc = vfs_getattr(ref->mnt, ref->node, st);
-    } while (made && rc == -ENOMEM && refusal_wait(&since));
+    } while (made && rc == -ENOMEM && refusal_wait_made());
     return rc;
 }
 
@@ -5730,12 +5730,11 @@ static int getattr_made(const struct vfs_ref *ref, struct vfs_stat *st, int made
  * (OFD_WATCH_MADE). */
 static int open_node_made(struct open_file *ofd, const struct vfs_ref *ref, int flags)
 {
-    uint64_t since = 0;
     int rc;
 
     do {
         rc = vfs_open_node(ref->mnt, ref->node, flags, &ofd->fhandle);
-    } while ((ofd->watch_flags & OFD_WATCH_MADE) && rc == -ENOMEM && refusal_wait(&since));
+    } while ((ofd->watch_flags & OFD_WATCH_MADE) && rc == -ENOMEM && refusal_wait_made());
     return rc;
 }
 

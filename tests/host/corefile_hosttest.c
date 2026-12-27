@@ -2516,6 +2516,13 @@ int mem_call_wait(uint64_t *since)
     return reclaim_turns > 0 && reclaim_turns-- > 0;
 }
 
+/** No file that an open here has made is refused memory. */
+int mem_work_wait(uint64_t *since)
+{
+    (void)since;
+    return 0;
+}
+
 /** Count an fsync of the model file. */
 int vfs_fsync(struct vfs_mount *mnt, void *handle, uint32_t *seen)
 {
