@@ -515,11 +515,12 @@ cat >> "$GRUB_CFG" <<'CFG'
 # write the kernel gives, since `bootctl kernel` replaces the kernel that boots
 # next.
 #
-# The entries above protect against a damaged file: one slot overwritten in
-# place cannot be written atomically, and a power cut during a write leaves the
-# old menu or the new one cut short. Every entry the machine needs is already
-# defined by the time this line runs, so a `boot.cfg` that is missing,
-# truncated, or unparseable costs only the entries it meant to add.
+# The entries above protect against a damaged file. `bootctl` writes a new menu
+# whole beside the old one and changes to it by one write, but on a disk with no
+# room for that it writes in place, where a power cut leaves the old menu or the
+# new one cut short. Every entry the machine needs is already defined by the
+# time this line runs, so a `boot.cfg` that is missing, truncated, or
+# unparseable costs only the entries it meant to add.
 if [ -f /boot/boot.cfg ]; then
     source /boot/boot.cfg
 fi

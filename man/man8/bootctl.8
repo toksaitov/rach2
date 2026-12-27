@@ -133,10 +133,15 @@ The names are
 .Ql candidate ,
 .Ql fallback ,
 .Ql grubenv ,
-and
-.Ql boot.cfg .
+.Ql boot.cfg
+and, once a command has made it,
+.Ql boot.bak ,
+the menu's kept copy.
 A disk built before the menu slot existed reports:
 .Dl bootctl: boot.cfg: absent (a disk built before the menu slot existed)
+A menu that a loss of power has damaged, and whose kept copy is whole, is
+reported with the text at the damage:
+.Dl bootctl: boot.cfg: a loss of power has damaged it at \(dqTEXT\(dq; the next command that writes puts it back from its kept copy, boot.bak
 .Pp
 The
 .Ql saved_entry
@@ -282,13 +287,52 @@ A failed final write may leave a partial header.
 The command then prints:
 .Dl bootctl: run `bootctl trial fallback` to boot it once
 .It Cm config Ar FILE
-Write and verify the fixed menu slot.
+Write and verify the menu,
+.Pa /boot/boot.cfg ,
+a file of fixed size.
 GRUB reads this file after defining its stub entries.
 The stub defines the required entries before sourcing this file.
 The file is unrestricted GRUB script and can change the variables used
 to select the default or boot a kernel directly.
-A write that the power cuts off leaves the old menu or the new one, whole
-or cut short, and GRUB runs nothing of a block that is cut short.
+.Pp
+This command and each other that changes the menu write it whole to a second
+file of the same size,
+.Pa /boot/boot.bak ,
+read it back, and exchange the two files by one write of the directory sector
+that names both, so that a loss of power at any moment leaves the old menu or
+the new one, whole.
+The other file then gets the same text and is the menu's kept copy.
+The first command that changes the menu makes that file, and so does
+.Cm booted
+when the menu has commands of the file's own.
+It needs free clusters for 8 KiB and a free entry in the directory sector that
+names the menu.
+On a disk without them the menu is written in place, and a loss of power then
+leaves the old menu or the new one, whole or cut short.
+When such a write moves text of the file's own, the command says so first:
+.Dl bootctl: boot.cfg: the menu is full and the disk has no room for a copy of it; a loss of power while it is written can lose its last entries
+.Pp
+A menu written in place, by an older
+.Nm
+too, can be damaged by a loss of power: cut short at the end of a sector, or
+with the rest of a block or of an entry whose start is gone.
+Each command that writes the disk but
+.Cm config
+puts such a menu back from its kept copy when that is whole, and names each
+line of the damaged one that the copy has not, so that no entry goes unsaid:
+.Dl bootctl: boot.cfg: a loss of power has damaged it at \(dqTEXT\(dq; it is put back from its kept copy, boot.bak
+.Dl bootctl: boot.cfg: not in the kept copy: LINE
+.Cm booted
+does so at each start of the installed system.
+These messages are in the kernel's log too, which
+.Xr dmesg 1
+prints, but for a partition that
+.Fl -target
+names.
+A damaged menu without such a copy is mended as far as its own text tells,
+as follows.
+.Pp
+GRUB runs nothing of a block that is cut short.
 The next command that puts a block of its own in the menu takes such a
 block out, since GRUB would run nothing behind it either.
 The same holds for a command of the file's own that has no end, whether the
@@ -296,16 +340,20 @@ power cut it off or it was written so: an
 .Ic if ,
 a loop, an entry, a function, quoted text or a line that a backslash joins
 to the next.
-It is taken out from its first word on, with all that follows it.
+It is taken out from its first word on, with all that follows it, and each of
+its lines is named:
+.Dl bootctl: boot.cfg: taken out: LINE
+Until then each command that writes says that it is there:
+.Dl bootctl: boot.cfg: \(dqTEXT\(dq has no end, and GRUB runs nothing from there on; it stays until a command puts a block in the menu
 A block that lost only its last lines hides nothing behind it, and only the
 block goes.
 Where text of the file's own stands behind something that is taken out, a
 comment that begins
 .Ql # bootctl: taken out
-takes its place, so that no write moves that text and a power cut leaves it
-whole.
-These comments go when the slot has no room for a new block; the text behind
-them moves up then, and a power cut in that one write can lose it.
+takes its place, so that no write in place moves that text and a power cut
+leaves it whole.
+These comments go when the slot has no room for a new block, and the text
+behind them moves up then.
 An older
 .Nm
 could leave two things in the slot that make GRUB start one image at every
@@ -539,8 +587,11 @@ runs this command once a boot whose line has
 or
 .Ql rach2.slot=fallback
 reaches user space.
-Nothing is written when the block has no
+The block is not written when it has no
 .Ql recordfail .
+Before that the command puts a damaged menu right, as described under
+.Cm config ,
+and at its end it makes the menu's kept copy the same as a menu that is whole.
 A candidate with a root image differs in two ways.
 On the fallback the mark stays, since it tells of the image, with the line:
 .Dl bootctl: booted: the candidate's root image did not come up; its mark stays, and the saved default boots the fallback
@@ -650,8 +701,9 @@ It reports:
 .Dl bootctl: checked: every volume is mended
 .Dl bootctl: checked: e2fsck -p left faults on UUIDS; it is not run again for them
 .It Cm mend
-Take out of the menu slot what makes GRUB run a part of a block at every start,
-as described under
+Put a damaged menu back from its kept copy, or, when it has none that is
+whole, take out of the menu slot what makes GRUB run a part of a block at every
+start, as described under
 .Cm config ,
 and change nothing else.
 A slot without such a thing is not written.
@@ -926,6 +978,14 @@ A core image longer than the window's tails is reported as:
 A partition that cannot be read as a boot partition is reported with
 its path and the reason, for example that its first sector could not be
 read or that the sector has no FAT signature.
+Two FATs that differ are such a reason, but for the one difference that a loss
+of power leaves while
+.Pa /boot/boot.bak
+is made: clusters taken in one sector of the second FAT that the first has
+free.
+The next command that writes makes the two the same; an older
+.Nm
+refuses the partition until then.
 For such a refusal with
 .Fl -target ,
 the command also reports
