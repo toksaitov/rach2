@@ -543,7 +543,14 @@ int mem_short(void);
  * pool_charge: `pages` more pages of `id` lie in the pool, or fewer, in
  *   `bytes` more bytes, which count as the group's memory (zswap.h). Never
  *   refused, as Linux's obj_cgroup_charge_zswap forces it.
- * pool_room: whether the pool may take another page of `id`.
+ * pool_room: whether the pool may take another page of `id`, as far as
+ *   memory.zswap.max says: 1; 0 when the group or one above it is at its limit,
+ *   and a page of the group's written back may make room; or -1 when that limit
+ *   is 0 and it never may.
+ * pool_only: whether the pages of `id`, or with 0 those of no group, may lie in
+ *   the pool but never on an area, since memory.zswap.writeback is 0 there or
+ *   above, as Linux's mem_cgroup_zswap_writeback_enabled asks; not while the
+ *   pool is off. These two are called as `protected` is.
  */
 #define MEM_LIMIT_NONE 0
 #define MEM_LIMIT_WAIT 1
@@ -565,6 +572,7 @@ struct mem_charge_ops {
     void (*swap_count)(int id, int what, int32_t n);
     void (*pool_charge)(int id, int32_t pages, int32_t bytes);
     int (*pool_room)(int id);
+    int (*pool_only)(int id);
 };
 
 /* The counts of `swap_count`, each a line of memory.stat: the frames in the
@@ -579,6 +587,9 @@ struct mem_charge_ops {
 #define MEM_POOL_BACK   5
 #define MEM_SWAP_COUNTS 6
 
+/* The frames asked of the lists that `pooled` of struct mem_target is for. */
+#define MEM_POOLED 256u
+
 /*
  * The frames a reclaim for a memory group may take: those whose group's id
  * `in` answers nonzero for, given `arg` (`mem_reclaim_in`).
@@ -588,6 +599,8 @@ struct mem_target {
     int (*in)(int group, const void *arg);
     const void *arg;
     int files;                 /* pages of files alone, and no anonymous page to swap */
+    uint32_t pooled;           /* its compressed pages looked at for each MEM_POOLED
+                                * frames asked of its lists */
     struct filemap_hand *hand; /* the group's place in the files' pages (filemap.h) */
 };
 
@@ -657,18 +670,19 @@ int mem_frame_low(uintptr_t phys);
  * Take back up to `want` frames charged inside the group `t` names, from the
  * file cache, from the pages of mapped files that no program has in its tables
  * (`filemap_scan_group`) and from the page lists, an anonymous page to swap
- * while an area takes pages, unless `t` asks for files' pages alone, whatever
- * the free count, as Linux's try_to_free_mem_cgroup_pages reclaims a memory
+ * while an area takes pages, unless `t` asks for files' pages alone, and its
+ * compressed pages as `pooled` of `t` says (`swap_pool_reclaim`), whatever the
+ * free count, as Linux's try_to_free_mem_cgroup_pages reclaims a memory
  * cgroup's own lists. The scans pass over every other frame to the young end,
  * and over no frame for memory.low, which guards only against the machine's
  * reclaim; they look at no more than GROUP_PASSES batches of entries. The
- * caller stalls on memory meanwhile. Returns the frames freed, which leaves
- * out an anonymous page whose write to swap has only begun: its frame goes,
- * and its charge with it, once the write ends. Such a page counts against
- * `want` all the same, so that a slow disk is not sent the whole group for a
- * few pages. With interrupts on, in a process that holds no spinlock; other
- * threads may run between and in the scans. `t->in` is called under the
- * sources' locks.
+ * caller stalls on memory meanwhile. Returns the frames freed, and the pages of
+ * memory that compressed pages gave back, which leaves out an anonymous page
+ * whose write to swap has only begun: its frame goes, and its charge with it,
+ * once the write ends. Such a page counts against `want` all the same, so that
+ * a slow disk is not sent the whole group for a few pages. With interrupts on,
+ * in a process that holds no spinlock; other threads may run between and in the
+ * scans. `t->in` is called under the sources' locks.
  */
 uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want);
 
@@ -730,6 +744,10 @@ void mem_swap_refused(int id, int limit);
 void mem_swap_count(int id, int what, int32_t n);
 void mem_pool_charge(int id, int32_t pages, int32_t bytes);
 int mem_pool_room(int id);
+
+/** `pool_only` of the registered controller, or 0 before one registers. Any
+ * context but an interrupt; takes the controller's lock. */
+int mem_pool_only(int id);
 
 /** `uncharge` of the registered controller, nothing for an `id` of 0. */
 void mem_uncharge(int id, uint32_t pages);

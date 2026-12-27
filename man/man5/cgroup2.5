@@ -293,13 +293,28 @@ event.
 .It Pa memory.zswap.current , memory.zswap.max
 The bytes that the cgroup's pages take in the pool, which count in
 .Pa memory.current ,
-and the bytes past which its pages go to an area instead, or
+and the bytes past which its pages go to an area instead, its oldest or the new
+ones, or
 .Li max .
-A fifth of
+Short of that, the oldest go to an area as the cgroup comes to its
 .Pa memory.max
-bounds them too.
+or
+.Pa memory.high .
 .It Pa memory.zswap.writeback
-Takes its writes and changes nothing.
+1, or 0 to keep the pages of the cgroup and of its descendants off the swap
+areas.
+They may then leave memory for the pool alone, and one that it does not take
+stays in memory, so that a cgroup at its
+.Pa memory.max
+may lose a process while swap is free.
+The root's holds for the machine.
+The file gives the cgroup's own setting, whatever holds above it, and changes
+nothing while the pool is off.
+Pages that are on an area already stay there until they are read.
+Other numbers fail with
+.Er EINVAL ,
+and one past 32 bits with
+.Er ERANGE .
 .It Pa pids.current , pids.peak
 The live threads in the cgroup and its descendants, and the most since
 the cgroup was made.

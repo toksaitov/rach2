@@ -131,6 +131,22 @@ int swap_writeback_wait(void);
  */
 int swap_pending_in(int (*in)(int group, const void *arg), const void *arg);
 
+/**
+ * Give back memory that the compressed pages of the memory groups that `in`
+ * answers nonzero for take, given an id and `arg`, for a reclaim of such a
+ * group: their oldest pages leave the pool for the writer, which writes each to
+ * its slot from a frame of its own, charged to no group. It looks at `looks` of
+ * them and gives each new one its second chance (`zswap_oldest_in`), or with
+ * `pages` other than 0 it goes on, with no such chance, until so many pages of
+ * memory are back. None goes whose group may use the pool alone
+ * (`mem_pool_only`). While the writer has much to write the call waits for it,
+ * for a second at most in which it writes nothing. Returns the pages of memory
+ * given back, rounded up. `in` is called under the pool's lock; the caller
+ * holds none, and is a reclaimer (`reclaiming`).
+ */
+uint32_t swap_pool_reclaim(int (*in)(int group, const void *arg), const void *arg, uint32_t looks,
+                           uint32_t pages);
+
 /** The memory group that slot `s` is charged to, or 0: for the pool (zswap.h),
  * whose caller keeps the slot in use, and under the swap lock. */
 int swap_slot_group(swap_slot_t s);

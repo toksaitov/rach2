@@ -63,6 +63,16 @@
 /* The ring entries one pass of the writer takes. */
 #define BATCH 128u
 
+/* The frames on the ring at which no more of the pool's pages join them for a
+ * group's limit (`swap_pool_reclaim`, `pool_group_room`): what the next two
+ * passes take, 1 MiB of frames that no group is charged. */
+#define POOL_AHEAD (2u * BATCH)
+
+/* A look for pages kept from the disk (`kept_offer`) goes through so many
+ * frames at most, in holds of the lock of so many each. */
+#define KEPT_SCAN 262144u
+#define KEPT_HOLD 4096u
+
 /* The spare slots, at most, a run may cross between two of its pages
  * (`run_gap`): 32 KiB more to write costs a disk less than a request of its
  * own does. */
@@ -98,6 +108,13 @@ struct ring_entry {
 static struct ring_entry *_ring;
 static uint32_t _ring_head, _ring_count;
 static int _ring_lost; /* a frame found no room on the ring: look at every frame */
+
+/* The dirty frames off the ring whose pages may go to the pool alone, which
+ * refused them (`kept_offer`): the frame the next look begins after, and how
+ * many times the looks are still to come to the last frame, 2 once another page
+ * was refused. */
+static uint32_t _kept_at;
+static int _kept;
 
 static uint8_t *_buffer; /* RUN_MOST pages the writer copies frames into */
 static process_t *_writer;
@@ -741,13 +758,34 @@ static int writer_due(void *arg)
     return _kicked || tick_count() >= deadline;
 }
 
-/** Wake the writer when it has work. */
-static void writer_kick(void)
+/** Have the writer look for work. */
+static void writer_wake(void)
 {
-    if (_writer && (_ring_count || _ring_lost)) {
+    if (_writer) {
         _kicked = 1;
         wq_wake_all(&_writer_wq);
     }
+}
+
+/** Wake the writer when it has work. */
+static void writer_kick(void)
+{
+    if (_ring_count || _ring_lost) {
+        writer_wake();
+    }
+}
+
+/** Whether the page at `phys` of memory group `group`, which may go nowhere but
+ * to the pool, would be taken there now. A pool that is full has the writer
+ * make room with the pages of other groups. */
+static int pool_admits(uintptr_t phys, int group)
+{
+    int fits = mem_pool_room(group) > 0 && zswap_admits(phys);
+
+    if (!fits && zswap_full()) {
+        writer_wake();
+    }
+    return fits;
 }
 
 /** Remember that frame `f` of the cache leaves memory with its page in its
@@ -787,6 +825,10 @@ static int swap_reclaim_frame(uintptr_t phys, int *freed)
     *freed = 0;
     if (!_active || !_cache_slot || f >= _cache_frames) {
         return RMAP_KEEP;
+    }
+    if (mem_pool_only(group) && !(_cache_slot[f] && !(_cache_state[f] & SC_DIRTY)) &&
+        !pool_admits(phys, group)) {
+        return RMAP_KEEP; /* taken, it would stay in memory all the same */
     }
     if (!paging_frame_anon(phys)) {
         rc = shmem_reclaim(phys, freed); /* a page of a file in memory */
@@ -895,24 +937,25 @@ int swap_reclaim(uintptr_t phys, int *freed)
 }
 
 /**
- * The mark is what keeps the page from the pool and the writer while
- * another processor may still store into it, and keeps a fault from mapping
- * it, and so from copying it on a store, meanwhile: SC_READING, which
- * `swap_cache_get` answers with a wait for the frame and the writer, the
- * ring and the pool pass over. With the mark gone the frame is settled as
- * reclaim would have settled it at once: an anonymous frame no entry maps
- * as `reclaim_settle` settles it, one an entry still maps as
- * `swap_cache_exclusive` leaves it, and a page of a file in memory goes to
- * the writer (`swap_unmapped`). One whose slot no entry names leaves the
- * cache. The entry that reclaim left may have gone since, in an exit or an
- * munmap, whose `swap_unmapped` passes a marked frame over, so the reverse
- * map is asked again once the mark is gone, under the same hold of the lock:
- * on no page list and not on the ring, the frame would stay until a fault.
+ * The mark is what keeps the page from the pool and the writer while another
+ * processor may still store into it, and keeps a fault from mapping it, and so
+ * from copying it on a store, meanwhile: SC_READING, which `swap_cache_get`
+ * answers with a wait for the frame and the writer, the ring and the pool pass
+ * over. With the mark gone the frame is settled as reclaim would have settled
+ * it at once: an anonymous frame no entry maps as `reclaim_settle` settles it,
+ * one an entry still maps as `swap_cache_exclusive` leaves it, and a page of a
+ * file in memory goes to the writer (`swap_unmapped`), but for one that only
+ * the pool may have, which is settled at once too, while the pool has the room
+ * it was judged by. One whose slot no entry names leaves the cache. The entry
+ * that reclaim left may have gone since, in an exit or an munmap, whose
+ * `swap_unmapped` passes a marked frame over, so the reverse map is asked again
+ * once the mark is gone, under the same hold of the lock: on no page list and
+ * not on the ring, the frame would stay until a fault.
  */
 uint32_t swap_unmap_flushed(uintptr_t phys, int unmapped)
 {
     uint32_t f = (uint32_t)(phys / PAGE_SIZE), flags, freed = 0;
-    int anon = paging_frame_anon(phys), drop = 0;
+    int here = paging_frame_anon(phys), drop = 0;
     swap_slot_t s;
 
     if (!_cache_slot || f >= _cache_frames) {
@@ -923,10 +966,11 @@ uint32_t swap_unmap_flushed(uintptr_t phys, int unmapped)
     if (s) {
         _cache_state[f] &= (uint8_t)~SC_READING;
         unmapped = unmapped || !rmap_mapped(phys);
+        here = here || mem_pool_only(swap_slot_group(s));
         if (_cache_state[f] & SC_DROP) {
             cache_remove(f);
             drop = 1;
-        } else if (unmapped && !anon) {
+        } else if (unmapped && !here) {
             ring_push(f, s);
         }
     }
@@ -934,7 +978,7 @@ uint32_t swap_unmap_flushed(uintptr_t phys, int unmapped)
     wq_wake_all(&_read_wq);
     if (drop) {
         freed = frame_unref(phys) == 0;
-    } else if (s && unmapped && anon) {
+    } else if (s && unmapped && here) {
         freed = (uint32_t)reclaim_settle(f, s);
     } else if (s && !unmapped) {
         (void)swap_cache_exclusive(phys);
@@ -954,6 +998,7 @@ struct job {
     uint8_t pool;    /* the pool may take it (zswap.h) */
     uint8_t pooled;  /* the pool took it, in place of a write */
     uint8_t refused; /* the pool refused it: it is not offered again */
+    uint8_t only;    /* it may go to the pool alone (`mem_pool_only`) */
 };
 
 static struct job _jobs[BATCH];
@@ -964,8 +1009,11 @@ static uint32_t _taken; /* the jobs of the pass under way, whose frames it holds
  * the cache when no entry names its slot (SC_DROP), or when it is written,
  * no entry maps it and nothing holds it but the cache and the writer's pass,
  * the slot keeping its page; a frame that is unmapped and written but held
- * for now goes back on the ring, for a later pass. 1 when the cache's
- * reference is the caller's to drop.
+ * for now goes back on the ring, for a later pass. One still dirty goes back
+ * there too, for another try, but for one that the pool alone may have, which
+ * stays in the cache off the ring until `kept_offer` finds it, so that the ring
+ * has room for what the disk takes. 1 when the cache's reference is the
+ * caller's to drop.
  */
 static int settle(const struct job *j)
 {
@@ -984,7 +1032,11 @@ static int settle(const struct job *j)
         return 1;
     }
     if (st & SC_DIRTY) {
-        ring_push(f, j->slot); /* a failed write: tried again */
+        if (j->only) {
+            _kept = 2;
+        } else {
+            ring_push(f, j->slot); /* a failed write: tried again */
+        }
         return 0;
     }
     if (j->mapped == 0) {
@@ -1000,27 +1052,30 @@ static int settle(const struct job *j)
 
 /**
  * Whether frame `f` of slot `s` may go to the pool: dirty, neither read nor
- * written now, named by an entry, not refused by the pool before, and of an
- * area that takes pages, while the pool is on. The lock is held.
+ * written now, named by an entry, not refused by the pool before unless it may
+ * go nowhere else (`mem_pool_only`), and of an area that takes pages, while the
+ * pool is on. The lock is held.
  */
 static int pool_may_take(uint32_t f, swap_slot_t s)
 {
     uint8_t st = _cache_state[f];
 
-    return _cache_slot[f] == s && (st & SC_DIRTY) &&
-           !(st & (SC_READING | SC_WRITING | SC_DROP | SC_NOPOOL)) && map_count(map_of(s)) > 0 &&
-           (swap_areas[SWAP_AREA_OF(s)].flags & SWAP_AREA_WRITE) && zswap_enabled();
+    return _cache_slot[f] == s && (st & SC_DIRTY) && !(st & (SC_READING | SC_WRITING | SC_DROP)) &&
+           map_count(map_of(s)) > 0 && (swap_areas[SWAP_AREA_OF(s)].flags & SWAP_AREA_WRITE) &&
+           zswap_enabled() && (!(st & SC_NOPOOL) || mem_pool_only(swap_slot_group(s)));
 }
 
+static int pool_store(swap_slot_t s, uintptr_t phys, int admitted);
+
 /**
- * Settle frame `f` of slot `s`, which reclaim has just taken from every
- * entry: give its page to the pool when it may go there, as a write the
- * writer would make, then let the frame go as the writer does after a write
- * (`settle`), so that reclaim has it back at once, as Linux's pageout has a
- * folio back from zswap_store. A page the pool does not take stays queued
- * for the writer. Nothing holds the frame for the caller: one whose entries
- * went meanwhile, and its slot with them, may be free, and is left alone. 1
- * when the frame was freed here.
+ * Settle frame `f` of slot `s`, which reclaim has just taken from every entry:
+ * give its page to the pool when it may go there, as a write the writer would
+ * make, then let the frame go as the writer does after a write (`settle`), so
+ * that reclaim has it back at once, as Linux's pageout has a folio back from
+ * zswap_store. A page the pool does not take stays queued for the writer, or in
+ * the cache when it may go to the pool alone. Nothing holds the frame for the
+ * caller: one whose entries went meanwhile, and its slot with them, may be
+ * free, and is left alone. 1 when the frame was freed here.
  */
 static int reclaim_settle(uint32_t f, swap_slot_t s)
 {
@@ -1036,6 +1091,7 @@ static int reclaim_settle(uint32_t f, swap_slot_t s)
         return 0;
     }
     flags = spin_lock_irqsave(&swap_lock);
+    j.only = (uint8_t)mem_pool_only(swap_slot_group(s));
     j.pool = (uint8_t)pool_may_take(f, s);
     if (j.pool) {
         _cache_state[f] = (uint8_t)((_cache_state[f] & ~SC_DIRTY) | SC_WRITING);
@@ -1043,7 +1099,7 @@ static int reclaim_settle(uint32_t f, swap_slot_t s)
     }
     spin_unlock_irqrestore(&swap_lock, flags);
     if (j.pool) {
-        j.status = zswap_store(s, phys);
+        j.status = pool_store(s, phys, j.only);
         j.pooled = j.status == 0;
         j.refused = j.status != 0 && j.status != -EAGAIN;
     }
@@ -1239,8 +1295,9 @@ static uint32_t jobs_take(void)
 
 /**
  * Give each of the `w` jobs of `writes` that may go to the pool to it, write
- * the rest in runs of neighbouring slots, with the lock let go, since the
- * pool compresses and each request sleeps, then settle each, adding to
+ * the rest in runs of neighbouring slots, but for those that may go to the pool
+ * alone and stay dirty, with the lock let go, since the pool compresses and
+ * each request sleeps, then settle each, adding to
  * `drop` the frames whose cache reference is to be dropped (`settle`).
  * Returns the writes that failed.
  */
@@ -1254,12 +1311,12 @@ static uint32_t jobs_write(struct job *writes, uint32_t w, uint32_t *drop, uint3
         struct job *j = &writes[i];
 
         if (j->pool) {
-            j->status = zswap_store(j->slot, (uintptr_t)j->frame * PAGE_SIZE);
+            j->status = pool_store(j->slot, (uintptr_t)j->frame * PAGE_SIZE, 0);
             j->pooled = j->status == 0;
             j->refused = j->status != 0 && j->status != -EAGAIN;
             j->status = 0;
         }
-        if (!j->pooled) { /* the disk's go first */
+        if (!j->pooled && !j->only) { /* the disk's go first */
             t = writes[disk];
             writes[disk] = *j;
             *j = t;
@@ -1293,7 +1350,9 @@ static uint32_t jobs_write(struct job *writes, uint32_t w, uint32_t *drop, uint3
 
         _writing--;
         _cache_state[j->frame] &= (uint8_t)~SC_WRITING;
-        if (j->status != 0) {
+        if (j->only && !j->pooled) {
+            _cache_state[j->frame] |= SC_DIRTY;
+        } else if (j->status != 0) {
             _cache_state[j->frame] |= SC_DIRTY | SC_ERROR;
             _write_errors++;
             errors++;
@@ -1317,13 +1376,14 @@ static uint32_t jobs_write(struct job *writes, uint32_t w, uint32_t *drop, uint3
 
 /**
  * Bring slot `s`'s page from the pool into the frame `phys`, a new frame of
- * the writer's, and queue it in the cache to be written to its slot, as
+ * the caller's, and queue it in the cache to be written to its slot, as
  * Linux's zswap_writeback_entry reads an entry into the swap cache and
  * writes it: the frame is marked as being read while the pool decompresses
  * into it, so that a fault on the slot waits for it and then maps it, and
  * then dirty and kept from the pool. 0; -EBUSY when the cache has a frame of
- * the slot or no entry names it; -ENOENT or -EIO when the pool no longer has
- * the page or cannot decompress it. The frame is the cache's or free after.
+ * the slot, no entry names it, or it has become the slot of a group whose pages
+ * the pool alone may have; -ENOENT or -EIO when the pool no longer has the page
+ * or cannot decompress it. The frame is the cache's or free after.
  */
 static int pool_unload(swap_slot_t s, uintptr_t phys)
 {
@@ -1333,7 +1393,7 @@ static int pool_unload(swap_slot_t s, uintptr_t phys)
 
     flags = spin_lock_irqsave(&swap_lock);
     m = map_of(s);
-    if (!m || map_count(m) == 0 || cache_find(s)) {
+    if (!m || map_count(m) == 0 || cache_find(s) || mem_pool_only(swap_slot_group(s))) {
         spin_unlock_irqrestore(&swap_lock, flags);
         free_frame(phys);
         return -EBUSY;
@@ -1361,12 +1421,62 @@ static int pool_unload(swap_slot_t s, uintptr_t phys)
     return !drop ? 0 : rc < 0 ? rc : -ENOENT;
 }
 
+/** Move the page of slot `s`, which the pool chose for its write-back, into the
+ * cache for the writer (`pool_unload`). It takes a frame until its write, which
+ * a reclaimer may take from the reserve. 0; -ENOMEM with no frame, or
+ * `pool_unload`'s error. */
+static int pool_move(swap_slot_t s)
+{
+    uintptr_t phys = alloc_frame();
+    int rc = phys == 0 ? -ENOMEM : pool_unload(s, phys);
+
+    if (rc != 0) {
+        zswap_writeback_failed();
+    }
+    return rc;
+}
+
+/** The `in` of a write-back from one memory group, the one whose id `arg`
+ * points to. */
+static int group_is(int group, const void *arg)
+{
+    return group == *(const int *)arg;
+}
+
+/** Whether the pool may have another page of memory group `id`, as Linux's
+ * zswap_store asks: the group and those above it are below their
+ * memory.zswap.max, or the oldest page of the group's makes room for it
+ * (shrink_memcg), which its writeback must allow, and its second chance, and a
+ * disk that keeps up. */
+static int pool_group_room(int id)
+{
+    int room = mem_pool_room(id);
+    swap_slot_t s;
+    uint32_t len;
+
+    if (room == 0 && _ring_count < POOL_AHEAD) {
+        s = zswap_oldest_in(group_is, &id, 0, &len);
+        return s && pool_move(s) == 0;
+    }
+    return room > 0;
+}
+
+/** Give the pool the page of slot `s` in the frame `phys`, as `zswap_store`
+ * does, with -ENOSPC also when its memory group has no room there. A page that
+ * was `admitted` has been judged (`pool_admits`). */
+static int pool_store(swap_slot_t s, uintptr_t phys, int admitted)
+{
+    if (!admitted && zswap_enabled() && !pool_group_room(swap_slot_group(s))) {
+        return -ENOSPC;
+    }
+    return zswap_store(s, phys, admitted);
+}
+
 /**
  * Move up to CLUSTER of the pool's oldest pages into the cache for this
  * pass to write to their slots, while the pool is to write back after it
  * filled (`zswap_oldest`), as Linux's shrink_worker writes zswap's oldest
- * entries back. Each takes a frame until its write, which the writer, a
- * reclaimer, may take from the reserve. Returns the pages moved.
+ * entries back. Returns the pages moved.
  */
 static uint32_t pool_writeback(void)
 {
@@ -1374,24 +1484,77 @@ static uint32_t pool_writeback(void)
 
     for (n = 0; n < CLUSTER && _ring_count + 2u * CLUSTER < RING_SIZE; n++) {
         swap_slot_t s = zswap_oldest();
-        uintptr_t phys;
-        int ok;
+        int rc = s ? pool_move(s) : -ENOMEM;
 
-        if (s == 0) {
+        if (rc == -ENOMEM) {
             break;
         }
-        phys = alloc_frame();
-        if (phys == 0) {
-            zswap_writeback_failed();
-            break;
-        }
-        ok = pool_unload(s, phys) == 0;
-        if (!ok) {
-            zswap_writeback_failed();
-        }
-        moved += (uint32_t)ok;
+        moved += rc == 0;
     }
     return moved;
+}
+
+/** Linux's zswap_shrinker_scan, but that it waits where that would submit its
+ * writes one by one: the frames the pages are moved to are charged to nobody
+ * until the writer has them on the disk, so that no more than POOL_AHEAD may
+ * wait there. */
+uint32_t swap_pool_reclaim(int (*in)(int group, const void *arg), const void *arg, uint32_t looks,
+                           uint32_t pages)
+{
+    uint32_t bytes = 0, n, failed = 0, len;
+
+    for (n = 0; pages ? bytes < pages * PAGE_SIZE && failed < CLUSTER : n < looks; n++) {
+        swap_slot_t s;
+        int rc;
+
+        if (_ring_count >= POOL_AHEAD) {
+            if (signal_kill_pending() || !swap_writeback_wait()) {
+                break;
+            }
+            failed++;
+            continue;
+        }
+        s = zswap_oldest_in(in, arg, pages != 0, &len);
+        if (len == 0) {
+            break;
+        }
+        rc = s ? pool_move(s) : 0;
+        if (rc == -ENOMEM) {
+            break;
+        }
+        bytes += s && rc == 0 ? len : 0;
+        failed += rc != 0;
+    }
+    if (bytes) {
+        writer_kick();
+    }
+    return (bytes + PAGE_SIZE - 1u) / PAGE_SIZE;
+}
+
+/** Put the frames that the pool refused and that may go nowhere else on the
+ * ring again, to be offered once more, until it is half full: KEPT_SCAN frames
+ * of memory at a time, and round once more after the last such refusal. */
+static void kept_offer(void)
+{
+    uint32_t n, flags, f;
+
+    for (n = 0; _kept && n < KEPT_SCAN && _ring_count < RING_SIZE / 2u;) {
+        flags = spin_lock_irqsave(&swap_lock);
+        do {
+            f = ++_kept_at;
+            if (f >= _cache_frames) {
+                _kept_at = 0;
+                _kept--;
+                break;
+            }
+            if (_cache_slot[f] && (_cache_state[f] & SC_DIRTY) &&
+                !(_cache_state[f] & (SC_READING | SC_WRITING)) &&
+                !rmap_mapped((uintptr_t)f * PAGE_SIZE)) {
+                ring_push(f, _cache_slot[f]);
+            }
+        } while (++n % KEPT_HOLD != 0);
+        spin_unlock_irqrestore(&swap_lock, flags);
+    }
 }
 
 /**
@@ -1422,6 +1585,7 @@ static int writer_pass(void)
         struct job *j = &_jobs[i];
         uint8_t st = _cache_state[j->frame];
 
+        j->only = (uint8_t)mem_pool_only(swap_slot_group(j->slot));
         if (_cache_slot[j->frame] == j->slot && (st & SC_DIRTY) &&
             !(st & (SC_DROP | SC_READING | SC_WRITING)) && map_count(map_of(j->slot)) > 0) {
             j->pool = (uint8_t)pool_may_take(j->frame, j->slot);
@@ -1452,14 +1616,14 @@ static int writer_pass(void)
 }
 
 /**
- * The writer's thread: passes while they write or free frames, then a
- * wait for a kick or a second, after which it looks again, for frames the
- * reverse map queued without a kick and for writes that failed, so that a
- * disk that refuses every write is asked once a second. `swap_lock` guards the
- * cache and the ring, the pool has its own, the jobs and the buffer are the
- * writer's alone, and an area stays while a frame of it is in the cache, as
- * each is until its write is settled, which swapoff waits for
- * (`swap_area_drain`).
+ * The writer's thread: passes while they write or free frames, then a wait for
+ * a kick or a second, after which it looks again, for frames the reverse map
+ * queued without a kick and for writes that failed, so that a disk that refuses
+ * every write is asked once a second, as the pool is for the pages it refused
+ * that may go nowhere else (`kept_offer`). `swap_lock` guards the cache and the
+ * ring, the pool has its own, the jobs and the buffer are the writer's alone,
+ * and an area stays while a frame of it is in the cache, as each is until its
+ * write is settled, which swapoff waits for (`swap_area_drain`).
  *
  * It is marked as inside a call while it passes, as the flusher is
  * (fs/writeback.c), so that a disk sleeps it for each answer: outside a
@@ -1470,7 +1634,7 @@ static int writer_pass(void)
  */
 static void writer_main(void)
 {
-    uint64_t deadline;
+    uint64_t deadline, offer = 0;
     unsigned long pflags;
 
     arch_irq_enable();
@@ -1480,6 +1644,10 @@ static void writer_main(void)
         current_proc->in_syscall = 1;
         sched_mb();
         psi_memstall_enter(&pflags);
+        if (_kept && tick_count() >= offer) {
+            kept_offer();
+            offer = tick_count() + TICK_HZ;
+        }
         while (writer_pass() > 0) {
             sched_give_way();
         }

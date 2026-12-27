@@ -210,3 +210,14 @@ void zswap_counts(struct zswap_counts *c)
 
     *c = none;
 }
+
+/** Give back a group's compressed pages: there are none. */
+uint32_t swap_pool_reclaim(int (*in)(int group, const void *arg), const void *arg, uint32_t looks,
+                           uint32_t pages)
+{
+    (void)in;
+    (void)arg;
+    (void)looks;
+    (void)pages;
+    return 0;
+}

@@ -3,9 +3,9 @@
  * pages at memory.high and memory.max, the work of a program with a few pages
  * left for files, mappings that bring their pages in at memory.max, the end of
  * a runaway read from the disk, the swap of a group at memory.max, its count
- * and its limits, and memory.low's protection, as Linux's cgroup v2 gives
- * them, in a disposable RAM boot with swap off or on a partition, and power
- * off.
+ * and its limits, its compressed pages, and memory.low's protection, as Linux's
+ * cgroup v2 gives them, in a disposable RAM boot with swap off or on a
+ * partition, and power off.
  */
 
 #define _GNU_SOURCE
@@ -66,6 +66,14 @@
 #define SWAP_HIGH_MIB 2
 #define SLOW_NEED_MIB 24
 #define SLOW_STALL    2000000
+
+/* With swap on, what a program of pages that compress to half takes in a group
+ * of memory.max HIGH_MIB, whose compressed pages then take a quarter of that at
+ * least; the memory.zswap.max with which they may not; and what fits when none
+ * may go to the disk. */
+#define PACKED_MIB    24
+#define ZSWAP_MAX_MIB 1
+#define PACKED_FIT    12
 
 /* The neighbour of the throttled groups: its file and anonymous memory. */
 #define NEAR_MIB 4
@@ -1053,6 +1061,135 @@ static void check_swap_high(void)
     remove_group("/slow");
 }
 
+/** Fill the page `p`, the `i`th, with `words` words that do not repeat and with
+ * its number after them, or with `test` say whether it holds that. */
+static int packed(uint32_t *p, long i, long words, int test)
+{
+    uint32_t x = (uint32_t)i * 2654435761u + 77u, w;
+    long k;
+
+    for (k = 0; k < PAGE / 4; k++) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        w = k < words ? x : (uint32_t)i;
+        if (test && p[k] != w) {
+            return 0;
+        }
+        p[k] = w;
+    }
+    return 1;
+}
+
+/** `grower` with `mib` MiB of pages whose first half does not compress, or with
+ * a negative `mib` of pages that do not at all. */
+static void packer(int in, int out, long mib)
+{
+    long words = mib < 0 ? PAGE / 4 : PAGE / 8, n = labs(mib) * MIB / PAGE, i;
+    uint32_t *p =
+        mmap(NULL, (size_t)(n * PAGE), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int whole = 1;
+
+    if (p == MAP_FAILED) {
+        _exit(95);
+    }
+    for (i = 0; i < n; i++) {
+        (void)packed(p + i * (PAGE / 4), i, words, 0);
+    }
+    say(out, 'r');
+    if (hear(in) == 'v') {
+        for (i = 0; i < n; i++) {
+            whole = whole && packed(p + i * (PAGE / 4), i, words, 1);
+        }
+        say(out, whole ? 'y' : 'n');
+        (void)hear(in);
+    }
+}
+
+/** A program of `mib` MiB, as `packer` takes them, lives in the group `grp` of
+ * memory.max HIGH_MIB, whose compressed pages take from `least` to `most` bytes
+ * once it has written its pages, which hold what it wrote. */
+static void check_packed(const char *grp, long mib, long long least, long long most)
+{
+    char limit[32];
+    struct kid k;
+    long long held;
+
+    snprintf(limit, sizeof(limit), "%dM\n", HIGH_MIB);
+    set(grp, "memory.max", limit);
+    k = spawn(grp, packer, mib);
+    ready(&k, "a program whose pages compress to half goes on at memory.max");
+    held = number(grp, "memory.zswap.current", NULL);
+    dprintf(1, "reclaim: %s: %lld KiB of compressed pages, %lld written back, %lld to the disk\n",
+            grp, held / KIB, number(grp, "memory.stat", "\nzswpwb "),
+            number(grp, "memory.stat", "\npswpout "));
+    check(held >= least && held <= most, "its compressed pages take what the limits leave them");
+    check(current(grp) <= HIGH_MIB * MIB, "its group stays within memory.max");
+    say(k.to, 'v');
+    check(hear(k.from) == 'y', "its pages hold what it wrote");
+    check(no_oom(grp), "its group counts no OOM");
+    retire(&k);
+    swap_gone(grp);
+}
+
+/**
+ * With swap on, the compressed pages of a group take as much of its memory.max
+ * as they are worth, and the oldest go to the disk, one for another at its
+ * memory.zswap.max; and with memory.zswap.writeback 0 in the group above, no
+ * page goes there: a program whose pages do not compress is ended at memory.max
+ * with room in swap, and one whose pages do and fit so lives.
+ */
+static void check_pool(void)
+{
+    char limit[32], text[64];
+    struct kid k;
+    int status;
+
+    group("/packed");
+    check_packed("/packed", PACKED_MIB, HIGH_MIB * MIB / 4, HIGH_MIB * MIB);
+    check(number("/packed", "memory.stat", "\nzswpwb ") > 0, "its oldest went to the disk");
+    remove_group("/packed");
+
+    group("/packed");
+    snprintf(limit, sizeof(limit), "%dM\n", ZSWAP_MAX_MIB);
+    set("/packed", "memory.zswap.max", limit);
+    check_packed("/packed", PACKED_MIB, ZSWAP_MAX_MIB * MIB / 2, ZSWAP_MAX_MIB * MIB + PAGE);
+    check(number("/packed", "memory.stat", "\nzswpwb ") > 0, "and so at memory.zswap.max");
+    remove_group("/packed");
+
+    group("/above");
+    set("/above", "cgroup.subtree_control", "+memory\n");
+    group("/above/kept");
+    check(put(CG "/above/memory.zswap.writeback", "2\n") == -EINVAL &&
+              put(CG "/above/memory.zswap.writeback", "max\n") == -EINVAL &&
+              put(CG "/above/memory.zswap.writeback", "4294967296\n") == -ERANGE,
+          "memory.zswap.writeback takes 0 and 1 alone");
+    get("/above", "memory.zswap.writeback", text, sizeof(text));
+    check(strcmp(text, "1\n") == 0, "and is 1 in a new group");
+    set("/above", "memory.zswap.writeback", " 0\n");
+    get("/above", "memory.zswap.writeback", text, sizeof(text));
+    check(strcmp(text, "0\n") == 0, "it is 0 once that is written");
+    get("/above/kept", "memory.zswap.writeback", text, sizeof(text));
+    check(strcmp(text, "1\n") == 0, "and still reads 1 below");
+    snprintf(limit, sizeof(limit), "%dM\n", HIGH_MIB);
+    set("/above/kept", "memory.max", limit);
+    k = spawn("/above/kept", packer, -PACKED_FIT);
+    check(waitpid(k.pid, &status, 0) == k.pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
+          "a program whose pages may not go to the disk and do not compress is ended");
+    close(k.to);
+    close(k.from);
+    check(events("/above/kept", "\noom_kill ") == 1, "memory.events counts its end");
+    swap_gone("/above/kept");
+    remove_group("/above/kept");
+    group("/above/kept");
+    check_packed("/above/kept", PACKED_FIT, 1, HIGH_MIB * MIB);
+    check(number("/above", "memory.stat", "\nzswpout ") > 0 &&
+              number("/above", "memory.stat", "\npswpout ") == 0,
+          "no page of either went to the disk");
+    remove_group("/above/kept");
+    remove_group("/above");
+}
+
 /** Take and lock another MiB or page in the load `k`. */
 static void step(const struct kid *k, char cmd)
 {
@@ -1191,6 +1328,7 @@ int main(int argc, char **argv)
         check_swapped();
         check_swap_max();
         check_swap_high();
+        check_pool();
     }
     dprintf(1, "reclaim: high passed\n");
     check_low();

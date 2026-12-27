@@ -1635,14 +1635,19 @@ static uint32_t group_scan(const struct mem_target *t, int source, uint32_t want
 /**
  * Take back up to `want` frames of the group `t`, looking at no more than `d`
  * says, a batch of each source at a time, those on their way to swap counted
- * (`mem_reclaim_sent`). Once some came back it ends after as many rounds as
- * those take and GROUP_PASSES more: its caller sees whether they are enough,
- * and the rest of a depth of whole lists would only look for more. Returns the
- * frames freed.
+ * (`mem_reclaim_sent`). Beside the page lists it looks at the group's oldest
+ * compressed pages, the more of them the more of its memory they take
+ * (`pooled`), and writes them to the area (`swap_pool_reclaim`), so that pages
+ * long unused do not keep those in use out of memory; and when nothing else
+ * gives any they are asked for all of it. Once some came back it ends after as
+ * many rounds as those take and GROUP_PASSES more: its caller sees whether they
+ * are enough, and the rest of a depth of whole lists would only look for more.
+ * Returns the frames freed, and the pages of memory that left the pool.
  */
 static uint32_t group_reclaim(const struct mem_target *t, uint32_t want, struct group_depth *d)
 {
     uint32_t got = 0, ask, freed, flags, rounds = 0, had = 0, sent = low_state()->sent;
+    uint32_t back = 0;
     uint32_t most = want / RECLAIM_BATCH + GROUP_PASSES;
     unsigned long pflags;
     int i;
@@ -1655,14 +1660,20 @@ static uint32_t group_reclaim(const struct mem_target *t, uint32_t want, struct 
         ask = want - had < RECLAIM_BATCH ? want - had : RECLAIM_BATCH;
         freed = 0;
         for (i = 0; i < GROUP_SOURCES && freed < ask; i++) {
+            if (i == GROUP_LISTS && t->pooled) {
+                back += swap_pool_reclaim(t->in, t->arg, (ask - freed) * t->pooled / MEM_POOLED, 0);
+            }
             if (d->left[i] != 0) {
                 freed += group_scan(t, i, ask - freed, d);
                 sched_give_way();
             }
         }
         got += freed;
-        had = got + (low_state()->sent - sent);
+        had = got + back + (low_state()->sent - sent);
         rounds++;
+    }
+    if (had == 0 && t->pooled) {
+        back = swap_pool_reclaim(t->in, t->arg, 0, want);
     }
     current_proc->reclaim_for = NULL;
     current_proc->reclaiming--;
@@ -1670,7 +1681,7 @@ static uint32_t group_reclaim(const struct mem_target *t, uint32_t want, struct 
     reclaimed_frames += got;
     spin_unlock_irqrestore(&counts_lock, flags);
     psi_memstall_limit_leave(&pflags);
-    return got;
+    return got + back;
 }
 
 uint32_t mem_reclaim_in(const struct mem_target *t, uint32_t want)
@@ -3788,7 +3799,12 @@ void mem_pool_charge(int id, int32_t pages, int32_t bytes)
 
 int mem_pool_room(int id)
 {
-    return !charge_ops || id <= 0 || charge_ops->pool_room(id);
+    return charge_ops && id > 0 ? charge_ops->pool_room(id) : 1;
+}
+
+int mem_pool_only(int id)
+{
+    return charge_ops && charge_ops->pool_only(id);
 }
 
 /** The group whose limit refused the calling thread its last frame, for

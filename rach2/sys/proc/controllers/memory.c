@@ -16,6 +16,7 @@
 #include "../../mm/lru.h"
 #include "../../mm/paging.h"
 #include "../../mm/pressure.h"
+#include "../../mm/zswap.h"
 #include "../../arch/arch.h"
 #include "../../klog.h"
 #include "../../timer.h"
@@ -51,11 +52,9 @@
  * many. */
 #define ROUNDS_MOST 4096u
 
-/* The share of a group's memory.max, one part in POOL_PART, that its pages in
- * the compressed pool may take, as `max_pool_percent` bounds the pool in the
- * machine's memory: the pool gives no page of one group back for its limit, so
- * the rest go to the area. */
-#define POOL_PART 5u
+/* The compressed pages, at most, that a reclaim looks at for each MEM_POOLED
+ * frames that it asks of a group's lists: 8 for each. */
+#define POOLED_MOST (8u * MEM_POOLED)
 
 /* Linux's memory.high penalty (mm/memcontrol.c): the overage's fixed
  * point, the scaling of its square into ticks, the charge batch a
@@ -108,8 +107,8 @@
  * are in pages. `memcg_lock` covers the counts and the events, which a charge
  * changes, and the stores of the limits, which a charge reads under it and
  * which i686 stores a half at a time, and `group`'s clearing, so that a group
- * is there while a charge reads it. `oom_group` is one word, and the rest stays
- * as the record was made.
+ * is there while a charge reads it. `oom_group` and `pool_only` are one word
+ * each, and the rest stays as the record was made.
  */
 struct memcg {
     struct memcg *parent;
@@ -130,6 +129,7 @@ struct memcg {
     uint64_t events[EV_COUNT]; /* here and below */
     uint64_t local[EV_COUNT];  /* here alone */
     uint32_t oom_group;
+    uint32_t pool_only; /* memory.zswap.writeback is 0 here */
     uint16_t id;
     /* Where the walk of its frames in mapped files' pages goes on, which
      * `filemap_scan_group` moves. */
@@ -160,6 +160,8 @@ static const struct cgroup_file *events_file, *local_file, *swap_events_file;
 /* Set once a group was given a memory.swap.max, and never cleared: until then
  * every page has room in swap and none asks (`mc_swap_room`). */
 static int swap_bounded;
+/* Set in the same way once a memory.zswap.writeback was 0 (`mc_pool_only`). */
+static int pool_bounded;
 static struct spinlock memcg_lock = SPINLOCK_INIT_NAMED("memcg_lock");
 /* The records whose events changed, under `memcg_lock` and read without it
  * as a hint, and the queue of the thread that tells their watchers when a
@@ -707,23 +709,65 @@ static void mc_pool_charge(int id, int32_t pages, int32_t len)
     spin_unlock_irqrestore(&memcg_lock, flags);
 }
 
-/** `pool_room` of mem_charge_ops: no group at or above `id` has its
- * memory.zswap.max in the pool, as Linux's obj_cgroup_may_zswap asks, or its
- * part of its memory.max (POOL_PART). */
+/** `pool_room` of mem_charge_ops, as Linux's obj_cgroup_may_zswap: whether the
+ * bytes in the pool, in whole pages, are below memory.zswap.max in the group
+ * and in each above it. */
 static int mc_pool_room(int id)
 {
     uint32_t flags = spin_lock_irqsave(&memcg_lock);
     const struct memcg *m;
     int room = 1;
 
-    for (m = rec_at(id); m && room; m = m->parent) {
-        if (m->group && cgroup_enabled(m->group, &memory_controller)) {
-            room = m->pool < m->zswap_max &&
-                   (m->max == CTL_MAX || (m->pool + 1u) * POOL_PART <= m->max);
+    for (m = rec_at(id); m && room >= 0; m = m->parent) {
+        if (!m->group || !cgroup_enabled(m->group, &memory_controller)) {
+            continue;
+        }
+        if (m->zswap_max == 0) {
+            room = -1;
+        } else if (m->pool_bytes / PAGE_SIZE >= m->zswap_max) {
+            room = 0;
         }
     }
     spin_unlock_irqrestore(&memcg_lock, flags);
     return room;
+}
+
+/** `pool_only` of mem_charge_ops: a memory.zswap.writeback of 0 holds for the
+ * groups below it too, and the root's for the whole machine. */
+static int mc_pool_only(int id)
+{
+    uint32_t flags;
+    const struct memcg *m;
+    int only = 0;
+
+    if (!pool_bounded || !zswap_enabled()) {
+        return 0;
+    }
+    flags = spin_lock_irqsave(&memcg_lock);
+    m = rec_at(id);
+    for (m = m ? m : root_rec; m && !only; m = m->parent) {
+        only = m->pool_only != 0;
+    }
+    spin_unlock_irqrestore(&memcg_lock, flags);
+    return only;
+}
+
+/** The compressed pages of `m` that a reclaim looks at for each MEM_POOLED
+ * frames asked of the page lists, POOLED_MOST at most: twice the memory that
+ * the pool takes for each page outside it, as Linux's zswap_shrinker_count
+ * counts that memory and no pages, so that those that compress well are looked
+ * at less, and DEFAULT_SEEKS doubles it. Hold `memcg_lock`. */
+static uint32_t pooled_looks(const struct memcg *m)
+{
+    uint64_t looks = m->pool * 2u * MEM_POOLED;
+
+    if (looks == 0) {
+        return 0;
+    }
+    if (m->usage <= m->pool || m->usage - m->pool <= looks / POOLED_MOST) {
+        return POOLED_MOST;
+    }
+    return (uint32_t)tick_div64(looks, (uint32_t)(m->usage - m->pool), NULL);
 }
 
 /**
@@ -898,6 +942,7 @@ static struct memcg *reclaim_until(struct memcg *m, uint32_t pages, int why)
         short_by = over ? over->usage + pages - over->max : 0;
         t.arg = over ? over->group : NULL;
         t.files = over && swap_full(over, 1);
+        t.pooled = over ? pooled_looks(over) : 0;
         if (!over && why == FOR_CHARGE) {
             add(m, pages);
             high_batch(m, pages);
@@ -1071,6 +1116,7 @@ static uint32_t reclaim_high(struct memcg *m, uint32_t want)
         over = m->group && m->high != CTL_MAX && m->usage > m->high;
         if (over) {
             event(m, EV_HIGH);
+            t.pooled = pooled_looks(m);
         }
         spin_unlock_irqrestore(&memcg_lock, flags);
         if (over) {
@@ -1179,10 +1225,10 @@ static uint32_t mc_high_delay(uint32_t pages)
 }
 
 static const struct mem_charge_ops charge_ops = {
-    mc_charge,     mc_charge_to,   mc_charge_swapin, mc_uncharge,
-    mc_oom,        mc_group_of,    mc_protected,     mc_low_breached,
-    mc_high_delay, mc_swap_charge, mc_swap_uncharge, mc_swap_refused,
-    mc_swap_room,  mc_swap_count,  mc_pool_charge,   mc_pool_room};
+    mc_charge,        mc_charge_to,    mc_charge_swapin, mc_uncharge,   mc_oom,
+    mc_group_of,      mc_protected,    mc_low_breached,  mc_high_delay, mc_swap_charge,
+    mc_swap_uncharge, mc_swap_refused, mc_swap_room,     mc_swap_count, mc_pool_charge,
+    mc_pool_room,     mc_pool_only};
 
 /** Give a new group a record and an id. Returns 0 or -ENOSPC when every
  * id is taken. */
@@ -1546,33 +1592,65 @@ static int32_t swap_high_write(struct cgroup *g, void *s, const void *buf, uint3
     return limit_write(g, buf, n, V_SWAP_HIGH);
 }
 
-/** Set memory.zswap.max: past it the group's pages go to the area. */
+/** Set memory.zswap.max: past it the group's oldest pages in the pool go to the
+ * area, one for each that comes. */
 static int32_t zswap_max_write(struct cgroup *g, void *s, const void *buf, uint32_t n)
 {
     (void)s;
     return limit_write(g, buf, n, V_ZSWAP_MAX);
 }
 
-/** memory.zswap.writeback: on. */
+/** memory.zswap.writeback: the group's own, whatever holds above it. */
 static int32_t zswap_writeback_read(struct cgroup *g, void *s, void *buf, uint32_t n, uint64_t off)
 {
     struct ctl_text t;
 
-    (void)g;
     (void)s;
     ctl_text_init(&t, buf, n, off);
-    ctl_put(&t, "1\n");
+    ctl_put(&t, rec_of(g)->pool_only ? "0\n" : "1\n");
     return (int32_t)t.used;
 }
 
-/** Accept memory.zswap.writeback, which changes nothing: the pool writes the
- * oldest pages back whichever group's they are. */
+/** Whether `c` is a space as Linux's isspace has it. */
+static int is_space(char c)
+{
+    return c == ' ' || (c >= '\t' && c <= '\r') || (unsigned char)c == 0xA0;
+}
+
+/** Set memory.zswap.writeback to 0, with which no page of the group or of those
+ * below it goes from memory or the pool to an area (`mc_pool_only`), or to 1.
+ * The number is read as Linux's kstrtoint reads it, without the white space
+ * around it. */
 static int32_t zswap_writeback_write(struct cgroup *g, void *s, const void *buf, uint32_t n)
 {
-    uint64_t v;
+    const char *text = buf;
+    uint32_t len = 0;
+    long long v;
+    int rc;
 
     (void)s;
-    return cgroup_parent(g) && parse_pages(buf, n, &v) == 0 ? (int32_t)n : -EINVAL;
+    if (n == 0) {
+        return 0;
+    }
+    while (len < n && text[len]) {
+        len++;
+    }
+    for (; len > 0 && is_space(*text); text++) {
+        len--;
+    }
+    while (len > 0 && is_space(text[len - 1u])) {
+        len--;
+    }
+    rc = k_strtoll(text, len, &v);
+    if (rc != 0) {
+        return rc;
+    }
+    if (v < 0 || v > 1) {
+        return v < -0x80000000ll || v > 0x7FFFFFFFll ? -ERANGE : -EINVAL;
+    }
+    pool_bounded |= v == 0;
+    rec_of(g)->pool_only = v == 0;
+    return (int32_t)n;
 }
 
 /** memory.events, or with `local` memory.events.local. */

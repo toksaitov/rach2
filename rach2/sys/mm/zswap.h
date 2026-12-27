@@ -20,9 +20,17 @@
  * The pool holds at most `max_pool_percent` of the managed frames, 20 at
  * boot, counting the frames of its objects and the pages of its records and
  * index. A store that finds it full is refused and the page goes to disk,
- * and the swap writer then writes the oldest pages of the pool to their
- * slots until it is down to `accept_threshold_percent` of the limit, 90,
- * when it takes pages again, as Linux's shrink_worker does.
+ * and the swap writer then writes pages of the pool to their slots, the oldest
+ * of one memory group after another, until it is down to
+ * `accept_threshold_percent` of the limit, 90, when it takes pages again, as
+ * Linux's shrink_worker does.
+ *
+ * A group's pages count as its memory here too, by their compressed bytes
+ * (`mem_pool_charge`). One at its memory.zswap.max has its oldest page written
+ * back for a new one, and one that gives memory back for its memory.max or
+ * memory.high gives the pool's pages too (swap.h). The pages of a group whose
+ * memory.zswap.writeback is 0 are never written back, and one the pool would
+ * refuse stays in memory (`zswap_admits`).
  *
  * /sys/module/zswap/parameters gives `enabled`, Y at boot, `compressor`,
  * which takes lz4 alone, `max_pool_percent` and `accept_threshold_percent`,
@@ -66,15 +74,26 @@ void zswap_start(void);
 int zswap_enabled(void);
 
 /**
+ * Whether the pool would take the page of the frame `phys` now: it is on and
+ * not full, and the page compresses. For a page that may go nowhere else, so
+ * that one the pool refuses is not taken from its programs; they may store to
+ * it meanwhile, so the answer is of a copy, and may be old. The memory group's
+ * room is the caller's to ask (`mem_pool_room`). Any context but an interrupt;
+ * does not sleep.
+ */
+int zswap_admits(uintptr_t phys);
+
+/**
  * Store the page of the frame `phys` under slot `s`, whose area is on: 0
  * when the pool keeps it, which charges its bytes to the slot's memory group;
- * -EAGAIN when the pool is off; -ENOSPC when it is full, or the group has its
- * part of it (`mem_pool_room`); -E2BIG when the page compresses too little;
- * -ENOMEM when no frame, record or index page can be had. The caller holds the
- * frame, which no entry maps writable, and no lock. Any context but an
+ * -EAGAIN when the pool is off; -ENOSPC when it is full, unless the page was
+ * `admitted` before its programs lost it (`zswap_admits`); -E2BIG when the page
+ * compresses too little; -ENOMEM when no frame, record or index page can be
+ * had. The caller has asked for the group's room (`mem_pool_room`), and holds
+ * the frame, which no entry maps writable, and no lock. Any context but an
  * interrupt; does not sleep.
  */
-int zswap_store(swap_slot_t s, uintptr_t phys);
+int zswap_store(swap_slot_t s, uintptr_t phys, int admitted);
 
 /**
  * Load the page of slot `s` into the frame `phys` and take it out of the
@@ -95,13 +114,30 @@ void zswap_invalidate(swap_slot_t s);
 int zswap_holds(swap_slot_t s);
 
 /**
- * The slot of the pool's oldest page while the pool is to write back, after
- * it filled and until it is down to the accept threshold, which is moved to
- * the young end, so that a page that cannot be written back now is not
- * taken again at once; 0 otherwise. The caller takes the page out with
- * `zswap_load` to write it, or calls `zswap_writeback_failed`.
+ * The slot of a page to write back while the pool is to, after it filled and
+ * until it is down to the accept threshold; 0 otherwise. The groups whose pages
+ * may go to an area (`mem_pool_only`) give their oldest in turn, one each, as
+ * Linux's shrink_worker goes round them, and pages of one word only when no
+ * group has another. The page is its group's youngest after, so that one that
+ * cannot be written back now is not taken again at once. The caller takes it
+ * out with `zswap_load` to write it, or calls `zswap_writeback_failed`.
  */
 swap_slot_t zswap_oldest(void);
+
+/**
+ * `zswap_oldest` whether or not the pool is full, among the groups that `in`
+ * answers nonzero for, given `arg`, and without the pages of one word, which
+ * take no memory of a group's. The page's compressed bytes are in `*len`, 0
+ * when those groups have none. Unless `any` is asked for, a page that is looked
+ * at for the first time is passed by, with 0, as the second chance of Linux's
+ * shrink_memcg_cb: most are read again before the next look. `in` is called
+ * under the pool's lock.
+ */
+swap_slot_t zswap_oldest_in(int (*in)(int group, const void *arg), const void *arg, int any,
+                            uint32_t *len);
+
+/** Whether the pool is full and has pages written back. Any context. */
+int zswap_full(void);
 
 /** Count a write-back that could not take its page from the pool. */
 void zswap_writeback_failed(void);
