@@ -18,6 +18,7 @@ What is done on the day, in its order: for each step what it does, what stops it
 * **R:** the rehearsal of `/data` at its full size and with the LENOVO's bytes in use on 27 December 2026, [Results](../../tools/lenovo/ext4move/Readme.md#results) in the tools' Readme: 137 GiB with 1,475,867 made-up names, 111.7 GiB in use before and 117.1 after, a root image of 4 GiB, the released kernel, recovery and programs, all of it in memory, the machine in QEMU.
 * **S:** the small rehearsal from the Mac on 25 December, #7009: 6 GiB with 182,584 names, the volumes on the external disk, our kernel by emulation, as the Mac must run it.
 * **P:** a reading on the LENOVO itself, [Time and writes](plan.md#time-and-writes) in the plan.
+* **M:** the move of the LENOVO's `/data` itself on 27 December 2026, the second table of [Results](../../tools/lenovo/ext4move/Readme.md#results): 137 GiB with 1,303,674 names, from the Mac with the volumes on the external disk over USB. The figures are the manager's (#7293).
 * **Not measured:** nobody has a figure.
 * **L:** reckoned for the LENOVO from these. The network gives 83 MiB/s (P). The external disk reads 307 MiB/s (S, 6 GiB in 20 s). For the names of `list` and `new` the Mac takes 2.7 times R's PC, and for `ours` 3.7 times its emulation (S beside the same volume there). Where a step has two figures, the lower is right when the disk is read while the names are worked on, and the higher when one waits for the other.
 
@@ -43,7 +44,7 @@ OLD is the first copy of the old volume and COPY the second; ROOT and NEW are th
 * **Does:** `volmove boot recovery` on the installed system makes recovery the saved default and clears a pending entry; the machine is restarted; `volmove boot` sees that recovery runs, that every start leads to it and that its kernel reads ext4.
 * **Stops it:** a recovery whose kernel does not read ext4; a boot block that does not read back.
 * **Way back:** `bootctl env saved_entry candidate`, and a restart. Nothing was written but the boot block.
-* **Time:** 22 s (R), 90 s by emulation (S). On the LENOVO not measured in these records.
+* **Time:** 22 s (R), 90 s by emulation (S), 25 to 26 s on the LENOVO (M).
 
 ### 2. Out, its seal and the second copy
 
@@ -66,7 +67,7 @@ OLD is the first copy of the old volume and COPY the second; ROOT and NEW are th
 * **Does:** `volmake root OLD ROOT` makes the image of the installed system anew as ext4, compares its list with the old image's and notes its sum in `lists/root.sum`.
 * **Stops it:** a list that differs, or `e2fsck -fn` with a complaint.
 * **Way back:** as step 1.
-* **Time:** 24 s, of them 20 for the sum of its 4 GiB (R). R's image has 238 names. The LENOVO's has more: not measured, and some minutes at most, since `list` takes 8,000 a second.
+* **Time:** 24 s, of them 20 for the sum of its 4 GiB (R). R's image has 238 names. The LENOVO's has 2,447 and took 25 s (M).
 * **Size:** 4 GiB, every block written, so that a write into it never needs room on `/data`.
 
 ### 5. The new volume
@@ -128,6 +129,7 @@ The lock is freed when the system has passed its checks.
 | 8 and 9 | 3 | 5 |
 | **All** | **173** | **216** |
 
+* **The move took 3 hours 44 minutes of steps (M),** 13,415 s. By their steps, in minutes: step 2, 68; step 3, 22; step 4, under 1; step 5, 44; step 6, 10; step 7, 77; steps 8 and 9, 3. Steps 2, 3 and 7 took longer than L: the external disk over USB gave `out` its two readings in 55 minutes, the names of `list` took 22, and `in` sent at 55 MiB/s where L reckoned with 83. Step 6 took a third of L.
 * **Until step 7 the partition is only read.** The time in which it is no volume is that of the sending and the reading back, some half an hour. From there the way back takes 37 to 44 minutes until the old volume is whole, and then the trial and the normal start.
 * **What can change it most** is the speed of an upload into recovery, [point 1](#what-is-still-missing), and the speed of the external disk.
 
@@ -175,8 +177,8 @@ The other native cases have nothing to do with the volumes. Whether they run is 
 
 Done since the first writing: the runs of the change that keeps leaves inside the size, and its install (#7177, e5f180439a); the rehearsal with the released kernel and programs at the LENOVO's bytes in use, with the second whole check in its place, and the hours (#7272); steps 8 and 9 in the tools' Readme; the way of partition 3, both root images as ext4, and a release over volumes of ext4 (#7285).
 
-1. **The speed of an upload into the LENOVO's recovery.** Over a line with delay it was 0.46 MiB/s until Dropbear's window grew (5db0327a63), and 9 to 11 after it. The installed recovery has that commit. On the LENOVO nobody has measured it, and step 7 goes by it. *Who:* whoever has the LENOVO's lock with recovery running, in a minute, into memory. *Waits for:* a restart into recovery that is made anyway.
+1. **The speed of an upload into the LENOVO's recovery** is measured: 53 to 57 MiB/s in the move (M), bounded by Dropbear's cipher on the one processor of a session, with no packet dropped on `eth0`. Over a line with delay it was 0.46 MiB/s until Dropbear's window grew (5db0327a63), and 9 to 11 after it.
 2. **NOTES for the day:** `volpeer` and both guests from the installed commit with their sums, and a new `target`. *Who:* the manager. *Waits for:* nothing; a later install before the move has them made again.
 3. **The Crysis save.** *Who:* a loop that reaches the LENOVO, under its lock. *Waits for:* nothing. The move starts no GNU root, so the save takes its two boots by itself.
 4. **Steam's start on ext4 and what it writes,** the open point of [proof.md](proof.md). *Who:* whoever looks at step 8 or at the system after step 9. *Waits for:* the move.
-5. **The time of the move.** *Who:* the owner. *Waits for:* point 1. Nobody asks for it sooner.
+5. **The time of the move** is past: `/data` was moved on 27 December 2026, is ext4 since 16:12 (UTC+6), and the installed system started normally from it at 16:17.
