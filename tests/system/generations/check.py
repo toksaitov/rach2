@@ -105,9 +105,11 @@ ZONE_SAID = "/etc/zoneinfo/Asia/Bishkek\n+0600"
 # A line that waits for the last unit to start and fails, naming the units
 # that failed, unless systemd says the system is running.
 RUNNING = "systemctl is-system-running --wait || { systemctl --failed --no-legend; false; }"
-# The red line of a unit that failed to start, stop or unmount, with or without
-# the colour around its word.
-UNIT_FAILED = r"FAILED(?:\x1b\[[0-9;]*m)?\] .*"
+# The units that a boot could not start or stop, by the journal, and
+# umount.target, whose line comes after the last unmount. The console says it
+# too, but the kernel's lines break systemd's there.
+JOBS_FAILED = ("journalctl -q -o cat --output-fields=UNIT -b %s JOB_RESULT=failed + "
+               "JOB_RESULT=timeout + UNIT=umount.target JOB_RESULT=done")
 # The line of a kernel that has stopped. It restarts the machine by itself after
 # 30 seconds, so the boot that a case waits for comes all the same.
 PANIC = r"panic: stopped: .*"
@@ -261,8 +263,8 @@ class Machine:
         """Return QEMU's arguments for a kernel of its own, none for GRUB's."""
         return []
 
-    def start(self):
-        """Switch the machine on."""
+    def start(self, *more):
+        """Switch the machine on, with QEMU's options `more` too."""
         accel = os.environ.get("RACH2_QEMU_ACCEL") or (
             "kvm" if os.access("/dev/kvm", os.W_OK) else "tcg")
         self.qemu = guest_limit.start(
@@ -270,7 +272,7 @@ class Machine:
              "-cpu", "host" if accel == "kvm" else "max", "-m", "4G", "-smp", "4",
              *self.kernel(), "-drive", "file=%s,format=qcow2,if=virtio" % self.disk,
              "-nic", self.network(), "-device", "virtio-rng-pci",
-             "-serial", "stdio"],
+             "-serial", "stdio", *more],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.heard = time.monotonic()
         threading.Thread(target=self.listen, args=(self.qemu,), daemon=True).start()
@@ -777,10 +779,14 @@ def case_nocache(m):
 
 
 def case_memory(m):
-    """A root in memory starts every unit and stops each at a restart, as the
-    root image does, forgets at each boot what the configuration does not
-    declare, and keeps what it declares and what it asks to keep, the machine
-    ID and the time zone among it, which both kinds of root share."""
+    """A root in memory starts every unit, and stops each at a restart but the
+    mounts of the image and its volume, which systemd's last stage closes. It
+    forgets at each boot what the configuration does not declare, and keeps what
+    it declares and what it asks to keep, the machine ID and the time zone among
+    it, which both kinds of root share."""
+    # Linux refuses these two unmounts too: the loop device of the image has its
+    # file open on the volume, and the volume is mounted on the image.
+    held = ("image-data.mount", "image.mount")
 
     def holds(path, want, when):
         """Fail unless the file `path` says `want`, and nothing else."""
@@ -794,6 +800,17 @@ def case_memory(m):
         if said != want:
             raise Failed("%s: the root is %s and not %s" % (when, said, want))
 
+    def boot():
+        """Return the ID of the running boot, as journalctl takes it."""
+        return m.reply("tr -d - < /proc/sys/kernel/random/boot_id")
+
+    def failed(before, want, when):
+        """Fail unless the units that the boot `before` could not start or stop
+        are those of `want`."""
+        said = m.reply(JOBS_FAILED % before).split()
+        if sorted(said) != sorted(("umount.target", *want)):
+            raise Failed("%s: the jobs that failed, and umount.target: %s" % (when, said))
+
     m.install()
     m.zone(ZONE_SAID)
     m.do("mkdir -p /var/lib/rach2-test; echo image > /var/lib/rach2-test/image")
@@ -802,12 +819,17 @@ def case_memory(m):
     if not re.fullmatch("[0-9a-f]{32}", machine_id):
         raise Failed("g1's machine ID is '%s'" % machine_id)
     m.switch("g4")
-    m.reboot()
-    m.expect("nix-init: root in memory, size=1G; the image is at /image", UNIT_FAILED)
+    last = boot()
+    m.off()
+    # The restart out of g4 ends this QEMU, so that the disk can be read there.
+    m.start("-no-reboot")
+    m.expect("nix-init: root in memory, size=1G; the image is at /image")
     if m.up() != "g4":
         raise Failed("the candidate did not start")
     m.login()
     m.checked()
+    failed(last, (), "g1")
+    last = boot()
     m.status(running="g4", fallback="g1")
     m.do(RUNNING)
     root("tmpfs", "g4")
@@ -825,10 +847,15 @@ def case_memory(m):
     if "Read-only" not in m.do("touch /nix/store/x 2>&1", None):
         raise Failed("the store is writable")
     m.reboot()
-    if m.up(UNIT_FAILED) != "g4":
+    m.ended()
+    clean(m)
+    m.start()
+    if m.up() != "g4":
         raise Failed("g4 did not stay")
     m.login()
     m.checked()
+    failed(last, held, "g4")
+    last = boot()
     m.do(RUNNING)
     root("tmpfs", "g4 again")
     m.status(running="g4", fallback="g1")
@@ -843,10 +870,11 @@ def case_memory(m):
     m.zone("/etc/zoneinfo/Asia/Kolkata\n+0530")
     m.do("rach2-generation rollback")
     m.reboot()
-    if m.up(UNIT_FAILED) != "g1":
+    if m.up() != "g1":
         raise Failed("the rollback did not start g1")
     m.login()
     m.checked()
+    failed(last, held, "g4 again")
     root("ext2/ext3", "the rollback")
     holds("/var/lib/rach2-test/kept", "kept", "the rollback")
     holds("/etc/machine-id", machine_id, "the rollback")
@@ -1058,7 +1086,8 @@ def case_replay(m):
 
 
 def clean(m):
-    """Fail unless e2fsck finds nothing to mend on the disk's three volumes."""
+    """Fail unless e2fsck finds nothing to mend on the disk's three volumes and
+    none has a journal to replay, which `e2fsck -n` passes over."""
     disk, image = os.path.join(m.work, "disk"), os.path.join(m.work, "image")
     run("qemu-img", "convert", "-O", "raw", m.disk, disk)
     data = re.search(r"(?m)^\S+disk5 : start= *(\d+)", run("sfdisk", "-d", disk))
@@ -1066,6 +1095,8 @@ def clean(m):
     run("debugfs", "-R", "dump %s %s" % (IMAGE, image), data)
     for volume in ("%s?offset=%d" % (disk, metal_root(disk)), data, image):
         run("e2fsck", "-fn", volume)
+        if "needs_recovery" in run("debugfs", "-R", "show_super_stats -h", volume):
+            raise Failed("a journal to replay on " + volume)
     os.unlink(disk)
     os.unlink(image)
 
