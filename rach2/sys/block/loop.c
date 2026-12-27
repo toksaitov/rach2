@@ -62,8 +62,10 @@
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
 #include "../lib/spinlock.h"
+#include "../mm/pressure.h"
 #include "../mm/usercopy.h"
 #include "../proc/process.h"
+#include "../proc/refusal.h"
 #include "../proc/sched.h"
 #include "../proc/work.h"
 
@@ -268,7 +270,9 @@ static void loop_end(struct loop_device *loop, const struct loop_file *f, int wr
  * transfer's write there, a write into a hole of the file may take the blocks
  * that file system reserves, whoever the caller is (`ext2_may_use_reserved`),
  * and the name cache's deferred puts are not run by the write's unlock of the
- * file (`dcache_drain`).
+ * file (`dcache_drain`). The marks the caller's own call has of a refusal of
+ * memory are kept in `*was`, and the transfer begins with none, by which
+ * `loop_memory_wait` knows a refusal of its own.
  *
  * The transfer runs in whatever thread reached the device: one that writes
  * back the cache of the file system on the device as it dies, from its exit
@@ -279,19 +283,60 @@ static void loop_end(struct loop_device *loop, const struct loop_file *f, int wr
  * failed write of the device, which the file system above it records and
  * answers by going read-only.
  */
-static void loop_fs_enter(void)
+static void loop_fs_enter(struct call_marks *was)
 {
+    call_marks_keep(was);
     if (current_proc) {
         current_proc->device_io++;
+        refusals_forget();
     }
 }
 
-/** End what `loop_fs_enter` began. */
-static void loop_fs_exit(void)
+/** End what `loop_fs_enter` began with `was`. */
+static void loop_fs_exit(const struct call_marks *was)
 {
     if (current_proc) {
         current_proc->device_io--;
+        current_proc->limit_past = LIMIT_NONE;
     }
+    call_marks_put(was);
+}
+
+/**
+ * Whether a transfer of `loop` that ended with -ENOMEM asks the file system the
+ * file is on again: 1 once it has waited for reclaim, however often it asks,
+ * since the file system on the device takes a failed write for one of a medium
+ * that is lost, and stops or gives up the data. Linux's worker runs with
+ * PF_MEMALLOC_NOIO (`loop_process_work`, drivers/block/loop.c), under which the
+ * allocator asks without end for the few pages such a write needs
+ * (`out_of_memory`, mm/oom_kill.c).
+ *
+ * The wait is that of a call that was refused (`mem_call_wait`), which ends for
+ * a caller that is dying; the transfer then asks at each tick. At the limit of
+ * the caller's memory group it goes on past the limit once the group has
+ * nothing to give back (`mem_limit_room`). The locks of the file system above
+ * stay held, as those of a caller of `ext2_memory_wait` do, and the file's own
+ * is free.
+ *
+ * 0 when the kernel refused nothing, so that the error is another's, as one
+ * that a FUSE daemon answers; for a run of pages longer than anybody waits for
+ * (`mem_heap_refused`), once the medium has gone, and where no thread can
+ * sleep. A swapoff's requests leave no mark (`swapoff`), and it waits too.
+ */
+static int loop_memory_wait(const struct loop_device *loop)
+{
+    process_t *p = current_proc;
+    uint64_t since = 0;
+
+    if (!p || !(p->call_refused || p->swapoff) || !kirq_enabled() || !sched_is_enabled() ||
+        (loop->dev.flags & BLOCK_GONE)) {
+        return 0;
+    }
+    if (p->reclaiming || (!mem_limit_room() && !mem_call_wait(&since))) {
+        mem_reclaim_turn();
+    }
+    refusals_forget();
+    return 1;
 }
 
 /**
@@ -310,9 +355,11 @@ static int loop_count_ok(uint32_t count)
 }
 
 /**
- * Read whole sectors from the file through the file system it is on.
+ * Read whole sectors from the file through the file system it is on, which is
+ * asked for the rest after a part, and again for what it found no memory for
+ * (`loop_memory_wait`).
  *
- * A short answer is a device error, `-EIO`: the file's length fixed the
+ * Any other short answer is a device error, `-EIO`: the file's length fixed the
  * sector count at the attachment and nothing may change it while it is
  * attached, so a transfer that does not move every byte means the file is not
  * what it was. The same holds for `loop_write`.
@@ -321,19 +368,25 @@ static int loop_read(block_device_t *device, uint64_t lba, uint32_t count, void 
 {
     struct loop_device *loop = loop_of(device);
     uint32_t bytes = count * BLOCK_SECTOR_SIZE;
+    uint32_t done = 0;
+    struct call_marks was;
     struct loop_file f;
     int32_t got;
 
     if (!loop_count_ok(count) || loop_begin(loop, lba, count, &f) != 0) {
         return -EIO;
     }
-    loop_fs_enter();
-    got = vfs_read(f.mnt, f.handle, buffer, bytes, lba * BLOCK_SECTOR_SIZE);
-    loop_fs_exit();
+    loop_fs_enter(&was);
+    do {
+        got = vfs_read(f.mnt, f.handle, (uint8_t *)buffer + done, bytes - done,
+                       lba * BLOCK_SECTOR_SIZE + done);
+        done += got > 0 ? (uint32_t)got : 0;
+    } while (done < bytes && (got > 0 || (got == -ENOMEM && loop_memory_wait(loop))));
+    loop_fs_exit(&was);
     loop_end(loop, &f, 0, 0);
-    if (got < 0 || (uint32_t)got != bytes) {
-        klog(KLOG_WARN, "loop", "read: loop%d: sector %u: short by %d", loop->index, (uint32_t)lba,
-             (int)(bytes - (got < 0 ? 0 : (uint32_t)got)));
+    if (done != bytes) {
+        klog(KLOG_WARN, "loop", "read: loop%d: sector %u: short by %u: %d", loop->index,
+             (uint32_t)lba, bytes - done, (int)got);
         return -EIO;
     }
     return 0;
@@ -359,9 +412,52 @@ static int loop_sync_file(struct vfs_mount *mnt, void *node, void *handle, uint6
     return vfs_sync_told(rc, kept);
 }
 
+/** `loop_sync_file` of the file `f` of a transfer of `loop`, asked again while
+ * it finds no memory (`loop_memory_wait`), with no lock of the file held. */
+static int loop_sync(struct loop_device *loop, const struct loop_file *f,
+                     int (*sync)(struct vfs_mount *mnt, void *handle, uint32_t *seen))
+{
+    int rc;
+
+    do {
+        rc = loop_sync_file(f->mnt, f->node, f->handle, f->ino, &loop->seen, sync);
+    } while (rc == -ENOMEM && loop_memory_wait(loop));
+    return rc;
+}
+
+/**
+ * Write the `bytes` at `buffer` into the file `f` of a transfer of `loop` from
+ * `at` on, and into the pages that mappings have of it: how many are written,
+ * with the last answer of the file system in `*err`, which is asked for the
+ * rest after a part, and again for what it found no memory for
+ * (`loop_memory_wait`), with the file's lock let go meanwhile.
+ */
+static uint32_t loop_write_bytes(const struct loop_device *loop, const struct loop_file *f,
+                                 const uint8_t *buffer, uint32_t bytes, uint64_t at, int32_t *err)
+{
+    struct vfs_ref file;
+    uint32_t done = 0;
+    int32_t rc;
+
+    file.mnt = f->mnt;
+    file.node = f->node;
+    do {
+        vfs_node_lock(&file);
+        rc = vfs_write(f->mnt, f->handle, buffer + done, bytes - done, at + done);
+        if (rc > 0) {
+            filemap_disk_written(f->mnt, f->ino, at + done, buffer + done, (uint32_t)rc);
+            done += (uint32_t)rc;
+        }
+        vfs_node_unlock(&file);
+    } while (done < bytes && (rc > 0 || (rc == -ENOMEM && loop_memory_wait(loop))));
+    *err = rc;
+    return done;
+}
+
 /**
  * Write whole sectors into the file: 0; `-EROFS` on a read-only attachment, or
- * `-EIO` for a short write or a failed sync. On a mount with `sync`
+ * `-EIO` for a short write or a failed sync, neither of which is one for want
+ * of memory (`loop_write_bytes`, `loop_sync`). On a mount with `sync`
  * (`vfs_write_syncs`) the write ends with the file's fdatasync, as Linux's
  * worker's does in `generic_write_sync` (include/linux/fs.h), and otherwise the
  * bytes are on the medium after the next flush. The device stays marked
@@ -373,10 +469,10 @@ static int loop_sync_file(struct vfs_mount *mnt, void *node, void *handle, uint6
 static int loop_write(block_device_t *device, uint64_t lba, uint32_t count, const void *buffer)
 {
     struct loop_device *loop = loop_of(device);
-    uint32_t bytes = count * BLOCK_SECTOR_SIZE;
+    uint32_t bytes = count * BLOCK_SECTOR_SIZE, wrote;
+    struct call_marks was;
     struct loop_file f;
-    struct vfs_ref file;
-    int32_t wrote;
+    int32_t err;
     int synced = 0;
 
     if (!loop_count_ok(count) || loop_begin(loop, lba, count, &f) != 0) {
@@ -386,26 +482,19 @@ static int loop_write(block_device_t *device, uint64_t lba, uint32_t count, cons
         loop_end(loop, &f, 0, 0);
         return -EROFS;
     }
-    loop_fs_enter();
-    file.mnt = f.mnt;
-    file.node = f.node;
-    vfs_node_lock(&file);
-    wrote = vfs_write(f.mnt, f.handle, buffer, bytes, lba * BLOCK_SECTOR_SIZE);
-    if (wrote > 0) {
-        filemap_disk_written(f.mnt, f.ino, lba * BLOCK_SECTOR_SIZE, buffer, (uint32_t)wrote);
-    }
-    vfs_node_unlock(&file);
+    loop_fs_enter(&was);
+    wrote = loop_write_bytes(loop, &f, buffer, bytes, lba * BLOCK_SECTOR_SIZE, &err);
     if (wrote > 0 && vfs_write_syncs(f.mnt, f.handle)) {
-        synced = loop_sync_file(f.mnt, f.node, f.handle, f.ino, &loop->seen, vfs_fdatasync);
+        synced = loop_sync(loop, &f, vfs_fdatasync);
     }
-    if ((wrote < 0 || (uint32_t)wrote != bytes) && vfs_write_waits(f.mnt)) {
+    if (wrote != bytes && vfs_write_waits(f.mnt)) {
         (void)vfs_node_err_check(f.mnt, f.node, f.ino, &loop->seen.file);
     }
-    loop_fs_exit();
+    loop_fs_exit(&was);
     loop_end(loop, &f, 1, 0);
-    if (wrote < 0 || (uint32_t)wrote != bytes) {
-        klog(KLOG_WARN, "loop", "write: loop%d: sector %u: short by %d", loop->index, (uint32_t)lba,
-             (int)(bytes - (wrote < 0 ? 0 : (uint32_t)wrote)));
+    if (wrote != bytes) {
+        klog(KLOG_WARN, "loop", "write: loop%d: sector %u: short by %u: %d", loop->index,
+             (uint32_t)lba, bytes - wrote, (int)err);
         return -EIO;
     }
     if (synced != 0) {
@@ -419,11 +508,13 @@ static int loop_write(block_device_t *device, uint64_t lba, uint32_t count, cons
 /**
  * Sync the file, in the call; `request` is always NULL for this device. The
  * device is marked flushed only when no write was answered while the sync
- * slept, since the sync may not have covered it.
+ * slept, since the sync may not have covered it. A sync that finds no memory is
+ * asked again (`loop_sync`).
  */
 static int loop_flush(block_device_t *device, struct block_request *request)
 {
     struct loop_device *loop = loop_of(device);
+    struct call_marks was;
     struct loop_file f;
     int rc;
 
@@ -431,9 +522,9 @@ static int loop_flush(block_device_t *device, struct block_request *request)
     if (loop_begin(loop, 0, 0, &f) != 0) {
         return -EIO;
     }
-    loop_fs_enter();
-    rc = loop_sync_file(f.mnt, f.node, f.handle, f.ino, &loop->seen, vfs_fsync);
-    loop_fs_exit();
+    loop_fs_enter(&was);
+    rc = loop_sync(loop, &f, vfs_fsync);
+    loop_fs_exit(&was);
     loop_end(loop, &f, 0, rc == 0);
     return rc == 0 ? 0 : -EIO;
 }

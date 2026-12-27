@@ -393,6 +393,13 @@ static int stock_charge(struct memcg_stock *s, struct memcg *m, uint32_t pages)
     return 1;
 }
 
+/** Whether the calling thread's charges go past a limit that refuses them, as
+ * those of a loop device's transfer do that `mem_limit_room` let past. */
+static int past_limit(void)
+{
+    return current_proc->limit_past == LIMIT_PASS;
+}
+
 /**
  * `charge` of mem_charge_ops (pressure.h). A charge that the processor's
  * stock and the thread's own batch (`high_batch`) both cover takes no lock
@@ -443,7 +450,7 @@ static int mc_charge(uint32_t pages)
     flags = spin_lock_irqsave(&memcg_lock);
     m = charged_rec();
     over = over_limit(m, pages);
-    if (over) {
+    if (over && !past_limit()) {
         event(over, EV_MAX);
         id = -1;
     } else {
@@ -501,6 +508,7 @@ static int mc_charge_swapin(int id)
 
     flags = spin_lock_irqsave(&memcg_lock);
     m = rec_at(id);
+    forced = forced || (m && over_limit(m, 1) && past_limit());
     if (m && forced) {
         add(m, 1);
     }

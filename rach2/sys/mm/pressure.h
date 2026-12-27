@@ -92,6 +92,11 @@
 #define CALL_KIND        3u
 #define CALL_ERRNO_SHIFT 2
 
+/* What a memory.max is to the thread's frames (`limit_past` in its record). */
+#define LIMIT_NONE    0u
+#define LIMIT_REFUSED 1u /* one refused it a frame */
+#define LIMIT_PASS    2u /* they are charged past one that refuses them */
+
 struct process;
 struct mm;
 
@@ -199,7 +204,13 @@ int mem_core_wait(uint64_t *since);
  * page for the file cache, give pages back when it is at its memory.max: 1
  * when it has room now, and the caller asks again, 0 when it is not at its
  * limit or had none to give, after which a victim inside it may have been
- * ended. With no spinlock held. May sleep. */
+ * ended. A loop device's transfer (`device_io`) that the limit refused has 1
+ * then too, and its frames to its end are charged past the limit: its caller
+ * holds locks that the victim may wait for, may be the victim, or may be in a
+ * group of which nobody may be ended, and the write is not to fail. Linux
+ * charges the worker's page to the caller's group as well, and waits for the
+ * victim's end.
+ * With no spinlock held. May sleep. */
 int mem_limit_room(void);
 
 /** `mem_call_wait` for a user page that a call's pre-fault was refused a frame

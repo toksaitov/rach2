@@ -3719,6 +3719,7 @@ int mem_charge(uint32_t pages)
     id = charge_ops ? charge_ops->charge(pages) : 0;
     if (id < 0 && pages == 1u) {
         current_proc->limit_group = 0;
+        current_proc->limit_past = LIMIT_REFUSED;
         call_refused(); /* a huge page's place is taken by small ones */
     }
     return id;
@@ -3734,6 +3735,7 @@ int mem_charge_swapin(int id)
     rc = charge_ops->charge_swapin(id);
     if (rc < 0) {
         current_proc->limit_group = id;
+        current_proc->limit_past = LIMIT_REFUSED;
         call_refused();
     }
     return rc;
@@ -3995,8 +3997,18 @@ void mem_fault_end(void)
 
 int mem_limit_room(void)
 {
-    return charge_ops && current_proc && !proc_is_kthread(current_proc) &&
-           charge_ops->oom(limit_group_take(), 1, NULL, 0) == MEM_LIMIT_ROOM;
+    process_t *p = current_proc;
+    int rc;
+
+    if (!charge_ops || !p || proc_is_kthread(p)) {
+        return 0;
+    }
+    rc = charge_ops->oom(limit_group_take(), 1, NULL, 0);
+    if (rc == MEM_LIMIT_WAIT && p->device_io != 0 && p->limit_past == LIMIT_REFUSED) {
+        p->limit_past = LIMIT_PASS;
+        return 1;
+    }
+    return rc == MEM_LIMIT_ROOM;
 }
 
 /* How long a call asks again in all (`ask_over`): twice what the choice of a

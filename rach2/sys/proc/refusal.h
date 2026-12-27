@@ -76,7 +76,7 @@ static __inline__ void call_refused_forget(void)
 /* The marks of a thread, kept around work that runs on its stack and is not
  * its call's, as the delivery of the loopback backlog. */
 struct call_marks {
-    uint32_t refused, heap; /* its `call_refused` and `heap_refused` */
+    uint32_t refused, heap, frame; /* its `call_refused`, `heap_refused` and `frame_refused` */
 };
 
 /** Keep the current thread's marks in `*was`. */
@@ -84,6 +84,7 @@ static __inline__ void call_marks_keep(struct call_marks *was)
 {
     was->refused = current_proc ? current_proc->call_refused : 0;
     was->heap = current_proc ? current_proc->heap_refused : 0;
+    was->frame = current_proc ? current_proc->frame_refused : 0;
 }
 
 /** Put back the marks that `call_marks_keep` kept in `*was`. */
@@ -92,6 +93,7 @@ static __inline__ void call_marks_put(const struct call_marks *was)
     if (current_proc) {
         current_proc->call_refused = was->refused;
         current_proc->heap_refused = was->heap;
+        current_proc->frame_refused = was->frame;
     }
 }
 

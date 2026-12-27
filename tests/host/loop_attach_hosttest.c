@@ -335,6 +335,64 @@ static void run_hook(void (**hook)(void))
     }
 }
 
+/* The reads or writes of the file, and the syncs of it, that find no memory
+   before one does, and whether the kernel says that it refused some, and not a
+   daemon of FUSE; the bytes one call moves at most, or 0 for all. */
+static int refusals, sync_refusals, unmarked;
+static uint32_t piece;
+/* The waits for memory a transfer made, those of a caller that is dying, which
+   end at once (`dying`), and the ticks it slept then. What runs in a wait. */
+static int memory_waits, dying, turns;
+static void (*in_wait)(void);
+
+/** Whether a call that `*left` refusals await finds no memory. */
+static int refused(int *left)
+{
+    if (*left == 0) {
+        return 0;
+    }
+    (*left)--;
+    thread.call_refused = unmarked ? 0 : CALL_REFUSED;
+    return 1;
+}
+
+/** The wait of a call that was refused memory, made with no lock of the file
+ * held, and inside a transfer. */
+int mem_call_wait(uint64_t *since)
+{
+    (void)since;
+    check(depth == 0 && thread.device_io == 1,
+          "a transfer waits for memory with the file's lock let "
+          "go");
+    memory_waits++;
+    run_hook(&in_wait);
+    return !dying;
+}
+
+/** No memory group of the model is at a limit. */
+int mem_limit_room(void)
+{
+    return 0;
+}
+
+/** Count a tick's sleep. */
+void mem_reclaim_turn(void)
+{
+    turns++;
+}
+
+/** Interrupts are on, and threads sleep in this model. */
+int kirq_enabled(void)
+{
+    return 1;
+}
+
+/** `kirq_enabled`. */
+int sched_is_enabled(void)
+{
+    return 1;
+}
+
 /* The mount that has the bytes of the file, when the file's own is an
    overlay's, or NULL. */
 static struct vfs_mount *behind;
@@ -355,6 +413,10 @@ int32_t vfs_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count,
 {
     (void)mnt;
     run_hook(&in_read);
+    count = piece && count > piece ? piece : count;
+    if (offset != 0 && refused(&refusals)) {
+        return -ENOMEM;
+    }
     return krffs_read_at(krffs_root_region(), ((struct file_record *)handle)->at, buf, count,
                          (uint32_t)offset);
 }
@@ -370,6 +432,10 @@ int32_t vfs_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t
     if (write_refused) {
         file_errors++;
         return -EIO;
+    }
+    count = piece && count > piece ? piece : count;
+    if (offset != 0 && refused(&refusals)) {
+        return -ENOMEM;
     }
     return krffs_write_at(krffs_root_region(), &f->at, buf, count, (uint32_t)offset);
 }
@@ -392,7 +458,7 @@ int vfs_fsync(struct vfs_mount *mnt, void *handle, uint32_t *seen)
         mapped = 1;
     }
     run_hook(&in_sync);
-    return sync_error;
+    return refused(&sync_refusals) ? -ENOMEM : sync_error;
 }
 
 /* The file is on a mount with `sync`, and the fdatasyncs it was asked for. */
@@ -415,7 +481,7 @@ int vfs_fdatasync(struct vfs_mount *mnt, void *handle, uint32_t *seen)
     (void)seen;
     check(depth == 0, "the file is synced with its lock let go");
     data_syncs++;
-    return sync_error;
+    return refused(&sync_refusals) ? -ENOMEM : sync_error;
 }
 
 /** Report whether a shared mapping has the file's pages in memory. */
@@ -596,8 +662,10 @@ static void reset(void)
     file_errors = file_reported = 0;
     mount_syncs = data_syncs = 0;
     write_refused = write_waits = 0;
+    refusals = sync_refusals = unmarked = memory_waits = dying = turns = 0;
+    piece = 0;
     behind = NULL;
-    waiting = in_read = in_sync = in_farewell = NULL;
+    waiting = in_read = in_sync = in_farewell = in_wait = NULL;
     works_pass();
 }
 
@@ -870,6 +938,83 @@ static void sync_mount_row(void)
           "sync mount: the write after it is answered");
     check(loop_detach(0) == 0 && !depth && !opened && !refs && !active,
           "sync mount: the attachment detaches whole");
+}
+
+/** Model a medium that is pulled while a transfer waits for memory. */
+static void medium_goes(void)
+{
+    loops[0].dev.flags |= BLOCK_GONE;
+}
+
+/** The image of 4 KiB attached for a row of a want of memory, `why`, whose
+ * calls move 1 KiB at a time. */
+static block_device_t *memory_loop(const char *why)
+{
+    reset();
+    check(vfs_write(&mount, image_file, payload, sizeof(payload), 0) == sizeof(payload) &&
+              loop_attach(0, "/image", 1) == 0,
+          why);
+    piece = 1024;
+    return loop_attached_at(0);
+}
+
+/** A transfer that finds no memory waits and goes on where it was, in the read,
+ * the write and either sync, with the marks of its caller's call as they were.
+ */
+static void memory_row(void)
+{
+    static uint8_t out[4096], in[4096];
+    block_device_t *loop = memory_loop("memory: the image attaches");
+    uint32_t i;
+
+    for (i = 0; i < sizeof(out); i++) {
+        out[i] = (uint8_t)(i + (i >> 8));
+    }
+    thread.call_refused = CALL_PAGE;
+    thread.heap_refused = 3;
+    thread.frame_refused = 1;
+    refusals = 3;
+    check(loop->write(loop, 0, 8, out) == 0 && memory_waits == 3 && refusals == 0,
+          "memory: a write asks again for what it found no memory for");
+    refusals = 2;
+    check(loop->read(loop, 0, 8, in) == 0 && memory_waits == 5 && memcmp(in, out, sizeof(in)) == 0,
+          "memory: a read does too, and finds every byte of the write");
+    sync_refusals = 2;
+    check(loop->flush(loop, NULL) == 0 && memory_waits == 7 && !loop->unflushed,
+          "memory: so does a flush");
+    mount_syncs = sync_refusals = 1;
+    check(loop->write(loop, 0, 1, out) == 0 && memory_waits == 8 && data_syncs == 2,
+          "memory: and the sync of a write on a mount with sync");
+    check(thread.call_refused == CALL_PAGE && thread.heap_refused == 3 &&
+              thread.frame_refused == 1 && thread.device_io == 0 && turns == 0,
+          "memory: the marks of the caller's own call stay");
+    thread.call_refused = thread.heap_refused = thread.frame_refused = 0;
+    check(loop_detach(0) == 0 && !opened && !refs, "memory: the attachment detaches whole");
+}
+
+/** The write of a caller that is dying waits a tick each time and is made. An
+ * ENOMEM that no refusal of the kernel's stands for, and one of a medium that
+ * is gone, is an error. */
+static void memory_end_row(void)
+{
+    static uint8_t out[4096];
+    block_device_t *loop = memory_loop("memory's end: the image attaches");
+
+    dying = 1;
+    refusals = 2;
+    check(loop->write(loop, 0, 8, out) == 0 && turns == 2,
+          "memory's end: the write of a caller that is dying is made");
+    memory_waits = 0;
+    unmarked = refusals = 1;
+    check(loop->write(loop, 0, 8, out) == -EIO && memory_waits == 0,
+          "memory's end: another's ENOMEM is an error at once");
+    unmarked = 0;
+    refusals = 100;
+    in_wait = medium_goes;
+    check(loop->write(loop, 0, 8, out) == -EIO && memory_waits == 1,
+          "memory's end: the wait ends with the medium");
+    loops[0].dev.flags &= ~BLOCK_GONE;
+    check(loop_detach(0) == 0 && !opened && !refs, "memory's end: the attachment detaches whole");
 }
 
 /** A device over a file whose syncs have come to fail, as those of a volume
@@ -1192,9 +1337,10 @@ int copy_to_user(void __user *dst, const void *src, size_t n)
 }
 
 /** Run the relocation row, the phase and nested rows, the moved path's
- *  row, the error rows, the flush's, the sync mount's, the failed file's, the
- *  three of a held block, the two of a gone medium under a mount, the overlay's
- *  and the open node's, and return 1 when any check failed. */
+ *  row, the error rows, the flush's, the sync mount's, those of a want of
+ *  memory, the failed file's, the three of a held block, the two of a gone
+ *  medium under a mount, the overlay's and the open node's, and return 1 when
+ *  any check failed. */
 int main(void)
 {
     relocation_row();
@@ -1205,6 +1351,8 @@ int main(void)
     flush_row();
     refused_write_row();
     sync_mount_row();
+    memory_row();
+    memory_end_row();
     failed_file_row();
     held_gone_row();
     held_detach_row();

@@ -254,6 +254,12 @@ int fuse_backing_behind(const struct vfs_mount **mnt, void **handle)
     return 0;
 }
 
+/** No row's thread sleeps. */
+int sched_is_enabled(void)
+{
+    return 0;
+}
+
 /** No row advises a read: nothing to queue. */
 void filecache_willneed(struct open_file *ofd, uint64_t offset, uint64_t len)
 {

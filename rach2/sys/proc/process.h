@@ -610,6 +610,11 @@ struct process {
      * from swap, when it was the last refusal (`mem_charge_swapin`), else 0:
      * the calling thread need not be in it. */
     int limit_group;
+    /* LIMIT_REFUSED once a memory.max has refused the thread a frame, and
+     * LIMIT_PASS while its frames are charged past the limit, for the rest of a
+     * loop device's transfer whose group had nothing to give back
+     * (`mem_limit_room`); LIMIT_NONE otherwise. */
+    uint32_t limit_past;
     /* The refusals at a memory.max in a row, each with room made after it,
      * whose faults found the registers that `refused_regs` sums: those of one
      * instruction, or one access of the kernel's, that has not come to its end
