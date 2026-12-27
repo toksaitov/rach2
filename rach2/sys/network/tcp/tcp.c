@@ -1682,8 +1682,9 @@ static int tcp_sent_grow(struct tcb *tcb)
 }
 
 /**
- * Whether bytes `tcb` sends now for the first time can be noted in its send
- * history at this tick, with a run left free after them for the FIN: when
+ * Whether bytes `tcb` sends now, at `us` on the microsecond clock, for the
+ * first time can be noted in its send history at this tick, with a run
+ * left free after them for the FIN: when
  * they join the newest run, sent this tick, or a run of their own leaves
  * one free, the history growing for it when it would not
  * (`tcp_sent_grow`). Linux stamps each segment it sends, so no byte's
@@ -1691,29 +1692,31 @@ static int tcp_sent_grow(struct tcb *tcb)
  * no, and the next tick sends it (`tcp_owe`). The FIN, the last byte a
  * connection sends, always finds its run.
  */
-static int tcp_sent_room(struct tcb *tcb)
+static int tcp_sent_room(struct tcb *tcb, uint32_t us)
 {
     uint32_t n = tcb->sent_runs;
     uint32_t cap = tcb->sent_more ? tcb->sent_cap : TCP_SENT_RUNS;
 
     if (n > 0 && tcp_sent(tcb)[n - 1].tick == tcp_stamp() &&
-        timer_now_us() - tcp_sent(tcb)[n - 1].us < TCP_SENT_RUN_US) {
+        us - tcp_sent(tcb)[n - 1].us < TCP_SENT_RUN_US) {
         return 1;
     }
     return n + 1 < cap || tcp_sent_grow(tcb);
 }
 
 /**
- * Note that the bytes of `tcb` before `end` went out this tick for the first
- * time, in its send history: they join the newest run when it was sent this
- * tick and no more than TCP_SENT_RUN_US ago, and otherwise start a run of
- * their own, which `tcp_sent_room` has kept free; where it kept none, since
- * the microseconds passed between its look and this, they join the newest
- * run of the tick all the same.
+ * Note that the bytes of `tcb` before `end` went out this tick, at `us` on
+ * the microsecond clock, for the first time, in its send history: they
+ * join the newest run when it was sent this tick and no more than
+ * TCP_SENT_RUN_US before, and otherwise start a run of their own, which
+ * `tcp_sent_room` has kept free; the FIN, for which it was not asked,
+ * joins the newest run of the tick when no other is free. One output
+ * reads the clock once for all it sends, so that a segment costs no
+ * reading of its own.
  */
-static void tcp_sent_note(struct tcb *tcb, uint32_t end)
+static void tcp_sent_note(struct tcb *tcb, uint32_t end, uint32_t us)
 {
-    uint32_t stamp = tcp_stamp(), us = timer_now_us();
+    uint32_t stamp = tcp_stamp();
     uint32_t n = tcb->sent_runs;
     uint32_t cap = tcb->sent_more ? tcb->sent_cap : TCP_SENT_RUNS;
     struct tcp_sent_run *run = tcp_sent(tcb);
@@ -1797,7 +1800,7 @@ static void tcp_send_flags(struct tcb *tcb, uint8_t flags)
         tcb->snd_nxt++;
     if (flags & TCP_FIN) {
         tcb->snd_nxt++;
-        tcp_sent_note(tcb, tcb->snd_nxt);
+        tcp_sent_note(tcb, tcb->snd_nxt, timer_now_us());
     }
 }
 
@@ -2160,7 +2163,9 @@ static uint16_t tcp_data_header(struct tcb *tcb, uint32_t seq)
 static int tcp_output(struct tcb *tcb)
 {
     uint32_t avail, in_flight, window, usable, send_len, probe, most, from = tcb->send_head;
+    uint32_t us = 0;
     uint16_t seg_len;
+    int timed = 0;
 
     tcp_mss_clamp(tcb);
     for (;;) {
@@ -2199,7 +2204,11 @@ static int tcp_output(struct tcb *tcb)
             tcp_arm_zwp(tcb);
             return 0;
         }
-        if (!tcp_sent_room(tcb)) {
+        if (!timed) {
+            us = timer_now_us();
+            timed = 1;
+        }
+        if (!tcp_sent_room(tcb, us)) {
             tcp_owe(tcb);
             return 0;
         }
@@ -2226,7 +2235,7 @@ static int tcp_output(struct tcb *tcb)
 
         tcb->send_head += send_len;
         tcb->snd_nxt += send_len;
-        tcp_sent_note(tcb, tcb->snd_nxt);
+        tcp_sent_note(tcb, tcb->snd_nxt, us);
         tcb->cork_due = 0;
         if (send_len < tcb->snd_mss) {
             tcb->snd_sml = tcb->snd_nxt; /* tcp_minshall_update */
@@ -2237,7 +2246,7 @@ static int tcp_output(struct tcb *tcb)
         }
         if (tcb->rtt_start == 0 && !tcb->recovering) {
             tcb->rtt_start = TCP_NOW() + 1;
-            tcb->rtt_start_us = timer_now_us();
+            tcb->rtt_start_us = us;
             tcb->rtt_seq = tcb->snd_nxt;
         }
     }
@@ -2922,16 +2931,22 @@ static void tcp_rack_span(struct tcb *tcb, const struct tcp_sack_was *was, uint3
  * tells neither, since which send was delivered is not known: all of it
  * in a recovery without ranges or after a timeout, and the holes below
  * `retx_nxt` in one with them. Ranges that are not all the peer reported
- * (`sack_stale`) tell no order.
+ * (`sack_stale`) tell no order. The microsecond clock is read here once
+ * for the acknowledgement (`ack_us`), and `tcp_rack_detect` judges by the
+ * same reading.
  */
 static void tcp_rack_delivered(struct tcb *tcb, const struct tcp_sack_was *was, uint32_t una,
                                const struct tcp_seg *seg)
 {
     struct tcp_late order;
-    uint32_t now = timer_now_us();
+    uint32_t now;
     uint8_t i;
 
-    if (!tcb->sack_ok || (tcb->recovering && !tcb->sack_recovery)) {
+    if (!tcb->sack_ok) {
+        return;
+    }
+    now = tcb->ack_us = timer_now_us();
+    if (tcb->recovering && !tcb->sack_recovery) {
         return;
     }
     order.late = 0;
@@ -3017,7 +3032,7 @@ static int tcp_rack_detect(struct tcb *tcb, int timer)
         tcb->reo_due = 0;
         return 0;
     }
-    now = timer_now_us();
+    now = timer ? timer_now_us() : tcb->ack_us;
     reo_wnd = tcp_reo_wnd(tcb);
     high = tcb->sack_end[tcb->sack_count - 1];
     from = tcb->sack_recovery ? tcp_lost_end(tcb) : tcb->snd_una;
@@ -6849,7 +6864,7 @@ static void tcp_rx_ack(struct tcb *tcb, const struct tcp_seg *seg, uint16_t payl
     tcp_sack_was(tcb, &was);
     twice = tcp_dsack_take(tcb, data, seg->hdr_len, ack_num);
     news = tcp_sack_take(tcb, data, seg->hdr_len, advances ? ack_num : tcb->snd_una);
-    if (advances || news) {
+    if (advances || news || twice) {
         tcp_rack_delivered(tcb, &was, advances ? ack_num : tcb->snd_una, seg);
     }
     if (advances) {
