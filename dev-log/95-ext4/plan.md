@@ -930,4 +930,6 @@ Another stays too: in a control group at its `memory.max` that may not swap, a p
 
 A difference in the mounts stays, in which no harm was seen: when a tree of mounts is moved inside one mount namespace to a mount that passes its mounts on to the moved one, Linux puts a copy on the moved mount as well, and Rach2 leaves that copy out. It parted 2 of 900 random series of 36 turns.
 
+Differences in the walk of a path stay too, none of which lets a program reach a folder that Linux 6.18 keeps from it, by 22 lines of starts and events that were run on both: `chroot` moves a working folder outside the new root into it, where Linux leaves it outside; after `pivot_root` the mounts are hidden and shown and not moved, so that `getcwd` in the old root is ENOENT; on ext2 to ext4 the `..` of a removed folder is ENOENT once the folder it was in is removed too; a relative path that reaches 4096 bytes once joined to its start is ENAMETOOLONG; `O_TMPFILE` in a removed folder is ENOENT; and a few calls answer another errno than Linux's for a path that both refuse.
+
 Two more are in comments of the kernel alone, `d217aa5248`. What the installed system has open besides, not found by this review, is in the record of the fix-up, [2026-12-23-leftovers.md](../fixups/2026-12-23-leftovers.md).
