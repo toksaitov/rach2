@@ -525,7 +525,7 @@ void pci_disable_bus_master(pci_device_t *dev)
  * longest run of free frames, as on a machine whose memory is fragmented,
  * and `heap_left`, unless it is -1, the allocations that may still succeed.
  * `heap_pages` counts the pages held and `heap_bad` the refused frees. */
-#define POOL_RUNS  80
+#define POOL_RUNS  272
 #define POOL_PAGES 48
 static unsigned char run_pool[POOL_RUNS][4 * 4096] __attribute__((aligned(4096)));
 static unsigned char page_pool[POOL_PAGES][4096] __attribute__((aligned(4096)));
@@ -1071,7 +1071,7 @@ static void arrive_during_drain(void)
 {
     if (model_arrive_during_drain > 0) {
         model_arrive_during_drain--;
-        r8168_rx_ring[model_arrive_slot % R8168_RING_SIZE].opts1 =
+        r8168_rx_ring[model_arrive_slot % R8168_RX_RING].opts1 =
             R8168_DESC_FS | R8168_DESC_LS | (64 + 4);
         model_arrive_slot++;
         model_reg[R8168_INTRSTATUS] =
@@ -1147,7 +1147,7 @@ static void model_tx_drain(void)
 {
     unsigned n;
 
-    for (n = 0; n < R8168_RING_SIZE; n++) {
+    for (n = 0; n < R8168_TX_RING; n++) {
         if (r8168_tx_ring[n].opts1 & R8168_DESC_OWN) {
             r8168_tx_ring[n].opts1 &= ~R8168_DESC_OWN;
         }
@@ -1394,7 +1394,7 @@ void mmio_unmap(uintptr_t va, size_t size)
  *     window;
  *   * transmit: the descriptor contract, and a short frame padded with zeroes.
  *     A chip that never answers the doorbell keeps every descriptor; the
- *     transmit is asynchronous, so the ring takes the first RING_SIZE frames,
+ *     transmit is asynchronous, so the ring takes the first TX_RING frames,
  *     and the frame after them is a counted stall and not a wait without end,
  *     so the machine does not stop because the wire did. The tick rings the
  *     doorbell again while frames are outstanding, which recovers a poll
@@ -1500,15 +1500,20 @@ static void stop_rows(void)
 
 /** The pages the buffers hold: four for each receive buffer and one for
  * each R8168_TX_PER_PAGE transmit buffers. */
-#define BUF_PAGES (R8168_RING_SIZE * R8168_RX_PAGES + R8168_RING_SIZE / R8168_TX_PER_PAGE)
+#define BUF_PAGES (R8168_RX_RING * R8168_RX_PAGES + R8168_TX_RING / R8168_TX_PER_PAGE)
 
 /** Whether no buffer is held and every pointer is clear. */
 static int bufs_none(void)
 {
     unsigned i;
 
-    for (i = 0; i < R8168_RING_SIZE; i++) {
-        if (r8168_rx_buf[i] || r8168_tx_buf[i] || r8168_rx_phys[i] || r8168_tx_phys[i]) {
+    for (i = 0; i < R8168_RX_RING; i++) {
+        if (r8168_rx_buf[i] || r8168_rx_phys[i]) {
+            return 0;
+        }
+    }
+    for (i = 0; i < R8168_TX_RING; i++) {
+        if (r8168_tx_buf[i] || r8168_tx_phys[i]) {
             return 0;
         }
     }
@@ -1543,9 +1548,11 @@ static void check_buffers(void)
     heap_run_max = 4;
     CHECK(rtl8168_init(&model_iface, 0) == NETDEV_UP && heap_pages == BUF_PAGES,
           "buffers: the bring-up needs no run longer than a receive buffer's");
-    for (i = 0; i < R8168_RING_SIZE; i++) {
-        ok = ok && r8168_tx_phys[i] % PAGE_SIZE + R8168_TX_STRIDE <= PAGE_SIZE &&
-             r8168_rx_ring[i].addr_lo == (uint32_t)r8168_rx_phys[i] &&
+    for (i = 0; i < R8168_TX_RING; i++) {
+        ok = ok && r8168_tx_phys[i] % PAGE_SIZE + R8168_TX_STRIDE <= PAGE_SIZE;
+    }
+    for (i = 0; i < R8168_RX_RING; i++) {
+        ok = ok && r8168_rx_ring[i].addr_lo == (uint32_t)r8168_rx_phys[i] &&
              r8168_rx_ring[i].addr_hi == (uint32_t)((uint64_t)r8168_rx_phys[i] >> 32) &&
              r8168_rx_ring[i].addr_hi != 0;
     }
@@ -1579,7 +1586,7 @@ static void check_buffers(void)
     model_reset();
     heap_run_max = 2;
     CHECK(rtl8168_init(&model_iface, 0) == NETDEV_FAILED && bufs_none(),
-          "buffers: no run of four frames: the first transmit page is given back too");
+          "buffers: no run of four frames: the bring-up fails holding none");
     rtl8168_stop(model_iface.dev);
     heap_run_max = 256;
 
@@ -1699,7 +1706,7 @@ static void deferred_rows(void)
     CHECK(r8168_tx_tail == r8168_tx_head && model_net_takes == 0,
           "deferred: transmit completion takes no network lock");
 
-    for (i = 0; i < R8168_RING_SIZE; i++) {
+    for (i = 0; i < R8168_RX_RING; i++) {
         r8168_rx_ring[i].opts1 = R8168_DESC_FS | R8168_DESC_LS | 68;
     }
     r8168_look();
@@ -1781,26 +1788,26 @@ static void message_rows(void)
     rx_hook = 0;
     rx_calls = 0;
     model_net_takes = 0;
-    for (i = 0; i < R8168_RING_SIZE; i++) {
-        r8168_rx_ring[(r8168_rx_cur + i) % R8168_RING_SIZE].opts1 =
+    for (i = 0; i < R8168_RX_RING; i++) {
+        r8168_rx_ring[(r8168_rx_cur + i) % R8168_RX_RING].opts1 =
             R8168_DESC_FS | R8168_DESC_LS | (len + 4);
     }
     model_reg[R8168_INTRSTATUS] = R8168_INTR_RXOK;
     model_message();
     CHECK(rx_calls == R8168_POLL_BUDGET && r8168_pending && m_r16(R8168_INTRMASK) == 0,
           "a full budget keeps the sources masked");
-    for (i = R8168_POLL_BUDGET; i <= R8168_RING_SIZE; i += R8168_POLL_BUDGET) {
+    for (i = R8168_POLL_BUDGET; i <= R8168_RX_RING; i += R8168_POLL_BUDGET) {
         r8168_run_poll();
     }
-    CHECK(rx_calls == R8168_RING_SIZE && !r8168_pending &&
-              model_net_takes == R8168_RING_SIZE / R8168_POLL_BUDGET &&
+    CHECK(rx_calls == R8168_RX_RING && !r8168_pending &&
+              model_net_takes == R8168_RX_RING / R8168_POLL_BUDGET &&
               m_r16(R8168_INTRMASK) == R8168_INTR_ENABLED,
           "a full ring takes one bracket of the network's lock per budget and rearms");
 
     rx_calls = 0;
     model_source_after_ack = R8168_INTR_RXOK;
     model_edges = 0;
-    r8168_rx_ring[r8168_rx_cur % R8168_RING_SIZE].opts1 = R8168_DESC_FS | R8168_DESC_LS | (len + 4);
+    r8168_rx_ring[r8168_rx_cur % R8168_RX_RING].opts1 = R8168_DESC_FS | R8168_DESC_LS | (len + 4);
     model_reg[R8168_INTRSTATUS] = R8168_INTR_RXOK;
     model_message();
     model_source_after_ack = 0;
@@ -1810,7 +1817,7 @@ static void message_rows(void)
 
     model_sticky_status = 1;
     model_reg[R8168_INTRSTATUS] = R8168_INTR_RXOK;
-    r8168_rx_ring[r8168_rx_cur % R8168_RING_SIZE].opts1 = R8168_DESC_FS | R8168_DESC_LS | (len + 4);
+    r8168_rx_ring[r8168_rx_cur % R8168_RX_RING].opts1 = R8168_DESC_FS | R8168_DESC_LS | (len + 4);
     model_message();
     CHECK(r8168_msi_stuck == 0, "receive work prevents a false storm");
     for (i = 0; i < R8168_STORM_ENTRIES - 1; i++) {
@@ -1823,7 +1830,7 @@ static void message_rows(void)
     model_sticky_status = 0;
     model_reg[R8168_INTRSTATUS] = 0;
     rx_calls = 0;
-    r8168_rx_ring[r8168_rx_cur % R8168_RING_SIZE].opts1 = R8168_DESC_FS | R8168_DESC_LS | (len + 4);
+    r8168_rx_ring[r8168_rx_cur % R8168_RX_RING].opts1 = R8168_DESC_FS | R8168_DESC_LS | (len + 4);
     r8168_look();
     CHECK(rx_calls == 1, "a look still requests a poll after a storm");
 }
@@ -1970,7 +1977,7 @@ int main(int argc, char **argv)
           "every receive descriptor is owned by the chip");
     CHECK((r8168_rx_ring[0].opts1 & R8168_DESC_LEN_MASK) == R8168_RX_BUF_SIZE,
           "a receive descriptor has the buffer size");
-    CHECK((r8168_rx_ring[R8168_RING_SIZE - 1].opts1 & R8168_DESC_EOR) != 0,
+    CHECK((r8168_rx_ring[R8168_RX_RING - 1].opts1 & R8168_DESC_EOR) != 0,
           "the last receive descriptor ends the ring");
     CHECK((r8168_rx_ring[0].opts1 & R8168_DESC_EOR) == 0,
           "no other receive descriptor ends the ring");
@@ -2068,14 +2075,14 @@ int main(int argc, char **argv)
         for (i = 0; i < sizeof(frame); i++) {
             frame[i] = 1;
         }
-        for (f = 0; f < R8168_RING_SIZE; f++) {
+        for (f = 0; f < R8168_TX_RING; f++) {
             rtl8168_tx(model_iface.dev, frame, (unsigned short)sizeof(frame));
         }
-        CHECK(r8168_tx_packets == R8168_RING_SIZE, "the ring absorbs a full burst");
+        CHECK(r8168_tx_packets == R8168_TX_RING, "the ring absorbs a full burst");
         CHECK(r8168_tx_stalls == 0, "and nothing stalls while there is room");
         rtl8168_tx(model_iface.dev, frame, (unsigned short)sizeof(frame));
         CHECK(r8168_tx_stalls == 1, "the frame past a full ring is counted, not waited on");
-        CHECK(r8168_tx_packets == R8168_RING_SIZE, "and is not counted as sent");
+        CHECK(r8168_tx_packets == R8168_TX_RING, "and is not counted as sent");
 
         {
             unsigned before = model_log_len;
@@ -2096,10 +2103,10 @@ int main(int argc, char **argv)
         for (i = 0; i < sizeof(frame); i++) {
             frame[i] = 2;
         }
-        for (f = 0; f < R8168_RING_SIZE * 3; f++) {
+        for (f = 0; f < R8168_TX_RING * 3; f++) {
             rtl8168_tx(model_iface.dev, frame, (unsigned short)sizeof(frame));
         }
-        CHECK(r8168_tx_packets == R8168_RING_SIZE * 3,
+        CHECK(r8168_tx_packets == R8168_TX_RING * 3,
               "a chip that answers takes three ring loads without a stall");
         CHECK(r8168_tx_stalls == 0, "and stalls on none of them");
         r8168_look();
@@ -2158,19 +2165,19 @@ int main(int argc, char **argv)
     {
         unsigned n;
 
-        for (n = 0; n < R8168_RING_SIZE; n++) {
+        for (n = 0; n < R8168_RX_RING; n++) {
             r8168_rx_ring[n].opts1 = R8168_DESC_FS | R8168_DESC_LS |
-                                     ((n == R8168_RING_SIZE - 1) ? R8168_DESC_EOR : 0) | 68;
+                                     ((n == R8168_RX_RING - 1) ? R8168_DESC_EOR : 0) | 68;
         }
         r8168_look();
         CHECK(rx_calls == R8168_POLL_BUDGET && r8168_pending, "one pass drains only its budget");
-        for (n = R8168_POLL_BUDGET; n <= R8168_RING_SIZE; n += R8168_POLL_BUDGET) {
+        for (n = R8168_POLL_BUDGET; n <= R8168_RX_RING; n += R8168_POLL_BUDGET) {
             r8168_run_poll();
         }
-        CHECK(rx_calls == R8168_RING_SIZE && !r8168_pending,
+        CHECK(rx_calls == R8168_RX_RING && !r8168_pending,
               "the deferred polls drain a full ring and rearm");
-        CHECK(r8168_rx_cur == R8168_RING_SIZE, "the ring index advanced by the ring size");
-        CHECK((r8168_rx_ring[R8168_RING_SIZE - 1].opts1 & R8168_DESC_EOR) != 0,
+        CHECK(r8168_rx_cur == R8168_RX_RING, "the ring index advanced by the ring size");
+        CHECK((r8168_rx_ring[R8168_RX_RING - 1].opts1 & R8168_DESC_EOR) != 0,
               "the end-of-ring mark survives the refill");
         CHECK((r8168_rx_ring[0].opts1 & R8168_DESC_EOR) == 0,
               "no other descriptor gained the end-of-ring mark");
@@ -2188,11 +2195,11 @@ int main(int argc, char **argv)
         for (i = 0; i < sizeof(frame); i++) {
             frame[i] = 2;
         }
-        for (n = 0; n < R8168_RING_SIZE + 2; n++) {
+        for (n = 0; n < R8168_TX_RING + 2; n++) {
             rtl8168_tx(model_iface.dev, frame, (unsigned short)sizeof(frame));
         }
-        CHECK(r8168_tx_packets == R8168_RING_SIZE + 2, "every frame in the wrap was sent");
-        CHECK((r8168_tx_ring[R8168_RING_SIZE - 1].opts1 & R8168_DESC_EOR) != 0,
+        CHECK(r8168_tx_packets == R8168_TX_RING + 2, "every frame in the wrap was sent");
+        CHECK((r8168_tx_ring[R8168_TX_RING - 1].opts1 & R8168_DESC_EOR) != 0,
               "the last transmit descriptor ends the ring");
         CHECK((r8168_tx_ring[0].opts1 & R8168_DESC_EOR) == 0,
               "the first transmit descriptor does not");
@@ -2335,7 +2342,7 @@ int main(int argc, char **argv)
 
         model_reg[R8168_INTRSTATUS] = R8168_INTR_RXOK;
         model_reg[R8168_PHYSTATUS] = R8168_PHY_LINK | R8168_PHY_100M | R8168_PHY_FULLDUP;
-        r8168_rx_ring[r8168_rx_cur % R8168_RING_SIZE].opts1 =
+        r8168_rx_ring[r8168_rx_cur % R8168_RX_RING].opts1 =
             R8168_DESC_FS | R8168_DESC_LS | (64 + 4);
         model_arrive_during_drain = 1;
         model_arrive_slot = r8168_rx_cur + 1;
