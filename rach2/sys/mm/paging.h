@@ -436,16 +436,16 @@ void paging_zap_note(struct mm *mm);
 
 /**
  * Bring in the pages of [start, end) of the current process's regions as
- * faults would, for mmap's MAP_POPULATE and for the locked regions of the
- * mlock calls: those of a private writable region for a write, the others
- * for a read; a region with no access or device memory is passed over.
- * It stops at the first page that cannot be had, since a populate that
- * falls short leaves the rest to be faulted in later: 0; -ENOMEM when that
- * page was refused memory, which marks the call (`call_refused`) and waits
- * for nothing here; -EFAULT at a guard page (`vm_guarded`), as Linux's
- * populate; or -EIO for any other. mmap ignores all three. The page it stopped
- * at, or the end, goes to `*at` unless that is NULL. It takes the regions'
- * lock to read, so the caller holds none, and may sleep.
+ * faults would, for mmap's MAP_POPULATE and for regions that are locked
+ * (`populate_wait`, syscall_proc.c): those of a private writable region for a
+ * write, the others for a read; a region with no access or device memory is
+ * passed over.
+ * It stops at the first page that cannot be had: 0; -ENOMEM when that page was
+ * refused memory, which marks the call (`call_refused`) and waits for nothing
+ * here; -EFAULT at a guard page (`vm_guarded`), as Linux's populate; -EINTR
+ * once a SIGKILL is pending; or -EIO for any other. The page it stopped at, or
+ * the end, goes to `*at`. It takes the regions' lock to read, so the caller
+ * holds none, and may sleep.
  */
 int vm_populate(uintptr_t start, uintptr_t end, uintptr_t *at);
 
