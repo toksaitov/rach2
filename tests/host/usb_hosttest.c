@@ -121,15 +121,18 @@ int xhci_number(const struct xhci_ctrl *hc)
     return hc == the_ctrl ? 0 : -1;
 }
 
-/** Return 0, so the port scan looks at no root port. */
+/* How many root ports the port scan looks at: none but in the rows of a device
+ * that appears. */
+static int port_count;
+
+/** Return `port_count`. */
 int xhci_ports(struct xhci_ctrl *hc)
 {
-    return 0;
+    return port_count;
 }
 
 /* Whether a high-speed device is connected and enabled on every root port,
- * for the rows that step a running device. The port scan asks about no port,
- * since `xhci_ports` returns 0. */
+ * for the rows that step a running device. */
 static int port_present;
 
 /** Report a connected, enabled high-speed device when `port_present` is
@@ -154,18 +157,21 @@ int xhci_port_connected(struct xhci_ctrl *hc, int port)
     return port_present;
 }
 
-/** Return 0: no root port has settled. */
+/* Whether the root ports have settled and can be reset. */
+static int port_settled;
+
+/** Return `port_settled`. */
 int xhci_port_settled(struct xhci_ctrl *hc, int port)
 {
     (void)port;
-    return 0;
+    return port_settled;
 }
 
-/** Return -1: no root port is reset. */
+/** Begin a reset when `port_settled` is set, else return -1. */
 int xhci_port_reset_begin(struct xhci_ctrl *hc, int port)
 {
     (void)port;
-    return -1;
+    return port_settled ? 0 : -1;
 }
 
 /** Return -1, as `xhci_port_reset_begin` does. */
@@ -2761,10 +2767,11 @@ static void steps(struct usb_device_state *d, int ms)
 }
 
 /** The address of a device, which finds no memory for its slot: asked for
- * again each MEMORY_TRY_MS, the turn kept, and given up after MEMORY_MS. */
+ * again each MEMORY_TRY_MS, the turn lent, and never given up. No other device
+ * is reset meanwhile. */
 static void memory_address_rows(void)
 {
-    struct usb_device_state *d;
+    struct usb_device_state *d, *other;
     uint32_t tries;
 
     usb_core_reset();
@@ -2777,7 +2784,7 @@ static void memory_address_rows(void)
     step_device(d);
     CHECK("memory: a slot refused memory leaves the device waiting",
           d->state == ST_RECOVERY && address_asked == 1 && usb_core_memory_tries() == tries + 1);
-    CHECK("memory: with the turn kept, since no other may be addressed", enumerating[0] == 0);
+    CHECK("memory: with the turn lent, since a disk may need it", enumerating[0] == -1);
     steps(d, MEMORY_TRY_MS - 1);
     CHECK("memory: it is not asked for again at once", address_asked == 1);
     steps(d, 1);
@@ -2794,9 +2801,28 @@ static void memory_address_rows(void)
     step_device(d);
     steps(d, MEMORY_MS - 1);
     CHECK("memory: it waits for four seconds", d->state == ST_RECOVERY && !port_refused[0]);
-    steps(d, 1);
-    CHECK("memory: and no longer, its port refused until it leaves",
-          d->state == ST_CLOSING && port_refused[0] == 1 && enumerating[0] == -1);
+    steps(d, 60000);
+    CHECK("memory: and for as long as there is none, its port not refused",
+          d->state == ST_RECOVERY && !port_refused[0]);
+    tries = usb_core_memory_tries();
+    steps(d, 10 * MEMORY_SLOW_MS);
+    CHECK("memory: with fewer tries after that", usb_core_memory_tries() - tries == 10);
+    other = stick_at(1, ST_SETTLING, 0);
+    port_settled = 1;
+    steps(other, 100);
+    CHECK("memory: another device is not reset while it has no address",
+          other->state == ST_SETTLING && enumerating[0] == -1);
+    address_answer = 0;
+    steps(d, MEMORY_SLOW_MS);
+    steps(other, 100);
+    CHECK("memory: it is addressed once there is some, with the turn its own",
+          d->state == ST_ADDRESS && enumerating[0] == 0 && other->state == ST_SETTLING);
+    d->state = ST_RUNNING;
+    enumerating[0] = -1;
+    steps(other, 1);
+    CHECK("memory: and the other device is reset then",
+          other->state == ST_RESETTING && enumerating[0] == 1);
+    port_settled = 0;
     address_answer = -1;
 }
 
@@ -2836,8 +2862,29 @@ static void memory_endpoint_rows(void)
     CHECK("memory: and is opened", d->state == ST_OPEN_EP2 && ring.opened == (1u << 3 | 1u << 4));
 }
 
+/** A device that has appeared, whose record finds no frame: its port is tried
+ * until there is one. */
+static void memory_arrive_rows(void)
+{
+    uint8_t taken[FRAME_COUNT];
+
+    usb_core_reset();
+    ring_reset();
+    k_memcpy(taken, frame_taken, sizeof(taken));
+    k_memset(frame_taken, 1, sizeof(frame_taken));
+    port_present = port_count = 1;
+    pump(MEMORY_MS + 60000);
+    CHECK("memory: a device that has appeared waits for its record",
+          dev_at(0)->state == ST_FREE && !port_refused[0] && usb_core_waiting());
+    k_memcpy(frame_taken, taken, sizeof(taken));
+    pump(1);
+    CHECK("memory: and has it once there is a frame", dev_at(0)->state == ST_SETTLING);
+    port_present = port_count = 0;
+    usb_core_reset();
+}
+
 /** The class driver of a camera, which finds no memory: it is offered the
- * function again, and after MEMORY_MS no more. */
+ * function again, until it takes it. */
 static void memory_class_rows(void)
 {
     struct usb_device_state *d;
@@ -2853,12 +2900,12 @@ static void memory_class_rows(void)
 
     cam_refusals = 1000000;
     d = camera();
-    pump(MEMORY_MS - 20);
-    CHECK("memory: a driver has four seconds", d->state == ST_RUNNING && usb_core_waiting());
-    pump(40);
-    CHECK("memory: and the camera is then a device with no driver",
-          d->state != ST_RUNNING && port_refused[0] == 1 && !cam_attached);
+    pump(MEMORY_MS + 60000);
+    CHECK("memory: a driver waits for as long as there is none",
+          d->state == ST_RUNNING && usb_core_waiting() && !port_refused[0]);
     cam_refusals = 0;
+    pump(MEMORY_SLOW_MS);
+    CHECK("memory: and the camera has its driver then", cam_attached == 1);
     usb_core_reset();
     port_present = 0;
 }
@@ -2868,6 +2915,7 @@ static void memory_rows(void)
 {
     memory_address_rows();
     memory_endpoint_rows();
+    memory_arrive_rows();
     memory_class_rows();
 }
 
