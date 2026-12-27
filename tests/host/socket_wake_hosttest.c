@@ -329,6 +329,17 @@ uint32_t tcp_send_room(const struct tcb *tcb)
     return TCP_RING_SIZE - (tcb->send_tail - tcb->send_ack);
 }
 
+static int drains; /* the loopback's deliveries a sender asked for */
+
+/** Count a delivery of the loopback's backlog, which no row has the socket
+ * for. */
+int ip_loop_drain_from(int from)
+{
+    CHECK(from == IP_LOOP_FROM_CALL, "a sender's delivery is its call's");
+    drains++;
+    return 0;
+}
+
 static int signalled; /* whether a signal waits for the row's thread */
 
 /** Whether a signal waits for the row's thread. */
@@ -782,7 +793,7 @@ static int goes_on(struct socket *sock, tcp_state_t state, uint32_t acked, uint6
     sock->tcb = &sending;
     wait_state = state;
     wait_acked = acked;
-    waits = 0;
+    waits = drains = 0;
     socket_lock(sock);
     rc = socket_tcp_goes_on(sock, deadline);
     socket_unlock(sock);
@@ -805,8 +816,9 @@ static void goes_on_rows(void)
     }
     current_proc = &sender;
     meanwhile = sending_changes;
-    CHECK(goes_on(sock, TCP_ESTABLISHED, 1, 0) == 1 && waits > 0,
-          "a send with its ring full waits for room and goes on");
+    CHECK(goes_on(sock, TCP_ESTABLISHED, 1, 0) == 1 && waits > 0 && drains == 1,
+          "a send with its ring full has what it sent on the loopback delivered, waits for room "
+          "and goes on");
     CHECK(goes_on(sock, TCP_CLOSE_WAIT, 1, 0) == 1, "after the peer's FIN too");
     CHECK(goes_on(sock, TCP_ESTABLISHED, 1, SOCK_TIMEO_NOW) == 0 && waits == 0,
           "one that may not wait ends");
@@ -817,6 +829,7 @@ static void goes_on_rows(void)
     socket_lock(sock);
     CHECK(socket_tcp_goes_on(sock, SOCK_TIMEO_NOW) == 1 && waits == 0,
           "with room in the ring it goes on, signal or no wait");
+    CHECK(drains == 0, "and has nothing delivered");
     socket_unlock(sock);
     signalled = 0;
     CHECK(goes_on(sock, TCP_CLOSED, 0, 0) == 0 && sending.so_error == ECONNRESET,

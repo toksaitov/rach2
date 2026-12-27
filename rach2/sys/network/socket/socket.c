@@ -21,6 +21,7 @@
 #include "../../io/poll.h"
 #include "../../serial.h"
 #include "../../lib/holds.h"
+#include "../../lib/kirq.h"
 #include "../../lib/kstring.h"
 #include "../../lib/kerrno.h"
 #include "../../mm/kheap.h"
@@ -994,20 +995,23 @@ void socket_tcp_writable(struct socket *sock)
     wq_wake(&sock->waiters, WQ_ROOM);
 }
 
+/** Whether the connection `tcb`, NULL for none, takes bytes to send: it is in
+ * a sending state and was not shut down for writing. */
+static int send_open(const struct tcb *tcb)
+{
+    return tcb && !tcb->fin_pending &&
+           (tcb->state == TCP_ESTABLISHED || tcb->state == TCP_CLOSE_WAIT);
+}
+
 /** The wait predicate of a stream send: the send ring has room, or the
- * connection has left a sending state or was shut down for writing, so
- * that a blocked sender stops waiting and reports it, as Linux's
- * sk_stream_wait_memory stops at SEND_SHUTDOWN. */
+ * connection no longer sends (`send_open`), so that a blocked sender stops
+ * waiting and reports it, as Linux's sk_stream_wait_memory stops at
+ * SEND_SHUTDOWN. */
 static int send_space_ready(void *arg)
 {
-    struct socket *sock = (struct socket *)arg;
-    struct tcb *tcb = sock->tcb;
+    const struct tcb *tcb = ((struct socket *)arg)->tcb;
 
-    if (!tcb || tcb->fin_pending ||
-        (tcb->state != TCP_ESTABLISHED && tcb->state != TCP_CLOSE_WAIT)) {
-        return 1;
-    }
-    return tcp_send_room(tcb) > 0;
+    return !send_open(tcb) || tcp_send_room(tcb) > 0;
 }
 
 /** The wait predicate of a send on a connection still in its handshake:
@@ -1106,6 +1110,25 @@ int socket_tcp_send(struct socket *sock, const uint8_t __user *buf, int len, int
 }
 
 /**
+ * Deliver what the calling thread put on the loopback's backlog, letting go of
+ * the stream `sock` meanwhile, as the return of its call would (`isr_leave`)
+ * and as Linux's local_bh_enable does at each segment sent. A peer on this
+ * machine so has the bytes, and may have acknowledged them, before the sender
+ * sleeps; left to the idle wait, they would wait for every other thread that
+ * is ready on this processor.
+ */
+static void stream_deliver(struct socket *sock)
+{
+    uint32_t flags;
+
+    socket_unlock(sock);
+    flags = kirq_save();
+    (void)ip_loop_drain_from(IP_LOOP_FROM_CALL);
+    kirq_restore(flags);
+    socket_lock(sock);
+}
+
+/**
  * A signal ends a send that finds the ring full before any sleep, as in Linux's
  * sk_stream_wait_memory (net/core/stream.c:141-144 in 6.18), so that a peer
  * that reads fast does not carry a long send past it. The error a connection
@@ -1116,15 +1139,16 @@ int socket_tcp_send(struct socket *sock, const uint8_t __user *buf, int len, int
  */
 int socket_tcp_goes_on(struct socket *sock, uint64_t deadline)
 {
-    const struct tcb *tcb;
-
-    if (!send_space_ready(sock) &&
-        (signal_pending() || socket_stream_wait(sock, send_space_ready, sock, deadline) < 0)) {
-        return 0;
+    if (!send_space_ready(sock)) {
+        if (deadline == SOCK_TIMEO_NOW || signal_pending()) {
+            return 0;
+        }
+        stream_deliver(sock);
+        if (socket_stream_wait(sock, send_space_ready, sock, deadline) < 0) {
+            return 0;
+        }
     }
-    tcb = sock->tcb;
-    return tcb && !tcb->fin_pending &&
-           (tcb->state == TCP_ESTABLISHED || tcb->state == TCP_CLOSE_WAIT);
+    return send_open(sock->tcb);
 }
 
 /** Copy the `n` bytes at `src` into the receive ring of `tcb` at the count
