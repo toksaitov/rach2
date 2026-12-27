@@ -1254,6 +1254,73 @@ static void slot_order_rows(void)
           "and the block that waits for the whole block goes after it");
 }
 
+/** The place of the write of block `blk` among those `writes_lba` keeps, or
+ * -1. */
+static int write_place(uint64_t blk)
+{
+    int i;
+
+    for (i = 0; i < writes_made && i < 8; i++) {
+        if (writes_lba[i] == blk * 8) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/**
+ * Leave block `blk` of entries with a wait on block 40 that a write of the
+ * whole of it met, and then with an order on an owner's part of it that is on
+ * the device too, by a write in part that left block 40 dirty.
+ */
+static void slot_met_twice(uint64_t blk)
+{
+    slot_store(slot_keep, 0xF1);
+    check(bcache_order_after(&vast, 40) == 0 && slot_entry(blk) == 0,
+          "a block of entries changes after an order on the whole block");
+    check(bcache_sync_block(&vast, 40) == 0 && dirty_now(&vast, blk) && !dirty_now(&vast, 40),
+          "which is met");
+    dirty_for(&vast, 50, SLOT_NEW, 0);
+    slot_store(SLOT_NEW, 0xF7);
+    slot_store(slot_keep, 0xF5);
+    check(bcache_flush(&vast) == 0 && bcache_sync_slot(&vast, 40, slot_keep) == 0 &&
+              dirty_now(&vast, 40),
+          "the block, dirty again, is written in part");
+    check(bcache_order_slot(&vast, 40, slot_keep) == 0 && slot_entry(blk) == 0,
+          "the block of entries changes after an order on that part");
+    writes_made = 0;
+    blockmax_flushes = 0;
+}
+
+/**
+ * Check, on `vast` written through, that such a block of entries waits for
+ * block 40 no more, though it is dirty again, so that a change of block 40
+ * ordered after the block of entries closes no circle, and that the disk is
+ * still flushed between the write in part and the block's.
+ */
+static void slot_met_rows(void)
+{
+    struct bbuf *b;
+
+    slot_met_twice(116);
+    check(bcache_sync_block(&vast, 116) == 0 && writes_made == 1 && writes_flushes[0] == 1,
+          "the block of entries is written alone, after a flush for the write in part");
+    slot_met_twice(117);
+    check(bcache_order_after(&vast, 117) == 0, "an order on the block of entries is kept");
+    b = bcache_get(&vast, 40);
+    check(b && bcache_change(b) == 0, "and a change of the block carries it");
+    if (b) {
+        b->data[(slot_keep - SLOT_FIRST) * SLOT_BYTES] = 0xF9;
+        bcache_dirty(b);
+    }
+    bcache_release(b);
+    bcache_order_end();
+    check(bcache_sync(&vast) == 0 && !dirty_now(&vast, 40) && !dirty_now(&vast, 117),
+          "a sync writes both");
+    check(write_place(117) >= 0 && write_place(40) > write_place(117),
+          "the block of entries first");
+}
+
 /**
  * Check, on `vast` written through, that two orders of one operation on two
  * owners' parts of block 40, an older image of it and a failed read of it
@@ -1321,6 +1388,7 @@ static void slot_rows(void)
 {
     slot_part_rows();
     slot_order_rows();
+    slot_met_rows();
     slot_refusal_rows();
 }
 

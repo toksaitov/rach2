@@ -2880,6 +2880,14 @@ static int firsts_only(struct bbuf *const *run, int n)
     return 1;
 }
 
+/** Whether the wait `w` is on the block of the unflushed write `e` at a
+ * count, its own or that of an order met when it was made, no earlier than the
+ * mark at which the write went dirty. */
+static int wait_unflushed(const struct bcache_wait *w, const struct unflushed *e)
+{
+    return w->blk == e->blk && (e->c.dirtied <= w->k || e->c.dirtied <= w->met);
+}
+
 /** Whether the write of `b` may need on the medium the unflushed write
  * `e` of another block: `e`'s block is one the rules of the classes put
  * before `b` (`class_precedes`), or went dirty at or before `b`'s last
@@ -2909,7 +2917,7 @@ static int needs_unflushed(const struct bbuf *b, const struct unflushed *e)
         return 1;
     }
     for (i = 0; b->waits && i < b->waits->n; i++) {
-        if (b->waits->w[i].blk == e->blk && e->c.dirtied <= b->waits->w[i].k) {
+        if (wait_unflushed(&b->waits->w[i], e)) {
             return 1;
         }
     }
@@ -6095,16 +6103,18 @@ static int waits_room(struct bbuf *b, uint32_t more, struct bcache_waits *spare,
 
 /** Add the wait on `t`, keyed to block `blk` of `dev`, as it stood at mark
  * `k`, or on `owner`'s part of it, to `b`, which has room, or take the
- * later mark for one it has, met or not, which `needs_unflushed` compares,
- * and mark in `t` the bytes it needs when they are the newest, `t`'s own
- * and no image's. One wait on another owner's part becomes a wait on the
- * whole block, unless it is met, when the new owner's takes its place: so a
- * block keeps one wait on each block, as many names of a directory's block
- * whose inodes share a table block keep one. A `t`
+ * later mark for one it has, and mark in `t` the bytes it needs when they are
+ * the newest, `t`'s own and no image's. One wait on another owner's part
+ * becomes a wait on the whole block, unless it is met, when the new owner's
+ * takes its place: so a block keeps one wait on each block, as many names of
+ * a directory's block whose inodes share a table block keep one. A `t`
  * of NULL is an order met already: `b` keeps a wait on the block with no
- * buffer, for `bcache_sync_waiting`, unless it waits on the block already.
- * A wait on a buffer keyed to the block since replaces one on the buffer
- * it had before, which was written. `cache_spin` and `wb_lock` are held. */
+ * buffer, for `bcache_sync_waiting`, or, when it waits on the block already,
+ * that wait as it is with the mark in its `met`. The later mark in `k` would
+ * have it wait for bytes whose block keeps no image for it and may wait for
+ * `b` itself. A wait on a buffer keyed to the block since replaces one on the
+ * buffer it had before, which was written. `cache_spin` and `wb_lock` are
+ * held. */
 static void wait_add(struct bbuf *b, struct bbuf *t, block_device_t *dev, uint64_t blk,
                      uint64_t owner, uint64_t k)
 {
@@ -6116,10 +6126,14 @@ static void wait_add(struct bbuf *b, struct bbuf *t, block_device_t *dev, uint64
         if (w->dev != dev || w->blk != blk) {
             continue;
         }
+        if (!t) {
+            w->met = w->met < k ? k : w->met;
+            return;
+        }
         if (w->owner != owner) {
             w->owner = w->owner != 0 && !wait_way(w) ? owner : 0;
         }
-        if (t && w->t != t) {
+        if (w->t != t) {
             if (w->t) {
                 w->t->waiters--;
             }
@@ -6138,6 +6152,7 @@ static void wait_add(struct bbuf *b, struct bbuf *t, block_device_t *dev, uint64
         w->blk = blk;
         w->owner = owner;
         w->k = k;
+        w->met = 0;
         if (t) {
             t->waiters++;
         }
@@ -7845,7 +7860,7 @@ static int slot_needs(const struct bbuf *t, uint64_t keep, const struct unflushe
         return 1;
     }
     for (i = 0; t->waits && i < t->waits->n; i++) {
-        if (t->waits->w[i].blk == e->blk && e->c.dirtied <= t->waits->w[i].k) {
+        if (wait_unflushed(&t->waits->w[i], e)) {
             return 1;
         }
     }

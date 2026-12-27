@@ -203,6 +203,9 @@ struct bcache_wait {
     uint64_t owner; /* the owner whose part of the block it waits for, or 0
                      * for the whole block (`bcache_order_slot`) */
     uint64_t k;     /* the count of marks it waits for */
+    uint64_t met;   /* the latest count of an order on the block that was met
+                     * when it was made, or 0: nothing waits for it, but a
+                     * flush goes by it as by `k` (`needs_unflushed`) */
 };
 
 struct bcache_waits {
