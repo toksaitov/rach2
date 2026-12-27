@@ -926,10 +926,15 @@ namespace at once, however busy they are: no path of the namespace
 reaches them, and they leave
 .Pa /proc/self/mountinfo ,
 while a descriptor or a working directory on one of them still works.
-The caller's root and the mounts below it stay, so that after
+A path of
+.Ql \&.
+names the last mount stacked over the working directory, as the old root is
+after
 .Xr pivot_root 2
-the old root can be let go of while the new one, which was below it, is
-in use.
+of
+.Ql \&.
+and
+.Ql \&. .
 A mount no live mount namespace sees any more is unmounted, as below,
 once nothing holds it.
 A mount whose mount point is removed or replaced in another mount namespace,

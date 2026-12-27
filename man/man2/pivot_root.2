@@ -1,4 +1,4 @@
-.Dd November 1, 2026
+.Dd December 27, 2026
 .Dt PIVOT_ROOT 2
 .Os
 .Sh NAME
@@ -11,40 +11,34 @@
 .Fn syscall SYS_pivot_root "const char *new_root" "const char *put_old"
 .Sh DESCRIPTION
 .Fn pivot_root
-makes the root of the mount
+makes the mount whose root directory
 .Fa new_root
-names the root directory of the calling process, and shows the old root
-at
+names the root of the caller's mount namespace, in the place of the mount of
+the caller's root, and moves that one to
 .Fa put_old ,
 a directory at or below
 .Fa new_root .
+Each moves with all that is mounted below it, and nothing is copied.
 Both paths are resolved from the caller's root and working directory
 before the call changes anything.
 A final
 .Pa /proc/PID/fd/N
 link supplies the directory and mount held by the descriptor.
-The mount must be visible in the caller's mount namespace, and
+Both mounts must be visible in the caller's mount namespace, and
 .Fa new_root
 must be below the caller's root, as a descriptor opened before a
 .Xr chroot 2
 may name a mount beside it.
+Other mount namespaces see no change.
 .Pp
-The old root is shown at
-.Fa put_old
-by a bind of it with the mounts below it, all but
-.Fa new_root
-and those below that, and the original mounts are taken from the
-caller's mount namespace, as Linux moves them; the new root and the
-mounts it is below stay, so that a descriptor opened on one of them before
-the call still reaches it.
+The old root is then an ordinary mount at
+.Fa put_old .
 .Xr umount2 2
-of
-.Fa put_old
 with
 .Dv MNT_DETACH
-then lets go of the old root; see
+lets go of it with all that is mounted below it, and without that flag once
+nothing is mounted on it or uses it; see
 .Xr mount 2 .
-Other mount namespaces see no change.
 .Pp
 When
 .Fa put_old
@@ -54,29 +48,28 @@ itself, as bubblewrap, runc and LXC call it with
 .Ql \&.
 and
 .Ql \&. ,
-the old root is shown nowhere and no mount is taken.
-On Linux it is stacked over the new root; the caller lets go of it by
-.Xr fchdir 2
-to a descriptor of the old root opened before, and
+the old root is stacked over the new root, where
 .Xr umount2 2
 of
 .Ql \&.
 with
-.Dv MNT_DETACH ,
-which here takes the mounts below the old root but the caller's new root
-and those below it.
-The detach uses the working directory's held mount even if the path
-from the original mount table can no longer reach it.
+.Dv MNT_DETACH
+lets go of it, from the new root as from the old one.
 .Pp
-Every process of the caller's mount namespace whose root was the old root
-has the new root after the call, the caller among them.
-A working directory keeps its place: its path is then given from the new
-root, or, for one outside the new root, it is outside the root, as after
-.Xr fchdir 2
-to such a directory, and
+Every process, of whatever mount namespace, whose root or working directory was
+the root directory of the old root has that of the new root after the call.
+Any other directory stays, and so does a root that
+.Xr chroot 2
+gave a process.
+A working directory elsewhere in the old root is below
+.Fa put_old
+from then on:
 .Xr getcwd 2
-fails with
-.Er ENOENT .
+gives its path there, and
+.Ql ..
+climbs through
+.Fa put_old
+to the new root.
 .Pp
 The i386 system call number is 217, with
 .Fa new_root
@@ -126,7 +119,7 @@ is on the mount of the caller's root.
 A path is outside the caller's memory.
 .It Bq Er EINVAL
 .Fa new_root
-is not the root of a mount, is a permanent mount or one of the synthetic
+is not the root of a mount, or is one of the synthetic
 .Pa /dev ,
 .Pa /proc
 or
@@ -151,16 +144,20 @@ A program makes its mounts private or slaves first; see
 in
 .Xr mount 2 .
 .It Bq Er ENAMETOOLONG
-A path is too long, or the path of
-.Fa put_old
-is longer than 4095 bytes.
+A path is too long, or the path of a mount would be longer than 4095 bytes
+after the move.
 .It Bq Er ENOENT
-A directory of a path does not exist.
+A directory of a path does not exist, or
+.Fa new_root
+or
+.Fa put_old
+was removed.
 .It Bq Er ENOMEM
-The kernel had no memory for the paths or the bind.
+The kernel had no memory for the paths.
 .It Bq Er ENOTDIR
-.Fa put_old ,
-or a component of a path, is not a directory.
+.Fa new_root ,
+.Fa put_old
+or a component of a path is not a directory.
 .It Bq Er EPERM
 The caller is not privileged over its mount namespace: it lacks
 .Dv CAP_SYS_ADMIN

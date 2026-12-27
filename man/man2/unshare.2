@@ -185,10 +185,10 @@ that owns the target.
 A PID namespace becomes the one the caller's next children are made in,
 and must be the caller's own or below it.
 A mount namespace gives the caller its own root, with the mounts
-stacked on it crossed, as its root and working directory: the mount
+stacked on it crossed, as its root and working directory: the top of its tree,
+where
 .Xr pivot_root 2
-made its root, or else the top of its tree, whatever roots its
-processes have taken with
+puts a mount, whatever roots its processes have taken with
 .Xr chroot 2 .
 .Pp
 .Fa fd

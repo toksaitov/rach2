@@ -108,10 +108,7 @@ does, and a directory opened with
 serves as well as one opened for reading, as on Linux.
 A directory outside the root that
 .Xr chroot 2
-or
-.Xr pivot_root 2
-gave the process is entered, as on Linux, as a sandbox enters its old
-root to let go of it: relative paths and the
+gave the process is entered, as on Linux: relative paths and the
 .Li *at
 calls then walk from there, with
 .Ql ..
