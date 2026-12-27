@@ -692,27 +692,22 @@ static void row_overlay_list(void)
     want("the end of the overlay", umount("merged"), 0);
 }
 
-/* A file handle with room for the bytes of any. */
-union handle {
-    struct file_handle head;
-    char room[sizeof(struct file_handle) + MAX_HANDLE_SZ];
-};
-
-/** Ask for the handle of what `fd` holds into `*h`. */
-static void take_handle(int fd, union handle *h)
+/** Ask for the handle of what `fd` holds into `h`, which has room for the bytes
+ * of any. */
+static void take_handle(int fd, struct file_handle *h)
 {
     int id;
 
-    h->head.handle_bytes = MAX_HANDLE_SZ;
-    want("the handle", name_to_handle_at(fd, "", &h->head, &id, AT_EMPTY_PATH), 0);
+    h->handle_bytes = MAX_HANDLE_SZ;
+    want("the handle", name_to_handle_at(fd, "", h, &id, AT_EMPTY_PATH), 0);
 }
 
 /** Check that `h` opens the file that `fd` holds, of `links` names, and is
  * ESTALE once `fd`, which this closes, was its last hold. */
-static void same_by_handle(const char *what, int fd, union handle *h, nlink_t links)
+static void same_by_handle(const char *what, int fd, struct file_handle *h, nlink_t links)
 {
     struct stat a, b;
-    int again = open_by_handle_at(AT_FDCWD, &h->head, O_RDONLY);
+    int again = open_by_handle_at(AT_FDCWD, h, O_RDONLY);
 
     want(what, again, 0);
     if (again >= 0) {
@@ -724,44 +719,48 @@ static void same_by_handle(const char *what, int fd, union handle *h, nlink_t li
     }
     close(fd);
     if (links == 0) {
-        want("the handle after the last hold", open_by_handle_at(AT_FDCWD, &h->head, O_RDONLY),
-             ESTALE);
+        want("the handle after the last hold", open_by_handle_at(AT_FDCWD, h, O_RDONLY), ESTALE);
     }
 }
 
 /** `handles`. */
 static void row_handles(void)
 {
-    union handle h;
+    struct file_handle *h = malloc(sizeof(*h) + MAX_HANDLE_SZ);
     int fd, dir;
 
     report_part("handles");
+    if (!h) {
+        check("room for a handle", 0, errno);
+        return;
+    }
     make_file("kept");
     fd = open("kept", O_RDWR);
-    take_handle(fd, &h);
+    take_handle(fd, h);
     want("unlink of an open file", unlink("kept"), 0);
-    same_by_handle("a removed file by its handle", fd, &h, 0);
+    same_by_handle("a removed file by its handle", fd, h, 0);
 
     if (mkdir("kept", 0755) != 0) {
         check("the directory", 0, errno);
     }
     fd = open("kept", O_RDONLY | O_DIRECTORY);
-    take_handle(fd, &h);
+    take_handle(fd, h);
     want("rmdir of an open directory", rmdir("kept"), 0);
-    same_by_handle("a removed directory by its handle", fd, &h, 0);
+    same_by_handle("a removed directory by its handle", fd, h, 0);
 
     dir = open(".", O_RDONLY | O_DIRECTORY);
     fd = openat(dir, ".", O_TMPFILE | O_RDWR, 0600);
-    take_handle(fd, &h);
+    take_handle(fd, h);
     want("a name for a file with none", linkat(fd, "", dir, "kept", AT_EMPTY_PATH), 0);
-    same_by_handle("a file with its first name by its handle", fd, &h, 1);
+    same_by_handle("a file with its first name by its handle", fd, h, 1);
     want("unlink of that name", unlink("kept"), 0);
-    want("the handle after the name", open_by_handle_at(dir, &h.head, O_RDONLY), ESTALE);
+    want("the handle after the name", open_by_handle_at(dir, h, O_RDONLY), ESTALE);
 
     fd = openat(dir, ".", O_TMPFILE | O_RDWR, 0600);
-    take_handle(fd, &h);
-    same_by_handle("a file with no name by its handle", fd, &h, 0);
+    take_handle(fd, h);
+    same_by_handle("a file with no name by its handle", fd, h, 0);
     close(dir);
+    free(h);
 }
 
 int main(int argc, char **argv)
