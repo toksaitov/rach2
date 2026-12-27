@@ -1,6 +1,6 @@
 # The suites that run what changed on 27 December
 
-The branch `milestone/96-ext4-move` took 103 commits in 367 files after e5f180439a, the head of the full run of 26 December, and the release runs again only what those commits reach. This is the list of those suites, with the reason for each and for what is left out, as it was read at 7df4e6dcc8: 103 suites, 254 words with the architectures, of the 176 suites and 394 words of a full run. [`chosen-suites/entries`](chosen-suites/entries) holds the words in steps, and [`chosen-suites/run.sh`](chosen-suites/run.sh) runs them. The manager took the list on #7293 and gives the word for each step.
+The branch `milestone/96-ext4-move` took 103 commits in 367 files after e5f180439a, the head of the full run of 26 December, and the release runs again only what those commits reach. This is the list of those suites, with the reason for each and for what is left out, as it was read at b2ed4c9b4f: 103 suites, 254 words with the architectures, of the 176 suites and 394 words of a full run. [`chosen-suites/entries`](chosen-suites/entries) holds the words in steps, and [`chosen-suites/run.sh`](chosen-suites/run.sh) runs them. The manager took the list on #7293 and gives the word for each step.
 
 ## What each changed part is run by
 

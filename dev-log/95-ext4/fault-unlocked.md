@@ -235,7 +235,7 @@ On i686 one reader of the disk with a head has 24,900 and 25,200, where it had 2
 
 #7280. Several readers of one large file still met at its lock. A fault let it go for the read from the disk alone, and took it for everything else, so that one reader at a time looked for its page, asked for its window and put its pages into the table, and reclaim waited up to 20 us for the lock before it took a page.
 
-**Measured first,** on the milestone before the change, 75ec6c571a: four readers of 640 MB in 384 MB, each in a quarter of its own. 27% of all processor time was reclaim that spun for the lock (`dshare_try`) and some 5% faults that waited for it. A trial in which faults shared the lock and reclaim took none, not safe beside a write or a cut, moved the median of four rounds from 261,000 pages a second to 569,000, where Linux had 670,000. With the whole file in memory the lock took 1%.
+**Measured first,** on the milestone before the change, ec1f0c1052: four readers of 640 MB in 384 MB, each in a quarter of its own. 27% of all processor time was reclaim that spun for the lock (`dshare_try`) and some 5% faults that waited for it. A trial in which faults shared the lock and reclaim took none, not safe beside a write or a cut, moved the median of four rounds from 261,000 pages a second to 569,000, where Linux had 670,000. With the whole file in memory the lock took 1%.
 
 **What needs the lock now:**
 
@@ -258,7 +258,7 @@ A fault that may not sleep, or whose thread has a file's lock already, takes the
 
 **In ext2 and ext4** the read of a file into frames shares the driver's own lock of the file, so what it notes in the file's node had to bear that. The run of blocks that ext4 keeps from its last look is read and set by a count of its turns: a look during another's change does not use it. The place of a run of blocks is asked for once, where it was once for each block.
 
-**In figures,** pages a second, the kernels one after another on a virtio disk in the host's memory, ext4, 4 processors, x86-64 unless it says another, on 2026-12-27. Each entry is the median, with the lowest and the highest round. "Before" is 75ec6c571a. Linux 6.18.67 has 22 MB more and a window of 128 KiB like ours.
+**In figures,** pages a second, the kernels one after another on a virtio disk in the host's memory, ext4, 4 processors, x86-64 unless it says another, on 2026-12-27. Each entry is the median, with the lowest and the highest round. "Before" is ec1f0c1052. Linux 6.18.67 has 22 MB more and a window of 128 KiB like ours.
 
 | Guest | Before | #7280 | Linux |
 |---|---|---|---|
@@ -290,7 +290,7 @@ The host's other work moves each figure by a third and more, so only kernels of 
 
 A window that a fault waits for, and a reader that jumps about, reclaim as before. No flush, no order of writes and no sync is touched.
 
-**In figures,** pages a second, a file of 640 MB on ext4, a virtio disk in the host's memory, the kernels one after another, on 2026-12-27. Each entry is the median, with the lowest and the highest round. "Before" is 4f767e07ca. Linux 6.18.67 has 22 MB more and its window of 8 MiB.
+**In figures,** pages a second, a file of 640 MB on ext4, a virtio disk in the host's memory, the kernels one after another, on 2026-12-27. Each entry is the median, with the lowest and the highest round. "Before" is 8d295eb460. Linux 6.18.67 has 22 MB more and its window of 8 MiB.
 
 | Guest | Rounds | Before | #7299 | Linux |
 |---|---|---|---|---|
