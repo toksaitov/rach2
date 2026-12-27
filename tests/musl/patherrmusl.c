@@ -35,6 +35,12 @@
  *                  their bind mount shows read as /
  *   long-paths     a relative path is bounded by itself, whatever the length of
  *                  the path of the directory it starts at
+ *   removed-dir    a file with no name is made in a removed directory, and may
+ *                  get a name elsewhere
+ *   overlay-list   a removed directory of an overlay has no entries: ENOENT
+ *   handles        a removed file, a removed directory and a file made with no
+ *                  name open by their handles for as long as something holds
+ *                  them, and are ESTALE from then on
  *
  * The program needs CAP_SYS_ADMIN for its namespace. A mode it checks is not
  * the root's of a mount but the tmpfs's own. The uid 1000 is the NEW of
@@ -628,6 +634,136 @@ static void clean(void)
     (void)rmdir(top);
 }
 
+/** `removed-dir`. */
+static void row_removed_dir(void)
+{
+    int dir, fd;
+
+    report_part("removed-dir");
+    if (mkdir("going", 0755) != 0 || (dir = open("going", O_RDONLY | O_DIRECTORY)) < 0 ||
+        rmdir("going") != 0) {
+        check("a removed directory", 0, errno);
+        return;
+    }
+    fd = openat(dir, ".", O_TMPFILE | O_RDWR, 0600);
+    want("a file with no name in a removed directory", fd, 0);
+    want("a write of it", write(fd, "abc", 3), 0);
+    want("a name for it elsewhere", linkat(fd, "", AT_FDCWD, "from-going", AT_EMPTY_PATH), 0);
+    check("the mode of that name", mode_at(AT_FDCWD, "from-going") == 0600, 0);
+    want("a new name in a removed directory", openat(dir, "x", O_CREAT | O_WRONLY, 0600), ENOENT);
+    unlink("from-going");
+    close(fd);
+    close(dir);
+}
+
+/** One call for the entries of the directory `dir`, with room for `bytes`. */
+static long entries(int dir, size_t bytes)
+{
+    char buf[1024];
+
+    return syscall(SYS_getdents64, dir, buf, bytes);
+}
+
+/** `overlay-list`. */
+static void row_overlay_list(void)
+{
+    int made, begun;
+
+    report_part("overlay-list");
+    if (mkdir("lower", 0755) != 0 || mkdir("lower/old", 0755) != 0 || mkdir("upper", 0755) != 0 ||
+        mkdir("work", 0755) != 0 || mkdir("merged", 0755) != 0 ||
+        mount("overlay", "merged", "overlay", 0, "lowerdir=lower,upperdir=upper,workdir=work") !=
+            0) {
+        check("an overlay", 0, errno);
+        return;
+    }
+    if (mkdir("merged/new", 0755) != 0) {
+        check("a directory of the overlay", 0, errno);
+    }
+    made = open("merged/new", O_RDONLY | O_DIRECTORY);
+    begun = open("merged/old", O_RDONLY | O_DIRECTORY);
+    check("the first entry of a listing", entries(begun, 24) == 24, 0);
+    want("rmdir of an upper directory", rmdir("merged/new"), 0);
+    want("rmdir of a lower directory", rmdir("merged/old"), 0);
+    want("a listing of a removed directory", entries(made, 1024), ENOENT);
+    want("the rest of a listing after the removal", entries(begun, 1024), ENOENT);
+    close(made);
+    close(begun);
+    want("the end of the overlay", umount("merged"), 0);
+}
+
+/* A file handle with room for the bytes of any. */
+union handle {
+    struct file_handle head;
+    char room[sizeof(struct file_handle) + MAX_HANDLE_SZ];
+};
+
+/** Ask for the handle of what `fd` holds into `*h`. */
+static void take_handle(int fd, union handle *h)
+{
+    int id;
+
+    h->head.handle_bytes = MAX_HANDLE_SZ;
+    want("the handle", name_to_handle_at(fd, "", &h->head, &id, AT_EMPTY_PATH), 0);
+}
+
+/** Check that `h` opens the file that `fd` holds, of `links` names, and is
+ * ESTALE once `fd`, which this closes, was its last hold. */
+static void same_by_handle(const char *what, int fd, union handle *h, nlink_t links)
+{
+    struct stat a, b;
+    int again = open_by_handle_at(AT_FDCWD, &h->head, O_RDONLY);
+
+    want(what, again, 0);
+    if (again >= 0) {
+        check(what,
+              fstat(fd, &a) == 0 && fstat(again, &b) == 0 && a.st_ino == b.st_ino &&
+                  a.st_dev == b.st_dev && b.st_nlink == links,
+              0);
+        close(again);
+    }
+    close(fd);
+    if (links == 0) {
+        want("the handle after the last hold", open_by_handle_at(AT_FDCWD, &h->head, O_RDONLY),
+             ESTALE);
+    }
+}
+
+/** `handles`. */
+static void row_handles(void)
+{
+    union handle h;
+    int fd, dir;
+
+    report_part("handles");
+    make_file("kept");
+    fd = open("kept", O_RDWR);
+    take_handle(fd, &h);
+    want("unlink of an open file", unlink("kept"), 0);
+    same_by_handle("a removed file by its handle", fd, &h, 0);
+
+    if (mkdir("kept", 0755) != 0) {
+        check("the directory", 0, errno);
+    }
+    fd = open("kept", O_RDONLY | O_DIRECTORY);
+    take_handle(fd, &h);
+    want("rmdir of an open directory", rmdir("kept"), 0);
+    same_by_handle("a removed directory by its handle", fd, &h, 0);
+
+    dir = open(".", O_RDONLY | O_DIRECTORY);
+    fd = openat(dir, ".", O_TMPFILE | O_RDWR, 0600);
+    take_handle(fd, &h);
+    want("a name for a file with none", linkat(fd, "", dir, "kept", AT_EMPTY_PATH), 0);
+    same_by_handle("a file with its first name by its handle", fd, &h, 1);
+    want("unlink of that name", unlink("kept"), 0);
+    want("the handle after the name", open_by_handle_at(dir, &h.head, O_RDONLY), ESTALE);
+
+    fd = openat(dir, ".", O_TMPFILE | O_RDWR, 0600);
+    take_handle(fd, &h);
+    same_by_handle("a file with no name by its handle", fd, &h, 0);
+    close(dir);
+}
+
 int main(int argc, char **argv)
 {
     int fd;
@@ -665,6 +801,9 @@ int main(int argc, char **argv)
     row_detached();
     row_outside_bind();
     row_long_paths();
+    row_removed_dir();
+    row_overlay_list();
+    row_handles();
     report_finish();
     if (!failed) {
         printf("PATHERRMUSL OK\n");

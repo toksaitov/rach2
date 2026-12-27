@@ -7878,7 +7878,10 @@
         {"assertion_id": "link-tree", "checks": "open_tree with a copy at an O_PATH descriptor of a symbolic link succeeds, and the descriptor's link in /proc has the link's new path after a rename.", "source": "program"},
         {"assertion_id": "detached", "checks": "A mount and a bind on or below a working directory whose file system was unmounted are ENOENT, and a bind of it EINVAL.", "source": "program"},
         {"assertion_id": "outside-bind", "checks": "A working directory, a directory and a file that a rename moved out of the tree their bind mount shows read as / in /proc, and getcwd gives (unreachable)/.", "source": "program"},
-        {"assertion_id": "long-paths", "checks": "In a directory whose path is longer than 4096 bytes getcwd is ENAMETOOLONG and files are made and found, and open, link, rename and chmod take a relative path that is longer than 4096 bytes only with its directory's path.", "source": "program"}
+        {"assertion_id": "long-paths", "checks": "In a directory whose path is longer than 4096 bytes getcwd is ENAMETOOLONG and files are made and found, and open, link, rename and chmod take a relative path that is longer than 4096 bytes only with its directory's path.", "source": "program"},
+        {"assertion_id": "removed-dir", "checks": "In a removed directory of a tmpfs O_TMPFILE makes a file, which linkat names elsewhere, and a new name is ENOENT.", "source": "program"},
+        {"assertion_id": "overlay-list", "checks": "A listing of a removed directory of an overlay is ENOENT, also one begun before the removal.", "source": "program"},
+        {"assertion_id": "handles", "checks": "A removed file, a removed directory and a file with no name of a tmpfs open by their handles while something holds them, and are ESTALE after.", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},
