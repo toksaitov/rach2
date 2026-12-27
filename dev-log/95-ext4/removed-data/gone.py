@@ -11,7 +11,11 @@ are soon wanted again, is made as a cut would leave it at each flush: with all
 that was written before it, and with a part besides, drawn by chance, of what
 was written until the next. e2fsck replays its journal, and every file that has a
 name must hold its own bytes in each sector below its size. The words `g.block=N`
-set the size of the volume's blocks, 4096 unless given."""
+set the size of the volume's blocks, 4096 unless given. With `g.cut=1` files
+that have a name are cut too, and one whose number leaves 4 at 11 may have a
+hole, sectors of zeros behind its first. The last line counts the bytes that the
+disk was given, which `g.rounds=N` makes a measure of the data of blocks cut
+off."""
 import concurrent.futures as cf
 import os
 import random
@@ -76,21 +80,24 @@ def boot(out, tag, bits, words, work):
     return len([s for s in told if "GONE BAD" in s])
 
 
-def foreign(path):
-    """What the file at `path` holds that is not its own, or None."""
+def foreign(path, holes):
+    """What the file at `path` holds that is not its own, or None; with `holes`
+    a file that may have one may have sectors of zeros."""
     with open(path, "rb") as f:
         b = f.read()
     own = None
     for at in range(0, len(b) - 511, 512):
         magic, number, sector = struct.unpack_from("<III", b, at)
         own = number if own is None else own
+        if holes and own % 11 == 4 and at and not any(b[at:at + 512]):
+            continue
         if magic != 0x454E4F47 or number != own or sector != at // 512:
             return "sector %d of %d is %s" % (at // 512, len(b) // 512, "sector %d of file %x" % (
                 sector, number) if magic == 0x454E4F47 else "0" if not any(b[at:at + 512]) else "old")
     return None
 
 
-def judge(work, name, vol):
+def judge(work, name, vol, holes):
     at = "%s/%s" % (work, name)
     os.mkdir(at)
     try:
@@ -103,7 +110,7 @@ def judge(work, name, vol):
         subprocess.run(["/usr/sbin/debugfs", "-R", "rdump / %s/t" % at, at + "/vol"],
                        capture_output=True, check=True)
         files = [f for f in sorted(os.listdir(at + "/t")) if f != "lost+found"]
-        wrong = [(f, foreign("%s/t/%s" % (at, f))) for f in files]
+        wrong = [(f, foreign("%s/t/%s" % (at, f), holes)) for f in files]
         return ["%s: %s" % x for x in wrong if x[1]], len(files)
     finally:
         shutil.rmtree(at)
@@ -125,7 +132,7 @@ def run(out, tag, bits, words):
             vol = bytearray(f.read())
         guest_bad = boot(out, tag, bits, words, work)
         entries, log = replay.parse(work + "/log")
-        chance, jobs, waiting = random.Random(7287), [], []
+        chance, jobs, waiting, holes = random.Random(7287), [], [], "g.cut=1" in words
 
         def put(to, e):
             to[e.disk:e.disk + e.length] = log[e.data:e.data + e.length] if e.data else bytes(e.length)
@@ -141,17 +148,18 @@ def run(out, tag, bits, words):
                     for w in waiting:
                         if chance.random() < 0.5:
                             put(part, w)
-                    jobs.append(pool.submit(judge, work, "part-%d" % n, bytes(part)))
+                    jobs.append(pool.submit(judge, work, "part-%d" % n, bytes(part), holes))
                 for w in waiting:
                     put(vol, w)
                 waiting = []
-                jobs.append(pool.submit(judge, work, "cut-%d" % n, bytes(vol)))
+                jobs.append(pool.submit(judge, work, "cut-%d" % n, bytes(vol), holes))
                 if len(jobs) > 16:
                     jobs[-16].result()
             done = [j.result() for j in jobs]
         bad = [w for w, _ in done if w]
-        print("  %d cuts of %d files, %d bad; %d lines of the guest" % (
-            len(done), sum(n for _, n in done), len(bad), guest_bad))
+        print("  %d cuts of %d files, %d bad; %d lines of the guest; %d KiB to the disk" % (
+            len(done), sum(n for _, n in done), len(bad), guest_bad,
+            sum(e.length for e in entries if not e.flush) >> 10))
         for w in bad[:2]:
             print("    " + "; ".join(w[:3]))
     finally:

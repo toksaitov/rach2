@@ -4,8 +4,14 @@
  * and each of its sectors names the file and the sector, so that one with other
  * bytes than its own shows by itself. The kernel's line says how:
  *
- *   g.fs=TYPE  the type of the volume, ext4 unless given
- *   g.time=N   tenths of a second, 20 unless given
+ *   g.fs=TYPE   the type of the volume, ext4 unless given
+ *   g.time=N    tenths of a second, 20 unless given
+ *   g.cut=1     of three files with a name one is cut to half its length or
+ *               less, and one is written anew in its place, as another file;
+ *               every eleventh gets a hole, where the volume's type has holes
+ *   g.rounds=N  no such programs: a file of 1 MiB is written, cut to 1 KiB and
+ *               the volume synced, N times, so that the bytes the disk gets
+ *               tell whether the data of the blocks cut off was written
  *
  * The three programs that make files also keep files open that have lost their
  * names, and read them again. */
@@ -28,6 +34,8 @@
 #define NAMES  24 /* of one maker */
 #define OPEN   6  /* files without a name that one maker has open */
 #define MOST   64 /* KiB in a file */
+#define ANEW   (1u << 23) /* in the number of a file written in another's place */
+#define HOLED  11         /* a file whose number leaves 4 at this may have a hole */
 
 struct sector {
     uint32_t magic, file, at, rest[125];
@@ -61,6 +69,57 @@ static void make(const char *path, uint32_t file)
     }
 }
 
+/* Cut the file at `path`, which has just got its name and whose data a commit
+ * may be waiting for: to half its length, by another file written in its place,
+ * or with a hole that leaves its first and last blocks. The new end is on a
+ * boundary of 4 KiB: inside a block the zeros behind it may reach the disk
+ * before the new length does, as on Linux, and would look like a fault. */
+static void cut(const char *path, uint32_t file, uint32_t i)
+{
+    uint32_t size = size_of(file);
+
+    if (file % HOLED == 4 && size >= 3 * 4096) {
+        int fd = open(path, O_RDWR);
+
+        if (fd < 0 || (fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 4096,
+                                 size - 2 * 4096) != 0 &&
+                       errno != EOPNOTSUPP) ||
+            close(fd) != 0) {
+            bad("a hole");
+        }
+    } else if (i % 3 == 1) {
+        if (truncate(path, size / 2 & ~4095u) != 0) {
+            bad("a cut");
+        }
+    } else if (i % 3 == 2) {
+        make(path, file | ANEW);
+    }
+}
+
+/* `g.rounds`: the same file written, cut and synced `rounds` times. */
+static void alone(int dir, uint32_t rounds)
+{
+    uint32_t r, i, k;
+
+    for (r = 1; r <= rounds; r++) {
+        int fd = open("/a/cut", O_RDWR | O_CREAT | O_TRUNC, 0644);
+
+        for (k = 0; k < 1024 / MOST; k++) {
+            for (i = 0; i < MOST * 2; i++) {
+                page[i].magic = 0x454E4F47;
+                page[i].file = r;
+                page[i].at = k * MOST * 2 + i;
+            }
+            if (fd < 0 || write(fd, page, sizeof(page)) != (ssize_t)sizeof(page)) {
+                bad("/a/cut");
+            }
+        }
+        if (close(fd) != 0 || truncate("/a/cut", 1024) != 0 || syncfs(dir) != 0) {
+            bad("a round");
+        }
+    }
+}
+
 /* Whether the open file `fd` still has all the bytes of `file`. */
 static void look(int fd, uint32_t file)
 {
@@ -79,7 +138,7 @@ static void look(int fd, uint32_t file)
     }
 }
 
-static void maker(uint32_t me)
+static void maker(uint32_t me, int cuts)
 {
     static uint32_t has[NAMES], open_file[OPEN];
     static int open_fd[OPEN];
@@ -105,6 +164,10 @@ static void maker(uint32_t me)
             bad(b);
         }
         has[slot] = file;
+        if (cuts && i % 7 != 0 && (i % 3 != 0 || file % HOLED == 4)) {
+            cut(b, file, i);
+            has[slot] = 0;
+        }
         if (i % 7 == 0) {
             has[slot] = 0;
             if (unlink(b) != 0) {
@@ -120,9 +183,9 @@ int main(void)
     char type[16] = "ext4", *p;
     struct timespec t, pause_ = {0, 3000000};
     pid_t pid[MAKERS];
-    uint32_t n = 0, i;
+    uint32_t n = 0, i, rounds;
     long end;
-    int fd;
+    int fd, cuts;
 
     setvbuf(stdout, NULL, _IOLBF, 0);
     mount("proc", "/proc", "proc", 0, NULL);
@@ -133,26 +196,33 @@ int main(void)
     sscanf(p ? p + 5 : "ext4", "%15s", type);
     p = strstr(line, "g.time=");
     end = p ? atoi(p + 7) : 20;
+    cuts = strstr(line, "g.cut=1") != NULL;
+    p = strstr(line, "g.rounds=");
+    rounds = p ? (uint32_t)atoi(p + 9) : 0;
     if (mount("/dev/disk0", "/a", type, 0, NULL) != 0) {
         bad("mount");
     }
-    for (i = 0; i < MAKERS; i++) {
+    fd = open("/a", O_RDONLY | O_DIRECTORY);
+    if (rounds) {
+        alone(fd, rounds);
+        end = 0;
+    }
+    for (i = 0; i < MAKERS && !rounds; i++) {
         pid[i] = fork();
         if (pid[i] == 0) {
-            maker(i);
+            maker(i, cuts);
         }
     }
-    fd = open("/a", O_RDONLY | O_DIRECTORY);
     clock_gettime(CLOCK_MONOTONIC, &t);
     end += t.tv_sec * 10 + t.tv_nsec / 100000000;
-    for (; t.tv_sec * 10 + t.tv_nsec / 100000000 < end; n++) {
+    for (; !rounds && t.tv_sec * 10 + t.tv_nsec / 100000000 < end; n++) {
         if (n % 2 ? fsync(fd) != 0 : syncfs(fd) != 0) {
             bad("sync");
         }
         nanosleep(&pause_, NULL);
         clock_gettime(CLOCK_MONOTONIC, &t);
     }
-    for (i = 0; i < MAKERS; i++) {
+    for (i = 0; i < MAKERS && !rounds; i++) {
         kill(pid[i], SIGKILL);
         waitpid(pid[i], NULL, 0);
     }
