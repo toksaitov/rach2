@@ -367,6 +367,10 @@ struct virtio_dev {
      * other in the device's addresses; 0 for one page, VIRTIO_DMA_ANY for
      * a run of any length the memory holds. */
     uint32_t dma_max;
+    /* The memory dma_alloc gives is the machine's own, of which reclaim makes
+     * more, so that a request refused is made again (`virtio_dma_wait`); clear
+     * for a region of a fixed size. Set by the transport. */
+    int dma_waits;
     /* The device maps its buffers from its own pages (`map_pages`), as
      * the transport and the device have agreed; set by the transport. */
     int pages;
@@ -475,7 +479,8 @@ int virtio_halt(struct virtio_dev *d);
 
 /**
  * Set up queue `index`, below the `nqueues` given to virtio_init, with
- * `done` called for each returned buffer and `priv` kept for it.
+ * `done` called for each returned buffer and `priv` kept for it. Waits for its
+ * memory as virtio_dma_wait does, and so with the same locks.
  *
  * @return 0 with `*out` set; -ENOENT when the device has no such queue,
  *         -EBUSY when it is already set up, -ENOMEM when its memory cannot
@@ -517,7 +522,17 @@ void virtio_config_write(struct virtio_dev *d, uint32_t offset, const void *buf,
  * see `dma_alloc` above. */
 void *virtio_dma_alloc(struct virtio_dev *d, uint32_t bytes, uint64_t *addr);
 
-/** Give back what virtio_dma_alloc gave. */
+/**
+ * `virtio_dma_alloc` for a driver's probe, which nobody runs again: up to
+ * 32 KiB of the machine's own memory (`dma_waits`) is waited for as long as
+ * there is none, as Linux's allocator waits for GFP_KERNEL. NULL for a victim
+ * of the OOM killer, with interrupts off, as at the boot, for a longer run that
+ * is not there, and from a transport without `dma_waits` whose region is full.
+ * With no spinlock held and no lock that reclaim takes. May sleep.
+ */
+void *virtio_dma_wait(struct virtio_dev *d, uint32_t bytes, uint64_t *addr);
+
+/** Give back what virtio_dma_alloc or virtio_dma_wait gave. */
 void virtio_dma_free(struct virtio_dev *d, void *p, uint32_t bytes);
 
 /** Frames of any memory for a buffer, through the transport; see

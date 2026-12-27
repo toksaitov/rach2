@@ -2489,32 +2489,6 @@ static void vcon_removed(struct virtio_dev *v)
     virtio_put(v);
 }
 
-/** `virtio_queue_setup` of a queue of `d`, which waits for its memory without a
- * limit, as Linux's allocator does in virtcons_probe. */
-static int vcon_queue(struct vcon *d, uint16_t index, virtqueue_done_t done, void *priv,
-                      struct virtqueue **out)
-{
-    int r;
-
-    do {
-        r = virtio_queue_setup(d->vdev, index, done, priv, out);
-    } while (r == -ENOMEM && refusal_wait_work(NULL));
-    return r;
-}
-
-/** A page of `d`'s own, by address `*addr` for the device, waited for as a
- * queue's memory is; NULL only for a victim of the OOM killer and at the
- * boot. */
-static void *vcon_page(struct vcon *d, uint64_t *addr)
-{
-    void *page;
-
-    do {
-        page = virtio_dma_alloc(d->vdev, VCON_BUF, addr);
-    } while (!page && refusal_wait_work(NULL));
-    return page;
-}
-
 /** Set up port `id`'s two queues, `rx` and `rx + 1`, with no interrupt
  * asked for yet on the transmit queue, which the driver polls while no
  * writer waits. 0 or -errno. */
@@ -2523,9 +2497,9 @@ static int vcon_port_queues(struct vcon *d, uint32_t id, uint16_t rx)
     struct vcon_port *p = &d->port[id];
     int r;
 
-    r = vcon_queue(d, rx, vcon_rx_done, p, &p->rxq);
+    r = virtio_queue_setup(d->vdev, rx, vcon_rx_done, p, &p->rxq);
     if (r == 0) {
-        r = vcon_queue(d, (uint16_t)(rx + 1u), vcon_tx_done, p, &p->txq);
+        r = virtio_queue_setup(d->vdev, (uint16_t)(rx + 1u), vcon_tx_done, p, &p->txq);
     }
     if (r != 0) {
         return r;
@@ -2549,9 +2523,9 @@ static int vcon_setup(struct vcon *d)
     if (r != 0 || !d->multiport) {
         return r;
     }
-    r = vcon_queue(d, 2, vcon_ctl_done, d, &d->ctl_rxq);
+    r = virtio_queue_setup(d->vdev, 2, vcon_ctl_done, d, &d->ctl_rxq);
     if (r == 0) {
-        r = vcon_queue(d, 3, vcon_ctl_sent, d, &d->ctl_txq);
+        r = virtio_queue_setup(d->vdev, 3, vcon_ctl_sent, d, &d->ctl_txq);
     }
     if (r != 0) {
         return r;
@@ -2565,12 +2539,13 @@ static int vcon_setup(struct vcon *d)
         return -ENOMEM;
     }
     for (i = 0; i < d->nctl; i++) {
-        d->ctl_rx[i].data = (unsigned char *)vcon_page(d, &d->ctl_rx[i].addr);
+        d->ctl_rx[i].data = (unsigned char *)virtio_dma_wait(d->vdev, VCON_BUF, &d->ctl_rx[i].addr);
         if (!d->ctl_rx[i].data) {
             return -ENOMEM;
         }
     }
-    d->ctl_tx = (struct virtio_console_control *)vcon_page(d, &d->ctl_tx_addr);
+    d->ctl_tx =
+        (struct virtio_console_control *)virtio_dma_wait(d->vdev, VCON_BUF, &d->ctl_tx_addr);
     if (!d->ctl_tx) {
         return -ENOMEM;
     }

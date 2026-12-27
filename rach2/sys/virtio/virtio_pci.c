@@ -884,8 +884,10 @@ static void vp_run_free(void *p, uint32_t pages)
  * virtio-pci sets a DMA mask of 64 bits, so the device's pages leave the
  * 64 MiB pool below HARD_MEMORY_LIMIT to the devices whose registers take
  * 32 bits. More than a page is a run of consecutive frames of any length
- * (`vp_run_alloc`), for a buffer one descriptor carries, given back whole;
- * `dma_max` is VIRTIO_DMA_ANY. */
+ * (`vp_run_alloc`), for a buffer one descriptor carries and for the rings of
+ * the larger queue a legacy device states, which it reads as one piece by the
+ * address of their first frame, given back whole; `dma_max` is
+ * VIRTIO_DMA_ANY. */
 static void *vp_dma_alloc(struct virtio_dev *d, uint32_t bytes, uint64_t *addr)
 {
     uint32_t pages = bytes / PAGE_SIZE + (bytes % PAGE_SIZE != 0);
@@ -914,8 +916,7 @@ static void *vp_dma_alloc(struct virtio_dev *d, uint32_t bytes, uint64_t *addr)
     return frame;
 }
 
-/** Give back a page or a run `vp_dma_alloc` gave, or the run
- * `vp_ring_alloc` gave for a ring of more than a page, whole. */
+/** Give back a page or a run `vp_dma_alloc` gave, whole. */
 static void vp_dma_free(struct virtio_dev *d, void *p, uint32_t bytes)
 {
     (void)d;
@@ -962,18 +963,6 @@ static void vp_dma_frames_free(struct virtio_dev *d, uint64_t addr, uint32_t pag
 /* The direct map reaches every frame, so dma_alloc gives all memory. */
 #define VP_DMA_FRAMES NULL, NULL
 #endif
-
-/**
- * The memory of a queue's rings: a page from `vp_dma_alloc`, or, for the
- * larger queue a legacy device states, a run of consecutive frames
- * (`vp_run_alloc`), zeroed, since the device reads the rings as one piece
- * by the address of their first frame; `ring_alloc` of virtio.h.
- */
-static void *vp_ring_alloc(struct virtio_dev *d, uint16_t index, uint32_t bytes, uint64_t *addr)
-{
-    (void)index;
-    return vp_dma_alloc(d, bytes, addr);
-}
 
 /** Shared memory region `id` from the capabilities read at attach; 0, or
  * -ENOENT. */
@@ -1048,7 +1037,7 @@ static const struct virtio_ops vp_ops = {"virtio-pci",
                                          vp_dma_alloc,
                                          vp_dma_free,
                                          vp_shm_region,
-                                         vp_ring_alloc,
+                                         NULL,
                                          NULL,
                                          NULL,
                                          NULL,
@@ -1238,7 +1227,7 @@ static const struct virtio_ops vp_legacy_ops = {"virtio-pci",
                                                 vp_dma_alloc,
                                                 vp_dma_free,
                                                 vp_shm_region,
-                                                vp_ring_alloc,
+                                                NULL,
                                                 NULL,
                                                 NULL,
                                                 NULL,
@@ -1642,6 +1631,7 @@ static int vp_probe_one(const pci_device_t *p, struct virtio_pci **out)
     vp->bound = 1;
     vp->dev.ops = &vp_ops;
     vp->dev.dma_max = VIRTIO_DMA_ANY;
+    vp->dev.dma_waits = 1;
     vp->dev.config_atomic = 1;
     vp->dev.transport = vp;
     vp->dev.id = vp_type(p);

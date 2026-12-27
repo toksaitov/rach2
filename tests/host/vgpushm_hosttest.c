@@ -6,6 +6,7 @@
  * host-deps: rach2/sys/virtio/virtqueue.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/memory_wait_host.c
  *
  * The region is a static arena of REGION_PAGES pages whose frames are
  * made-up addresses in an order of their own, so that the transport's

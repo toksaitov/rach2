@@ -1365,6 +1365,7 @@ static void model_fresh(int k, const char *name, int kind)
     x->dev.name = name;
     x->dev.id = VIRTIO_ID_CONSOLE;
     x->dma_fail_at = x->dma_fail_from = -1;
+    x->dev.dma_waits = 1;
     x->offered = VIRTIO_BIT(VIRTIO_F_VERSION_1);
     if (event_idx) {
         x->offered |= VIRTIO_BIT(VIRTIO_F_EVENT_IDX);

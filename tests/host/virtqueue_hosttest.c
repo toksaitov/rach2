@@ -5,6 +5,8 @@
  * host-deps: rach2/sys/virtio/virtqueue.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/current_none.c
+ * host-deps: tests/host/compat/memory_wait_host.c
  *
  * The model fills `struct virtio_ops` as a transport does: a status byte, 64
  * offered feature bits, a configuration space with its generation, queues
@@ -16,7 +18,8 @@
  * and returns them on the used ring, as a device does. Rows check what the
  * core returned, what the model saw, and the memory the model still holds;
  * the model fails a row that frees memory while a device whose reset has
- * not ended may still reach it.
+ * not ended may still reach it. A row makes the memory short until some waits
+ * for it have passed, or for good.
  */
 
 #include <stdarg.h>
@@ -31,6 +34,11 @@ extern char *strstr(const char *haystack, const char *needle);
 #include "lib/kerrno.h"
 #include "lib/kirq.h"
 #include "lib/kstring.h"
+#include "proc/percpu.h"
+#include "proc/process.h"
+#include "compat/memory_wait_host.h"
+
+extern long kheap_host_fail_in, kheap_host_blocks;
 
 /* The model's memory: ARENA_PAGES pages, page i at device address
  * DEV_BASE + i * 4096. */
@@ -379,7 +387,7 @@ static const struct virtio_ops bare_ops = {
     NULL,         NULL,          NULL,           NULL,           NULL,
     NULL};
 
-/* The model with ring_alloc, as virtio-pci has it. */
+/* The model with ring_alloc. */
 static const struct virtio_ops legacy_ops = {
     "legacy",      m_get_status,   m_set_status, m_get_features, m_set_features, m_generation,
     m_config_read, m_config_write, m_queue_max,  m_queue_enable, m_notify,       m_irq_setup,
@@ -675,6 +683,80 @@ static void queue_setup(void)
     check(m.dma_out == 2 && !d->queues[0],
           "teardown after a reset that did not end keeps the pages the device may write, "
           "on a transport that cannot stop the device");
+}
+
+/* The waits for memory a row has seen, and how many it allows before there is
+ * some again; a row that allows none has each request given up. */
+static int waits, waits_allowed;
+
+/** A wait for memory: the last one a row allows ends the shortage. */
+static int wait_a_while(void)
+{
+    waits++;
+    if (waits_allowed == 0) {
+        return 0;
+    }
+    if (waits >= waits_allowed) {
+        m.dma_fail = 0;
+        kheap_host_fail_in = 0;
+    }
+    return 1;
+}
+
+/**
+ * A setup on a transport whose memory reclaim makes more of (`dma_waits`): the
+ * record's and the ring's memory are waited for, and so is a driver's page; a
+ * request given up, as a victim's of the OOM killer, leaves nothing; and a run
+ * of more than 32 KiB, which there may never be, is asked for once.
+ */
+static void memory_waits(void)
+{
+    struct virtio_dev *d = model_reset();
+    struct virtqueue *vq = 0;
+    long blocks = kheap_host_blocks;
+    static process_t thread;
+    uint64_t addr;
+    void *p;
+
+    cpu_table[0].current = &thread; /* a wait is a thread's */
+    memory_wait_host = wait_a_while;
+    d->dma_waits = 1;
+    waits = 0;
+    waits_allowed = 3;
+    check(virtio_init(d, 0, 1) == 0, "init for the waits");
+    m.dma_fail = 1;
+    check(virtio_queue_setup(d, 0, done, 0, &vq) == 0 && waits == 3 && vq->ind_pages > 0,
+          "a queue's ring is waited for until there is memory");
+    virtio_teardown(d);
+    check(virtio_init(d, 0, 1) == 0, "init for the record's wait");
+    waits = 0;
+    waits_allowed = 1;
+    kheap_host_fail_in = 1;
+    check(virtio_queue_setup(d, 0, done, 0, &vq) == 0 && waits == 1,
+          "and so is the queue's record");
+    waits = 0;
+    waits_allowed = 2;
+    m.dma_fail = 1;
+    p = virtio_dma_wait(d, 4096, &addr);
+    check(p != 0 && waits == 2, "and a driver's page");
+    virtio_dma_free(d, p, 4096);
+    m.dma_fail = 1;
+    waits = 0;
+    d->dma_max = VIRTIO_DMA_ANY;
+    check(!virtio_dma_wait(d, 9u * 4096u, &addr) && waits == 0,
+          "a run of more than 32 KiB is asked for once");
+    m.dma_fail = 0;
+    virtio_teardown(d);
+    waits_allowed = 0;
+    check(virtio_init(d, 0, 1) == 0, "init for the wait given up");
+    m.dma_fail = 1;
+    check(virtio_queue_setup(d, 0, done, 0, &vq) == -ENOMEM && waits == 1 && !d->queues[0],
+          "a wait given up refuses the queue");
+    m.dma_fail = 0;
+    virtio_teardown(d);
+    check(m.dma_out == 0 && kheap_host_blocks == blocks, "and nothing of it is kept");
+    memory_wait_host = 0;
+    cpu_table[0].current = 0;
 }
 
 /**
@@ -1202,6 +1284,7 @@ int main(void)
     negotiation();
     refusals();
     queue_setup();
+    memory_waits();
     stuck_reset();
     legacy();
     fill_wrap_drain();
@@ -1212,7 +1295,8 @@ int main(void)
     device_faults();
     config_and_interrupts();
     if (!failures) {
-        printf("virtqueue-hosttest: result: pass: negotiation, refusals, queue setup, a legacy "
+        printf("virtqueue-hosttest: result: pass: negotiation, refusals, queue setup, waits for "
+               "memory, a legacy "
                "device, fill, "
                "wrap and drain, a stuck reset, indirect tables, tables of 1024, event index, quiet "
                "queues and "

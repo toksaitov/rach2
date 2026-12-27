@@ -6,10 +6,12 @@
 #include "virtio.h"
 
 #include "../arch/arch.h"
+#include "../fs/sysfs.h"
 #include "../klog.h"
 #include "../udelay.h"
 #include "../lib/kerrno.h"
 #include "../mm/kheap.h"
+#include "../proc/refusal.h"
 
 /* How long a reset may take: VIRTIO_RESET_POLLS reads of the status,
  * VIRTIO_RESET_STEP_US apart, 100 ms in all. */
@@ -31,6 +33,11 @@
 /* The bytes of a page of indirect tables, and of one descriptor. */
 #define VIRTQ_PAGE_BYTES 4096u
 #define VIRTQ_DESC_BYTES ((uint32_t)sizeof(struct virtq_desc))
+
+/* The most memory that one request waits for, in bytes: what Linux's allocator
+ * never refuses, eight pages in a run (PAGE_ALLOC_COSTLY_ORDER). A legacy
+ * device may state a queue whose run there will never be. */
+#define VIRTIO_SURE_MAX 32768u
 
 /** Add `bits` to the device's status. */
 static void virtio_status_add(struct virtio_dev *d, uint8_t bits)
@@ -157,18 +164,21 @@ static uint32_t virtqueue_ind_bytes(const struct virtqueue *vq)
 
 /**
  * Give `vq` the indirect tables its device asks for (`indirect_len` and
- * `indirect_tables`), a page of them at a time from dma_alloc, or a run of
- * pages for each table of more than a page. An allocation that cannot be
- * had leaves the tables before it, and none when the first cannot. The
- * lengths are cut to a power of two within their bounds, and a table to
- * the most one dma_alloc gives (`dma_max`).
+ * `indirect_tables`), a page of them at a time, which is waited for, or a run
+ * of pages for each table of more than a page, which is asked for once, since
+ * the queue works with fewer. An allocation that cannot be had leaves the
+ * tables before it, and none when the first cannot. The lengths are cut to a
+ * power of two within their bounds, and a table to the most one dma_alloc
+ * gives (`dma_max`).
  */
 static void virtqueue_ind_setup(struct virtio_dev *d, struct virtqueue *vq)
 {
     uint16_t len = d->indirect_len ? d->indirect_len : VIRTQ_INDIRECT_LEN;
     uint16_t tables = d->indirect_tables ? d->indirect_tables : VIRTQ_INDIRECT_TABLES;
     uint32_t most = d->dma_max > VIRTQ_PAGE_BYTES ? d->dma_max : VIRTQ_PAGE_BYTES;
+    uint32_t bytes;
     uint16_t want, p;
+    void *page;
 
     if (len > VIRTQ_INDIRECT_MAX) {
         len = VIRTQ_INDIRECT_MAX;
@@ -192,12 +202,14 @@ static void virtqueue_ind_setup(struct virtio_dev *d, struct virtqueue *vq)
     }
     vq->ind_tables = tables;
     want = (uint16_t)((tables + vq->ind_per_page - 1u) / vq->ind_per_page);
+    bytes = virtqueue_ind_bytes(vq);
     for (p = 0; p < want; p++) {
-        vq->ind_page[p] = (volatile struct virtq_desc *)d->ops->dma_alloc(
-            d, virtqueue_ind_bytes(vq), &vq->ind_page_addr[p]);
-        if (!vq->ind_page[p]) {
+        page = bytes <= VIRTQ_PAGE_BYTES ? virtio_dma_wait(d, bytes, &vq->ind_page_addr[p])
+                                         : virtio_dma_alloc(d, bytes, &vq->ind_page_addr[p]);
+        if (!page) {
             break;
         }
+        vq->ind_page[p] = (volatile struct virtq_desc *)page;
         vq->ind_pages++;
     }
     if (vq->ind_pages < want) {
@@ -267,13 +279,15 @@ static uint16_t virtqueue_size(struct virtio_dev *d, uint16_t index, uint16_t ma
     return size;
 }
 
-/** A queue's record with its arrays of `size` after it, zeroed: NULL with
- * no memory. */
+/** A queue's record with its arrays of `size` after it, zeroed, waited for up
+ * to VIRTIO_SURE_MAX: NULL with no memory. */
 static struct virtqueue *virtqueue_record(uint16_t size)
 {
     uint32_t n = size;
-    struct virtqueue *vq = (struct virtqueue *)kzalloc(
-        sizeof(*vq) + n * (sizeof(void *) + sizeof(uint32_t) + 2u * sizeof(uint16_t) + 1u));
+    size_t bytes = sizeof(struct virtqueue) +
+                   n * (sizeof(void *) + sizeof(uint32_t) + 2u * sizeof(uint16_t) + 1u);
+    struct virtqueue *vq =
+        (struct virtqueue *)(bytes <= VIRTIO_SURE_MAX ? sysfs_memory(bytes) : kzalloc(bytes));
     uint8_t *at;
 
     if (!vq) {
@@ -329,7 +343,7 @@ int virtio_queue_setup(struct virtio_dev *d, uint16_t index, virtqueue_done_t do
     vq->ring_bytes =
         virtqueue_layout(size, d->legacy ? VIRTQ_LEGACY_ALIGN : 4u, &avail_off, &used_off);
     vq->ring_mem = d->ops->ring_alloc ? d->ops->ring_alloc(d, index, vq->ring_bytes, &vq->desc_addr)
-                                      : d->ops->dma_alloc(d, vq->ring_bytes, &vq->desc_addr);
+                                      : virtio_dma_wait(d, vq->ring_bytes, &vq->desc_addr);
     if (!vq->ring_mem) {
         kfree(vq);
         return -ENOMEM;
@@ -423,6 +437,21 @@ void virtio_config_write(struct virtio_dev *d, uint32_t offset, const void *buf,
 void *virtio_dma_alloc(struct virtio_dev *d, uint32_t bytes, uint64_t *addr)
 {
     return d->ops->dma_alloc(d, bytes, addr);
+}
+
+void *virtio_dma_wait(struct virtio_dev *d, uint32_t bytes, uint64_t *addr)
+{
+    int waits = d->dma_waits && bytes > 0 && bytes <= VIRTIO_SURE_MAX;
+    struct call_marks was;
+    void *p;
+
+    call_marks_keep(&was);
+    do {
+        refusals_forget();
+        p = d->ops->dma_alloc(d, bytes, addr);
+    } while (!p && waits && refusal_wait_work(NULL));
+    call_marks_put(&was);
+    return p;
 }
 
 void virtio_dma_free(struct virtio_dev *d, void *p, uint32_t bytes)
