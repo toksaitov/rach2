@@ -11,6 +11,7 @@
 #include "../../mm/kheap.h"
 #include "../../mm/usercopy.h"
 #include "../../proc/ns.h"
+#include "../../proc/refusal.h"
 #include "../../proc/tgroup.h"
 #include "../../proc/wait_queue.h"
 
@@ -158,6 +159,19 @@ void fuse_conn_resume(struct fuse_conn *fc, int depth)
     while (depth-- > 0) {
         sleep_lock_take(&fc->lock);
     }
+}
+
+int fuse_conn_refused(struct fuse_conn *fc, uint64_t *since)
+{
+    int depth, again;
+
+    if (!current_proc || current_proc->in_fault) {
+        return 0;
+    }
+    depth = fuse_conn_pause(fc);
+    again = refusal_wait(since);
+    fuse_conn_resume(fc, depth);
+    return again;
 }
 
 /** Return the current thread's identity in the transport's PID namespace. */

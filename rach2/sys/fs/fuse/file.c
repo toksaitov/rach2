@@ -390,7 +390,9 @@ static int write_one(struct fuse_file *f, const void *buf, uint32_t size, uint64
 
 int32_t fuse_write_through(struct fuse_file *f, const void *buf, uint32_t count, uint64_t offset)
 {
-    uint32_t done = 0, limit = fuse_conn_max_write(f->node->fs->conn), size;
+    struct fuse_conn *fc = f->node->fs->conn;
+    uint32_t done = 0, limit = fuse_conn_max_write(fc), size;
+    uint64_t since = 0;
     int rc;
 
     while (done < count) {
@@ -399,6 +401,9 @@ int32_t fuse_write_through(struct fuse_file *f, const void *buf, uint32_t count,
             size = limit;
         }
         rc = write_one(f, (const char *)buf + done, size, offset + done);
+        if (rc == -ENOMEM && done && fuse_conn_refused(fc, &since)) {
+            continue;
+        }
         if (rc < 0) {
             return done ? (int32_t)done : rc;
         }

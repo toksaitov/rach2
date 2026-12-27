@@ -394,6 +394,7 @@ int32_t fuse_wb_write(struct fuse_file *f, const void *buf, uint32_t count, uint
     int user = user_span_ok((uintptr_t)buf, count);
     char *chunk = kmalloc(FUSE_PAGE), *base = NULL;
     uint32_t done = 0;
+    uint64_t since = 0;
     int32_t rc = 0;
 
     if (!chunk) {
@@ -418,6 +419,9 @@ int32_t fuse_wb_write(struct fuse_file *f, const void *buf, uint32_t count, uint
             break;
         }
         rc = wb_page(f, (uint32_t)(at / FUSE_PAGE), in, chunk, part, &base);
+        if (rc == -ENOMEM && done && fuse_conn_refused(n->fs->conn, &since)) {
+            continue;
+        }
         if (rc <= 0) {
             break;
         }

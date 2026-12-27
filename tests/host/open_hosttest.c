@@ -5634,7 +5634,7 @@ static void resident_copied(void)
 
     resident_fail = (uintptr_t)resident_pages[1];
     k_memset(out, 0, sizeof(out));
-    check(file_read_locked(&ofd, (char __user *)out, sizeof(out), 0) == 2 * PAGE_SIZE &&
+    check(file_read_locked(&ofd, (char __user *)out, sizeof(out), 0, 0) == 2 * PAGE_SIZE &&
               out[0] == 'a' && out[PAGE_SIZE - 1] == 'a' && out[PAGE_SIZE] == 'b' &&
               out[2 * PAGE_SIZE - 1] == 'b',
           "a resident read returns a page `kmap_temp` has no slot for");

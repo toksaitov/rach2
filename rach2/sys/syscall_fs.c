@@ -979,6 +979,27 @@ static int32_t file_write_piece(const struct open_file *ofd, uintptr_t from, uin
 }
 
 /**
+ * Whether a write that has moved some bytes and was refused memory for the next
+ * goes on: once reclaim has had a turn (`refusal_wait`, whose `since` this is),
+ * waited for with the node's lock of `state` let go, which a write-back may
+ * want, and the file's write lock held. The call cannot run again, since it
+ * would write those bytes twice, and a short count reads as a full disk; Linux
+ * waits in the allocation.
+ */
+static int write_goes_on(struct file_write_state *state, uint64_t *since)
+{
+    int again;
+
+    if (!state->own) {
+        return refusal_wait(since);
+    }
+    vfs_node_unlock(&state->file);
+    again = refusal_wait(since);
+    vfs_node_lock(&state->file);
+    return again;
+}
+
+/**
  * The writes of `file_write`: `count` bytes of `buf` from `*pos`, which
  * moves past each piece written. Before each piece the file's lock is asked
  * whether mappings hold pages of the file (`file_write_piece`), since a
@@ -1001,7 +1022,10 @@ static int32_t file_write_piece(const struct open_file *ofd, uintptr_t from, uin
  * write, truncation or fallocate of the file comes between two pieces, and the
  * end an append found stays the end. A rest that cannot be brought in ends the
  * write with the bytes moved, or -EFAULT for none, and a SIGKILL with them, or
- * -EINTR, as Linux's loop stops on `fatal_signal_pending`.
+ * -EINTR, as Linux's loop stops on `fatal_signal_pending`. A piece that was
+ * refused memory after others of the call have moved is asked for again in the
+ * same way (`write_goes_on`), and without others the answer is -ENOMEM, with
+ * which the call itself runs again.
  */
 static int32_t file_write_pieces(fd_entry_t *entry, struct file_write_state *state,
                                  const char __user *buf, uint32_t count, uint64_t *pos)
@@ -1010,6 +1034,7 @@ static int32_t file_write_pieces(fd_entry_t *entry, struct file_write_state *sta
     uintptr_t from = (__force uintptr_t)buf;
     struct write_snap snap;
     uint32_t done = 0;
+    uint64_t since = 0;
     int32_t n;
 
     snap.buf = NULL;
@@ -1018,6 +1043,12 @@ static int32_t file_write_pieces(fd_entry_t *entry, struct file_write_state *sta
         if (n > 0) {
             done += (uint32_t)n;
             *pos += (uint64_t)n;
+        }
+        if (n == -ENOMEM && (done > 0 || state->lo < state->hi) && write_goes_on(state, &since)) {
+            n = write_kill_setid(ofd);
+            if (n == 0) {
+                continue;
+            }
         }
         if (n < 0 || done == count) {
             break;
@@ -10146,6 +10177,30 @@ static int32_t file_read_plain(struct open_file *ofd, char __user *buf, uint32_t
 }
 
 /**
+ * Whether a read of the file of `ofd` that has bytes and stopped at `at` with
+ * `r` goes on: a page of the file was refused memory, and reclaim has had a
+ * turn (`refusal_wait`, whose `since` this is), under the description's lock,
+ * which reclaim does not take. A program takes a short count for the end of the
+ * file; Linux's filemap_read waits in the allocation of the page. After a short
+ * count of the type's own the file must have more there, and be of a type with
+ * locks for its files: FUSE asks again by itself (`fuse_conn_refused`), and its
+ * server may answer short and keep a second request waiting.
+ */
+static int read_goes_on(const struct open_file *ofd, int32_t r, uint64_t at, uint64_t *since)
+{
+    struct vfs_stat st;
+
+    if (!current_proc->call_refused || (r <= 0 && r != -ENOMEM)) {
+        return 0;
+    }
+    if (r > 0 && (!file_locks_changes(ofd->vmnt) || vfs_getattr(ofd->vmnt, ofd->vnode, &st) != 0 ||
+                  at >= st.size)) {
+        return 0;
+    }
+    return refusal_wait(since);
+}
+
+/**
  * Read up to `count` bytes of the file of `ofd` at `pos` into the user's `buf`,
  * with the description's lock held, each page from where its newest bytes are
  * when the read reaches it, as Linux's filemap_read looks each folio up in the
@@ -10164,12 +10219,15 @@ static int32_t file_read_plain(struct open_file *ofd, char __user *buf, uint32_t
  * (`direct_misaligned`) is `direct_read_refused`'s answer when it refuses; one
  * it can take leaves no copy of the bytes read in the cache (`vfs_uncache`).
  * The bytes read, which stop at the first page that fails after some were read,
- * 0 at the end, or the type's error.
+ * 0 at the end, or the type's error. A page that found no memory is asked for
+ * again (`read_goes_on`) once bytes were read, here or, with `part`, in the
+ * elements of the vector before this one.
  */
 static int32_t file_read_locked(struct open_file *ofd, char __user *buf, uint32_t count,
-                                uint64_t pos)
+                                uint64_t pos, int part)
 {
     struct vfs_stat st;
+    uint64_t since = 0;
     uint32_t done = 0, piece;
     int32_t r = 0;
     int paged = 0;
@@ -10209,11 +10267,9 @@ static int32_t file_read_locked(struct open_file *ofd, char __user *buf, uint32_
         } else {
             r = file_read_plain(ofd, buf + done, piece, pos + done);
         }
-        if (r <= 0) {
-            break;
-        }
-        done += (uint32_t)r;
-        if ((uint32_t)r < piece && (paged || !file_read_cut(ofd))) {
+        done += r > 0 ? (uint32_t)r : 0;
+        if ((r <= 0 || ((uint32_t)r < piece && (paged || !file_read_cut(ofd)))) &&
+            !((done > 0 || part) && read_goes_on(ofd, r, pos + done, &since))) {
             break;
         }
     }
@@ -10325,7 +10381,7 @@ static int32_t file_read(fd_entry_t *entry, char __user *buf, uint32_t count, co
         } else if (room == 0 && count > 0) {
             bytes_read = file_read_unwritable(ofd, at ? *at : ofd->offset);
         } else {
-            bytes_read = file_read_locked(ofd, buf, room, at ? *at : ofd->offset);
+            bytes_read = file_read_locked(ofd, buf, room, at ? *at : ofd->offset, 0);
         }
     }
     if (bytes_read > 0 && !at) {
@@ -19451,8 +19507,8 @@ static long iov_file_elements_read(struct open_file *ofd, const struct kernel_io
         if (len == 0) {
             continue;
         }
-        r = file_read_locked(ofd, (char __user *)iov[i].iov_base, len,
-                             pos == -1 ? ofd->offset : at);
+        r = file_read_locked(ofd, (char __user *)iov[i].iov_base, len, pos == -1 ? ofd->offset : at,
+                             total > 0);
         if (r <= 0) {
             break;
         }
@@ -20305,6 +20361,15 @@ static int32_t copy_put(fd_entry_t *out, const char *buf, uint32_t n, const uint
     return write_untold(out, (const char __force __user *)buf, n);
 }
 
+/** Whether a copy that has moved `done` bytes and then answered `rc` copies its
+ * chunk again: it was refused memory, and reclaim has had a turn
+ * (`refusal_wait`, whose `since` this is). With none moved the call itself runs
+ * again. */
+static int copy_goes_on(int32_t rc, uint32_t done, uint64_t *since)
+{
+    return rc == -ENOMEM && done > 0 && refusal_wait(since);
+}
+
 /**
  * Copy up to `count` bytes of the regular file `in` from `*pos` to `out`, at
  * `*out_at` when that is not NULL, a chunk at a time through `buf`, a copy's
@@ -20317,13 +20382,15 @@ static int32_t copy_put(fd_entry_t *out, const char *buf, uint32_t n, const uint
  * chunk the room cuts is the copy's last, and one COPY_CHUNK cuts ends at a
  * page of the file, so that each page is one buffer of the pipe, as Linux's
  * splice links it once. The copy ends at the end of the file, at a short
- * write and, once a byte has moved, at a signal. Returns the bytes copied,
+ * write and, once a byte has moved, at a signal. A chunk refused memory after
+ * others have moved is copied again (`copy_goes_on`). Returns the bytes copied,
  * or the first error when none were.
  */
 static int32_t copy_from_file(fd_entry_t *in, uint64_t *pos, fd_entry_t *out, uint64_t *out_at,
                               uint32_t count, int nonblock, char *buf)
 {
     uint32_t done = 0;
+    uint64_t since = 0;
 
     while (done < count) {
         uint32_t want = count - done;
@@ -20350,12 +20417,12 @@ static int32_t copy_from_file(fd_entry_t *in, uint64_t *pos, fd_entry_t *out, ui
             want -= (src + want) & (PAGE_SIZE - 1);
         }
         got = file_read(in, (char __force __user *)buf, want, pos, want);
-        if (got <= 0) {
-            return done > 0 ? (int32_t)done : got;
-        }
-        put = copy_put(out, buf, (uint32_t)got, out_at, src);
-        if (put == -EAGAIN && pipe_is(out) && !nonblock && done == 0) {
+        put = got > 0 ? copy_put(out, buf, (uint32_t)got, out_at, src) : got;
+        if (got > 0 && put == -EAGAIN && pipe_is(out) && !nonblock && done == 0) {
             continue; /* another writer took the room while the read slept */
+        }
+        if (copy_goes_on(put, done, &since)) {
+            continue;
         }
         if (put < 0) {
             return done > 0 ? (int32_t)done : put;
@@ -20380,13 +20447,15 @@ static int32_t copy_from_file(fd_entry_t *in, uint64_t *pos, fd_entry_t *out, ui
  * written, and only then taken from the ring (`pipe_splice_consume`), so a
  * short or failed write leaves the rest in the pipe, and no other reader
  * takes the held bytes while the write sleeps. The pipe's bytes are waited for
- * before the first chunk unless `nonblock`. Returns the bytes copied, 0 for
- * an empty pipe with no writer, or the first error when none were.
+ * before the first chunk unless `nonblock`. A write refused memory after others
+ * is made again as there. Returns the bytes copied, 0 for an empty pipe with no
+ * writer, or the first error when none were.
  */
 static int32_t copy_from_pipe(fd_entry_t *in, fd_entry_t *out, uint64_t *out_at, uint32_t count,
                               int nonblock, char *buf)
 {
     uint32_t done = 0;
+    uint64_t since = 0;
 
     while (done < count) {
         uint32_t want = count - done;
@@ -20401,6 +20470,9 @@ static int32_t copy_from_pipe(fd_entry_t *in, fd_entry_t *out, uint64_t *out_at,
         }
         put = copy_put(out, buf, (uint32_t)got, out_at, 0);
         pipe_splice_consume(in, put > 0 ? (uint32_t)put : 0);
+        if (copy_goes_on(put, done, &since)) {
+            continue;
+        }
         if (put < 0) {
             return done > 0 ? (int32_t)done : put;
         }

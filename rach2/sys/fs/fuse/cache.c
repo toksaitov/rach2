@@ -833,7 +833,9 @@ void fuse_cache_written(struct fuse_node *n, const void *buf, uint32_t len, uint
  * short answer, which marks the end of the file, or the first READ's error.
  * `*short_read` is set when an answer was short. The bytes of `dst` past
  * those returned for an error or a short answer stay as they were, whatever
- * the later READs of the batch answered.
+ * the later READs of the batch answered. A READ that finds no memory is made
+ * again once reclaim has had a turn (`fuse_conn_refused`), since the caller
+ * would take the bytes before it for all there are.
  */
 static int32_t read_spans(struct fuse_file *f, uint64_t pos, char *dst, uint32_t len, int user,
                           int *short_read)
@@ -842,6 +844,7 @@ static int32_t read_spans(struct fuse_file *f, uint64_t pos, char *dst, uint32_t
     struct fuse_conn *fc = fs->conn;
     uint32_t per = fuse_conn_max_io(fc), batch, done = 0, i;
     int async = (fuse_conn_flags(fc, 0) & FUSE_ASYNC_READ) != 0;
+    uint64_t since = 0;
     int32_t error = 0;
 
     if (fs->max_read < per) {
@@ -872,7 +875,7 @@ static int32_t read_spans(struct fuse_file *f, uint64_t pos, char *dst, uint32_t
             args[i].out_user = user;
             rc = fuse_submit(fc, FUSE_READ, f->node->id, &args[i], &sent[i]);
             if (rc < 0) {
-                if (i == 0) {
+                if (i == 0 && !(rc == -ENOMEM && fuse_conn_refused(fc, &since))) {
                     error = rc;
                 }
                 break;

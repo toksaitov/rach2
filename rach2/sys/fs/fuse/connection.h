@@ -36,6 +36,12 @@ int fuse_conn_enter_now(struct fuse_conn *fc);
 int fuse_conn_pause(struct fuse_conn *fc);
 void fuse_conn_resume(struct fuse_conn *fc, int depth);
 
+/** Whether a transfer that was just refused memory for a request asks again:
+ * once reclaim has had a turn (`refusal_wait`, whose `since` this is), waited
+ * for with the lock given back as `fuse_conn_pause` gives it. 0 for a fault's
+ * transfer, whose handler waits by itself with no lock held. */
+int fuse_conn_refused(struct fuse_conn *fc, uint64_t *since);
+
 /** The wire user namespace of fc, kept by the caller's connection reference. */
 struct userns *fuse_conn_userns(const struct fuse_conn *fc);
 
