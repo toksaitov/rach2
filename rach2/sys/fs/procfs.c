@@ -11071,10 +11071,11 @@ int procfs_watch_ino(const struct vpath *vp, const struct synth_owner *own, uint
     uint64_t serial;
     int node[4];
 
+    if (!procfs_node_of(vp, 0, node)) {
+        return 0;
+    }
     if (own) {
         serial = own->serial;
-    } else if (!procfs_node_of(vp, 0, node)) {
-        return 0;
     } else if (!procfs_serial(procfs_resolve_id(vp), &serial)) {
         return -ENOENT;
     }

@@ -687,6 +687,13 @@ const struct synth_owner *vfs_proc_dir_owner(const struct vfs_ref *ref)
     return NULL;
 }
 
+/** Nor a file in one. */
+const struct synth_owner *vfs_proc_file_owner(const struct vfs_ref *ref)
+{
+    (void)ref;
+    return NULL;
+}
+
 /** Nothing is mounted on a node of the model: NULL. */
 int vfs_leaf_mount(struct vfs_mount *mnt, void *node, const char *name)
 {
