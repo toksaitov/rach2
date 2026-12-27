@@ -62,12 +62,12 @@
  * `moved-file-link`, `deleted-file-link`, `removed-lookup`, `removed-links`,
  * `removed-create`, `removed-cwd`, `removed-dot`, `removed-dotdot`,
  * `file-notdir`, `pipe-notdir`, `closed-enoent`, `dev-through`,
- * `cwd-root-other`, `cwd-root-self`, `fd-other-root`, `fd-other-same-uid`,
- * `fd-other-eacces`, `fd-dir-owner`, `fd-dir-eacces`, `fd-dir-ended`,
- * `long-link`, `long-removal`, `thread-self`, `self-inodes`, `self-other-ns`,
- * `bind-above-renamed`, `bind-above-swapped`, `bind-root-shown`,
- * `cwd-above-renamed`, `cwd-mount-moved`, `cwd-unmounted`, `cwd-outside-root`
- * and `cleanup`. The first failure fails its assertion and
+ * `fd-own-device`, `cwd-root-other`, `cwd-root-self`, `fd-other-root`,
+ * `fd-other-same-uid`, `fd-other-eacces`, `fd-dir-owner`, `fd-dir-eacces`,
+ * `fd-dir-ended`, `long-link`, `long-removal`, `thread-self`, `self-inodes`,
+ * `self-other-ns`, `bind-above-renamed`, `bind-above-swapped`,
+ * `bind-root-shown`, `cwd-above-renamed`, `cwd-mount-moved`, `cwd-unmounted`,
+ * `cwd-outside-root` and `cleanup`. The first failure fails its assertion and
  * leaves the rest not run.
  */
 
@@ -83,6 +83,7 @@
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -476,13 +477,16 @@ static int removed_rows(void)
 /**
  * Check descriptors no path goes on past: on a file and on a pipe, ENOTDIR
  * for a lookup and a mkdir; a closed one, ENOENT. A descriptor on /dev, a
- * directory with no node, reaches /dev/null. Returns 0, or 1 after printing
- * the failure.
+ * directory with no node, reaches /dev/null. A pipe and a socket have device
+ * numbers of their own, which are not the root's, the tmpfs's or each
+ * other's, so that the pair of device and inode number of one is no file's.
+ * Returns 0, or 1 after printing the failure.
  */
 static int not_dirs(void)
 {
+    struct stat sp, ss, sr, st;
     char a[96];
-    int p[2];
+    int p[2], s[2];
     int f = open(TOP "/plain", O_RDONLY);
     int dev = open("/dev", O_RDONLY | O_DIRECTORY);
     int null;
@@ -509,6 +513,18 @@ static int not_dirs(void)
         return fail("a device through a link to /dev");
     }
     report_held();
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, s) != 0 || fstat(p[0], &sp) != 0 ||
+        fstat(s[0], &ss) != 0 || stat("/", &sr) != 0 || stat(TOP, &st) != 0) {
+        return fail("the stat of a pipe, a socket, the root and the tmpfs");
+    }
+    if (sp.st_dev == sr.st_dev || sp.st_dev == st.st_dev || ss.st_dev == sr.st_dev ||
+        ss.st_dev == st.st_dev || sp.st_dev == ss.st_dev) {
+        errno = 0;
+        return fail("a pipe's and a socket's device numbers are their own");
+    }
+    report_held();
+    close(s[0]);
+    close(s[1]);
     close(null);
     close(dev);
     close(f);
@@ -1290,6 +1306,7 @@ static void plan(void)
                                       "pipe-notdir",
                                       "closed-enoent",
                                       "dev-through",
+                                      "fd-own-device",
                                       "cwd-root-other",
                                       "cwd-root-self",
                                       "fd-other-root",

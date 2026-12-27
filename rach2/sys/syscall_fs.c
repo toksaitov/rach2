@@ -14662,6 +14662,7 @@ static int32_t fstat_anon(fd_entry_t *entry, struct kstat *kst)
     }
     kst->st_nlink = 1;
     kst->st_blksize = 4096;
+    kst->st_dev = ANONFS_DEV;
     if (is_dma_buf_file(entry)) {
         struct dma_buf *buf = entry->priv;
         kst->st_mode = S_IFREG | 0600;
@@ -14836,11 +14837,13 @@ static int32_t fstat_fill_attrs(fd_entry_t *entry, struct kstat *kst)
         kst->st_mode = 0140666; /* S_IFSOCK | 0666 */
         kst->st_nlink = 1;
         kst->st_blksize = 4096;
+        kst->st_dev = SOCKFS_DEV;
         kst->st_ino = entry->sock ? entry->sock->inode : 0u;
     } else if (entry->type == FD_TYPE_UNIX) {
         kst->st_mode = 0140777; /* S_IFSOCK | 0777 */
         kst->st_nlink = 1;
         kst->st_blksize = 4096;
+        kst->st_dev = SOCKFS_DEV;
         kst->st_ino = entry->priv ? unix_inode(entry) : 0u;
     } else if (entry->type == FD_TYPE_ANON) {
         return fstat_anon(entry, kst);
@@ -14849,6 +14852,7 @@ static int32_t fstat_fill_attrs(fd_entry_t *entry, struct kstat *kst)
         kst->st_mode = 010666; /* S_IFIFO | 0666 */
         kst->st_nlink = 1;
         kst->st_blksize = 4096;
+        kst->st_dev = PIPEFS_DEV;
         kst->st_ino = pp ? pp->inode : 0u;
     } else if (entry->type == FD_TYPE_DEVICE) {
         kst->st_mode = devfs_fd_mode(entry);

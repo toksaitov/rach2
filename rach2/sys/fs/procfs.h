@@ -66,6 +66,13 @@ int synth_node_ino(const struct vfs_ref *ref, uint64_t *ino);
 /* The device number of a namespace's file, which /proc/<pid>/ns's links
  * reach, Linux's nsfs's 0:4. */
 #define NSFS_DEV    4u
+/* The device numbers of a socket, of a pipe and of any other descriptor that
+ * has no file system, as Linux's sockfs, pipefs and anon_inodefs have one
+ * each: no mount has them, so that the pair of device and inode number of
+ * such a descriptor is never a file's. */
+#define SOCKFS_DEV  8u
+#define PIPEFS_DEV  14u
+#define ANONFS_DEV  15u
 
 /** Give kid's number in the proc mount's namespace, or zero if invisible.
  * A zero namespace selects the caller's view for an unmounted path. */

@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 27, 2026
 .Dt STAT 2
 .Os
 .Sh NAME
@@ -334,6 +334,15 @@ uses
 5 and
 .Pa /proc
 uses 6.
+A socket reports
+.Va st_dev
+8, a pipe 14, and any other descriptor of no file system, an eventfd or an
+epoll instance among them, 15, as Linux gives each of the three a device of
+its own: no mount has these numbers, so the pair of
+.Va st_dev
+and
+.Va st_ino
+of such a descriptor is no file's.
 Synthetic objects, sockets, and pipes report the boot time, the
 .Li btime
 of
