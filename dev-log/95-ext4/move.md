@@ -141,15 +141,16 @@ The lock is freed when the system has passed its checks.
 * **Stops it:** an image that is not its sum, and bytes that do not read back as they were written.
 * **After a loss of power in the write** partition 3 is no volume, and nothing takes it for one. Recovery starts by itself, the installed system starts from its image when it is asked for, and the same command goes on from the copy it kept.
 * **Needs:** a kernel that reads ext4 in recovery and in both slots, as e5f180439a's does. A release writes recovery's and the candidate's before the root, and the fallback's once the trial has passed.
-* **Size:** the GNU root with every agent and application leaves 576 MiB of its 16 GiB free, with a journal of 128 MiB. On the partition it grows to 48 GiB.
+* **Size:** the GNU root with every agent and application leaves some 570 MiB of its 16 GiB free, with a journal of 128 MiB. On the partition it grows to 48 GiB.
 
 What has been run, all in QEMU:
 
 * **The update over ext2 and over ext4,** `host.nix-boot.update-ext2` and `update-ext4`: a small root, the power cut in the middle of the write and, over ext2, once more before the root is grown. The new root starts as the trial and then as the fallback, and `e2fsck -fn` has no complaint.
 * **The same at the LENOVO's lengths,** once by hand on 27 December: a root of 16 GiB with 5.4 in use, the GNU root without its games, browsers and `/opt`, onto a partition of 48 GiB, first over a small ext2 root and then over itself. With the power cut at half of the write, recovery was there 5 s later and the installed system 4 to 5 s after that. The update run again took some 4 minutes, half of them for the sum of the image before the write and half for the write and the reading back, all in memory. The root then had its 48 GiB, started in 9 to 10 s, and Git and GCC worked in it. `e2fsck -fn` had no complaint at the end.
+* **The whole GNU root of the next release,** once by hand on 27 December (#7295), built at 22cfc5d6d5: 15.4 of its 16 GiB in use, 6.6 GB compressed, onto a partition of 48 GiB. It was written to its end over a small ext2 root and once more over the ext4 root that left. On a second disk the power was cut at half of the write over ext2: recovery was there 7 s later, the installed system 5 s after the next restart, and the update run again ended. An update took 13 to 14 minutes, all in memory: five for the length and the sum of the image, over five for the write and two and a half for the reading back. Each time the root had its 48 GiB, 30 of them free, was at its prompt 12 s after the restart, and Git and GCC answered; `e2fsck -fn` had no complaint, Rach2's 1.47.4 or Ubuntu's 1.47.2. The compressed image was read from a second disk, where a release has it in recovery's memory.
 * **A release over volumes of ext4,** `nix/boot/release_check.py` on x86-64, from the first release of the installed system through two later ones that fail and leave the machine as it was to one that passes: once with all three volumes ext4, and once, `oldroot`, with partition 3 still ext2, as the LENOVO stands between the move and the next release. The system there is a made-up small one.
 
-Not run: an update to its end with the whole GNU root, 15.4 GiB in use, whose image was made and has no complaint from `e2fsck -fn`; and anything of this on the LENOVO.
+Not run: anything of this on the LENOVO.
 
 ## `e2fsck` started by hand
 
@@ -175,7 +176,7 @@ The other native cases have nothing to do with the volumes. Whether they run is 
 
 ## What is still missing
 
-Done since the first writing: the runs of the change that keeps leaves inside the size, and its install (#7177, e5f180439a); the rehearsal with the released kernel and programs at the LENOVO's bytes in use, with the second whole check in its place, and the hours (#7272); steps 8 and 9 in the tools' Readme; the way of partition 3, both root images as ext4, and a release over volumes of ext4 (#7285).
+Done since the first writing: the runs of the change that keeps leaves inside the size, and its install (#7177, e5f180439a); the rehearsal with the released kernel and programs at the LENOVO's bytes in use, with the second whole check in its place, and the hours (#7272); steps 8 and 9 in the tools' Readme; the way of partition 3, both root images as ext4, and a release over volumes of ext4 (#7285); the update of partition 3 with the whole GNU root (#7295).
 
 1. **The speed of an upload into the LENOVO's recovery** is measured: 53 to 57 MiB/s in the move (M), bounded by Dropbear's cipher on the one processor of a session, with no packet dropped on `eth0`. Over a line with delay it was 0.46 MiB/s until Dropbear's window grew (5db0327a63), and 9 to 11 after it.
 2. **NOTES for the day:** `volpeer` and both guests from the installed commit with their sums, and a new `target`. *Who:* the manager. *Waits for:* nothing; a later install before the move has them made again.
