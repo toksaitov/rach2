@@ -1,4 +1,4 @@
-.Dd December 25, 2026
+.Dd December 27, 2026
 .Dt RACH2 7
 .Os
 .Sh NAME
@@ -31,6 +31,13 @@ and
 each with a
 .Pa guest.mk
 for pdpmake.
+The os-real image has the Readmes of these trees as one archive,
+.Pa /src/Readme.tar.bz2 ,
+which
+.Ql tar -xjf Readme.tar.bz2
+in
+.Pa /src
+puts beside the sources.
 .Ss Boot
 Rach2 boots through Multiboot, using QEMU's
 .Fl kernel
