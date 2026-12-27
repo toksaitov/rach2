@@ -56,6 +56,13 @@ void vfs_seq_begin(void);
  * it (`fs_writeback` in process.h), and then may sleep. */
 void vfs_seq_end(void);
 
+/** With `by` 1 have the calling thread put off the write-back that a file
+ * system makes it do past the dirty limit, for as long as it holds a file's
+ * lock that others wait for, and with -1 end that, which then does what was put
+ * off, unless the thread is inside another such hold or a change of what a path
+ * names. Holds nest. The end may sleep, with the lock let go before. */
+void writeback_put_off(int by);
+
 /* The kinds of change, by the sequences it moves beside the one, each a bit: */
 #define WALK_COUNTED 0   /* none: a count of its own tells the walks it concerns */
 #define WALK_PLACES  0x1 /* the places': a mount, and any change not below */

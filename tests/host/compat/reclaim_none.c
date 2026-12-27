@@ -211,8 +211,10 @@ __attribute__((weak)) vma_t *vm_find(vm_space_t *vm, uintptr_t addr)
 }
 
 /** No flusher. */
-void writeback_kick_mapped(void)
-{}
+void writeback_kick_mapped(const struct block_device *dev)
+{
+    (void)dev;
+}
 
 /** The frame keeps its other references. */
 uint32_t frame_unref(uintptr_t phys)

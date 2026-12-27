@@ -34,7 +34,10 @@
  * otherwise lets the file go at once and answers `EBUSY` while a transfer is
  * in flight. The transfer then runs in the caller, which is this device's
  * worker, where Linux's runs on its work queue (loop.c:776-869), under the
- * locks of the file system the file is on.
+ * locks of the file system the file is on. The volume on a device has flushers
+ * of its own instead (`own`, ../fs/writeback.h), so that nobody but its
+ * programs waits behind such a transfer, and reclaim writes none of its buffers
+ * (`scan_dirty`, ../fs/bcache.c).
  *
  * Each step of attaching and detaching that decides something is one hold of
  * `loop_lock`, where Linux holds `lo_mutex` (loop.c:77) across them, and what
@@ -58,6 +61,7 @@
 #include "../fs/krffsmount.h"
 #include "../fs/vfs.h"
 #include "../fs/walkseq.h"
+#include "../fs/writeback.h"
 #include "../klog.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
@@ -112,6 +116,7 @@ struct loop_device {
     int leaving;              /* `loop_device_gone` works on it: the slot is not let go */
     char path[LOOP_PATH_MAX]; /* what it was called when it was attached */
     uint64_t ino;             /* the file's inode number, which LOOP_GET_STATUS64 reports */
+    struct writeback_own own; /* writes the volume on the device back */
     int autoclear;            /* detach when the last description and mount have gone */
     int opens;                /* descriptions open on the node, attached or not */
     int mounts;               /* the mounts of the device, from before the record of one has
@@ -119,6 +124,12 @@ struct loop_device {
 };
 
 static struct loop_device loops[LOOP_DEVICES];
+
+/* The names of the threads that write the devices' volumes back, as Linux names
+ * a device's worker. */
+static const char *const loop_names[LOOP_DEVICES] = {"loop0", "loop1", "loop2", "loop3"};
+static const char *const loop_maps[LOOP_DEVICES] = {"loop0-maps", "loop1-maps", "loop2-maps",
+                                                    "loop3-maps"};
 
 /* Everything a slot says but what its attachment alone reads: `seen`, which
  * the flushes use, and `wres`. The file (`mnt`, `node`, `handle`) and the
@@ -142,25 +153,12 @@ struct loop_file {
     uint64_t ino;
     int writable;
     uint32_t writes; /* `writes` as the transfer began, for the flush */
-    int tries;       /* reclaim's transfer, which waits for no memory (`loop_tries`) */
 };
 
 /** The loop device whose `dev` is `device`. */
 static struct loop_device *loop_of(block_device_t *device)
 {
     return (struct loop_device *)device;
-}
-
-/**
- * Whether the calling thread's transfer is one of kswapd's (`device_try`), and
- * so does not wait for memory, which only kswapd may be there to free: it
- * answers -EAGAIN (`loop_put_off`). Not a transfer inside another device's,
- * whose half-made write could not be left there. Linux's kswapd never comes
- * here, since its loop writes on a worker.
- */
-static int loop_tries(void)
-{
-    return current_proc && current_proc->device_try != 0 && current_proc->device_io == 0;
 }
 
 /**
@@ -193,7 +191,6 @@ static int loop_begin(struct loop_device *loop, uint64_t lba, uint32_t count, st
     f->ino = loop->ino;
     f->writable = loop->writable;
     f->writes = loop->writes;
-    f->tries = loop_tries();
     spin_unlock_irqrestore(&loop_lock, flags);
     return 0;
 }
@@ -279,19 +276,6 @@ static void loop_end(struct loop_device *loop, const struct loop_file *f, int wr
 }
 
 /**
- * End the transfer `f` of `loop` that reclaim is to make another time, a write
- * of which a part may have reached the file (`wrote`): -EAGAIN, which the
- * buffer cache takes neither for a write nor for a failure (`put_off`). The
- * reclaim may rest for it (`mem_reclaim_busy`).
- */
-static int loop_put_off(struct loop_device *loop, const struct loop_file *f, int wrote)
-{
-    loop_end(loop, f, wrote, 0);
-    mem_reclaim_busy();
-    return -EAGAIN;
-}
-
-/**
  * Enter the file system a transfer's file is on: count it in the caller's
  * `device_io`, so that a SIGKILL pending for the caller does not end the
  * transfer's write there, a write into a hole of the file may take the blocks
@@ -338,12 +322,12 @@ static void loop_fs_exit(const struct call_marks *was)
  * allocator asks without end for the few pages such a write needs
  * (`out_of_memory`, mm/oom_kill.c).
  *
- * The wait is that of a call that was refused (`mem_call_wait`), which ends for
- * a caller that is dying; the transfer then asks at each tick. At the limit of
- * the caller's memory group it goes on past the limit once the group has
- * nothing to give back (`mem_limit_room`). The locks of the file system above
- * stay held, as those of a caller of `ext2_memory_wait` do, and the file's own
- * is free.
+ * The wait is that of a call that was refused (`mem_work_wait`); a caller that
+ * is dying and a kernel thread, as the device's flusher, ask at each tick. At
+ * the limit of the caller's memory group it goes on past the limit once the
+ * group has nothing to give back (`mem_limit_room`). The locks of the file
+ * system above stay held, as those of a caller of `ext2_memory_wait` do, and
+ * the file's own is free.
  *
  * 0 when the kernel refused nothing, so that the error is another's, as one
  * that a FUSE daemon answers; for a run of pages longer than anybody waits for
@@ -359,7 +343,7 @@ static int loop_memory_wait(const struct loop_device *loop)
         (loop->dev.flags & BLOCK_GONE)) {
         return 0;
     }
-    if (p->reclaiming || (!mem_limit_room() && !mem_call_wait(&since))) {
+    if (!mem_limit_room() && !mem_work_wait(&since)) {
         mem_reclaim_turn();
     }
     refusals_forget();
@@ -440,8 +424,7 @@ static int loop_sync_file(struct vfs_mount *mnt, void *node, void *handle, uint6
 }
 
 /** `loop_sync_file` of the file `f` of a transfer of `loop`, asked again while
- * it finds no memory (`loop_memory_wait`), unless it is reclaim's, with no lock
- * of the file held. */
+ * it finds no memory (`loop_memory_wait`), with no lock of the file held. */
 static int loop_sync(struct loop_device *loop, const struct loop_file *f,
                      int (*sync)(struct vfs_mount *mnt, void *handle, uint32_t *seen))
 {
@@ -449,7 +432,7 @@ static int loop_sync(struct loop_device *loop, const struct loop_file *f,
 
     do {
         rc = loop_sync_file(f->mnt, f->node, f->handle, f->ino, &loop->seen, sync);
-    } while (rc == -ENOMEM && !f->tries && loop_memory_wait(loop));
+    } while (rc == -ENOMEM && loop_memory_wait(loop));
     return rc;
 }
 
@@ -458,8 +441,9 @@ static int loop_sync(struct loop_device *loop, const struct loop_file *f,
  * `at` on, and into the pages that mappings have of it: how many are written,
  * with the last answer of the file system in `*err`, which is asked for the
  * rest after a part, and again for what it found no memory for
- * (`loop_memory_wait`), with the file's lock let go meanwhile. Reclaim's
- * transfer ends there.
+ * (`loop_memory_wait`), with the file's lock let go meanwhile. So it is while
+ * the write waits at the dirty limit (`writeback_put_off`), since every other
+ * transfer of the device waits for that lock.
  */
 static uint32_t loop_write_bytes(const struct loop_device *loop, const struct loop_file *f,
                                  const uint8_t *buffer, uint32_t bytes, uint64_t at, int32_t *err)
@@ -472,13 +456,15 @@ static uint32_t loop_write_bytes(const struct loop_device *loop, const struct lo
     file.node = f->node;
     do {
         vfs_node_lock(&file);
+        writeback_put_off(1);
         rc = vfs_write(f->mnt, f->handle, buffer + done, bytes - done, at + done);
         if (rc > 0) {
             filemap_disk_written(f->mnt, f->ino, at + done, buffer + done, (uint32_t)rc);
             done += (uint32_t)rc;
         }
         vfs_node_unlock(&file);
-    } while (done < bytes && (rc > 0 || (rc == -ENOMEM && !f->tries && loop_memory_wait(loop))));
+        writeback_put_off(-1);
+    } while (done < bytes && (rc > 0 || (rc == -ENOMEM && loop_memory_wait(loop))));
     *err = rc;
     return done;
 }
@@ -493,8 +479,7 @@ static uint32_t loop_write_bytes(const struct loop_device *loop, const struct lo
  * unflushed in either case, so that flush syncs the file whole. Where a write
  * waits for the disk (`vfs_write_waits`), the answer of one that failed is all
  * there is to say of it: the flush does not say so again, which the file system
- * above would take for a failed flush. Reclaim's write that finds no memory is
- * put off (`loop_put_off`).
+ * above would take for a failed flush.
  */
 static int loop_write(block_device_t *device, uint64_t lba, uint32_t count, const void *buffer)
 {
@@ -503,7 +488,7 @@ static int loop_write(block_device_t *device, uint64_t lba, uint32_t count, cons
     struct call_marks was;
     struct loop_file f;
     int32_t err;
-    int synced = 0, later;
+    int synced = 0;
 
     if (!loop_count_ok(count) || loop_begin(loop, lba, count, &f) != 0) {
         return -EIO;
@@ -517,14 +502,10 @@ static int loop_write(block_device_t *device, uint64_t lba, uint32_t count, cons
     if (wrote > 0 && vfs_write_syncs(f.mnt, f.handle)) {
         synced = loop_sync(loop, &f, vfs_fdatasync);
     }
-    later = f.tries && ((wrote != bytes && err == -ENOMEM) || synced == -ENOMEM);
-    if (wrote != bytes && !later && vfs_write_waits(f.mnt)) {
+    if (wrote != bytes && vfs_write_waits(f.mnt)) {
         (void)vfs_node_err_check(f.mnt, f.node, f.ino, &loop->seen.file);
     }
     loop_fs_exit(&was);
-    if (later) {
-        return loop_put_off(loop, &f, wrote > 0);
-    }
     loop_end(loop, &f, 1, 0);
     if (wrote != bytes) {
         klog(KLOG_WARN, "loop", "write: loop%d: sector %u: short by %u: %d", loop->index,
@@ -543,7 +524,7 @@ static int loop_write(block_device_t *device, uint64_t lba, uint32_t count, cons
  * Sync the file, in the call; `request` is always NULL for this device. The
  * device is marked flushed only when no write was answered while the sync
  * slept, since the sync may not have covered it. A sync that finds no memory is
- * asked again (`loop_sync`), and reclaim's is put off (`loop_put_off`).
+ * asked again (`loop_sync`).
  */
 static int loop_flush(block_device_t *device, struct block_request *request)
 {
@@ -559,9 +540,6 @@ static int loop_flush(block_device_t *device, struct block_request *request)
     loop_fs_enter(&was);
     rc = loop_sync(loop, &f, vfs_fsync);
     loop_fs_exit(&was);
-    if (rc == -ENOMEM && f.tries) {
-        return loop_put_off(loop, &f, 0);
-    }
     loop_end(loop, &f, 0, rc == 0);
     return rc == 0 ? 0 : -EIO;
 }
@@ -1079,6 +1057,7 @@ static int loop_publish(struct loop_device *loop, const struct loop_new *f)
         loop->dev.sector_phase = f->phase;
         loop->dev.backing = f->under->dev;
         loop->dev.drvdata = loop;
+        loop->dev.own = &loop->own;
         loop->mnt = f->mnt;
         loop->base = vfs_mount_base(f->mnt);
         loop->node = f->node;
@@ -1238,10 +1217,12 @@ static int loop_attach_from(int index, const char *path, const struct open_file 
     k_memset(&f, 0, sizeof(f));
     if (writable) {
         f.wres = fd_ofd_new();
-        if (!f.wres) {
-            loop_unclaim(loop);
-            return -ENOMEM;
-        }
+    }
+    if ((writable && !f.wres) ||
+        writeback_own_start(&loop->own, loop_names[index], loop_maps[index]) != 0) {
+        loop_unclaim(loop);
+        fd_ofd_unref(f.wres);
+        return -ENOMEM;
     }
 
     rc = ofd ? loop_take_desc(ofd, &ref) : loop_resolve(path, &ref);

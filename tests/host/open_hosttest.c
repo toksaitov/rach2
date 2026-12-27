@@ -247,6 +247,13 @@ int mem_call_wait(uint64_t *since)
     return 0;
 }
 
+/** Nor does a transfer. */
+int mem_work_wait(uint64_t *since)
+{
+    (void)since;
+    return 0;
+}
+
 /** No file of the model passes through to another. */
 int fuse_backing_behind(const struct vfs_mount **mnt, void **handle)
 {
@@ -1421,6 +1428,21 @@ int vfs_truncate(struct vfs_mount *mnt, void *at, uint64_t size, int stamp_times
           "an open's descriptor is not published while it truncates");
     truncates++;
     return truncate_error;
+}
+
+/** The devices' flushers write nothing in this model. */
+int writeback_own_start(struct writeback_own *own, const char *name, const char *mapped)
+{
+    (void)own;
+    (void)name;
+    (void)mapped;
+    return 0;
+}
+
+/** Nor does a writer past the dirty limit. */
+void writeback_put_off(int by)
+{
+    (void)by;
 }
 
 /** The walk sequence, which no other thread of the model moves: a change

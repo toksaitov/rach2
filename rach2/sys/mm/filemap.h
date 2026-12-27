@@ -17,6 +17,7 @@
 #include "vm.h"
 
 struct shmem;
+struct writeback_own;
 
 /** Check mmap's access mode and execute permission for the descriptor `e`,
  * as Linux's do_mmap checks them before the file's own mmap runs: -EBADF
@@ -365,6 +366,10 @@ void filemap_sync_all(void);
 /** `filemap_sync_all` for the flusher and the shutdown, which waits for no
  * unmount. Returns whether it passed over a file for one. */
 int filemap_writeback_all(void);
+
+/** `filemap_writeback_all` of the files whose device has the flusher `own`, or
+ * for NULL has none of its own (`struct writeback_own`). */
+int filemap_writeback_by(const struct writeback_own *own);
 
 /** For a remount of `mnt`, a base mount, read-only, once new writers are
  * refused (`fd_mount_readonly_begin`): write back the dirty pages of every

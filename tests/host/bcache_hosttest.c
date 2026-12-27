@@ -268,10 +268,6 @@ static uint64_t fill_during_write;
 static int drop_at = -1, tear_at = -1, tear_bytes;
 /* The one sector whose write fails, or 0, unlike `fail_writes`' every write. */
 static uint64_t fail_lba;
-/* The device that puts every write off, as a loop device does with reclaim's
-   while its file is locked, or NULL; and the writes it was asked for. */
-static block_device_t *later_dev;
-static int later_asked;
 static uint32_t failed_count; /* the sectors of the last write that failed */
 /* Another process's write of the device fails while the next write sleeps. */
 static int failed_during_write;
@@ -413,10 +409,6 @@ static void hook_marks(block_device_t *d)
  */
 static int fake_write(block_device_t *d, uint64_t lba, uint32_t count, const void *buf)
 {
-    if (d == later_dev) {
-        later_asked++;
-        return -11;
-    }
     if (fail_writes || (fail_lba && lba == fail_lba)) {
         failed_count = count;
         return -5;
@@ -1648,59 +1640,6 @@ static void pointer_wait_rows(void)
           "an owned mark makes a pointer block a leaf again");
     bcache_sync(&vast);
     bcache_invalidate(&vast);
-}
-
-static int wants; /* the calls that asked the flusher for every dirty buffer */
-
-/** Count a call that asks the flusher for every dirty buffer. */
-static void count_want(void)
-{
-    wants++;
-}
-
-/**
- * Check a shrink's writes to a device that puts them off (`put_off`). The first
- * answer has it pass over the rest of the device's buffers, which stay dirty
- * with no failure recorded, and write another device's behind them; the flusher
- * is asked for the rest. The same answer to a sync is a failure, since only
- * reclaim may be put off. Once the device takes writes the bytes reach it.
- */
-static void put_off_rows(void)
-{
-    uint32_t written = 0;
-    int was = wants;
-
-    bcache_invalidate(&vast);
-    bcache_invalidate(&wide);
-    dirty_for(&vast, 21, 0, 0);
-    dirty_for(&vast, 25, 0, 0);
-    dirty_for(&vast, 29, 0, BCACHE_ORDER_FIRST);
-    dirty_for(&vast, 33, 0, BCACHE_ORDER_AFTER);
-    dirty_for(&wide, 5, 0, 0);
-    dirty_for(&wide, 9, 0, 0);
-    bcache_set_flusher(NULL, count_want);
-    later_dev = &vast;
-    later_asked = 0;
-    writes_made = 0;
-    bcache_shrink(BCACHE_BUFFERS, 1, &written);
-    check(later_asked == 1 && written == 2 && writes_made == 2 && writes_lba[0] == 5 * 8 &&
-              writes_lba[1] == 9 * 8,
-          "a shrink whose write is put off goes on to another device's buffers");
-    check(dirty_now(&vast, 21) && dirty_now(&vast, 25) && dirty_now(&vast, 29) &&
-              dirty_now(&vast, 33) && !(vast.flags & BLOCK_WRITE_FAILED),
-          "and leaves the device's dirty, with no failure recorded");
-    check(wants == was + 1 && current_proc->device_try == 0,
-          "and asks the flusher for them, once, with the mark of its writes gone");
-    check(bcache_sync(&vast) == -11 && (vast.flags & BLOCK_WRITE_FAILED),
-          "the same answer to a sync is a failure");
-    later_dev = 0;
-    bcache_set_flusher(NULL, NULL);
-    check(bcache_sync(&vast) == 0 && !dirty_now(&vast, 21) && !dirty_now(&vast, 33) &&
-              image_vast[21 * 4096] == 0xC0 && image_vast[33 * 4096] == 0xC0,
-          "and once the device takes writes, every buffer reaches it");
-    vast.flags &= ~BLOCK_WRITE_FAILED;
-    bcache_invalidate(&vast);
-    bcache_invalidate(&wide);
 }
 
 /**
@@ -3017,6 +2956,111 @@ static void batch_rows(void)
     bcache_set_limit(BCACHE_BUFFERS);
 }
 
+extern int host_busy; /* pressure_host.c: the words of a short wait */
+
+static int wants;     /* the calls that asked the flusher for every dirty buffer */
+static int wants_own; /* and those that asked the flushers of single devices */
+
+/** Count a call that asks for every dirty buffer. */
+static void count_want(int own)
+{
+    wants += !own;
+    wants_own += own;
+}
+
+/** How many of the `n` buffers of `vast` that lie four blocks apart from block
+ * 100 on, so that no write takes two, are dirty. */
+static uint32_t own_dirty(unsigned n)
+{
+    uint32_t dirty = 0;
+    unsigned i;
+
+    for (i = 0; i < n; i++) {
+        dirty += cached(&vast, 100 + 4 * i) && dirty_now(&vast, 100 + 4 * i);
+    }
+    return dirty;
+}
+
+/**
+ * The rows of a device that sleeps its caller, a loop device: a shrink writes
+ * another device's buffers and none of its, whose flusher it asks, and says
+ * that a short wait helps only when a buffer got clean since it last said so. A
+ * write-back passes over a buffer that another process holds, and over one that
+ * waits for it, and writes the rest; a writer past the dirty limit writes until
+ * the cache is under it; and one inside a transfer writes nothing while the
+ * device itself has few dirty buffers.
+ */
+static void own_rows(void)
+{
+    static struct process other;
+    struct process *was = current_proc;
+    struct bbuf *b;
+    uint32_t written = 0, flags = vast.flags;
+    unsigned i;
+    int busy;
+
+    bcache_invalidate(&vast);
+    bcache_invalidate(&wide);
+    vast.flags |= BLOCK_CALLER_SYNC;
+    vast.own = (struct writeback_own *)&other; /* only its being there is read */
+    bcache_set_flusher(NULL, count_want);
+    dirty_for(&vast, 21, 0, 0);
+    dirty_for(&vast, 29, 0, BCACHE_ORDER_FIRST);
+    dirty_for(&vast, 33, 0, BCACHE_ORDER_AFTER);
+    dirty_for(&wide, 5, 0, 0);
+    dirty_for(&wide, 9, 0, 0);
+    wants = wants_own = writes_made = 0;
+    busy = host_busy;
+    bcache_shrink(BCACHE_BUFFERS, 1, &written);
+    check(written == 2 && writes_made == 2 && writes_lba[0] == 5 * 8 && writes_lba[1] == 9 * 8,
+          "a shrink writes another device's buffers and none of a loop device's");
+    check(wants == 0 && wants_own == 1 && host_busy == busy + 1,
+          "which it asks the device's own flusher for, once");
+    bcache_shrink(BCACHE_BUFFERS, 1, &written);
+    check(wants_own == 2 && host_busy == busy + 1,
+          "a shrink with nothing written since asks again, and calls no wait short");
+    check(dirty_now(&vast, 21) && dirty_now(&vast, 29) && dirty_now(&vast, 33) && writes_made == 2,
+          "and leaves them dirty");
+
+    other.pid = 77;
+    current_proc = &other;
+    b = bcache_get(&vast, 29);
+    current_proc = was;
+    check(bcache_writeback(&vast, bcache_marks()) == 0 && !dirty_now(&vast, 21) && b->dirty &&
+              dirty_now(&vast, 33),
+          "a write-back passes over a buffer another process holds and one that waits for it");
+    current_proc = &other;
+    bcache_release(b);
+    current_proc = was;
+    check(bcache_writeback(&vast, bcache_marks()) == 0 && !dirty_now(&vast, 29) &&
+              !dirty_now(&vast, 33),
+          "and writes both once it is let go");
+
+    bcache_set_limit(100);
+    for (i = 0; i < 24; i++) {
+        dirty_for(&vast, 100 + 4 * i, 0, 0);
+    }
+    check(bcache_dirty_level() == 2, "24 of 100 buffers are past the dirty limit");
+    current_proc->device_io = 1;
+    dirty_for(&wide, 5, 0, 0);
+    writes_made = 0;
+    check(bcache_balance(&wide) == 0 && writes_made == 0,
+          "a transfer into a device with one dirty buffer is not held back");
+    current_proc->device_io = 0;
+    check(bcache_balance(&vast) == 0 && bcache_dirty_level() == 1 && writes_made == 6,
+          "a writer of the device writes until the cache is under the limit");
+    writes_made = 0;
+    check(bcache_balance(&vast) == 0 && writes_made == 0, "and under it nothing");
+    check(bcache_sync(&vast) == 0 && own_dirty(24) == 0, "a sync writes every one");
+    bcache_sync(&wide);
+    bcache_set_limit(BCACHE_BUFFERS);
+    bcache_set_flusher(NULL, NULL);
+    vast.own = NULL;
+    vast.flags = flags;
+    bcache_invalidate(&vast);
+    bcache_invalidate(&wide);
+}
+
 /**
  * The rows of reclaim's word to the flusher: 32 dirty buffers met one after
  * another ask it once to write them all, whichever batches met them, and a
@@ -3080,10 +3124,10 @@ static void writeback_rows(void)
     pointer_order_rows();
     written_read_rows();
     pointer_wait_rows();
-    put_off_rows();
     reserve_rows();
     batch_rows();
     stuck_rows();
+    own_rows();
     heap_full_rows();
     barred_rows();
     run_flush_rows();

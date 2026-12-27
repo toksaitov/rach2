@@ -11,6 +11,14 @@
  * own cap is what stops it. */
 uint32_t host_cache_target = 128;
 
+int host_busy; /* the times reclaim was told that a short wait may help */
+
+/** Count what reclaim passed by for a short wait: `host_busy`. */
+void mem_reclaim_busy(void)
+{
+    host_busy++;
+}
+
 /** The caches' target in frames: `host_cache_target`. */
 size_t mem_cache_target(void)
 {

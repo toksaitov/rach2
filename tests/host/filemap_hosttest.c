@@ -373,6 +373,16 @@ void vfs_node_lock(const struct vfs_ref *ref)
     file_locked++;
 }
 
+static int put_off; /* the holds that put a writer's write-back off */
+
+/** Count such a hold: its end, which may write, comes with no file locked. */
+void writeback_put_off(int by)
+{
+    put_off += by;
+    check(put_off >= 0 && (by > 0 || put_off > 0 || file_locked == 0),
+          "a write-back put off is made with the file's lock let go");
+}
+
 /* The mapping whose pages the row's walk of reclaim looks at, or NULL. */
 static const struct filemap *walk_of;
 
@@ -1154,6 +1164,8 @@ int32_t vfs_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t
     check(mnt == writer_mount && handle == &model_handle,
           "a pass writes through the record's own handle on its base mount");
     check(!cpu_mapped, "no write of the file holds a processor's own mapping");
+    check(file_locked == 0 || put_off > 0,
+          "a write under the file's lock puts off the write-back of the whole cache");
     if (hook) {
         model_write_hook = NULL;
         hook();
@@ -2415,8 +2427,10 @@ static void stored_and_gone(void)
     check(read_map->vf.mkwrite(&read_map->vf, 0, MODEL_OTHER) == 0,
           "the other mapping marks its page");
     k_memset(other_bytes, 0x77, sizeof(other_bytes));
+    writeback_put_off(1);
     check(dshare_write_word(ds, 0, 1, &next) == 1 && disk_bytes[0] == 0x77,
           "a pass writes the store to the file");
+    writeback_put_off(-1);
     read_byte = 0x77;
     other_locks();
     model_page = 0;
@@ -4079,7 +4093,7 @@ enum retry_kind { RETRY_SYNC, RETRY_FSYNC, RETRY_MSYNC, RETRY_FLUSHER, RETRY_REL
 /**
  * A page a failed final release left dirty is written, and the record and
  * its writer go, after a retry by any of the passes: sync(2), fsync, msync
- * of another mapping, the flusher (`filemap_writeback_all`), and the release
+ * of another mapping, the flusher (`filemap_writeback_by`), and the release
  * of a writable mapping made after the failure, which is the file's last
  * writer. An unmount is in the way of the first two: sync(2) waits for it and
  * looks at the record again, and the flusher passes over the record, says so,
@@ -4129,11 +4143,14 @@ static void retry_rows(void)
         case RETRY_FLUSHER:
             unmount_refuses = 1;
             unmount_waits = 0;
-            check(filemap_writeback_all() == 1 && unmount_waits == 0 && ds->ndirty == 1 &&
+            check(filemap_writeback_by(NULL) == 1 && unmount_waits == 0 && ds->ndirty == 1 &&
                       dshare_count == 1,
                   "the flusher waits for no unmount and says that it passed over a file");
             unmount_refuses = 0;
-            check(filemap_writeback_all() == 0, "and passes over none after it");
+            check(filemap_writeback_by((const struct writeback_own *)&file_locked) == 0 &&
+                      ds->ndirty == 1,
+                  "another device's flusher leaves the file's pages");
+            check(filemap_writeback_by(NULL) == 0, "and passes over none after it");
             break;
         case RETRY_FSYNC:
             (void)filemap_sync_file(&ofd);

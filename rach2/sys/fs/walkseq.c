@@ -173,14 +173,35 @@ void vfs_seq_begin(void)
 }
 
 /** Run the write-back a file system put off to the end of the calling thread's
- * changes (`fs_writeback` in process.h), so that no walk of a path waits for
- * the disk. Sleeps. */
+ * changes, or of its hold of a file's lock (`fs_writeback` in process.h), so
+ * that no walk of a path and nobody at that lock waits for the disk. Sleeps. */
 static void seq_writeback(void)
 {
     block_device_t *dev = (block_device_t *)current_proc->fs_writeback;
 
     current_proc->fs_writeback = NULL;
-    (void)bcache_writeback(dev, bcache_marks());
+    (void)bcache_balance(dev);
+}
+
+/** Pay what the calling thread owes (`fs_writeback`) once nothing it is inside
+ * puts it off. May sleep. */
+static void writeback_owed(void)
+{
+    if (current_proc->fs_writeback && current_proc->walk_tokens == 0 &&
+        current_proc->fs_put_off == 0) {
+        seq_writeback();
+    }
+}
+
+void writeback_put_off(int by)
+{
+    if (!current_proc) {
+        return;
+    }
+    current_proc->fs_put_off += (uint32_t)by;
+    if (by < 0) {
+        writeback_owed();
+    }
 }
 
 /** May sleep (`seq_writeback`). */
@@ -191,8 +212,8 @@ void vfs_seq_end_as(int kind)
         current_proc->walk_moves++;
     }
     seq_end(kind);
-    if (current_proc && current_proc->fs_writeback && current_proc->walk_tokens == 0) {
-        seq_writeback();
+    if (current_proc) {
+        writeback_owed();
     }
 }
 

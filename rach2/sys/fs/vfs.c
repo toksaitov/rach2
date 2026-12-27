@@ -6493,24 +6493,26 @@ int vfs_given_write(const struct vfs_mount *mnt)
 }
 
 /**
- * Enter the mount in slot `i` for the flusher: `*m` set to it, or to NULL for a
- * slot whose mount has nothing of its own to write, a bind, one with no device
- * and one whose device has gone among them, or is not active. 1, or 0 past the
- * table's end. The caller leaves it by `vfs_leave_own`. The slot is read and
- * the mount entered in one RCU read section, so that its record, freed a grace
- * period after it leaves the table (`mount_release`), is there until the visit
- * keeps it, as Linux takes a superblock off its list and a hold of it under
- * `sb_lock` (`iterate_supers`, fs/super.c).
+ * Enter the mount in slot `i` for the flusher `own` of its device, NULL for the
+ * one that serves the devices without one of their own: `*m` set to it, or to
+ * NULL for a slot whose mount is another flusher's, has nothing of its own to
+ * write, a bind, one with no device and one whose device has gone among them,
+ * or is not active. 1, or 0 past the table's end. The caller leaves it by
+ * `vfs_leave_own`. The slot is read and the mount entered in one RCU read
+ * section, so that its record, freed a grace period after it leaves the table
+ * (`mount_release`), is there until the visit keeps it, as Linux takes a
+ * superblock off its list and a hold of it under `sb_lock` (`iterate_supers`,
+ * fs/super.c).
  */
-static int writeback_enter(int i, struct vfs_mount **m)
+static int writeback_enter(int i, const struct writeback_own *own, struct vfs_mount **m)
 {
     int more;
 
     rcu_read_lock();
     more = i < vfs_mount_slots();
     *m = more ? mount_slot(i) : NULL;
-    if (*m && ((*m)->state != VFS_ACTIVE || !(*m)->dev || (*m)->bind_of || vfs_mount_gone(*m) ||
-               vfs_enter_own(*m) != 0)) {
+    if (*m && ((*m)->state != VFS_ACTIVE || !(*m)->dev || (*m)->dev->own != own || (*m)->bind_of ||
+               vfs_mount_gone(*m) || vfs_enter_own(*m) != 0)) {
         *m = NULL;
     }
     rcu_read_unlock();
@@ -6523,12 +6525,12 @@ static int type_writeback(struct vfs_mount *m, uint64_t before)
     return m->type->ops->writeback ? m->type->ops->writeback(m, before) : 0;
 }
 
-void vfs_writeback_all(uint64_t before, uint64_t since)
+void vfs_writeback_by(const struct writeback_own *own, uint64_t before, uint64_t since)
 {
     struct vfs_mount *m;
     int i;
 
-    for (i = 0; writeback_enter(i, &m); i++) {
+    for (i = 0; writeback_enter(i, own, &m); i++) {
         if (!m) {
             continue;
         }

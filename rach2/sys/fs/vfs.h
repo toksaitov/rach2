@@ -2598,7 +2598,8 @@ int vfs_device_holds(block_device_t *dev);
  * to find. The caller is on no mount but by a reference. Sleeps. */
 int vfs_sync_all(const struct vfs_mount *asked);
 
-/** The flusher's half for the mounts (writeback.h): for every active mount that
+/** The half of the flusher `own` for its mounts (writeback.h), NULL for the one
+ * that serves the devices without one of their own: for every active mount that
  * `vfs_sync_all` syncs, the type's `writeback` of what has waited since tick
  * `before`, then the cache's write-back of the device's buffers dirty since
  * mark `since` (`bcache_writeback`), or of all of them when the type moved
@@ -2606,7 +2607,7 @@ int vfs_sync_all(const struct vfs_mount *asked);
  * mount whose `aged` is at or before a nonzero `before` is written whole, its
  * `aged` cleared first; no flush. A failure is recorded as the type and the
  * cache record it. */
-void vfs_writeback_all(uint64_t before, uint64_t since);
+void vfs_writeback_by(const struct writeback_own *own, uint64_t before, uint64_t since);
 
 /** Note that the calling program has just named or closed the file `ino` on the
  * base mount `mnt`, which the medium may lack: a removal on another volume by a
@@ -2637,7 +2638,7 @@ int vfs_given_write(const struct vfs_mount *mnt);
 /** Keep on the base of `mnt` that what was just written to one of its files
  * may have been dirty since tick `born`, as shared mappings' pages are
  * written into the file system with no age of their own: once `born` is as
- * old as the flusher's expiry, `vfs_writeback_all` writes the mount whole,
+ * old as the flusher's expiry, `vfs_writeback_by` writes the mount whole,
  * the type's pending writes and every dirty buffer of its device, as Linux
  * writes an expired inode's pages whatever their own age. The oldest of
  * the ticks given is kept. The caller keeps the mount. */

@@ -134,15 +134,6 @@ int vfs_stamp_still(const struct vfs_stamp *st)
     return st->seq == seq_now;
 }
 
-/* The times reclaim was told that a short wait may give what it passed by. */
-static int passes;
-
-/** Count what reclaim passed by. */
-void mem_reclaim_busy(void)
-{
-    passes++;
-}
-
 /** Finish the waiting writer before granting the attachment's lock. */
 void vfs_ns_lock(struct vfs_mount *mnt)
 {
@@ -365,12 +356,34 @@ static int refused(int *left)
     return 1;
 }
 
-/** The wait of a call that was refused memory, made with no lock of the file
- * held, and inside a transfer. */
-int mem_call_wait(uint64_t *since)
+/* Whether the device's flusher finds no memory for a thread; its starts; and
+ * the
+   holds of the file's lock that put a writer's write-back off. */
+static int own_refused, own_starts, put_off;
+
+/** Start the flusher of a device, or answer -ENOMEM as `own_refused` says. */
+int writeback_own_start(struct writeback_own *own, const char *name, const char *mapped)
+{
+    check(own && name && mapped, "a device's flusher has a name for each thread");
+    own_starts++;
+    return own_refused ? -ENOMEM : 0;
+}
+
+/** Count a hold that puts a write-back off, whose end comes with the file's
+ * lock let go. */
+void writeback_put_off(int by)
+{
+    put_off += by;
+    check(put_off >= 0 && (by > 0) == (depth != 0),
+          "a transfer waits at the dirty limit with the file's lock let go");
+}
+
+/** The wait of a transfer that was refused memory, made with no lock of the
+ * file held, and inside the transfer. */
+int mem_work_wait(uint64_t *since)
 {
     (void)since;
-    check(depth == 0 && thread.device_io != 0,
+    check(depth == 0 && thread.device_io == 1,
           "a transfer waits for memory with the file's lock let "
           "go");
     memory_waits++;
@@ -967,6 +980,23 @@ static block_device_t *memory_loop(const char *why)
     return loop_attached_at(0);
 }
 
+/** An attachment that finds no memory for the device's flusher is refused
+ * whole, and the next one is made. */
+static void flusher_row(void)
+{
+    int starts = own_starts;
+
+    reset();
+    own_refused = 1;
+    check(loop_attach(0, "/image", 1) == -ENOMEM && !loop_attached_at(0) && !opened && !refs,
+          "flusher: an attachment with no memory for its threads is refused, and holds nothing");
+    own_refused = 0;
+    check(loop_attach(0, "/image", 1) == 0 && own_starts == starts + 2 &&
+              loop_attached_at(0)->own != NULL,
+          "flusher: the next one has the device name its own");
+    check(loop_detach(0) == 0 && !opened && !refs, "flusher: and detaches whole");
+}
+
 /** A transfer that finds no memory waits and goes on where it was, in the read,
  * the write and either sync, with the marks of its caller's call as they were.
  */
@@ -1024,42 +1054,6 @@ static void memory_end_row(void)
           "memory's end: the wait ends with the medium");
     loops[0].dev.flags &= ~BLOCK_GONE;
     check(loop_detach(0) == 0 && !opened && !refs, "memory's end: the attachment detaches whole");
-}
-
-/** A write or a flush of reclaim's (`device_try`) that finds no memory is put
- * off with -EAGAIN and waits for nothing; one inside another device's transfer
- * waits as anybody else's. */
-static void reclaim_row(void)
-{
-    static uint8_t out[4096];
-    block_device_t *loop = memory_loop("reclaim: the image attaches");
-
-    passes = 0;
-    thread.device_try = 1;
-    check(loop->write(loop, 0, 8, out) == 0 && passes == 0, "reclaim: a write is made");
-    refusals = 1;
-    check(loop->write(loop, 0, 8, out) == -EAGAIN && passes == 1 && loop->unflushed,
-          "reclaim: one that finds no memory is put off, a part of it made");
-    refusals = 0;
-    sync_refusals = 1;
-    check(loop->flush(loop, NULL) == -EAGAIN && passes == 2 && loop->unflushed,
-          "reclaim: so is a flush");
-    mount_syncs = sync_refusals = 1;
-    check(loop->write(loop, 0, 1, out) == -EAGAIN && passes == 3,
-          "reclaim: and a write whose sync finds none");
-    mount_syncs = 0;
-    check(memory_waits == 0 && turns == 0 && loops[0].in_flight == 0,
-          "reclaim: nothing waited, and no transfer is left in flight");
-    thread.device_io = 1;
-    refusals = 1;
-    check(loop->write(loop, 0, 8, out) == 0 && passes == 3 && memory_waits != 0,
-          "reclaim: a write inside another device's transfer waits");
-    thread.device_io = 0;
-    thread.device_try = 0;
-    refusals = 0;
-    check(loop->flush(loop, NULL) == 0 && !loop->unflushed,
-          "reclaim: anybody else's flush is made");
-    check(loop_detach(0) == 0 && !opened && !refs, "reclaim: the attachment detaches whole");
 }
 
 /** A device over a file whose syncs have come to fail, as those of a volume
@@ -1396,9 +1390,9 @@ int main(void)
     flush_row();
     refused_write_row();
     sync_mount_row();
+    flusher_row();
     memory_row();
     memory_end_row();
-    reclaim_row();
     failed_file_row();
     held_gone_row();
     held_detach_row();

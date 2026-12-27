@@ -1,15 +1,19 @@
 /*
  * writeback.c: the flusher, the kernel thread that writes dirty data back
- * by age and by the background threshold. The policy is in writeback.h.
+ * by age and by the background threshold, and the flushers of the volumes on
+ * loop devices. The policy is in writeback.h.
  */
 
 #include "writeback.h"
 #include "bcache.h"
 #include "vfs.h"
 
+#include "../block/block.h"
 #include "../klog.h"
 #include "../arch/arch.h"
+#include "../lib/kerrno.h"
 #include "../lib/kirq.h"
+#include "../lib/spinlock.h"
 #include "../mm/filemap.h"
 #include "../mm/pagecache.h"
 #include "../proc/process.h"
@@ -29,7 +33,8 @@ int dirtytime_expire_interval = 12 * 60 * 60;
  * before tick T" is "dirty at or before the count read at or before T". The
  * readings are spaced a 32nd of the expiry period apart at least, so the 64
  * kept reach two periods back; a reading old enough is taken, never a
- * newer one, so a block is written no sooner than its period allows.
+ * newer one, so a block is written no sooner than its period allows. The
+ * flusher changes them under `readings_lock`, a leaf, for the others to read.
  */
 #define READINGS 64
 static struct {
@@ -37,6 +42,12 @@ static struct {
     uint64_t marks;
 } readings[READINGS];
 static int reading_first, reading_count;
+static struct spinlock readings_lock = SPINLOCK_INIT_NAMED("writeback readings");
+
+/* The flushers of single devices. The lock is taken with interrupts off, and
+ * work.c's under it. */
+static struct writeback_own *volatile owns;
+static struct spinlock own_lock = SPINLOCK_INIT_NAMED("writeback own");
 
 static wait_queue_t flusher_wait;
 static volatile unsigned int flusher_gen; /* moved by every kick */
@@ -58,10 +69,12 @@ static void reading_add(uint64_t now, uint64_t marks)
 {
     uint64_t gap = expire_ticks() >> 5;
     int last = (reading_first + reading_count - 1) % READINGS;
+    uint32_t flags;
 
     if (reading_count > 0 && now - readings[last].tick < gap) {
         return;
     }
+    flags = spin_lock_irqsave(&readings_lock);
     if (reading_count == READINGS) {
         reading_first = (reading_first + 1) % READINGS;
         reading_count--;
@@ -70,6 +83,21 @@ static void reading_add(uint64_t now, uint64_t marks)
     readings[last].tick = now;
     readings[last].marks = marks;
     reading_count++;
+    spin_unlock_irqrestore(&readings_lock, flags);
+}
+
+/** The marks of the reading that is `i`th from the oldest in `*marks`: 1, or 0
+ * when there are not so many. */
+static int reading_nth(int i, uint64_t *marks)
+{
+    uint32_t flags = spin_lock_irqsave(&readings_lock);
+    int there = i < reading_count;
+
+    if (there) {
+        *marks = readings[(reading_first + i) % READINGS].marks;
+    }
+    spin_unlock_irqrestore(&readings_lock, flags);
+    return there;
 }
 
 /**
@@ -79,6 +107,7 @@ static void reading_add(uint64_t now, uint64_t marks)
  */
 static uint64_t reading_at(uint64_t before)
 {
+    uint32_t flags = spin_lock_irqsave(&readings_lock);
     uint64_t found = 0;
 
     while (reading_count > 0 && readings[reading_first].tick <= before) {
@@ -89,32 +118,150 @@ static uint64_t reading_at(uint64_t before)
         reading_first = (reading_first + 1) % READINGS;
         reading_count--;
     }
+    spin_unlock_irqrestore(&readings_lock, flags);
     return found;
 }
 
 /**
- * Write the disk page cache's dirty pages back until they are under its
- * background threshold (`pc_write_background`); then the oldest dirty
- * buffers, a reading at a time from the oldest, until the buffer cache is
- * under its background threshold, then, if it is not, every dirty buffer,
- * as Linux's background writeback writes the oldest inodes first until
- * `wb_over_bg_thresh` says no more (fs/fs-writeback.c). Each file system's
- * pending writes stay for their own age, since the cache does not count
- * them.
+ * Ask the flusher `own` for a turn that writes what `vfs_writeback_by` does for
+ * `before` and `since`, with `mapped` the pages of shared mappings too, and
+ * with `background` the oldest buffers down to the background threshold. What
+ * it was asked for and has not begun stays asked for. Any context, as
+ * `work_queue`.
  */
-static void write_background(void)
+static void own_ask(struct writeback_own *own, uint64_t before, uint64_t since, int mapped,
+                    int background)
 {
+    uint32_t flags = spin_lock_irqsave(&own_lock);
+
+    own->before = before > own->before ? before : own->before;
+    own->since = since > own->since ? since : own->since;
+    own->background |= background;
+    if (before != 0 || since != 0 || background) {
+        (void)work_queue(own->queue, &own->work);
+    }
+    if (mapped) {
+        (void)work_queue(own->mapped_queue, &own->mapped);
+    }
+    spin_unlock_irqrestore(&own_lock, flags);
+}
+
+/** `own_ask` of every flusher of a single device. */
+static void owns_ask(uint64_t before, uint64_t since, int mapped, int background)
+{
+    struct writeback_own *own;
+
+    for (own = owns; own; own = own->next) {
+        own_ask(own, before, since, mapped, background);
+    }
+}
+
+/**
+ * Write the oldest dirty buffers of the volumes of `own`, or for NULL of those
+ * that the flusher serves, a reading at a time from the oldest, until the
+ * buffer cache is under its background threshold, then, if it is not, every
+ * dirty buffer of them, as Linux's background writeback writes the oldest
+ * inodes first until `wb_over_bg_thresh` says no more (fs/fs-writeback.c). Each
+ * file system's pending writes stay for their own age, since the cache does not
+ * count them.
+ */
+static void buffers_background(const struct writeback_own *own)
+{
+    uint64_t marks;
     int i;
 
+    for (i = 0; bcache_dirty_level() > 0 && reading_nth(i, &marks); i++) {
+        vfs_writeback_by(own, 0, marks);
+    }
+    if (bcache_dirty_level() > 0) {
+        vfs_writeback_by(own, 0, bcache_marks());
+    }
+}
+
+/** Write the disk page cache's dirty pages back until they are under its
+ * background threshold (`pc_write_background`), then the buffers
+ * (`buffers_background`). */
+static void write_background(void)
+{
     if (pc_dirty_level() > 0) {
         (void)pc_write_background();
     }
-    for (i = 0; i < reading_count && bcache_dirty_level() > 0; i++) {
-        vfs_writeback_all(0, readings[(reading_first + i) % READINGS].marks);
-    }
     if (bcache_dirty_level() > 0) {
-        vfs_writeback_all(0, bcache_marks());
+        owns_ask(0, 0, 0, 1);
+        buffers_background(NULL);
     }
+}
+
+/** Have every volume write what `vfs_writeback_by` does for `before` and
+ * `since`. */
+static void volumes_write(uint64_t before, uint64_t since)
+{
+    owns_ask(before, since, 0, 0);
+    vfs_writeback_by(NULL, before, since);
+}
+
+/** A turn of a flusher of one device, marked as in a call as `flusher_main`'s
+ * is. */
+static void own_run(struct work *work)
+{
+    struct writeback_own *own = (struct writeback_own *)work; /* its first member */
+    uint32_t flags = spin_lock_irqsave(&own_lock);
+    uint64_t before = own->before, since = own->since;
+    int background = own->background;
+
+    own->before = own->since = 0;
+    own->background = 0;
+    spin_unlock_irqrestore(&own_lock, flags);
+    current_proc->in_syscall = 1;
+    sched_mb();
+    if (before != 0 || since != 0) {
+        vfs_writeback_by(own, before, since);
+    }
+    if (background) {
+        buffers_background(own);
+    }
+    current_proc->in_syscall = 0;
+    sched_mb();
+}
+
+/** A turn of a flusher of one device over the pages of shared mappings. Those
+ * that an unmount kept from it are written by that unmount, or wait for the
+ * next turn, as `mapped_pass` says. */
+static void own_mapped_run(struct work *work)
+{
+    const struct writeback_own *own =
+        (const struct writeback_own *)((uintptr_t)work - offsetof(struct writeback_own, mapped));
+
+    current_proc->in_syscall = 1;
+    sched_mb();
+    (void)filemap_writeback_by(own);
+    current_proc->in_syscall = 0;
+    sched_mb();
+}
+
+int writeback_own_start(struct writeback_own *own, const char *name, const char *mapped)
+{
+    uint32_t flags;
+
+    if (own->mapped_queue) {
+        return 0;
+    }
+    if (!own->queue) {
+        work_init(&own->work, own_run);
+        own->queue = workq_create(name, WORKQ_ORDERED);
+    }
+    if (own->queue) {
+        work_init(&own->mapped, own_mapped_run);
+        own->mapped_queue = workq_create(mapped, WORKQ_ORDERED);
+    }
+    if (!own->mapped_queue) {
+        return -ENOMEM;
+    }
+    flags = spin_lock_irqsave(&own_lock);
+    own->next = owns;
+    owns = own;
+    spin_unlock_irqrestore(&own_lock, flags);
+    return 0;
 }
 
 /* What the flusher's sleep waits for: a kick, which moves `flusher_gen`
@@ -132,12 +279,13 @@ static int flusher_due(void *arg)
     return flusher_gen != a->gen || (a->due != 0 && tick_count() >= a->due);
 }
 
-/** Write the pages that shared mappings stored to. The flusher waits for no
- * unmount, since one may wait for memory. A mount that an unmount kept from it
+/** Write the pages that shared mappings of the volumes without a flusher of
+ * their own stored to. The flusher waits for no unmount, since one may wait for
+ * memory. A mount that an unmount kept from it
  * has its pages written by that unmount, or, if it stays, at the next turn. */
 static void mapped_pass(void)
 {
-    if (filemap_writeback_all()) {
+    if (filemap_writeback_by(NULL)) {
         mapped_wanted = 1;
     }
 }
@@ -194,23 +342,24 @@ static void flusher_main(void)
         if (buffers_wanted) {
             buffers_tick = (uint32_t)now;
             buffers_wanted = 0;
-            vfs_writeback_all(0, bcache_marks());
+            volumes_write(0, bcache_marks());
         }
         if (interval != 0 && now - last_turn >= interval) {
             last_turn = now;
             if (now - last_pages >= period) {
                 last_pages = now;
+                owns_ask(0, 0, 1, 0);
                 mapped_pass();
                 if (pc_backed()) {
                     (void)pc_sync();
                 }
             }
             if (period == 0) {
-                vfs_writeback_all(now, bcache_marks());
+                volumes_write(now, bcache_marks());
             } else {
                 uint64_t old = now > period ? now - period : 1;
 
-                vfs_writeback_all(old, reading_at(old));
+                volumes_write(old, reading_at(old));
             }
         }
         write_background();
@@ -265,22 +414,37 @@ static void flusher_kick(void)
     }
 }
 
-void writeback_kick_mapped(void)
+void writeback_kick_mapped(const block_device_t *dev)
 {
+    if (dev && dev->own) {
+        own_ask(dev->own, 0, 0, 1, 0);
+        return;
+    }
     mapped_wanted = 1;
     flusher_kick();
 }
 
-/* The least time between two turns that `buffers_want` starts: the buffers of
- * a device whose write failed stay dirty, and each batch meets them again. */
+/* The least time between two turns of the flusher that `buffers_want` starts:
+ * the buffers of a device whose write failed stay dirty, and each batch meets
+ * them again. */
 #define BUFFERS_GAP (TICK_HZ / 10u)
 
 /** Have the flusher's next turn write every dirty buffer, for batches of
  * reclaim that met nothing else (`bcache_set_flusher`), whatever their age and
- * the background threshold. Any context, under no lock of the cache's. */
-static void buffers_want(void)
+ * the background threshold, or with `own` have those of single devices do so,
+ * at most once a tick, since reclaim writes nothing to such a device itself.
+ * Any context, under no lock of the cache's. */
+static void buffers_want(int own)
 {
-    if (!buffers_wanted && (uint32_t)tick_count() - buffers_tick >= BUFFERS_GAP) {
+    struct writeback_own *o;
+
+    for (o = owns; own && o; o = o->next) {
+        if ((uint32_t)tick_count() != o->wanted) {
+            o->wanted = (uint32_t)tick_count();
+            own_ask(o, 0, bcache_marks(), 0, 0);
+        }
+    }
+    if (!own && !buffers_wanted && (uint32_t)tick_count() - buffers_tick >= BUFFERS_GAP) {
         buffers_wanted = 1;
         flusher_kick();
     }

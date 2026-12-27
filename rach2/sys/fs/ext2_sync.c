@@ -608,10 +608,11 @@ int ext2_writeback_old(struct vfs_mount *mnt, uint64_t before)
  * write-back is put off to the change's end (`vfs_seq_end`), since
  * every walk of a path waits while one is under way, and a stat of another
  * process waited seconds; ext2's own operations on names run before their
- * change begins (`names_after_call`). Inside a handle nothing is written, since
- * a commit would wait for it. The operation that called it is
- * done in the cache, so a failed write is not its failure; the cache
- * records it against the device, as it records an eviction's. */
+ * change begins (`names_after_call`). It is put off too while the thread holds
+ * a file's lock that others wait for (`writeback_put_off`). Inside a handle
+ * nothing is written, since a commit would wait for it. The operation that
+ * called it is done in the cache, so a failed write is not its failure; the
+ * cache records it against the device, as it records an eviction's. */
 void ext2_em_balance(struct ext2_mount *em)
 {
     if (ext2_em_strict(em) || !current_proc || current_proc->fs_tx) {
@@ -621,10 +622,10 @@ void ext2_em_balance(struct ext2_mount *em)
         current_proc->fs_written = 0;
     } else if (current_proc->fs_written >= EXT2_BALANCE_SHARE) {
         current_proc->fs_written = 0;
-        if (vfs_seq_mine()) {
+        if (vfs_seq_mine() || current_proc->fs_put_off != 0) {
             current_proc->fs_writeback = em->dev;
         } else {
-            (void)bcache_writeback(em->dev, bcache_marks());
+            (void)bcache_balance(em->dev);
         }
     }
 }
