@@ -291,10 +291,11 @@ void vfs_name_put(struct vfs_name *name)
     name_list_remove(name);
     spin_unlock_irqrestore(&list->lock, flags);
     if (name->mounted) {
+        struct mount_name *m =
+            (struct mount_name *)(void *)((char *)name - offsetof(struct mount_name, name));
         struct vfs_ref dir = name->parent;
 
-        call_rcu((struct rcu_head *)(void *)((char *)name - offsetof(struct mount_name, name)),
-                 mount_name_free);
+        call_rcu(&m->rcu, mount_name_free);
         vfs_ref_put(&dir);
         return;
     }
