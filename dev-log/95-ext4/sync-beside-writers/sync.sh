@@ -2,9 +2,9 @@
 # sync.sh OUT TAG BITS WORDS: one guest with sync.c as its init on the kernel
 # OUT/k/TAG.BITS, with WORDS on the kernel's line. BITS is 64 or 32, or `linux`
 # for the Linux that `sync.sh OUT TREE build` made of tests/system/ext4's guest.
-# Two volumes of 256 MiB are on disks that write RATE bytes a second, 64 MiB
-# unless set. It prints the program's lines and what e2fsck says of both. TREE is
-# a built tree, for its musl, its KRFFS tools and mkcpio.
+# Two volumes of SIZE, 256M unless set, are on disks that write RATE bytes a
+# second, 64 MiB unless set. It prints the program's lines and what e2fsck says
+# of both. TREE is a built tree, for its musl, its KRFFS tools and mkcpio.
 set -eu
 S=$(cd "$(dirname "$0")" && pwd)
 top=$(git -C "$S" rev-parse --show-toplevel)
@@ -40,7 +40,7 @@ o=$R/sync-$2-$3-$fs
 trap 'rm -f "$o.a" "$o.b"' EXIT
 for disk in a b; do
     rm -f "$o.$disk"
-    truncate -s 256M "$o.$disk"
+    truncate -s "${SIZE:-256M}" "$o.$disk"
     /usr/sbin/mke2fs -q -t $fs -b 4096 -F "$o.$disk"
 done
 slow=cache=unsafe,throttling.bps-write=${RATE:-67108864}
