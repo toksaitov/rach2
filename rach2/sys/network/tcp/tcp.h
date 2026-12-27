@@ -38,61 +38,74 @@
  * a card's largest MTU, 1500 bytes, less 40 bytes of IPv4 and TCP headers.
  * A SYN offers its interface's MTU less the headers, at most this, and a
  * segment sent fits the path's MTU. */
-#define TCP_HDR_SIZE       20
-#define TCP_MSS            1460
-#define TCP_INIT_SEGS      4 /* initial congestion window, in segments (RFC 6928) */
-#define TCP_INIT_CWND      (TCP_INIT_SEGS * TCP_MSS)
+#define TCP_HDR_SIZE            20
+#define TCP_MSS                 1460
+#define TCP_INIT_SEGS           4 /* initial congestion window, in segments (RFC 6928) */
+#define TCP_INIT_CWND           (TCP_INIT_SEGS * TCP_MSS)
 /* The slow-start threshold of a connection that has lost nothing yet: none,
  * as Linux's TCP_INFINITE_SSTHRESH (RFC 5681, section 3.1). */
-#define TCP_SSTHRESH_NONE  0x7FFFFFFFu
+#define TCP_SSTHRESH_NONE       0x7FFFFFFFu
+/* A slow start ends before it loses anything, as the HyStart of Linux's
+ * default congestion control ends it (`tcp_hystart`), from a window of
+ * TCP_HYSTART_LOW_WINDOW segments on: once the acknowledgements of a round,
+ * none more than TCP_HYSTART_ACK_DELTA microseconds after the one before,
+ * have come for more than half the connection's least round trip, or once
+ * the least of a round's round trips, of which the first
+ * TCP_HYSTART_MIN_SAMPLES only add to the count, is more than the least
+ * of the connection by an eighth of that, 4 ms at least and 16 at most. */
+#define TCP_HYSTART_LOW_WINDOW  16u
+#define TCP_HYSTART_MIN_SAMPLES 8u
+#define TCP_HYSTART_ACK_DELTA   2000u
+#define TCP_HYSTART_DELAY_MIN   4000u
+#define TCP_HYSTART_DELAY_MAX   16000u
 /* The segment size a peer gets when its SYN has no MSS option (RFC 9293),
  * and the least one may ask for: Linux's floor against a peer that asks
  * for tiny segments to make a sender do more work per byte. */
-#define TCP_MSS_DEFAULT    536
-#define TCP_MSS_MIN        48
+#define TCP_MSS_DEFAULT         536
+#define TCP_MSS_MIN             48
 /* The window field's largest value, and the largest shift of the window scale
  * option (RFC 7323, section 2.3). */
-#define TCP_WINDOW_SIZE    65535
-#define TCP_WSCALE_MAX     14
+#define TCP_WINDOW_SIZE         65535
+#define TCP_WSCALE_MAX          14
 /* Policy: the new bytes one output sends, and one step of a send copies: 64
  * KiB, some 45 segments, since an output runs with interrupts off. The
  * acknowledgements of what went bring the output back for the rest. */
-#define TCP_OUTPUT_MAX     65536u
+#define TCP_OUTPUT_MAX          65536u
 /* Policy: the bytes in flight to a peer on this machine, whose segments wait on
  * a loopback backlog that holds `netdev_max_backlog` datagrams, a thousand, of
  * every program, and drops one too many. They are acknowledged as soon as they
  * are delivered, so more would carry nothing faster. */
-#define TCP_LOOP_FLIGHT    65536u
+#define TCP_LOOP_FLIGHT         65536u
 /* How long a send that was refused memory waits before it asks again, when no
  * acknowledgement comes first: 20 ms, within the 200 that Linux's
  * sk_stream_wait_memory draws from. */
-#define TCP_MEM_TICKS      (TICK_HZ / 50u)
+#define TCP_MEM_TICKS           (TICK_HZ / 50u)
 /* How many connections with bytes the driver refused a tick sends for, in
  * rotation, so that a full card does not hold the timer for every blocked
  * connection's wait and no connection waits behind the others for ever. */
-#define TCP_TICK_PUMPS     4
+#define TCP_TICK_PUMPS          4
 /* Policy: a connection keeps data that arrived past holes in up to 128
  * ranges of sequence numbers, one for each hole at a time. A path that brings
  * a share of the frames late opens as many holes at once as frames come late
  * within that delay, 5 per cent by 5 ms at a gigabit a second some twenty,
  * and a range past the table is dropped and sent again as if it were lost;
  * Linux keeps every segment its receive buffer has room for. */
-#define TCP_OOO_RANGES     128
+#define TCP_OOO_RANGES          128
 /* The SACK blocks an acknowledgement names at most: four, 36 bytes of
  * options, or three beside the timestamps (RFC 2018). */
-#define TCP_SACK_BLOCKS    4
+#define TCP_SACK_BLOCKS         4
 /* The bytes the timestamps take in the header of each segment of a connection
  * that has them: two NOPs and the option (RFC 7323, appendix A). */
-#define TCP_TS_SPACE       12u
+#define TCP_TS_SPACE            12u
 /* The ranges a sender keeps of those the peer's SACK options reported
  * (`struct tcb`'s `sack_start`): twice what an option holds, since each
  * acknowledgement names only the newest ranges. */
-#define TCP_SACK_SCORE     8
+#define TCP_SACK_SCORE          8
 /* The ends of receive buffers a block keeps in itself; more go to a table
  * on the heap (`recv_seg_heap`). */
-#define TCP_RECV_SEGS      32
+#define TCP_RECV_SEGS           32
 /* The most bytes of the table of receive buffers on the heap. */
-#define TCP_RECV_SEG_BYTES 524288u
+#define TCP_RECV_SEG_BYTES      524288u
 
 /* The timers are written in milliseconds and kept in ticks of the kernel's
  * clock; TCP_MS rounds up, so that no timer is shorter than asked or 0. */
@@ -517,6 +530,22 @@ struct tcb {
     uint32_t flight_max;
     uint32_t cwnd_usage_seq;
     uint8_t cwnd_limited;
+    /* The end of slow start before a loss (TCP_HYSTART_LOW_WINDOW above),
+     * as Linux's struct bictcp keeps it: `hs_min_us` is the least round
+     * trip of the connection since its last timeout, 0 for none,
+     * `hs_curr_us` the least of the round, which lasts until `hs_end` is
+     * acknowledged once `hs_on`, `hs_round_us` the time of the round's
+     * first acknowledgement and `hs_last_us` of the last one of its train,
+     * `hs_samples` the round trips of the round counted so far, and
+     * `hs_found` 1 once a slow start was ended so. */
+    uint32_t hs_min_us;
+    uint32_t hs_curr_us;
+    uint32_t hs_end;
+    uint32_t hs_round_us;
+    uint32_t hs_last_us;
+    uint8_t hs_samples;
+    uint8_t hs_on;
+    uint8_t hs_found;
     uint32_t send_ack; /* send ring position of acknowledged data */
     /* The tick TIME_WAIT ends at, the limit of a detached FIN_WAIT_2, or
      * the limit of any other detached block, which each acknowledgement of

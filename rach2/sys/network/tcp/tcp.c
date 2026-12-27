@@ -2744,6 +2744,9 @@ static void tcp_enter_rto_recovery(struct tcb *tcb)
     tcb->sack_recovery = 0;
     tcb->sack_stale = 1;
     tcb->sack_stale_end = sent_end;
+    tcb->hs_found = 0; /* the slow start that follows may end by the round trip too */
+    tcb->hs_on = 0;
+    tcb->hs_min_us = 0;
     tcb->reo_due = 0;
     tcb->rack_advanced = 0;
     tcb->fast_pending = 0; /* the resend below begins with that hole */
@@ -5604,6 +5607,67 @@ static void tcp_ts_rtt(struct tcb *tcb, const struct tcp_seg *seg)
 }
 
 /**
+ * End the slow start of `tcb` before it loses anything, at an
+ * acknowledgement up to `ack` of data sent once that came at `now`, `us`
+ * microseconds after the data went, by the two rules of hystart_update in
+ * Linux's tcp_cubic.c. A round is the data in flight when its first
+ * acknowledgement came. By the first rule the acknowledgements of a round,
+ * each within TCP_HYSTART_ACK_DELTA of the one before, have come for more
+ * than half the least round trip: the path's narrowest link carries the
+ * window in that time, and a window twice as large would fill its queue. By
+ * the second the round trip has grown, so the queue has begun to fill. The
+ * threshold becomes the window as it is. Linux adds to the first rule's
+ * half up to a millisecond that the receiver may have held its
+ * acknowledgements, which is not here.
+ */
+static void tcp_hystart(struct tcb *tcb, uint32_t ack, uint32_t now, uint32_t us)
+{
+    uint32_t more;
+    int found = 0;
+
+    if (us == 0) {
+        us = 1;
+    }
+    if (tcb->hs_min_us == 0 || us < tcb->hs_min_us) {
+        tcb->hs_min_us = us;
+    }
+    if (tcb->hs_found || tcb->cwnd < TCP_HYSTART_LOW_WINDOW * tcb->snd_mss) {
+        return;
+    }
+    if (!tcb->hs_on || (int32_t)(ack - tcb->hs_end) > 0) {
+        tcb->hs_on = 1;
+        tcb->hs_end = tcb->snd_nxt;
+        tcb->hs_curr_us = us;
+        tcb->hs_samples = 0;
+        tcb->hs_round_us = now;
+        tcb->hs_last_us = now;
+    }
+    if (now - tcb->hs_last_us <= TCP_HYSTART_ACK_DELTA) {
+        tcb->hs_last_us = now;
+        found = now - tcb->hs_round_us > tcb->hs_min_us >> 1;
+    }
+    if (us < tcb->hs_curr_us) {
+        tcb->hs_curr_us = us;
+    }
+    if (tcb->hs_samples < TCP_HYSTART_MIN_SAMPLES) {
+        tcb->hs_samples++;
+    } else {
+        more = tcb->hs_min_us >> 3;
+        if (more < TCP_HYSTART_DELAY_MIN) {
+            more = TCP_HYSTART_DELAY_MIN;
+        }
+        if (more > TCP_HYSTART_DELAY_MAX) {
+            more = TCP_HYSTART_DELAY_MAX;
+        }
+        found = found || tcb->hs_curr_us > tcb->hs_min_us + more;
+    }
+    if (found) {
+        tcb->hs_found = 1;
+        tcb->ssthresh = tcb->cwnd;
+    }
+}
+
+/**
  * Take an acknowledgement of new data, in any state where sent data awaits
  * one: the round-trip sample it ends, the ring and the sequence space, the
  * peer's window, the congestion window's growth or the recovery's next step,
@@ -5627,6 +5691,16 @@ static void tcp_take_ack(struct tcb *tcb, uint32_t ack_num, uint32_t window)
     uint32_t queued = tcb->send_tail - tcb->send_ack;
     int was = tcb->recovering;
     int was_fast = was == TCP_RECOVER_FAST, was_lost = was != 0;
+
+    if (!was && tcb->cwnd < tcb->ssthresh) {
+        const struct tcp_sent_run *run = tcp_sent_of(tcb, ack_num);
+
+        if (run) {
+            uint32_t now = timer_now_us();
+
+            tcp_hystart(tcb, ack_num, now, now - run->us);
+        }
+    }
 
     if (tcb->rtt_start != 0 && (int32_t)(ack_num - tcb->rtt_seq) >= 0) {
         tcp_rtt_ticks(tcb, TCP_NOW() - (tcb->rtt_start - 1));
