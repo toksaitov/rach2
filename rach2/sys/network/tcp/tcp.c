@@ -1376,16 +1376,22 @@ static int tcp_ooo_range_of(const struct tcb *tcb, uint32_t seq)
     return -1;
 }
 
+/** The blocks a SACK option of `tcb` has room for: TCP_SACK_BLOCKS, or one
+ * less beside the timestamps. */
+static uint8_t tcp_sack_room(const struct tcb *tcb)
+{
+    return (uint8_t)(TCP_SACK_BLOCKS - (tcb->ts_ok != 0));
+}
+
 /**
  * Choose the kept ranges an acknowledgement from `tcb` names in its SACK
  * option, as indexes into `ooo_start` and `ooo_end` in `pick`: the ranges
  * of the last segments kept, the newest first, as RFC 2018 asks, and then
- * the other ranges in order, at most TCP_SACK_BLOCKS of them, or one less
- * beside the timestamps. Returns how many.
+ * the other ranges in order, at most `most` of them. Returns how many.
  */
-static uint8_t tcp_sack_pick(const struct tcb *tcb, uint8_t *pick)
+static uint8_t tcp_sack_pick(const struct tcb *tcb, uint8_t *pick, uint8_t most)
 {
-    uint8_t n = 0, i, used = 0, most = TCP_SACK_BLOCKS - (tcb->ts_ok != 0);
+    uint8_t n = 0, i, used = 0;
     int r;
 
     for (i = 0; i < tcb->sack_recent_count && n < most; i++) {
@@ -1405,18 +1411,30 @@ static uint8_t tcp_sack_pick(const struct tcb *tcb, uint8_t *pick)
 
 /**
  * Write at `opt` the SACK option of an acknowledgement from `tcb`, which
- * holds data past a hole: the ranges `tcp_sack_pick` chooses, in its order.
- * Returns the bytes written, two NOPs with the option, a multiple of four.
+ * holds data past a hole or has noted data that came a second time: that
+ * data first (`dsack`), as RFC 2883 asks and Linux's tcp_options_write puts
+ * duplicate_sack before selective_acks, in one of the option's blocks, and
+ * then the ranges `tcp_sack_pick` chooses, in its order, of which the first
+ * is the kept range such data lies in, since its segment was noted last.
+ * The data that came again is reported once and forgotten here. Returns the
+ * bytes written, two NOPs with the option, a multiple of four.
  */
-static uint8_t tcp_sack_option(const struct tcb *tcb, uint8_t *opt)
+static uint8_t tcp_sack_option(struct tcb *tcb, uint8_t *opt)
 {
     uint8_t pick[TCP_SACK_BLOCKS];
-    uint8_t n = tcp_sack_pick(tcb, pick), i;
+    uint8_t again = tcb->dsack != 0, i;
+    uint8_t n = tcp_sack_pick(tcb, pick, (uint8_t)(tcp_sack_room(tcb) - again));
 
-    for (i = 0; i < n; i++) {
-        write32be(opt + 4 + 8 * i, tcb->ooo_start[pick[i]]);
-        write32be(opt + 8 + 8 * i, tcb->ooo_end[pick[i]]);
+    if (again) {
+        write32be(opt + 4, tcb->dsack_start);
+        write32be(opt + 8, tcb->dsack_end);
+        tcb->dsack = 0;
     }
+    for (i = 0; i < n; i++) {
+        write32be(opt + 4 + 8 * (i + again), tcb->ooo_start[pick[i]]);
+        write32be(opt + 8 + 8 * (i + again), tcb->ooo_end[pick[i]]);
+    }
+    n = (uint8_t)(n + again);
     opt[0] = TCP_OPT_NOP;
     opt[1] = TCP_OPT_NOP;
     opt[2] = TCP_OPT_SACK;
@@ -1592,7 +1610,8 @@ static void tcp_put_urgent(const struct tcb *tcb, uint32_t seq)
  * at sequence `seq`, without moving `snd_nxt` or arming a retransmission.
  * A SYN has the options this side offers, any other segment the timestamps
  * once both SYNs had them, and an acknowledgement sent while data past a hole
- * is kept names that data in a SACK option. Returns what `tcp_ip_tx` returned;
+ * is kept, or after data came a second time, names that data in a SACK option
+ * (`tcp_sack_option`). Returns what `tcp_ip_tx` returned;
  * an acknowledgement IP took clears `ack_owed`.
  */
 static int tcp_emit_flags(struct tcb *tcb, uint8_t flags, uint32_t seq)
@@ -1609,7 +1628,8 @@ static int tcp_emit_flags(struct tcb *tcb, uint8_t flags, uint32_t seq)
         tcp_ts_put(tcb, flags, tcp_tx_buf + hdr_len);
         hdr_len = (uint8_t)(hdr_len + TCP_TS_SPACE);
     }
-    if ((flags & TCP_ACK) && !(flags & (TCP_SYN | TCP_RST)) && tcb->sack_ok && tcb->ooo_count > 0) {
+    if ((flags & TCP_ACK) && !(flags & (TCP_SYN | TCP_RST)) && tcb->sack_ok &&
+        (tcb->ooo_count > 0 || tcb->dsack)) {
         hdr_len = (uint8_t)(hdr_len + tcp_sack_option(tcb, tcp_tx_buf + hdr_len));
     }
 
@@ -5717,6 +5737,70 @@ static void tcp_ooo_drop_first(struct tcb *tcb)
     tcb->ooo_count--;
 }
 
+/**
+ * Note that the sequence numbers [start, end) of `tcb` came a second time,
+ * for the next acknowledgement to report (`tcp_sack_option`), in place of
+ * any noted before, as Linux's tcp_dsack_set: counted in TCPDSACKOldSent
+ * when they begin below rcv_nxt and in TCPDSACKOfoSent when they are kept
+ * past a hole. The sender takes back by it a cut of its window that a late
+ * segment, and no lost one, made it take. A connection without SACK notes
+ * nothing.
+ */
+static void tcp_dsack_set(struct tcb *tcb, uint32_t start, uint32_t end)
+{
+    if (!tcb->sack_ok) {
+        return;
+    }
+    if ((int32_t)(start - tcb->rcv_nxt) < 0) {
+        net_mib.tcp_dsack_old_sent++;
+    } else {
+        net_mib.tcp_dsack_ofo_sent++;
+    }
+    tcb->dsack = 1;
+    tcb->dsack_start = start;
+    tcb->dsack_end = end;
+}
+
+/** Note [start, end) as `tcp_dsack_set` does or, when a range is noted that
+ * they overlap or touch, widen that range to hold them, as Linux's
+ * tcp_dsack_extend; numbers apart from the range noted are left out, since
+ * an acknowledgement reports one. */
+static void tcp_dsack_extend(struct tcb *tcb, uint32_t start, uint32_t end)
+{
+    if (!tcb->dsack) {
+        tcp_dsack_set(tcb, start, end);
+    } else if ((int32_t)(start - tcb->dsack_end) <= 0 && (int32_t)(tcb->dsack_start - end) <= 0) {
+        if ((int32_t)(start - tcb->dsack_start) < 0) {
+            tcb->dsack_start = start;
+        }
+        if ((int32_t)(end - tcb->dsack_end) > 0) {
+            tcb->dsack_end = end;
+        }
+    }
+}
+
+/** Note what of [start, end), a segment past a hole, is kept already: its
+ * part in the first kept range it meets, as Linux's tcp_data_queue_ofo notes
+ * the part of a segment that its queue holds. */
+static void tcp_dsack_kept(struct tcb *tcb, uint32_t start, uint32_t end)
+{
+    int i;
+
+    for (i = 0; i < tcb->ooo_count; i++) {
+        uint32_t from = tcb->ooo_start[i], to = tcb->ooo_end[i];
+
+        if ((int32_t)(start - from) > 0) {
+            from = start;
+        }
+        if ((int32_t)(end - to) < 0) {
+            to = end;
+        }
+        if ((int32_t)(to - from) > 0) {
+            tcp_dsack_extend(tcb, from, to);
+        }
+    }
+}
+
 /** Note `seq`, the start of a segment just kept past a hole, as the newest
  * of the segments whose ranges an acknowledgement names first. */
 static void tcp_sack_note(struct tcb *tcb, uint32_t seq)
@@ -5751,13 +5835,19 @@ static void tcp_sack_note(struct tcb *tcb, uint32_t seq)
  * with data queued, even when only its FIN is new; a FIN without data
  * stamps nothing here. The caller acknowledges the segment either way.
  *
+ * What the segment brings a second time is noted for that acknowledgement
+ * to report, as tcp_data_queue, tcp_data_queue_ofo and tcp_ofo_queue note
+ * it: its bytes before rcv_nxt, though the window then drops the rest; its
+ * part in a kept range; and the head of a kept range that data at rcv_nxt
+ * ran into. A segment taken whole before is noted by `tcp_rx_resent`.
+ *
  * @return 0 when the window dropped the segment, whose FIN must then not
  * be taken; 1 otherwise.
  */
 static int tcp_take_data(struct tcb *tcb, uint32_t seq, const uint8_t *payload, uint16_t len,
                          int fin)
 {
-    uint32_t skip = 0, n;
+    uint32_t skip = 0, n, high;
     uint16_t took;
 
     if ((int32_t)(seq - tcb->rcv_nxt) < 0) {
@@ -5765,6 +5855,7 @@ static int tcp_take_data(struct tcb *tcb, uint32_t seq, const uint8_t *payload, 
         if (skip > len || (skip == len && !fin)) {
             return 1;
         }
+        tcp_dsack_set(tcb, seq, tcb->rcv_nxt);
         payload += skip;
         len = (uint16_t)(len - skip);
         seq = tcb->rcv_nxt;
@@ -5775,10 +5866,13 @@ static int tcp_take_data(struct tcb *tcb, uint32_t seq, const uint8_t *payload, 
     }
     if (seq != tcb->rcv_nxt) {
         if (tcb->sock) {
+            tcp_dsack_kept(tcb, seq, seq + len);
             took = socket_tcp_hold(tcb->sock, seq - tcb->rcv_nxt, payload, len);
             if (took > 0 && tcp_ooo_add(tcb, seq, seq + took)) {
                 tcp_sack_note(tcb, seq);
                 tcp_rcv_hole(tcb);
+            } else if (tcb->dsack) {
+                tcp_sack_note(tcb, tcb->dsack_start);
             }
         }
         return 1;
@@ -5789,7 +5883,12 @@ static int tcp_take_data(struct tcb *tcb, uint32_t seq, const uint8_t *payload, 
     if (took > 0 || (len == 0 && skip > 0)) {
         tcb->ka_since = TCP_NOW();
     }
+    high = tcb->rcv_nxt;
     while (tcb->ooo_count > 0 && (int32_t)(tcb->ooo_start[0] - tcb->rcv_nxt) <= 0) {
+        if ((int32_t)(tcb->ooo_start[0] - high) < 0) {
+            tcp_dsack_extend(tcb, tcb->ooo_start[0],
+                             (int32_t)(tcb->ooo_end[0] - high) < 0 ? tcb->ooo_end[0] : high);
+        }
         if ((int32_t)(tcb->ooo_end[0] - tcb->rcv_nxt) > 0) {
             n = tcb->ooo_end[0] - tcb->rcv_nxt;
             socket_tcp_release(tcb->sock, n);
@@ -5948,7 +6047,7 @@ static uint32_t tcp_sack_right(const struct tcb *tcb)
     if (!tcb->sack_ok || tcb->ooo_count == 0) {
         return right;
     }
-    n = tcp_sack_pick(tcb, pick);
+    n = tcp_sack_pick(tcb, pick, tcp_sack_room(tcb));
     for (i = 0; i < n; i++) {
         if ((int32_t)(tcb->ooo_end[pick[i]] - right) > 0) {
             right = tcb->ooo_end[pick[i]];
@@ -6169,7 +6268,9 @@ static uint16_t tcp_seg_check(net_addr_t src_ip, net_addr_t dst_ip, const uint8_
  * ever; data or a FIN, which such a loop does not carry, is always answered
  * (tcp_oow_rate_limited).
  * Data that starts before rcv_nxt, a resend of what was taken, counts in
- * DelayedACKLost and enters quick mode (`tcp_enter_quickack`).
+ * DelayedACKLost, enters quick mode (`tcp_enter_quickack`) and is reported
+ * in the answer as far as rcv_nxt (`tcp_dsack_set`), as tcp_send_dupack
+ * reports it.
  */
 static void tcp_dupack(struct tcb *tcb, uint32_t seq, uint32_t end, uint32_t *skipped)
 {
@@ -6179,6 +6280,7 @@ static void tcp_dupack(struct tcb *tcb, uint32_t seq, uint32_t end, uint32_t *sk
     if (end != seq && (int32_t)(seq - tcb->rcv_nxt) < 0) {
         net_mib.tcp_delayed_ack_lost++;
         tcp_enter_quickack(tcb);
+        tcp_dsack_set(tcb, seq, (int32_t)(end - tcb->rcv_nxt) > 0 ? tcb->rcv_nxt : end);
     }
     tcp_send_flags(tcb, TCP_ACK);
 }
@@ -6224,9 +6326,11 @@ static int tcp_ack_ok(struct tcb *tcb, uint32_t ack_num)
  * `len` bytes of data on the synchronized connection `tcb`, which
  * `tcp_rx_check` let on, when it has data or a FIN and was taken whole
  * before, its end at or before rcv_nxt: the peer sent it again because
- * this side's acknowledgement was lost, and enter quick mode
- * (`tcp_enter_quickack`). Any segment with data or a FIN schedules an
- * acknowledgement (`ack_sched`), as Linux's inet_csk_schedule_ack.
+ * this side's acknowledgement was lost, enter quick mode
+ * (`tcp_enter_quickack`) and note the segment for the acknowledgement to
+ * report as come a second time (`tcp_dsack_set`). Any segment with data or
+ * a FIN schedules an acknowledgement (`ack_sched`), as Linux's
+ * inet_csk_schedule_ack.
  * Linux's tcp_data_queue counts it, in ESTABLISHED, the FIN_WAIT states,
  * CLOSE_WAIT, and CLOSING and LAST_ACK unless the segment acknowledged
  * this side's FIN, which tcp_rcv_state_process ends the connection at
@@ -6242,6 +6346,7 @@ static void tcp_rx_resent(struct tcb *tcb, uint8_t flags, uint32_t seq, uint32_t
     if (end != seq && (int32_t)(end - tcb->rcv_nxt) <= 0) {
         net_mib.tcp_delayed_ack_lost++;
         tcp_enter_quickack(tcb);
+        tcp_dsack_set(tcb, seq, end);
     }
 }
 

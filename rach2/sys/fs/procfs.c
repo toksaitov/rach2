@@ -7579,7 +7579,9 @@ static int procfs_gen_netsnmp(struct procfs_text *t)
  * acknowledgements dropped at a full accept queue, those and the SYNs dropped
  * for want of memory, the fast
  * recoveries without SACK and with it and the segments they sent again, the
- * retransmission timeouts, the connections ended by data no program will read,
+ * retransmission timeouts, the reports of data that came a second time, below
+ * the next byte expected and past a hole, the connections ended by data no
+ * program will read,
  * by a close with data unread and by the timeouts, the times the connections'
  * buffers came to hold much memory, the segments dropped while a call had their
  * socket, the connections that skipped TIME_WAIT for a full table of them, the
@@ -7600,7 +7602,7 @@ static int procfs_gen_netnetstat(struct procfs_text *t)
               "TCPFullUndo TCPPartialUndo TCPDSACKUndo TCPLossUndo TCPDSACKRecv TCPDSACKOfoRecv ");
     ap_str(
         t,
-        "TCPTimeouts TCPAbortOnData TCPAbortOnClose "
+        "TCPTimeouts TCPDSACKOldSent TCPDSACKOfoSent TCPAbortOnData TCPAbortOnClose "
         "TCPAbortOnTimeout TCPMemoryPressures TCPBacklogDrop TCPTimeWaitOverflow TCPChallengeACK "
         "TCPSYNChallenge "
         "TCPSynRetrans TCPACKSkippedSynRecv TCPACKSkippedPAWS "
@@ -7629,6 +7631,8 @@ static int procfs_gen_netnetstat(struct procfs_text *t)
     ap_mib(t, m->tcp_dsack_recv);
     ap_mib(t, m->tcp_dsack_ofo_recv);
     ap_mib(t, m->tcp_timeouts);
+    ap_mib(t, m->tcp_dsack_old_sent);
+    ap_mib(t, m->tcp_dsack_ofo_sent);
     ap_mib(t, m->tcp_abort_on_data);
     ap_mib(t, m->tcp_abort_on_close);
     ap_mib(t, m->tcp_abort_on_timeout);

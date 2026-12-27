@@ -5109,6 +5109,143 @@ static void timestamp_room_rows(void)
     reset_all();
 }
 
+/** Whether the peer's last segment drew one acknowledgement, of `ack`, whose
+ * SACK option names the `n` blocks `want` and no other. */
+static int dsack_got(uint32_t ack, const uint32_t *want, unsigned n)
+{
+    return n_segs == 1 && last_ack() == ack && sacks_are(want, n);
+}
+
+/** Set the two blocks of `want`. */
+static void dsack_want(uint32_t *want, uint32_t s0, uint32_t e0, uint32_t s1, uint32_t e1)
+{
+    want[0] = s0;
+    want[1] = e0;
+    want[2] = s1;
+    want[3] = e1;
+}
+
+/** Send `conn` the `len` bytes `text` from the peer's port 89 at `seq`, after
+ * forgetting the segments sent so far. */
+static void dsack_rx(const struct tcb *conn, uint16_t lport, uint32_t seq, const char *text)
+{
+    unsigned len = 0;
+
+    while (text[len]) {
+        len++;
+    }
+    n_segs = 0;
+    rx(89, lport, seq, conn->snd_nxt, F_ACK, 65535, text, (uint16_t)len);
+}
+
+/** The reports of data below rcv_nxt, on a connection whose peer's next byte
+ * is `p`: a segment that comes whole a second time, reported once, and the
+ * head of a segment that was taken, before a kept range. Leaves rcv_nxt at
+ * p + 15 and [p + 20, p + 25) kept. */
+static void dsack_old_rows(const struct tcb *conn, uint16_t lport, uint32_t p)
+{
+    uint32_t want[4], old = net_mib.tcp_dsack_old_sent;
+
+    dsack_rx(conn, lport, p, "0123456789");
+    dsack_rx(conn, lport, p, "0123456789");
+    dsack_want(want, p, p + 10, 0, 0);
+    CHECK("a segment that comes whole a second time is reported in its acknowledgement",
+          dsack_got(p + 10, want, 1) && net_mib.tcp_dsack_old_sent == old + 1);
+    dsack_rx(conn, lport, p + 20, "late1");
+    dsack_want(want, p + 20, p + 25, 0, 0);
+    CHECK("and in none after it", dsack_got(p + 10, want, 1) && !conn->dsack);
+    dsack_rx(conn, lport, p + 5, "56789abcde");
+    dsack_want(want, p + 5, p + 10, p + 20, p + 25);
+    CHECK("the head of a segment that was taken before is reported, before the kept range",
+          dsack_got(p + 15, want, 2) && net_mib.tcp_dsack_old_sent == old + 2);
+}
+
+/** The reports of data kept past a hole, after `dsack_old_rows`: a segment
+ * that comes again, the part of one that a kept range holds, and of one that
+ * joins two ranges its part in the first. Leaves [p + 18, p + 35) kept. */
+static void dsack_kept_rows(const struct tcb *conn, uint16_t lport, uint32_t p)
+{
+    uint32_t want[4], ofo = net_mib.tcp_dsack_ofo_sent;
+
+    dsack_rx(conn, lport, p + 20, "late1");
+    dsack_want(want, p + 20, p + 25, p + 20, p + 25);
+    CHECK("a segment kept past a hole that comes again is reported, and then its range",
+          dsack_got(p + 15, want, 2) && net_mib.tcp_dsack_ofo_sent == ofo + 1);
+    dsack_rx(conn, lport, p + 18, "xxlat");
+    dsack_want(want, p + 20, p + 23, p + 18, p + 25);
+    CHECK("of a segment that runs into a kept range, the part that was kept",
+          dsack_got(p + 15, want, 2) && net_mib.tcp_dsack_ofo_sent == ofo + 2);
+    dsack_rx(conn, lport, p + 30, "late2");
+    dsack_rx(conn, lport, p + 23, "e1yyyyylat");
+    dsack_want(want, p + 23, p + 25, p + 18, p + 35);
+    CHECK("of one that joins two kept ranges, its part in the first",
+          dsack_got(p + 15, want, 2) && net_mib.tcp_dsack_ofo_sent == ofo + 3);
+}
+
+/**
+ * Check what an acknowledgement reports of data that came a second time
+ * (D-SACK, RFC 2883), in the first block of its SACK option and once: a
+ * segment taken whole before, in the window and before it; the head of a
+ * segment that was taken; a segment kept past a hole, and the part of one
+ * that a kept range holds, of the first range when it joins two; and the head
+ * of a kept range that data in order ran into. The kept range the data lies
+ * in follows it. Each report counts in TCPDSACKOldSent or TCPDSACKOfoSent. A
+ * peer that did not permit selective acknowledgements gets none, and beside
+ * the timestamps the report is one of the option's three blocks.
+ */
+static void dsack_rows(void)
+{
+    struct socket sock;
+    struct tcb *conn;
+    uint32_t p = 4000, want[4], old, ofo;
+    uint16_t lport;
+    const uint8_t *sack;
+    unsigned i;
+
+    reset_all();
+    peer_sack = 1;
+    conn = open_conn(&sock, 89, &p, &lport);
+    peer_sack = 0;
+    old = net_mib.tcp_dsack_old_sent;
+    ofo = net_mib.tcp_dsack_ofo_sent;
+    dsack_old_rows(conn, lport, p);
+    dsack_kept_rows(conn, lport, p);
+    dsack_rx(conn, lport, p + 15, "fghxx");
+    dsack_want(want, p + 18, p + 20, 0, 0);
+    CHECK("data in order that runs into a kept range reports the range's head",
+          dsack_got(p + 35, want, 1) && net_mib.tcp_dsack_old_sent == old + 3);
+    dsack_rx(conn, lport, p, "0123456789");
+    dsack_want(want, p, p + 10, 0, 0);
+    CHECK("a segment from before the window is answered with a report of it",
+          dsack_got(p + 35, want, 1) && net_mib.tcp_dsack_old_sent == old + 4 &&
+              net_mib.tcp_dsack_ofo_sent == ofo + 3);
+
+    reset_all();
+    p = 4000;
+    conn = open_conn(&sock, 89, &p, &lport);
+    dsack_rx(conn, lport, p, "0123456789");
+    dsack_rx(conn, lport, p, "0123456789");
+    CHECK("a peer that did not permit selective acknowledgements is sent no report",
+          dsack_got(p + 10, want, 0) && !conn->dsack && net_mib.tcp_dsack_old_sent == old + 4);
+
+    reset_all();
+    p = 5000;
+    peer_sack = 1;
+    conn = open_ts_conn(&sock, 80, &p, &lport);
+    peer_sack = 0;
+    for (i = 1; i <= 3; i++) {
+        rx(80, lport, p + 200u * i, conn->snd_nxt, F_ACK, 65535, full_seg, 100);
+    }
+    n_segs = 0;
+    rx(80, lport, p + 400u, conn->snd_nxt, F_ACK, 65535, full_seg, 100);
+    sack = n_segs == 1 ? sent_option(segs[0].data, segs[0].len, 5) : (const uint8_t *)0;
+    CHECK("beside the timestamps the report is the first of the option's three blocks",
+          sack && sack[1] == 26 && segs[0].len == 60 && read32be(sack + 2) == p + 400u &&
+              read32be(sack + 6) == p + 500u && read32be(sack + 10) == p + 400u &&
+              read32be(sack + 18) == p + 600u);
+    reset_all();
+}
+
 /** Run the rows of timestamps (RFC 7323). */
 static void timestamp_rows(void)
 {
@@ -5121,6 +5258,7 @@ static void timestamp_rows(void)
     timestamp_old_rows();
     timestamp_time_wait_rows();
     timestamp_room_rows();
+    dsack_rows();
 }
 
 /** Check that a round trip is measured on one segment at a time, whose own

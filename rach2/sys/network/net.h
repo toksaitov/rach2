@@ -193,6 +193,11 @@ struct net_counts {
     uint32_t tcp_dsack_recv;
     uint32_t tcp_dsack_ofo_recv;
     uint32_t tcp_timeouts;
+    /* The reports of data that came a second time (D-SACK, RFC 2883) noted
+     * for an acknowledgement: of data below rcv_nxt, and of data kept past
+     * a hole. */
+    uint32_t tcp_dsack_old_sent;
+    uint32_t tcp_dsack_ofo_sent;
     uint32_t tcp_abort_on_data;
     uint32_t tcp_abort_on_close;
     uint32_t tcp_abort_on_timeout;

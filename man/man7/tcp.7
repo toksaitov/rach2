@@ -305,6 +305,12 @@ quarter of the round trip longer, once a round trip, for the next sixteen
 recoveries.
 A timeout forgets the ranges, since the peer may drop what it reported,
 and sends again from the oldest unacknowledged byte.
+.Pp
+An acknowledgement to a peer that agreed to SACK names the data held past a
+hole, the latest first.
+Data that came a second time is named once, before them, in the next
+acknowledgement (RFC 2883), by which the peer learns that a segment it sent
+again had not been lost.
 .Ss Urgent data
 The last byte of a send with
 .Dv MSG_OOB
@@ -636,7 +642,9 @@ window taken back at the end of a recovery, TCPFullUndo, within one,
 TCPPartialUndo, for the peer's reports of data received twice,
 TCPDSACKUndo, and after a timeout, TCPLossUndo; those reports, of data
 below the acknowledgement, TCPDSACKRecv, and past it, TCPDSACKOfoRecv; the
-retransmission timeouts, TCPTimeouts; the connections ended by data no
+retransmission timeouts, TCPTimeouts; the
+reports to the peer of data that came a second time, TCPDSACKOldSent for data
+below the next byte expected and TCPDSACKOfoSent for data past a hole; the connections ended by data no
 program will read, TCPAbortOnData, those a close with data unread ended,
 TCPAbortOnClose, and those a timeout ended, TCPAbortOnTimeout; the connections that skipped
 .Dv TIME_WAIT

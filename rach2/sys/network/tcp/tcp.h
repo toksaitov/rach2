@@ -381,6 +381,12 @@ struct tcb {
     uint64_t ts_recent_at;
     uint8_t sack_recent_count;
     uint32_t sack_recent[TCP_SACK_BLOCKS];
+    /* While `dsack` is 1, the sequence numbers [dsack_start, dsack_end)
+     * that came a second time, which the next acknowledgement reports in
+     * the first block of its SACK option and then forgets (RFC 2883). */
+    uint8_t dsack;
+    uint32_t dsack_start;
+    uint32_t dsack_end;
     /* Selective acknowledgement on the sending side (RFC 2018, RFC 6675):
      * the `sack_count` ranges above `snd_una` the peer's SACK options said
      * it holds, in order, apart and inside [snd_una, snd_nxt], which a loss
