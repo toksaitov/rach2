@@ -57,7 +57,7 @@ file          MODE GUEST_PATH HOST_PATH
 optional-file MODE GUEST_PATH HOST_PATH
 text          MODE GUEST_PATH TEXT
 exec-dir      MODE GUEST_DIR HOST_DIR
-tree          MODE GUEST_DIR HOST_DIR
+tree          MODE GUEST_DIR HOST_DIR [but SUFFIX]
 ```
 
 Fields are separated by blanks, a line whose first word begins with `#` is a comment, blank lines are skipped, and a line is at most 2046 bytes. `MODE` is octal, at most `07777`, and may give an owner as `MODE:UID:GID`; the default owner is 0:0. A guest path is absolute and at most 255 bytes, with no empty, `.` or `..` component and no trailing slash.
@@ -66,7 +66,7 @@ Fields are separated by blanks, a line whose first word begins with `#` is a com
 * `file` copies a host file. `optional-file` skips one that does not exist, such as Doom's game data; one that exists and cannot be read is an error for both.
 * `text` writes the rest of the line, after the blanks that follow the path, with `\n`, `\t` and `\\` expanded.
 * `exec-dir` copies the regular files with an execute bit directly in HOST_DIR, not symbolic links and not files in its subdirectories.
-* `tree` copies every regular file under HOST_DIR, makes its directories with mode 0755 and the line's owner, and leaves a directory already in the image as it is. Any other kind of file, a symbolic link among them, is an error, and so is a HOST_DIR that is a link.
+* `tree` copies every regular file under HOST_DIR, makes its directories with mode 0755 and the line's owner, and leaves a directory already in the image as it is. With `but SUFFIX` it leaves out the regular files whose name ends with SUFFIX, at any depth, as `os-real` leaves the Readmes out of `/src` with `but .md`. Any other kind of file, a symbolic link among them, is an error, and so is a HOST_DIR that is a link.
 
 `exec-dir` and `tree` leave out names that begin with a dot and stage the rest in `strcmp` order. A missing parent directory is made with mode 0755 and owner 0:0. The stager refuses a file at a path already staged, a path at or below `/dev` or `/proc`, which the kernel provides, a path below a file, and a `tree` line with a set-user-ID or set-group-ID mode. In a KRFFS image it also refuses a file larger than the room left, and a directory, declared or made as a parent, whose identifier a directory in the image already has; `bC` and `cb` in one directory are such a pair.
 
