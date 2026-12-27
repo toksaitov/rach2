@@ -109,7 +109,7 @@ Cases of `tests/run nix-boot` but for the second. They had run on #7006, but for
 
 ## The change of the volumes
 
-The rehearsal passed whole on 6 GiB (#6989, #7009) and then at the full size of `/data`, 137 GiB with 1,474,282 names, on d360c7a642: the nine steps, the starts from ext4 among them, the way back, the steps again with 20 stops, and an upgrade. [Its times](../../tools/lenovo/ext4move/Readme.md#results) are in the tools' Readme.
+The rehearsal passed whole on 6 GiB (#6989, #7009) and then at the full size of `/data`, 137 GiB with 1,474,282 names, on d360c7a642: the nine steps, the starts from ext4 among them, the way back, the steps again with 20 stops, and an upgrade. On 27 December the nine steps passed once more with the released kernel, recovery and programs, e5f180439a, with 111.7 GiB in use as on the LENOVO, and now with a whole check of the volume and of the root image after the trial start (#7272). [Its times](../../tools/lenovo/ext4move/Readme.md#results) are in the tools' Readme.
 
 ## What it costs
 
