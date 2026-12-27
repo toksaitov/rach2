@@ -116,8 +116,8 @@ uint8_t tcp_wscale_for(const struct socket *s);
  * Linux's tcp_init_buffer_space. A segment takes `mss` bytes on its path. */
 void tcp_buffers_begin(struct tcb *tcb, uint32_t mss);
 
-/** Have the table of `tcb`'s receive buffer reach as far as SO_RCVBUF lets the
- * window go. A table that the heap refuses bounds the window meanwhile. */
+/** Have the table of `tcb`'s receive buffer reach over all the data SO_RCVBUF
+ * lets it hold. A table that the heap refuses bounds the window meanwhile. */
 void tcp_rcv_extend(struct tcb *tcb);
 
 /** Note data taken in order, for the time a window of it takes, Linux's

@@ -385,18 +385,13 @@ static void sndbuf_expand(struct tcb *tcb)
     }
 }
 
-/** The bytes the window of `tcb` may count at its scale. */
-static uint32_t window_most(const struct tcb *tcb)
-{
-    return (uint32_t)TCP_WINDOW_SIZE << tcb->rcv_wscale;
-}
-
+/** The table reaches past the largest window the field can count, 65535
+ * bytes for a peer that does not scale it, since the bytes a slow reader has
+ * not taken have places too, and the window would shrink by each. */
 void tcp_rcv_extend(struct tcb *tcb)
 {
-    uint32_t want = TCP_WIN_OF((uint32_t)tcb->sk->rcvbuf), most = window_most(tcb);
-
     if (tcb->recv.blocks != 0) {
-        (void)tcp_buf_extend(&tcb->recv, tcb->recv_head, want < most ? want : most);
+        (void)tcp_buf_extend(&tcb->recv, tcb->recv_head, TCP_WIN_OF((uint32_t)tcb->sk->rcvbuf));
     }
 }
 
@@ -450,7 +445,7 @@ void tcp_rcv_measure(struct tcb *tcb)
 static void rcvbuf_grow(struct tcb *tcb, uint32_t copied)
 {
     struct socket *s = tcb->sk;
-    uint32_t before = tcb->rcvq_space, most = window_most(tcb);
+    uint32_t before = tcb->rcvq_space;
     uint64_t win = (uint64_t)copied * 2u;
 
     tcb->rcvq_space = copied;
@@ -469,7 +464,7 @@ static void rcvbuf_grow(struct tcb *tcb, uint32_t copied)
     if (win <= TCP_WIN_OF((uint32_t)s->rcvbuf)) {
         return;
     }
-    if (tcp_buf_extend(&tcb->recv, tcb->recv_head, win < most ? (uint32_t)win : most)) {
+    if (tcp_buf_extend(&tcb->recv, tcb->recv_head, (uint32_t)win)) {
         s->rcvbuf = (int)((uint32_t)win * 2u);
     } else {
         tcb->rcvq_space = before;
