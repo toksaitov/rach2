@@ -79,6 +79,9 @@ file whatever its path names now, an unlinked one included, as Linux
 attaches it; the path
 .Pa /proc/self/fd
 gives it is only what the device reports.
+Without memory for that path the call is
+.Er ENOMEM
+and attaches nothing.
 The attachment is read-only unless both that descriptor and the node's
 are open for writing.
 A writable attachment holds the file open for writing through the mount
