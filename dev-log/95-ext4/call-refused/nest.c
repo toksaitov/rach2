@@ -156,9 +156,23 @@ static void files(const char *dir)
             bad("fsync of %s", a);
         }
         step("fsync");
-        if (rc == 0 && (pread(fd, back, sizeof(back), 65536 * (k % 6)) != sizeof(back) ||
-                        memcmp(data, back, sizeof(back)))) {
-            bad("the bytes of %s", a);
+        if (rc == 0) {
+            ssize_t got = pread(fd, back, sizeof(back), 65536 * (k % 6));
+
+            if (got < 0) {
+                bad("read of %s", a);
+            } else if (got != sizeof(back)) {
+                errno = 0;
+                bad("a short read, %d bytes, of %s", (int)got, a);
+            } else {
+                for (i = 0; i < 16384 && data[i] == back[i]; i++) {
+                }
+                if (i < 16384) {
+                    errno = 0;
+                    bad("wrong bytes, %x for %x in round %u at word %u of piece %u of %s", back[i],
+                        data[i], k, i, k % 6, a);
+                }
+            }
         }
         step("read");
         close(fd);
