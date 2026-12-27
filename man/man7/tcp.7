@@ -317,6 +317,9 @@ quarter of the round trip longer, once a round trip, for the next sixteen
 recoveries.
 A timeout forgets the ranges, since the peer may drop what it reported,
 and sends again from the oldest unacknowledged byte.
+It halves the slow start threshold once for a window of data: a timeout
+inside a recovery that halved it, or a second one in a row, leaves it, as
+on Linux.
 .Pp
 An acknowledgement to a peer that agreed to SACK names the data held past a
 hole, the latest first.
