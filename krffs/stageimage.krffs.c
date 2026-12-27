@@ -1051,6 +1051,66 @@ static bool stage_dir_if_absent(struct krffs_file_system *file_system, const cha
     return stage_dir(file_system, path, mode, uid, gid);
 }
 
+/* The suffix of the files that the `tree` line being staged leaves out, or
+ * NULL when it leaves none out. */
+static const char *tree_but;
+
+/** Says whether the `tree` line being staged leaves out a regular file named
+ * `name`: one that ends with the line's suffix. */
+static bool tree_leaves_out(const char *name)
+{
+    size_t len = strlen(name);
+    size_t but = tree_but != NULL ? strlen(tree_but) : 0;
+
+    return but != 0 && len >= but && strcmp(name + len - but, tree_but) == 0;
+}
+
+/**
+ * Stages the host file `hostpath` at `guestpath` with `mode` and the owner.
+ * Returns false, with a message, when the file cannot be read or staged.
+ */
+static bool stage_host_file(struct krffs_file_system *file_system, const char *guestpath,
+                            const char *hostpath, uint16_t mode, uint32_t uid, uint32_t gid)
+{
+    size_t len = 0;
+    char *data = read_whole_file(hostpath, &len);
+    bool ok;
+
+    if (data == NULL) {
+        fprintf(stderr, "stageimage: cannot read '%s'.\n", hostpath);
+
+        return false;
+    }
+    ok = stage_file(file_system, guestpath, mode, uid, gid, data, len);
+    free(data);
+
+    return ok;
+}
+
+/**
+ * Reads the words after a `tree` line's host dir from `*save`: none, or `but
+ * SUFFIX`, which sets `tree_but`. Returns false, with a message, for any
+ * other word.
+ */
+static bool tree_words(char **save)
+{
+    const char *word = strtok_r(NULL, " \t", save);
+
+    tree_but = NULL;
+    if (word == NULL) {
+        return true;
+    }
+    tree_but = strtok_r(NULL, " \t", save);
+    if (strcmp(word, "but") != 0 || tree_but == NULL || strtok_r(NULL, " \t", save) != NULL) {
+        fprintf(stderr, "stageimage: 'tree' takes 'but SUFFIX' after its host dir, "
+                        "and no other word.\n");
+
+        return false;
+    }
+
+    return true;
+}
+
 /**
  * Stages each regular file under the host directory `hostdir` into the guest
  * directory `guestdir`, with `mode` and the owner `uid`:`gid`, descending into
@@ -1068,6 +1128,9 @@ static bool stage_dir_if_absent(struct krffs_file_system *file_system, const cha
  *     from the tree without a word.
  *   * An empty file is staged as an empty file.
  *   * A name that begins with `.` is skipped, as in `exec-dir`.
+ *   * A regular file whose name ends with the suffix the line leaves out
+ *     (`tree_but`) is skipped, at any depth; a directory of such a name is
+ *     walked.
  *   * The names are sorted, so one host tree makes one image.
  *   * `hostdir` must be a directory and not a link to one, which would walk
  *     a tree the manifest did not name.
@@ -1143,8 +1206,6 @@ static bool stage_tree(struct krffs_file_system *file_system, const char *guestd
         char hostpath[1024];
         char guestpath[512];
         struct stat st;
-        char *data;
-        size_t len = 0;
         int n;
 
         n = snprintf(hostpath, sizeof(hostpath), "%s/%s", hostdir, names[i]);
@@ -1181,15 +1242,8 @@ static bool stage_tree(struct krffs_file_system *file_system, const char *guestd
             ok = false;
             break;
         }
-
-        data = read_whole_file(hostpath, &len);
-        if (data == NULL) {
-            fprintf(stderr, "stageimage: cannot read '%s'.\n", hostpath);
-            ok = false;
-            break;
-        }
-        ok = stage_file(file_system, guestpath, mode, uid, gid, data, len);
-        free(data);
+        ok = tree_leaves_out(names[i]) ||
+             stage_host_file(file_system, guestpath, hostpath, mode, uid, gid);
     }
 
     for (i = 0; i < count; i++) {
@@ -1214,6 +1268,9 @@ static bool stage_tree(struct krffs_file_system *file_system, const char *guestd
  *                                       \n, \t and \\ replaced
  *     exec-dir      MODE PATH HOSTDIR   the programs directly in HOSTDIR
  *     tree          MODE PATH HOSTDIR   the regular files under HOSTDIR
+ *     tree          MODE PATH HOSTDIR but SUFFIX
+ *                                       the same, without those whose name
+ *                                       ends with SUFFIX
  *
  * A host path goes through `host_path`. `optional-file` skips only a host
  * file that does not exist; one that exists and cannot be read is an error,
@@ -1264,9 +1321,6 @@ static bool apply_line(struct krffs_file_system *file_system, char *line)
     }
     if (strcmp(verb, "file") == 0 || strcmp(verb, "optional-file") == 0) {
         const char *hostpath = strtok_r(NULL, " \t", &save);
-        char *data;
-        size_t len = 0;
-        bool ok;
 
         if (hostpath == NULL) {
             fprintf(stderr, "stageimage: '%s' needs a host path.\n", verb);
@@ -1285,16 +1339,8 @@ static bool apply_line(struct krffs_file_system *file_system, char *line)
 
             return false;
         }
-        data = read_whole_file(hostpath, &len);
-        if (data == NULL) {
-            fprintf(stderr, "stageimage: cannot read '%s'.\n", hostpath);
 
-            return false;
-        }
-        ok = stage_file(file_system, path, mode, uid, gid, data, len);
-        free(data);
-
-        return ok;
+        return stage_host_file(file_system, path, hostpath, mode, uid, gid);
     }
     if (strcmp(verb, "tree") == 0) {
         const char *hostdir = strtok_r(NULL, " \t", &save);
@@ -1302,6 +1348,9 @@ static bool apply_line(struct krffs_file_system *file_system, char *line)
         if (hostdir == NULL) {
             fprintf(stderr, "stageimage: 'tree' needs a host dir.\n");
 
+            return false;
+        }
+        if (!tree_words(&save)) {
             return false;
         }
         hostdir = host_path(hostdir);

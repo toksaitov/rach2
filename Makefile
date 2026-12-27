@@ -1498,14 +1498,17 @@ $(OS_SIMPLE_IMAGE): $(DEMO_CREDS) krffs/manifests/os-simple.manifest $(MANIFEST_
 # client, TinyCC and pdpmake, sox_ng, the Wi-Fi station and iw, Doom, the
 # manual, the sources under /src, and an /etc and /root tree. The image is
 # 47 MiB on i686 and 49 on x86-64, of which the tree with Doom's WAD takes
-# 45.7 MiB on i686 and 47.5 on x86-64, whose programs are larger, as WSL builds
+# 43.8 MiB on i686 and 45.6 on x86-64, whose programs are larger, as WSL builds
 # them; wpa_supplicant and its tools take 3.3 MiB and 4.4 of that, and the
-# small /bin/sh launcher keeps one copy of BusyBox beside sox_ng. Each size is
-# the tree and the free space the build requires, below, rounded up to a MiB
-# with room for the programs and the sources under /src to grow: 0.8 MiB on
-# i686 and 1.0 on x86-64, kept small since each MiB more takes a MiB of the
-# window below from the frames the drivers need. stageimage names the bytes
-# the tree needs when it outgrows the image.
+# small /bin/sh launcher keeps one copy of BusyBox beside sox_ng. The sources
+# under /src are 27 MiB of it, staged without their Readmes, 3.3 MiB more,
+# which no program on the machine reads (krffs/manifests/os-real.manifest).
+# The size leaves the tree, beside the free space the build requires, below,
+# room for the programs and the sources to grow: 2.7 MiB on i686 and 2.9 on
+# x86-64. It grows no further on i686, since each MiB more takes a MiB of the
+# window below from the frames the drivers need, and a machine with 4 GiB has
+# 1.3 MiB of them. stageimage names the bytes the tree needs when it outgrows
+# the image.
 # ACPICA's core is staged as an archive of 0.45 MiB to keep the tree small
 # (vendor/acpica/build_acpica.sh).
 # The image is the root the running system writes, /tmp among it, so the build
@@ -1518,14 +1521,14 @@ $(OS_SIMPLE_IMAGE): $(DEMO_CREDS) krffs/manifests/os-simple.manifest $(MANIFEST_
 # and the frames whose address a device is given, which alloc_kernel_frame
 # takes from the window's top for the block requests, the page cache and the
 # drivers' buffers; the kernel stacks and the heap come from above the window
-# first. The kernel ends at 11.7 MiB on i686 and 12.3 MiB on x86-64, and the
-# module follows it to 58.7 MiB and 61.3 MiB; booted by QEMU with 128 MiB of
-# memory, the boot's tables take 1.2 MiB and 0.5 MiB, and 4.1 MiB and 2.2 MiB
-# are left for those frames, of which a boot with an AHCI disk that four copies
-# of /src are written to at once takes 0.4 MiB and under 0.1 (window_free_min,
+# first. The kernel ends at 11.6 MiB on i686 and 11.9 MiB on x86-64, and the
+# module follows it to 58.6 MiB and 60.9 MiB; booted by QEMU with 128 MiB of
+# memory, the boot's tables take 1.2 MiB and 0.5 MiB, and 4.2 MiB and 2.7 MiB
+# are left for those frames (LowTotal), of which a boot with an AHCI disk that
+# four copies of /src are written to at once takes 0.6 MiB (window_free_min,
 # proc(5)). On i686 the frame table, 4 bytes for each 4 KiB frame below the top
 # of usable memory, is among the boot's tables, so a machine with 4 GiB takes 3
-# MiB more of the window and leaves 1.1 MiB, and 0.7 after that boot; the
+# MiB more of the window and leaves 1.3 MiB, and 0.7 after that boot; the
 # module is kept well below the window for that reason. The manual's aliases
 # are a table and not files, since the RAM root and a KRFFS disk walk every
 # node on a lookup and hundreds of alias files would make the self-build suite
@@ -1541,7 +1544,7 @@ endif
 OS_REAL_FREE_KIB = 512
 OS_REAL_WAD_KIB = 4100
 # The sizes in MiB of a disk of os-real and of its partition, for mkdisk.sh: the
-# tree takes 46 MiB on i686 and 48 on x86-64, and the cases that compile and
+# tree takes 44 MiB on i686 and 46 on x86-64, and the cases that compile and
 # build on such a disk write a few more.
 OS_REAL_DISK_MIB = 64 60
 $(OS_REAL_IMAGE): $(DEMO_CREDS) krffs/manifests/os-real.manifest $(MANIFEST_DEPS_os_real) $(IMAGE_TOOLS) $(MAN_ALL) | preflight krffs rach2 $(MANIFEST_PARTS_os_real)

@@ -25,7 +25,6 @@ krffs/krffs.c:main lines 105 one procedure over a file format, in the order the 
 
 krffs/mkfs.krffs.c:main lines 115 one procedure over a file format, in the order the format is read
 
-krffs/stageimage.krffs.c:apply_line lines 108 one procedure over a file format, in the order the format is read
 krffs/stageimage.krffs.c:main complexity 36 one procedure over a file format, in the order the format is read
 krffs/stageimage.krffs.c:main lines 151 one procedure over a file format, in the order the format is read
 krffs/stageimage.krffs.c:stage_file params 7 one procedure over a file format, in the order the format is read

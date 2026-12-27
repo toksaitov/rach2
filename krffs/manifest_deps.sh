@@ -22,7 +22,8 @@
 #
 # A directory is printed as the files the stager would take from it, and by
 # the same rule the stager uses: `exec-dir` takes the regular executable
-# files of that one directory, `tree` takes every regular file under it, and
+# files of that one directory, `tree` takes every regular file under it but
+# those of the suffix its line leaves out with `but`, and
 # neither takes a name that begins with a dot. The directory itself is not
 # printed: its time does not change when a program in it is relinked, and
 # the source trees that `tree` lines stage, `utils`, `rach2` and `ish`, are
@@ -46,8 +47,8 @@ map_path() {
 }
 
 awk '$1 == "file" || $1 == "optional-file" || $1 == "exec-dir" || $1 == "tree" {
-         print $1 " " $4
-     }' "$1" | while read -r kind p; do
+         print $1 " " $4 " " ($1 == "tree" && $5 == "but" ? $6 : "")
+     }' "$1" | while read -r kind p but; do
     map_path "$p"
     p=$mapped
     case "$kind" in
@@ -66,7 +67,9 @@ awk '$1 == "file" || $1 == "optional-file" || $1 == "exec-dir" || $1 == "tree" {
                     \( -perm -u+x -o -perm -g+x -o -perm -o+x \)
             ;;
         tree)
-            if [ -d "$p" ]; then
+            if [ -d "$p" ] && [ -n "$but" ]; then
+                find "$p" -name '.*' -prune -o -type f -not -name "*$but" -print
+            elif [ -d "$p" ]; then
                 find "$p" -name '.*' -prune -o -type f -print
             elif [ -e "$p" ] || [ "${p#build/}" = "$p" ]; then
                 echo "$p"

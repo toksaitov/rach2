@@ -696,6 +696,7 @@ struct directive {
     unsigned long mode, uid, gid;
     char *guest;
     char *source; /* host operand, or a text payload, or NULL for dir */
+    char *but;    /* the suffix a tree leaves out, or NULL */
 };
 
 struct manifest {
@@ -739,10 +740,42 @@ static void manifest_free(struct manifest *m)
         free(m->d[i].verb);
         free(m->d[i].guest);
         free(m->d[i].source);
+        free(m->d[i].but);
     }
     free(m->d);
     m->d = NULL;
     m->n = 0;
+}
+
+/**
+ * Say whether the words after the host dir of a `tree` line are those
+ * stageimage takes: none, or `but SUFFIX`. Any other verb's are not judged.
+ */
+static int tree_words(const char *verb, char **fields, int nf)
+{
+    return strcmp(verb, "tree") != 0 || nf <= 4 || (nf == 6 && strcmp(fields[4], "but") == 0);
+}
+
+/**
+ * Give the source of a directive, from xstrdup: the host operand of a verb
+ * that has one, the rest of `line` after the path and its blanks for `text`,
+ * and NULL for `dir`.
+ */
+static char *directive_source(const char *verb, const char *line, char **fields)
+{
+    const char *at;
+
+    if (IS_HOST_VERB(verb))
+        return xstrdup(fields[3]);
+    if (strcmp(verb, "text") != 0)
+        return NULL;
+    at = strstr(line, fields[2]);
+    if (at == NULL)
+        return xstrdup("");
+    at += strlen(fields[2]);
+    while (*at == ' ' || *at == '\t')
+        at++;
+    return xstrdup(at);
 }
 
 /**
@@ -780,7 +813,7 @@ static int parse_manifest(const char *path, struct manifest *m, struct list *pro
         size_t end = pos, rawlen, stored;
         char line[LINE_BUFFER];
         char copy[LINE_BUFFER];
-        char *fields[4];
+        char *fields[7];
         int nf, i;
         unsigned long mode, uid, gid;
         char *verb, *source = NULL;
@@ -808,7 +841,7 @@ static int parse_manifest(const char *path, struct manifest *m, struct list *pro
             line[--stored] = '\0';
 
         memcpy(copy, line, stored + 1);
-        nf = tokenize(copy, fields, 4);
+        nf = tokenize(copy, fields, 7);
         if (nf == 0 || fields[0][0] == '#')
             continue;
         if (strlen(line) != stored) {
@@ -855,20 +888,12 @@ static int parse_manifest(const char *path, struct manifest *m, struct list *pro
                  strcmp(verb, "exec-dir") == 0 ? "dir" : "path");
             continue;
         }
-        if (IS_HOST_VERB(verb)) {
-            source = xstrdup(fields[3]);
-        } else if (strcmp(verb, "text") == 0) {
-            const char *at = strstr(line, fields[2]);
-
-            if (at != NULL) {
-                at += strlen(fields[2]);
-                while (*at == ' ' || *at == '\t')
-                    at++;
-                source = xstrdup(at);
-            } else {
-                source = xstrdup("");
-            }
+        if (!tree_words(verb, fields, nf)) {
+            addf(problems, "%s:%d: 'tree' takes 'but SUFFIX' after its host dir, and no other word",
+                 name, lineno);
+            continue;
         }
+        source = directive_source(verb, line, fields);
         m->d = realloc(m->d, (size_t)(m->n + 1) * sizeof(*m->d));
         if (m->d == NULL)
             exit(2);
@@ -880,6 +905,7 @@ static int parse_manifest(const char *path, struct manifest *m, struct list *pro
         d->gid = gid;
         d->guest = xstrdup(fields[2]);
         d->source = source;
+        d->but = nf == 6 && strcmp(verb, "tree") == 0 ? xstrdup(fields[5]) : NULL;
     }
     free(text);
     return 0;
@@ -1187,10 +1213,11 @@ static const char *first_verb(const struct manifest *m, const char *guest)
 /**
  * Stage the trusted paths of `e` that lie inside a `tree` directive of `m`.
  *
- * `tree` copies every regular file under its host directory, so a pinned
- * path under a tree's guest directory resolves to the host file the walk
- * will copy, with the tree's mode and owner. A path already staged, or one
- * whose host file is missing or not regular, is left alone.
+ * `tree` copies every regular file under its host directory, but those
+ * whose name ends with the line's `but` suffix, so a pinned path under a
+ * tree's guest directory resolves to the host file the walk will copy, with
+ * the tree's mode and owner. A path already staged, one the suffix leaves
+ * out, or one whose host file is missing or not regular, is left alone.
  */
 static void stage_tree_pins(const struct manifest *m, const struct entry *e,
                             struct staged_map *staged)
@@ -1217,6 +1244,9 @@ static void stage_tree_pins(const struct manifest *m, const struct entry *e,
             struct stat st;
 
             if (strncmp(pinned, prefix, plen) != 0 || staged_find(staged, pinned) != NULL)
+                continue;
+            if (d->but != NULL && strlen(pinned) >= strlen(d->but) &&
+                strcmp(pinned + strlen(pinned) - strlen(d->but), d->but) == 0)
                 continue;
             snprintf(src, sizeof(src), "%s", d->source);
             slen = strlen(src);
