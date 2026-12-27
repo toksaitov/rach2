@@ -32,7 +32,6 @@ One run of 4 s each on 27 December 2026, two guests at a time, on a host that ot
 
 * **5 MiB of files that are still there.** Every closed file is in the next commit with its data (`ext2_fresh_close`, `ext2_fresh_end` in ext2_fresh.c), where Linux does that for a file that replaces another (`ext4_alloc_da_blocks`, fs/ext4/inode.c). It is what keeps a new file whole after a cut, and stays.
 * **A second commit on a small volume.** A freed block is given out again once its removal is committed. The writers use up what is free on 256 MiB in a fifth of a second, and then ask for a commit, which the `syncfs` finds under way and waits for. On 2 GiB that does not happen.
-* A truncation leaves the data of the blocks it cuts to be written once, where Linux drops it there too.
 
 ## What must hold, by cuts of the power
 
@@ -49,3 +48,21 @@ One run of 4 s each on 27 December 2026, two guests at a time, on a host that ot
 | `named`: a file that gets a name has its data in the same commit | 403 | 392 |
 
 The whole kernel has no wrong file on ext4 with blocks of 4 and of 1 KiB and on ext3, on i686 either. [kept.py](sync-beside-writers/kept.py), which cuts at each return of a `syncfs` or an `msync`, finds all that was written before the call: on the volume, through an overlay and in an image on a loop device.
+
+## The blocks a file gives up
+
+A truncation and a punched hole dropped nothing of the blocks they took out of a file: what was dirty of them was written once, to blocks that were free by then. Linux drops the pages before the transaction (`truncate_pagecache` in `ext4_setattr`, `truncate_pagecache_range` in `ext4_punch_hole`, fs/ext4/inode.c). The driver now drops that data in the handle that takes the blocks out of the file (#7290), by the rule of a removed file: what the commit under way names of the file was dirty when its transaction closed and is written, and the rest is dropped. The block itself is given out only once that handle's transaction is committed, as before.
+
+A program writes 1 MiB to a file, cuts it to 1 KiB and calls `syncfs`, eight times (`g.rounds=8`). The disk got 8,544 KiB before and gets 384 KiB.
+
+With `g.cut=1` the three programs also cut files that have just got their names: to half, by another file written in their place, and by a hole. A cut of the power must leave each with the old length and its bytes, or with the new one. The rule `cut` of [broken.py](removed-data/broken.py) takes out the look at the commit under way, so that what it names of a cut block is dropped too:
+
+| `g.cut=1` | Cuts | With a wrong file | Without the rule |
+|---|---:|---:|---:|
+| ext4, x86-64 | 139 | 0 | 144 of 250 |
+| ext4, blocks of 1 KiB | 107 | 0 | 61 of 127 |
+| ext3 | 118 | 0 | 149 of 217 |
+| ext4, i686 | 133 | 0 | 199 of 252 |
+| ext3, i686 | 125 | 0 | |
+
+A new end inside a block is the one case with a third outcome: the zeros behind it in that block may reach the disk before the new size is committed, as on Linux (`ext4_block_truncate_page`). The programs cut at a multiple of 4 KiB for that reason.
