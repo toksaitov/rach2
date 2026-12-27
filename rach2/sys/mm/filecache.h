@@ -114,7 +114,8 @@ void filecache_present(const struct fd_entry *e, struct filecache_window *w);
 
 /** Start the reads of the pages of `*w` that the cache lacks, as
  * `filecache_fault` does, and wait for none, as Linux's
- * do_async_mmap_readahead does (mm/filemap.c). The caller is as there. */
+ * do_async_mmap_readahead does (mm/filemap.c), with room made for them first
+ * when memory is short (`mem_reclaim_ahead`). The caller is as there. */
 void filecache_ahead(const struct fd_entry *e, const struct filecache_window *w);
 
 /** Take page `pgoff` of the file `ino` of the base mount `mnt` out of the cache

@@ -1673,19 +1673,35 @@ struct fc_holes {
     uint32_t count;
 };
 
+/** Mark the first page of the last quarter of the piece `*h` that is read, for
+ * a window that ended in the piece for want of a frame, before its mark: with
+ * no mark the reader of a stream would wait for each window to come. */
+static void fc_mark_cut(struct fc_holes *h)
+{
+    uint32_t i = h->count - (h->count + 3u) / 4u;
+
+    while (i < h->count && !h->run.recs[i]) {
+        i++;
+    }
+    if (i < h->count) {
+        h->run.recs[i]->pfn |= FC_MARK;
+    }
+}
+
 /** Put each page of the piece `*h` of the window `*w` of `f` that the window's
  * reader and the cache lack into the cache locked, `w->mark` marked, with the
  * starter's reference to its frame too, as `fc_lock_run` puts a run, and set
  * `h->run` to them. A page that cannot be had ends the piece, whose `count` is
- * then less. `epoch` is as `fc_insert` takes it. `fc_lock` is let go after each
- * FC_WINDOW pages. */
+ * then less, and moves a mark past it into the piece (`fc_mark_cut`). `epoch`
+ * is as `fc_insert` takes it. `fc_lock` is let go after each FC_WINDOW
+ * pages. */
 static void fc_lock_holes(const struct fc_file *f, const struct filecache_window *w, uint32_t epoch,
                           struct fc_holes *h)
 {
-    uint32_t i, first = w->start + h->at, flags = spin_lock_irqsave(&fc_lock);
+    uint32_t i, first = w->start + h->at, want = h->count, flags = spin_lock_irqsave(&fc_lock);
     struct fc_page **recs = h->run.recs;
 
-    for (i = 0; i < h->count; i++) {
+    for (i = 0; i < want; i++) {
         if (i != 0 && i % FC_WINDOW == 0) {
             spin_unlock_irqrestore(&fc_lock, flags);
             flags = spin_lock_irqsave(&fc_lock);
@@ -1704,6 +1720,9 @@ static void fc_lock_holes(const struct fc_file *f, const struct filecache_window
     }
     spin_unlock_irqrestore(&fc_lock, flags);
     h->count = i;
+    if (i < want && w->mark != FILECACHE_NO_MARK && w->mark >= first + i) {
+        fc_mark_cut(h);
+    }
     for (i = 0; i < h->count; i++) {
         if (recs[i]) {
             frame_ref(h->run.phys[i]);
@@ -1899,6 +1918,7 @@ void filecache_ahead(const struct fd_entry *e, const struct filecache_window *w)
     struct fc_file f;
 
     if (buckets && e->ofd && fc_file_of(e->ofd->vmnt, e->ofd->vnode, &f)) {
+        (void)mem_reclaim_ahead(w->count);
         fc_read_holes(e->ofd, &f, w, *fc_changes(f.mnt, f.ino));
     }
 }

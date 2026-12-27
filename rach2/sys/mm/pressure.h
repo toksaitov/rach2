@@ -454,6 +454,18 @@ void mem_shrinker_unregister(struct mem_shrinker *s);
 uint32_t mem_reclaim(void);
 
 /**
+ * Make room for `frames` pages that a reader is about to have read ahead: give
+ * back what the free count lacks of them above the min watermark, as the
+ * allocations of Linux's read-ahead reclaim for themselves, and have kswapd
+ * give back as many past the high one when as large a window after this would
+ * not fit. Only clean pages of files go, none within memory.low, and it may end
+ * short: the window is then shorter. Returns the frames reclaimed. The caller
+ * holds no lock that reclaim needs and may be switched out; nothing is waited
+ * for.
+ */
+uint32_t mem_reclaim_ahead(uint32_t frames);
+
+/**
  * `mem_reclaim`, but its batch below `frames` frames above the reserve when
  * that is more than the high watermark: for a caller that waits for a large
  * allocation which the free count must hold beside the reserve, as an ext2

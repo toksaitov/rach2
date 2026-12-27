@@ -35,8 +35,9 @@
 #define PSI_CPU 2
 
 /* The bits of a thread's `psi_flags`: stalled on memory, waiting for a
- * disk, stalled on memory for its group's limit (`psi_memstall_limit_enter`),
- * and ready or running while stalled on memory (`psi_sched_note`). */
+ * disk, stalled on memory for its group's limit or for pages read ahead
+ * (`psi_memstall_limit_enter`), and ready or running while stalled on memory
+ * (`psi_sched_note`). */
 #define PSI_TF_MEM   1u
 #define PSI_TF_IO    2u
 #define PSI_TF_LIMIT 4u
@@ -59,7 +60,8 @@ void psi_memstall_leave(unsigned long *pflags);
 
 /** Mark the calling thread as stalled on memory for its group's limit, as
  * `psi_memstall_enter` does, while it reclaims for the group or sleeps in
- * memory.high's throttle: the stall counts in /proc/pressure and in each
+ * memory.high's throttle, or while it makes room for pages it has read ahead
+ * (`mem_reclaim_ahead`): the stall counts in /proc/pressure and in each
  * group's memory.pressure, as Linux counts it, but not in the figure the
  * rule of a sustained stall reads (`psi_units_judge`). A thread already stalled
  * stays as it was. */

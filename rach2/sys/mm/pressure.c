@@ -115,6 +115,11 @@ static struct spinlock oom_spaces_lock = SPINLOCK_INIT_NAMED("oom_spaces");
  * progress after which, with OOM_STALL_TICKS gone, a victim is chosen. */
 #define RECLAIM_RETRIES 16u
 
+/* The batches in a row that may give nothing in a reclaim for pages read ahead
+ * (`reclaim_ahead_to`). The pages of a window touched once each go at their
+ * second look, and a batch judges a quarter of the longest window. */
+#define AHEAD_MISSES 4u
+
 /* The entries each source may look at in one batch, those it keeps
  * included: kswapd's, and a direct reclaim's, which runs in the thread that
  * allocates and so looks at fewer. */
@@ -265,6 +270,11 @@ static process_t *kswapd;
 static wait_queue_t kswapd_wq;
 static volatile int kswapd_woken;
 static volatile uint32_t kswapd_failures;
+/* The frames past the high watermark that kswapd's next turn gives back for a
+ * window read ahead (`mem_reclaim_ahead`), the most a reader asked for since
+ * the last turn. Written without a lock: a lost write leaves one window's
+ * frames to its reader. */
+static volatile uint32_t kswapd_ahead;
 /* Whether kswapd is in a turn's reclaim, for the stall rule's sign that
  * memory is short (`stall_note`). */
 static volatile int kswapd_busy;
@@ -983,13 +993,16 @@ static struct mem_shrinker cache_sources[CACHE_SOURCES] = {
 /* What the rounds of one batch of reclaim share: the entries each source
  * may look at, and those the file page cache may let go for the frames it is
  * asked for now (`cache_turn`); whether it may write back and sleep, kswapd's;
- * whether the frames go to the two kinds of pages by their sizes alone
- * (`lru_file_share`'s `equal`); and the dirty entries written back and the
- * entries looked at so far, which the reclaim's thread alone adds up. */
+ * whether the frames are for pages read ahead, which only other pages of files
+ * outside memory.low make room for; whether the frames go to the two kinds of
+ * pages by their sizes alone (`lru_file_share`'s `equal`); and the dirty
+ * entries written back and the entries looked at so far, which the reclaim's
+ * thread alone adds up. */
 struct reclaim_ask {
     uint32_t scan;
     uint32_t turn;
     int can_write;
+    int ahead;
     int equal;
     uint32_t written;
     uint64_t scanned;
@@ -1294,6 +1307,7 @@ static uint32_t sources_round(uint32_t want, struct reclaim_ask *a)
         caches += size[i];
     }
     share = lru_file_share(caches, a->equal, &lists);
+    share = a->ahead ? LRU_SHARE_ONE : share;
     flags = spin_lock_irqsave(&counts_lock);
     size[FILECACHE_SOURCE] = filecache_pages();
     for (i = 0; i < CACHE_SOURCES; i++) {
@@ -1318,7 +1332,7 @@ static uint32_t sources_round(uint32_t want, struct reclaim_ask *a)
         }
         got += source_ask(s, want - got, side > got ? side - got : 0, a);
     }
-    if (got == 0 && !a->can_write && !lru_anon_reclaimable()) {
+    if (got == 0 && !a->can_write && !a->ahead && !lru_anon_reclaimable()) {
         a->turn = a->scan;
         for (i = 0; i < CACHE_SOURCES && got < want; i++) {
             got += source_ask(&cache_sources[i], want - got, 0, a);
@@ -1492,7 +1506,7 @@ static uint32_t reclaim_batch_round(struct mem_low_state *low, uint32_t want, st
             (void)ref_add(&low_epoch, 1u);
             return got;
         }
-        if (got != 0 && a->can_write) {
+        if ((got != 0 && a->can_write) || a->ahead) {
             return got;
         }
         if (low_state()->passed == 0) {
@@ -1921,6 +1935,62 @@ static uint32_t reclaim_to(size_t target, uint32_t most, uint32_t scan, int give
     return got;
 }
 
+/**
+ * Give back up to `most` frames until `target` are free, as `reclaim_to` does,
+ * for pages read ahead, which nobody waits for yet: the pages of files alone
+ * are asked, nothing is written, by kswapd either, and AHEAD_MISSES batches in
+ * a row that gave nothing end it, as Linux's balance_pgdat reclaims for a
+ * boosted watermark without writing or swapping and gives up early
+ * (mm/vmscan.c). The stall shows in the pressure files, and the rule of a
+ * sustained stall leaves it out: four readers of files larger than memory spend
+ * half their time so, and none lacks a page.
+ */
+static uint32_t reclaim_ahead_to(size_t target, uint32_t most, uint32_t scan)
+{
+    size_t before = frame_free_count(), free;
+    uint32_t got = 0, misses = 0, want, freed;
+    int is_kswapd = current_proc && current_proc == kswapd;
+    unsigned long pflags;
+    struct reclaim_ask ask;
+    uint64_t start;
+
+    psi_memstall_limit_enter(&pflags);
+    if (current_proc) {
+        current_proc->reclaiming++;
+    }
+    k_memset(&ask, 0, sizeof(ask));
+    ask.scan = scan;
+    ask.ahead = 1;
+    while (got < most && misses < AHEAD_MISSES && (free = frame_free_count()) < target) {
+        want = most - got < RECLAIM_BATCH ? most - got : RECLAIM_BATCH;
+        want = target - free < (size_t)want ? (uint32_t)(target - free) : want;
+        start = ask.scanned;
+        freed = reclaim_batch(want, &ask);
+        batch_count(is_kswapd, freed, ask.scanned - start);
+        misses = freed != 0 ? 0 : misses + 1u;
+        got += freed;
+        if (freed != 0) {
+            if (is_kswapd) {
+                kswapd_progress++;
+                wq_wake_all(&throttle_wq);
+            }
+            sched_give_way();
+        }
+    }
+    if (current_proc) {
+        current_proc->reclaiming--;
+    }
+    lru_snapshot_refaults();
+    if (got != 0) {
+        if (!is_kswapd) {
+            kswapd_failures = 0;
+        }
+        reclaim_log(got, 0, before);
+    }
+    psi_memstall_limit_leave(&pflags);
+    return got;
+}
+
 /** Whether a throttled allocator may go on; its wait's condition. */
 static int throttle_done(void *arg)
 {
@@ -2158,11 +2228,13 @@ static int kswapd_due(void *arg)
  * Linux's kswapd balances a node from the low watermark up to the high one
  * (balance_pgdat, mm/vmscan.c). The thread is marked inside a call, as the
  * writeback flusher is, so that the writes reclaim starts may sleep. Each
- * productive batch wakes the throttled allocators.
+ * productive batch wakes the throttled allocators. Past the high watermark a
+ * turn gives back the frames of a window that a reader will want next
+ * (`kswapd_ahead`), as a turn of Linux's goes on to a boosted watermark once.
  */
 static void kswapd_main(void)
 {
-    uint32_t got, failures;
+    uint32_t got, failures, ahead;
 
     arch_irq_enable();
     for (;;) {
@@ -2176,7 +2248,12 @@ static void kswapd_main(void)
         (void)reclaim_churn(&kswapd_refaults);
         kswapd_busy = 1;
         failures = kswapd_failures;
+        ahead = kswapd_ahead;
+        kswapd_ahead = 0;
         got = reclaim_to(wmark_high, 0xFFFFFFFFu, KSWAPD_SCAN, 1);
+        if (ahead != 0) {
+            got += reclaim_ahead_to(wmark_high + ahead, ahead, KSWAPD_SCAN);
+        }
         kswapd_busy = 0;
         current_proc->in_syscall = 0;
         count_one(&kswapds);
@@ -2763,6 +2840,26 @@ static int direct_enter(void)
         }
     } while (arch_atomic_cmpxchg(&direct_active, n, n + 1u) != n);
     return 1;
+}
+
+uint32_t mem_reclaim_ahead(uint32_t frames)
+{
+    size_t free;
+    uint32_t got = 0;
+
+    wmark_ready();
+    free = frame_free_count();
+    if (free < wmark_min + frames && direct_enter()) {
+        got = reclaim_ahead_to(wmark_min + frames, frames, DIRECT_SCAN);
+        (void)ref_put(&direct_active);
+    }
+    if (free < wmark_min + 2u * (size_t)frames) {
+        if (kswapd_ahead < frames) {
+            kswapd_ahead = frames;
+        }
+        kswapd_wake();
+    }
+    return got;
 }
 
 /**
