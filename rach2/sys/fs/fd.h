@@ -220,7 +220,8 @@ struct open_file {
      * its file system, which fsync and fdatasync report from (`wb_seen`)
      * and syncfs from (`sb_seen`), Linux's `f_wb_err` and `f_sb_err`:
      * sampled at the open (`vfs_wb_err_sample`) and moved only under the
-     * lock of the errors (vfs.c). */
+     * lock of the errors (vfs.c). `sb_seen` is a device's too, with
+     * `dev_mnt`. */
     uint32_t wb_seen;
     uint32_t sb_seen;
     /* With `vmnt`, the description's cursor into its file's own error

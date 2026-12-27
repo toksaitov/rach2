@@ -356,12 +356,15 @@ int filemap_sync_file(const struct open_file *ofd);
 int filemap_write_file(const struct vfs_mount *mnt, uint64_t ino);
 
 /** For sync, write back the dirty pages of every file a shared mapping maps
- * or left dirty pages of. A file whose mount's unmount writes is waited for
- * (`vfs_ending_wait`), so the caller is on no mount. A failure is not answered
- * here but recorded in the file's own error sequence and for syncfs
- * (`vfs_ino_err_set`), and the page stays dirty for a later write-back. This
- * may sleep. */
-void filemap_sync_all(void);
+ * or left dirty pages of; for syncfs of a file on the mount `asked`, of the
+ * files on its file system alone, those that an overlay with its upper layer
+ * there maps among them (`vfs_sync_base`), and NULL is sync's. A file whose
+ * mount's unmount writes is waited for (`vfs_ending_wait`), so the caller is on
+ * no mount but by a reference. 0, or the first failure, before a want of memory
+ * any other: each but that is recorded too, in the file's own error sequence
+ * and for syncfs (`vfs_ino_err_set`), and the page stays dirty for a later
+ * write-back. This may sleep. */
+int filemap_sync_all(struct vfs_mount *asked);
 
 /** `filemap_sync_all` for the flusher and the shutdown, which waits for no
  * unmount. Returns whether it passed over a file for one. */

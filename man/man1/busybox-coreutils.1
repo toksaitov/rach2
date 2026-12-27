@@ -2039,7 +2039,8 @@ also flushes metadata, as
 says.
 .It Fl f
 Request a flush of the file systems containing the files.
-Rach2's syncfs flushes every file system, as sync does.
+Each is flushed alone, by
+.Xr syncfs 2 .
 .El
 .Ss tail
 .Bl -tag -width Ds

@@ -659,6 +659,13 @@ const struct vfs_mount *vfs_mount_base(const struct vfs_mount *m)
     return of ? of : m;
 }
 
+struct vfs_mount *vfs_sync_base(struct vfs_mount *m)
+{
+    struct vfs_mount *base = mount_base(m), *upper = overlay_upper_mount(base);
+
+    return upper ? mount_base(upper) : base;
+}
+
 void vfs_mount_watches(const struct vfs_mount *m, int delta)
 {
     uint32_t flags = spin_lock_irqsave(&mount_table_lock);
@@ -5752,7 +5759,7 @@ static void wb_err_set(struct vfs_mount *mnt, int rc, int files)
     if (files) {
         wb_err_record(&base->wb_err, rc);
     }
-    wb_err_record(&base->sb_wb_err, rc);
+    wb_err_record(&vfs_sync_base(base)->sb_wb_err, rc);
     spin_unlock_irqrestore(&wb_err_lock, flags);
 }
 
@@ -5829,7 +5836,7 @@ void vfs_ino_err_set(struct vfs_mount *mnt, uint64_t ino, int rc)
         e->lost = 1;
     }
     wb_err_record(e ? &e->seq : &base->wb_err, rc);
-    wb_err_record(&base->sb_wb_err, rc);
+    wb_err_record(&vfs_sync_base(base)->sb_wb_err, rc);
     spin_unlock_irqrestore(&wb_err_lock, flags);
     kfree(spare);
     given_lose(base, known);
@@ -5999,14 +6006,14 @@ void vfs_wb_err_sample(struct vfs_mount *mnt, uint32_t *file, uint32_t *fs)
     uint32_t err = *(const volatile uint32_t *)&base->wb_err;
 
     *file = (err & WB_ERR_SEEN) ? err : 0u;
-    err = *(const volatile uint32_t *)&base->sb_wb_err;
+    err = *(const volatile uint32_t *)&vfs_sync_base(mnt)->sb_wb_err;
     *fs = (err & WB_ERR_SEEN) ? err : 0u;
 }
 
 int vfs_syncfs_error(struct vfs_mount *mnt, uint32_t *seen)
 {
     uint32_t flags = spin_lock_irqsave(&wb_err_lock);
-    int rc = wb_err_check(&mount_base(mnt)->sb_wb_err, seen);
+    int rc = wb_err_check(&vfs_sync_base(mnt)->sb_wb_err, seen);
 
     spin_unlock_irqrestore(&wb_err_lock, flags);
     return rc;
@@ -6214,15 +6221,14 @@ int vfs_device_holds(block_device_t *dev)
     return held;
 }
 
-/** Whether sync(2) writes the mount `m`, or syncfs(2) of a file of the base
- * mount `base`. */
+/** Whether sync(2), for a NULL `base`, writes the mount `m`, or syncfs(2) of
+ * the volume of the base mount `base` alone. */
 static int sync_writes(const struct vfs_mount *m, const struct vfs_mount *base)
 {
-    if (m->bind_of || vfs_mount_gone(m)) {
+    if (m->bind_of || vfs_mount_gone(m) || (base && m != base)) {
         return 0;
     }
-    return m->dev || m->nodev_sync == VFS_NODEV_SYNC ||
-           (m == base && m->nodev_sync != VFS_NODEV_NONE);
+    return m->dev || m->nodev_sync == VFS_NODEV_SYNC || (base && m->nodev_sync != VFS_NODEV_NONE);
 }
 
 /** Count the caller's sync among those that wait for the server of the base
@@ -6237,12 +6243,13 @@ static void mount_asks(struct vfs_mount *m, int on)
 }
 
 /** Write what the file system of the base mount `m` holds in memory to its
- * medium, for a caller on it (`vfs_enter_sync`): the answer of the type's sync.
- * Holds no lock. Sleeps, on a file system that a program serves until that has
- * answered or its connection has ended. */
+ * medium, for a caller on it (`vfs_enter_sync`): the answer of the type's sync,
+ * or the failure of the device's writes and flush after it. Holds no lock.
+ * Sleeps, on a file system that a program serves until that has answered or its
+ * connection has ended. */
 static int mount_write(struct vfs_mount *m)
 {
-    int served = vfs_served(m), rc;
+    int served = vfs_served(m), rc, put = 0;
 
     if (served) {
         mount_asks(m, 1);
@@ -6251,10 +6258,11 @@ static int mount_write(struct vfs_mount *m)
     if (served) {
         mount_asks(m, 0);
     }
-    if (m->dev && bcache_sync(m->dev) == 0) {
-        (void)bcache_flush(m->dev);
+    if (m->dev) {
+        put = bcache_sync(m->dev);
+        put = put == 0 ? bcache_flush(m->dev) : put;
     }
-    return rc;
+    return vfs_sync_told(rc, put);
 }
 
 /* What `sync_enter` made of a slot. */
@@ -6274,12 +6282,12 @@ static int sync_enter(struct vfs_mount *m, int wanted, struct vfs_ending *end)
     return vfs_enter_sync(m, end) == 0 ? SYNC_ENTERED : SYNC_REFUSED;
 }
 
-int vfs_sync_all(const struct vfs_mount *asked)
+int vfs_sync_all(struct vfs_mount *asked)
 {
-    const struct vfs_mount *base = asked ? vfs_mount_base(asked) : NULL;
+    const struct vfs_mount *base = asked ? vfs_sync_base(asked) : NULL;
     struct vfs_ending end;
     struct vfs_mount *m;
-    int i = 0, rc, got, answer = 0;
+    int i = 0, rc, got, answer = base && vfs_mount_gone(base) ? -EIO : 0;
 
     while (i < vfs_mount_slots()) {
         rcu_read_lock();
@@ -6295,7 +6303,7 @@ int vfs_sync_all(const struct vfs_mount *asked)
             continue;
         }
         rc = mount_write(m);
-        answer = m == base && !m->dev ? rc : answer;
+        answer = m == base && (!m->dev || rc == -ENOMEM) ? rc : answer;
         vfs_leave_own(m);
     }
     return answer;

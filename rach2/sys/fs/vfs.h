@@ -957,6 +957,7 @@ struct vfs_mount {
      * fdatasync report `wb_err`, Linux's mapping's `wb_err`, and syncfs
      * `sb_wb_err`, the superblock's `s_wb_err`, each once to each open
      * description, which keeps a cursor into each (`vfs_wb_err_sample`).
+     * The `sb_wb_err` of an overlay is its upper layer's (`vfs_sync_base`).
      * Under `wb_err_lock` (vfs.c). */
     uint32_t wb_err;
     uint32_t sb_wb_err;
@@ -2586,17 +2587,29 @@ static __inline__ int vfs_sync_told(int rc, int next)
  */
 int vfs_device_holds(block_device_t *dev);
 
+/**
+ * The base mount of the file system that has what is written through `m`: its
+ * own (`vfs_mount_base`), or for an overlay that of its upper layer, which has
+ * every change of it. It is what syncfs(2) writes, and its errors are those
+ * syncfs tells. The caller keeps `m`, and by it the base.
+ */
+struct vfs_mount *vfs_sync_base(struct vfs_mount *m);
+
 /** sync(2)'s half for the mounts: for every active mount, not a bind, with a
  * device that is still there, the type's `sync`, then the cache's dirty buffers
  * of the device and the device's own flush; and for one with no device the
  * type's `sync` when its `nodev_sync` asks for it. A mount whose unmount writes
  * is waited for (`vfs_ending_wait`), so that what it had is on the medium at
  * the return, as Linux's sync waits for `s_umount`; only a thread that is to
- * end waits for none. `asked` is the mount syncfs(2) names, or NULL for
- * sync(2): the answer is what the `sync` of its file system gave when that has
- * no device, and otherwise 0, as a device's failure is recorded for the caller
- * to find. The caller is on no mount but by a reference. Sleeps. */
-int vfs_sync_all(const struct vfs_mount *asked);
+ * end waits for none. `asked` is NULL for sync(2), and for syncfs(2) the mount
+ * its file is on, whose file system alone is then written (`vfs_sync_base`), as
+ * Linux's syncfs writes one superblock (fs/sync.c): the answer is what the
+ * `sync` of that file system gave when it has no device; on a device -EIO when
+ * the device has gone, -ENOMEM when there was no memory to write all of it, and
+ * otherwise 0, as the device's failure is recorded for the caller to find
+ * (`vfs_syncfs_error`). The caller is on no mount but by a reference.
+ * Sleeps. */
+int vfs_sync_all(struct vfs_mount *asked);
 
 /** The half of the flusher `own` for its mounts (writeback.h), NULL for the one
  * that serves the devices without one of their own: for every active mount that

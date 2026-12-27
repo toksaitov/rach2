@@ -5442,6 +5442,7 @@ static int32_t open_device_node(struct vfs_ref *ref, int fd, int block, uint32_t
     rc = open_device(block, rdev, flags, name);
     to = rc >= 0 ? fd_slot(current_proc->fds, rc)->ofd : NULL;
     if (to && !to->dev_mnt) {
+        vfs_wb_err_sample(keep->dev_mnt, &keep->wb_seen, &to->sb_seen);
         to->dev_mnt = keep->dev_mnt;
         to->dev_node = keep->dev_node;
         keep->dev_mnt = NULL;
@@ -8814,15 +8815,25 @@ int pc_sync_wait(void)
     }
 }
 
-/** The body of sync(2), and of syncfs(2) of a file of `asked`: what
- * `vfs_sync_all` answers for that mount, 0 for NULL. */
-static int sync_all(const struct vfs_mount *asked)
+/** Whether the file system of `mnt` is the boot root in the window, whose pages
+ * the page cache writes back and no device's sync. */
+static int mount_in_window(struct vfs_mount *mnt)
 {
-    int rc;
+    return vfs_sync_base(mnt)->type == &vfs_krffs_type;
+}
 
-    filemap_sync_all();
-    rc = vfs_sync_all(asked);
-    (void)pc_sync_wait();
+/** The body of sync(2), and of syncfs(2) of a file of `asked`, which writes
+ * that mount's file system alone: the first failure of its writes that
+ * `filemap_sync_all` and `vfs_sync_all` answer. The window's pages are the
+ * boot root's, whose failures are recorded (`pc_sync_wait`). */
+static int sync_all(struct vfs_mount *asked)
+{
+    int rc = filemap_sync_all(asked);
+
+    rc = vfs_sync_told(rc, vfs_sync_all(asked));
+    if (!asked || mount_in_window(asked)) {
+        (void)pc_sync_wait();
+    }
     return rc;
 }
 
@@ -8851,15 +8862,19 @@ long sys_sync(isr_params_t *params)
 /**
  * Flush the file system a descriptor is on (syncfs).
  *
- * Its argument is fd. The kernel keeps no list of a mount's own dirty buffers,
- * so this writes back everything, as sync(2) does; GNU `sync -f` and
- * BusyBox's `sync -f` call it. A descriptor of a file of a mount then
- * answers a write-back error its file system recorded since the
+ * Its argument is fd. It writes what sync(2) would write of that file system,
+ * and of no other, so that it does not wait for programs that write elsewhere:
+ * the mount the descriptor was opened through names it (`fd_mount`), an
+ * overlay's its upper layer's (`vfs_sync_base`). All that was written there
+ * before the call is on the medium at its return. GNU `sync -f` and BusyBox's
+ * `sync -f` call it. It then answers the first failure of its own writes that
+ * nothing records, or a write-back error the file system recorded since the
  * description's last syncfs looked, once, as Linux's syncfs reports the
  * superblock's `s_wb_err` (fs/sync.c:166, `vfs_syncfs_error`), or the error
- * of the file system's own sync on one with no device, a FUSE daemon's say;
- * any other answers 0. -EBADF for a descriptor that is not open or was
- * opened with O_PATH, as on Linux.
+ * of the file system's own sync on one with no device, a FUSE daemon's say.
+ * A descriptor on no mount, a pipe's or a socket's, answers 0 with nothing
+ * written, as Linux's pipefs has nothing to write. -EBADF for a descriptor that
+ * is not open or was opened with O_PATH, as on Linux.
  */
 long sys_syncfs(isr_params_t *params)
 {
@@ -8874,9 +8889,12 @@ long sys_syncfs(isr_params_t *params)
     if (!e || (e->flags & FD_FLAG_PATH)) {
         return -EBADF;
     }
-    mnt = e->ofd ? e->ofd->vmnt : NULL;
+    mnt = fd_mount(e);
+    if (!mnt) {
+        return 0;
+    }
     rc = sync_all(mnt);
-    seen = mnt ? vfs_syncfs_error(mnt, &e->ofd->sb_seen) : 0;
+    seen = vfs_syncfs_error(mnt, &e->ofd->sb_seen);
     return vfs_sync_told(rc, seen);
 }
 

@@ -383,6 +383,13 @@ int overlay_map_upper(const struct vfs_mount *mnt, const void *handle)
     return overlay_upper(mnt, handle) && ext2_drives(f->real.vmnt->type);
 }
 
+struct vfs_mount *overlay_upper_mount(const struct vfs_mount *mnt)
+{
+    const struct ovl_fs *fs = mnt->type == &vfs_overlay_type ? mnt->priv : NULL;
+
+    return fs ? fs->layer[0].mnt : NULL;
+}
+
 struct fd_entry *overlay_behind(const struct vfs_mount *mnt, void *handle)
 {
     struct ovl_file *f = handle;

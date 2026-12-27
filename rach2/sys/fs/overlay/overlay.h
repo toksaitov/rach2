@@ -220,6 +220,11 @@ int overlay_upper(const struct vfs_mount *mnt, const void *handle);
  * any other file is one of the file behind it. */
 int overlay_map_upper(const struct vfs_mount *mnt, const void *handle);
 
+/** The mount of the upper layer of the overlay `mnt`, which takes every change
+ * made through it and which it holds until its unmount; NULL for one with no
+ * upper layer and for a mount of another type. */
+struct vfs_mount *overlay_upper_mount(const struct vfs_mount *mnt);
+
 /** A descriptor on the file of the layer behind the file that `handle` of
  * `mnt` is open on, as the open found it, since a copy-up after it changes
  * neither the handle nor the lower file. NULL on a mount of another type. It

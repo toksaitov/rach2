@@ -1147,6 +1147,10 @@ void free_frame(uintptr_t phys)
 static int model_handle;
 static struct vfs_mount *writer_mount;
 static int writer_opens, writer_releases, node_holds, open_error;
+/* Whether the writers of several mounts are open, of which `writer_mount` is
+ * the last. */
+static int writer_any;
+
 /* What another pass does at the next write of the file, run once. */
 static void (*model_write_hook)(void);
 
@@ -1170,7 +1174,7 @@ int32_t vfs_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t
 {
     void (*hook)(void) = model_write_hook;
 
-    check(mnt == writer_mount && handle == &model_handle,
+    check((writer_any || mnt == writer_mount) && handle == &model_handle,
           "a pass writes through the record's own handle on its base mount");
     check(!cpu_mapped, "no write of the file holds a processor's own mapping");
     check(file_locked == 0 || put_off > 0,
@@ -1221,10 +1225,21 @@ int vfs_open_node(struct vfs_mount *mnt, void *node, int flags, void **handle)
     return 0;
 }
 
+/* The mount of the model that is an overlay, and the base mount of its upper
+ * layer's file system; or NULL. */
+static struct vfs_mount *over_mount, *over_upper;
+
+/** A mount's own base, or that of the upper layer for the overlay. */
+struct vfs_mount *vfs_sync_base(struct vfs_mount *m)
+{
+    return m == over_mount ? over_upper : m;
+}
+
 /** Count the release of a record's writer. */
 void vfs_release(struct vfs_mount *mnt, void *handle)
 {
-    check(mnt == writer_mount && handle == &model_handle, "the writer released is the one opened");
+    check((writer_any || mnt == writer_mount) && handle == &model_handle,
+          "the writer released is the one opened");
     writer_releases++;
 }
 
@@ -3876,7 +3891,7 @@ static void writeback_sync_retry_rows(void)
     between.ino = ofd.ino;
     model_sample(&between, &mnt);
     disk_error = 0;
-    filemap_sync_all();
+    (void)filemap_sync_all(NULL);
     check(!maps && !model_dead && backing_releases == released + 1 && disk_bytes[0] == 0x65 &&
               dshare_count == 0 && !filemap_disk_mapped(&mnt, ofd.ino) && writers_open() == 0 &&
               mount_enters == 0 && entered_mount == &mnt,
@@ -4051,7 +4066,7 @@ static void release_order_rows(void)
               shmem_frees == freed && backing_releases == released + 2,
           "a release's success keeps a later failed release's store dirty, with the writer");
     disk_error = 0;
-    filemap_sync_all();
+    (void)filemap_sync_all(NULL);
     check(disk_bytes[0] == 0x77 && dshare_count == 0 && shmem_frees == freed + 1 &&
               backing_releases == released + 2 && writers_open() == 0,
           "and sync writes the later store before the record and its writer go");
@@ -4103,7 +4118,7 @@ static void sync_order_rows(void)
               shmem_frees == freed && backing_releases == released + 2,
           "and its success keeps the later failed release's store dirty, with the writer");
     disk_error = 0;
-    filemap_sync_all();
+    (void)filemap_sync_all(NULL);
     check(disk_bytes[0] == 0x77 && dshare_count == 0 && shmem_frees == freed + 1 &&
               backing_releases == released + 2 && writers_open() == 0,
           "and sync writes the later store before the record and its writer go");
@@ -4160,7 +4175,7 @@ static void retry_rows(void)
         case RETRY_SYNC:
             unmount_refuses = 2;
             unmount_waits = 0;
-            filemap_sync_all();
+            (void)filemap_sync_all(NULL);
             check(unmount_waits == 2 && unmount_refuses == 0,
                   "sync(2) waits for each unmount in its way");
             break;
@@ -4264,7 +4279,7 @@ static void truncate_rows(void)
     filemap_file_truncated(&mnt, ofd.ino, 0);
     check(ds->ndirty == 0 && !dshare_stored(ds, 0) && dshare_count == 1,
           "a truncation to zero clears the dirty page's bit");
-    filemap_sync_all();
+    (void)filemap_sync_all(NULL);
     check(disk_writes == 0 && dshare_count == 0 && backing_releases == released + 1 &&
               writers_open() == 0,
           "and the next pass lets the record and its writer go, writing nothing");
@@ -4561,7 +4576,7 @@ static void bind_rows(void)
     check(dshare_count == 1 && ds->ndirty == 1 && ds->wr_handle,
           "the bind's unmount reaches no record");
     disk_error = 0;
-    filemap_sync_all();
+    (void)filemap_sync_all(NULL);
     check(disk_bytes[0] == 0x65 && dshare_count == 0 && writers_open() == 0 && node_holds == 0 &&
               entered_mount == &base && mount_enters == 0,
           "once space is freed, sync(2), inside the base, writes the store and the record goes");
@@ -4928,12 +4943,62 @@ static void walk_rows(void)
     disk_error = 0;
     disk_writes = 0;
     check(dshare_count == 3 && writers_open() == 3, "three files' last write-backs fail");
-    filemap_sync_all();
+    (void)filemap_sync_all(NULL);
     check(disk_writes == 3 && dshare_count == 0 && writers_open() == 0 && node_holds == 0,
           "the next sync writes all three and lets their records go");
     for (i = 0; i < 3; i++) {
         (void)model_fsync(&ofd[i]);
     }
+}
+
+/** syncfs(2) writes the mapped files of its own file system and leaves those
+ * of another dirty; the files that an overlay with its upper layer there maps
+ * are its own, whichever of the two it is asked through; and it answers what
+ * it could not write. */
+static void syncfs_rows(void)
+{
+    struct vfs_mount mnt, upper, over;
+    struct open_file ofd[3];
+    struct vm_file *f[3];
+    struct dshare *ds[3];
+    int i;
+
+    model_mount(&mnt);
+    model_mount(&upper);
+    model_mount(&over);
+    over_mount = &over;
+    over_upper = &upper;
+    k_memset(ofd, 0, sizeof(ofd));
+    f[0] = stored_file(&mnt, &ofd[0], 7);
+    f[1] = stored_file(&upper, &ofd[1], 8);
+    f[2] = stored_file(&over, &ofd[2], 9);
+    if (!f[0] || !f[1] || !f[2]) {
+        return;
+    }
+    for (i = 0; i < 3; i++) {
+        ds[i] = record_of(f[i]);
+    }
+    writer_any = 1;
+    check(filemap_sync_all(&mnt) == 0 && ds[0]->ndirty == 0 && ds[1]->ndirty == 1 &&
+              ds[2]->ndirty == 1,
+          "a syncfs writes the pages of its own file system alone");
+    check(filemap_sync_all(&over) == 0 && ds[1]->ndirty == 0 && ds[2]->ndirty == 0,
+          "one of a file on an overlay writes those of the upper layer's file system");
+    check(f[0]->mkwrite(f[0], 0, model_page) == 0 && f[2]->mkwrite(f[2], 0, model_page) == 0 &&
+              filemap_sync_all(&upper) == 0 && ds[0]->ndirty == 1 && ds[2]->ndirty == 0,
+          "and one of a file of that system those of the overlay");
+    disk_error = -ENOMEM;
+    check(filemap_sync_all(&upper) == 0 && filemap_sync_all(&mnt) == -ENOMEM && ds[0]->ndirty == 1,
+          "a page left for want of memory is the answer, and stays dirty");
+    disk_error = 0;
+    check(filemap_sync_all(NULL) == 0 && ds[0]->ndirty == 0, "a sync writes every file's");
+    for (i = 0; i < 3; i++) {
+        vm_file_put(f[i]);
+    }
+    vm_file_reap();
+    writer_any = 0;
+    over_mount = over_upper = NULL;
+    check(dshare_count == 0, "the rows of syncfs leave no record");
 }
 
 /** Stores beyond EOF are zeroed before a later growth can expose them. */
@@ -5456,6 +5521,7 @@ int main(int argc, char **argv)
     release_rows();
     loop_rows();
     walk_rows();
+    syncfs_rows();
     piece_rows();
     owed_rows();
     writeback_tail_rows();
