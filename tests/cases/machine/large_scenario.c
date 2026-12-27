@@ -40,7 +40,7 @@ static char ext2_features[] = "sparse_super,large_file,filetype,^dir_index,resiz
 #define FILE_MIB "256"
 
 /* The size of the file that case `cache` reads twice, in MiB: more than the
- * buffer cache keeps, half the kernel's heap of 256 MiB. */
+ * buffer cache keeps, half of the kernel heap's region of 256 MiB. */
 #define CACHE_MIB "256"
 
 /* The room for the disk's path with a suffix that names an offset in it. */

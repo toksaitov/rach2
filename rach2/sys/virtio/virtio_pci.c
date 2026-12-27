@@ -930,8 +930,8 @@ static void vp_dma_free(struct virtio_dev *d, void *p, uint32_t bytes)
 /** `pages` consecutive frames of any memory (`alloc_frames`), not mapped
  * and not zeroed, the first's physical address, which the device reaches
  * it by, in `*addr`: `dma_frames` of virtio.h. On i686 dma_alloc gives
- * only the kernel heap's 256 MiB, as Linux's kmalloc gives only low
- * memory; this gives a buffer the driver fills through `kmap_cpu` from
+ * only what the kernel heap has addresses for, as Linux's kmalloc gives only
+ * low memory; this gives a buffer the driver fills through `kmap_cpu` from
  * all of memory, as Linux's vmalloc'd buffers take high memory. 0, or
  * -ENOMEM when no run of `pages` is free. */
 static int vp_dma_frames(struct virtio_dev *d, uint32_t pages, uint64_t *addr)
