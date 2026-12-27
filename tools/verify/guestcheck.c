@@ -1758,8 +1758,9 @@ static int check_limits(void)
 }
 
 /** Check the fifth contract: os-real.manifest stages the four trees at /src
-   as `tree 0644`, ACPICA's archive in the kernel's and libtsm's archive and
-   list in term's, and has no other line under /src but the directories
+   as `tree 0644` without their Readmes, the archive of those, ACPICA's archive
+   in the kernel's tree and libtsm's archive and list in term's, and has no other
+   line under /src but the directories
    above them, since a later line could give
    the source to another owner; and each tree has a regular guest.mk. */
 static void check_staging(void)
@@ -1768,10 +1769,11 @@ static void check_staging(void)
     char *text;
     const char *p;
     static const char *const want[] = {
-        "tree 0644 /src/rach2 rach2",
-        "tree 0644 /src/utils utils",
-        "tree 0644 /src/ish ish",
-        "tree 0644 /src/term term",
+        "tree 0644 /src/rach2 rach2 but .md",
+        "tree 0644 /src/utils utils but .md",
+        "tree 0644 /src/ish ish but .md",
+        "tree 0644 /src/term term but .md",
+        "file 0644 /src/Readme.tar.bz2 build/src/Readme.tar.bz2",
         "file 0644 /src/rach2/vendor/acpica.tar.bz2 build/vendor/acpica/acpica.tar.bz2",
         "file 0644 /src/term/vendor/libtsm.tar.bz2 build/vendor/libtsm/libtsm.tar.bz2",
         "file 0644 /src/term/vendor/libtsm.mk vendor/libtsm/sources.mk"};
