@@ -120,6 +120,9 @@ struct nft_config {
     struct nft_table *tables;
     struct nft_chain *hooks[NET_HOOK_POINTS];
     uint64_t serial; /* last handle allocated */
+    /* The families whose tracking this ruleset holds a count of
+     * (`nft_track`), a bit for NET_HOOK_IPV4 and one for NET_HOOK_IPV6. */
+    unsigned tracks;
     uint32_t generation;
     unsigned count;  /* tables of all families in this namespace */
     unsigned chains; /* base and regular chains in this namespace */
@@ -210,6 +213,71 @@ static void nft_free(struct nft_config *config)
     }
 }
 
+/** The families whose connections the rules of `config` ask about, as bits:
+ * those of each table that has a rule on a packet's connection state, mark or
+ * translation, or a translating base chain, an `inet` table's being both.
+ * Linux counts a user of the tracking for each such expression and chain
+ * (nf_ct_netns_get in nft_ct.c and nf_nat_core.c). */
+static unsigned nft_tracks(const struct nft_config *config)
+{
+    const struct nft_table *table;
+    unsigned tracks = 0;
+
+    for (table = config->tables; table; table = table->next) {
+        const struct nft_chain *chain;
+        unsigned bits = table->family == NFT_IPV4   ? 1u << NET_HOOK_IPV4
+                        : table->family == NFT_IPV6 ? 1u << NET_HOOK_IPV6
+                                                    : 1u << NET_HOOK_IPV4 | 1u << NET_HOOK_IPV6;
+
+        for (chain = table->chains; chain && (tracks & bits) != bits; chain = chain->next) {
+            const struct nft_rule *rule;
+
+            if (chain->nat) {
+                tracks |= bits;
+            }
+            for (rule = chain->rules; rule && (tracks & bits) != bits; rule = rule->next) {
+                if (nft_program_tracks(rule->program)) {
+                    tracks |= bits;
+                }
+            }
+        }
+    }
+    return tracks;
+}
+
+/** Give back the counts of the tracking that `config` holds. */
+static void nft_untrack(struct nft_config *config)
+{
+    int family;
+
+    for (family = 0; family < NET_HOOK_FAMILIES; family++) {
+        if (config->tracks & (1u << family)) {
+            ct_netns_put(config->ns, family);
+        }
+    }
+    config->tracks = 0;
+}
+
+/** Take a count of the tracking of its namespace for each family the rules
+ * of `config` ask about, before it is published, so that its first packet
+ * finds the tracking on. Returns 0, or -ENOMEM with none taken. */
+static int nft_track(struct nft_config *config)
+{
+    unsigned tracks = nft_tracks(config);
+    int family;
+
+    for (family = 0; family < NET_HOOK_FAMILIES; family++) {
+        if (tracks & (1u << family)) {
+            if (ct_netns_get(config->ns, family)) {
+                nft_untrack(config);
+                return -ENOMEM;
+            }
+            config->tracks |= 1u << family;
+        }
+    }
+    return 0;
+}
+
 void nft_ns_gone(const struct netns *ns)
 {
     struct nft_config **link;
@@ -224,6 +292,7 @@ void nft_ns_gone(const struct netns *ns)
         *link = old->next;
         config_count--;
         net_unlock(lock);
+        nft_untrack(old);
         nft_free(old);
     }
     nfnl_unlock();
@@ -1348,8 +1417,8 @@ static void nft_build_hooks(struct nft_config *config)
     }
 }
 
-/** Publish the copy at once, then release the old ruleset. The caller
- * has the lock of the requests and owns config. */
+/** Publish the copy at once, then release the old ruleset with its counts
+ * of the tracking. The caller has the lock of the requests and owns config. */
 static void nft_publish(struct nft_config **slot, struct nft_config *config)
 {
     struct nft_config *old;
@@ -1367,6 +1436,9 @@ static void nft_publish(struct nft_config **slot, struct nft_config *config)
     }
     *slot = config;
     net_unlock(lock);
+    if (old) {
+        nft_untrack(old);
+    }
     nft_free(old);
 }
 
@@ -1449,9 +1521,13 @@ int nft_batch(struct netlink_request *r, const uint8_t *end)
         rc = nft_check(config);
     }
     if (!rc) {
+        rc = nft_track(config);
+    }
+    if (!rc) {
         rc = nft_batch_reply(r, end, config);
     }
     if (rc) {
+        nft_untrack(config);
         nft_free(config);
         return rc;
     }

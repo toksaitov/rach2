@@ -618,6 +618,20 @@ int nft_program_jumps(const struct nft_program *p, struct nft_set *sets,
     return 0;
 }
 
+int nft_program_tracks(const struct nft_program *p)
+{
+    unsigned i;
+
+    for (i = 0; i < p->count; i++) {
+        enum nft_op op = p->insn[i].op;
+
+        if (op == OP_CT || op == OP_CT_SET || op == OP_NAT || op == OP_MASQ) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 unsigned nft_program_nat(const struct nft_program *p)
 {
     unsigned i, mask = 0;

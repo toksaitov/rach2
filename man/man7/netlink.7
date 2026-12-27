@@ -57,6 +57,13 @@ A delete names a tuple and may include the identifier to match a
 particular incarnation of that tuple.
 A missing connection, or one with another identifier, gives
 .Er ENOENT .
+The connections of a namespace are tracked, those of IPv4 and of IPv6 apart,
+while its nftables ruleset has a rule on a connection's state, mark or
+translation, or a NAT base chain, in a table of that family or an inet one,
+and while a translated connection lives.
+At other times no connection is entered, and a dump finds none.
+A TCP connection that was open before is entered at its next segment that
+carries an acknowledgement and none of SYN, FIN and RST.
 .Pp
 The nftables subsystem reports its ruleset generation and lists its
 IPv4, IPv6 and inet tables, chains, rules, sets and set elements.

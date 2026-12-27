@@ -95,6 +95,21 @@ static unsigned sweep;
 static uint64_t swept_all; /* the tick of the last sweep of a full table */
 static uint32_t last_id;
 
+/* Who has asked for the tracking of a namespace, by family, as Linux's
+ * nf_conntrack_net counts users4 and users6. A record is there while either
+ * count is not 0; a packet reads the list under RCU, and `ct_lock` guards its
+ * changes. `tracking` is the number of counts that are not 0, read without
+ * the lock so that a packet costs one load while nobody tracks. */
+struct ct_users {
+    const struct netns *ns;
+    unsigned users[NET_HOOK_FAMILIES];
+    struct ct_users *next; /* read under RCU, and kept when the record leaves */
+    struct rcu_head rcu;
+};
+
+static struct ct_users *users;
+static unsigned tracking;
+
 /* The timer of the sweeps, which runs while there is a flow. */
 static void ct_sweep(void);
 static struct svc_timer sweeper = NET_TIMER_BESIDE_INIT(ct_sweep);
@@ -356,6 +371,103 @@ static int ct_insert(struct ct_flow *f)
     return 1;
 }
 
+/** The record of the users of `ns`, or NULL. The caller holds `ct_lock`. */
+static struct ct_users **ct_users_slot(const struct netns *ns)
+{
+    struct ct_users **link;
+
+    for (link = &users; *link && (*link)->ns != ns; link = &(*link)->next) {
+    }
+    return link;
+}
+
+/** Free the record that left the list a grace period ago. */
+static void ct_users_free(struct rcu_head *head)
+{
+    kfree((char *)head - offsetof(struct ct_users, rcu));
+}
+
+/** Take the TCP flows of `ns` and `family` as open in both directions,
+ * as Linux's nf_ct_tcp_fixup makes those it finds liberal when the tracking
+ * of a namespace begins again: their handshakes and closes went on while no
+ * packet was read. The caller holds `ct_lock`. */
+static void ct_tcp_fixup(const struct netns *ns, int family)
+{
+    const struct ct_domain *d = ct_domain_find(ns);
+    struct ct_flow *f;
+
+    for (f = d ? d->flows : NULL; f; f = f->next) {
+        if (f->dir[0].tuple.proto == IP_PROTO_TCP && f->dir[0].tuple.family == family) {
+            spin_lock(&f->lock);
+            f->ack = 3;
+            spin_unlock(&f->lock);
+        }
+    }
+}
+
+int ct_netns_get(const struct netns *ns, int family)
+{
+    struct ct_users *fresh = kzalloc(sizeof(*fresh)), **link;
+
+    if (!fresh) {
+        return -ENOMEM;
+    }
+    fresh->ns = ns;
+    spin_lock(&ct_lock);
+    link = ct_users_slot(ns);
+    if (!*link) {
+        rcu_assign_pointer(*link, fresh);
+        fresh = NULL;
+    }
+    if ((*link)->users[family]++ == 0) {
+        ct_tcp_fixup(ns, family);
+        tracking++;
+    }
+    spin_unlock(&ct_lock);
+    kfree(fresh);
+    return 0;
+}
+
+void ct_netns_put(const struct netns *ns, int family)
+{
+    struct ct_users **link, *u;
+
+    spin_lock(&ct_lock);
+    link = ct_users_slot(ns);
+    u = *link;
+    if (u && u->users[family] != 0 && --u->users[family] == 0) {
+        tracking--;
+        if (u->users[NET_HOOK_IPV4] == 0 && u->users[NET_HOOK_IPV6] == 0) {
+            *link = u->next;
+            call_rcu(&u->rcu, ct_users_free);
+        }
+    }
+    spin_unlock(&ct_lock);
+}
+
+/** Whether the packets of `family` in `ns` are tracked: while a user has
+ * asked for it (`ct_netns_get`), and while a translated flow lives anywhere,
+ * whose packets are translated after the chain that bound it is gone. The
+ * caller is in a bracket. */
+static int ct_tracks(const struct netns *ns, int family)
+{
+    const struct ct_users *u;
+
+    if (translated) {
+        return 1;
+    }
+    if (!tracking) {
+        return 0;
+    }
+    for (u = rcu_dereference(struct ct_users, users); u;
+         u = rcu_dereference(struct ct_users, u->next)) {
+        if (u->ns == ns) {
+            return u->users[family] != 0;
+        }
+    }
+    return 0;
+}
+
 /** Whether this ICMP message may report an error from another flow. */
 static int ct_is_error(const struct ct_packet *p, const uint8_t *seg)
 {
@@ -425,7 +537,11 @@ static struct ct_key *ct_packet_key(const struct net_pkt *pkt, const struct ct_t
 }
 
 /** Check the flags and the initial acknowledgement before classifying
- * a TCP packet. An unsolicited ACK or RST cannot create a flow. */
+ * a TCP packet. With no flow a SYN alone opens one, and so does an
+ * acknowledgement with none of SYN, FIN and RST: a connection that was open
+ * before its namespace was tracked is picked up from its next such segment,
+ * as Linux's tcp_new does while nf_conntrack_tcp_loose is 1, its default. A
+ * FIN, a reset or a SYN-ACK without a flow makes none. */
 static int ct_tcp_valid(const struct ct_flow *f, unsigned dir, const uint8_t *seg)
 {
     unsigned flags = seg[13] & (TCP_SYN | TCP_ACK | TCP_FIN | TCP_RST);
@@ -435,7 +551,7 @@ static int ct_tcp_valid(const struct ct_flow *f, unsigned dir, const uint8_t *se
         return 0;
     }
     if (!f) {
-        return flags == TCP_SYN;
+        return flags == TCP_SYN || flags == TCP_ACK;
     }
     if (f->ack == 3 && !(flags & TCP_SYN)) {
         return (flags & (TCP_ACK | TCP_RST)) != 0;
@@ -672,7 +788,10 @@ int ct_nat_bind(struct net_pkt *pkt, int source, const struct ct_nat_range *rang
 
 /** Advance the TCP opening and closing state after an accepted segment of
  * `len` bytes at `seg`. Returns the number of seconds to keep the refreshed
- * entry. The caller holds the flow's lock. */
+ * entry: five days for an open connection, and five minutes for one picked
+ * up in mid-stream until the other end has answered, as Linux keeps an
+ * established flow without a reply for nf_conntrack_tcp_timeout_unacknowledged.
+ * The caller holds the flow's lock. */
 static unsigned ct_tcp_refresh(struct ct_flow *f, unsigned dir, const uint8_t *seg, uint32_t len)
 {
     unsigned flags = seg[13];
@@ -702,19 +821,21 @@ static unsigned ct_tcp_refresh(struct ct_flow *f, unsigned dir, const uint8_t *s
         return 120;
     }
     if (f->ack == 3) {
-        return 432000u;
+        return f->seen_reply ? 432000u : 300u; /* picked up, no answer yet */
     }
     return f->seen_reply ? 60 : 120;
 }
 
 /** Index a new connection with the original tuple and the wire reply, and
- * return its original key, or NULL with no room. A translated packet must have
+ * return its original key, or NULL with no room. With `open` it is a TCP
+ * connection picked up in mid-stream, whose handshake is taken as done in
+ * both directions. A translated packet must have
  * a binding before being sent or delivered. Another processor may have indexed
  * the connection since the packet was classified, from its first packet in
  * either direction: the packet is then one of that flow, and its key is
  * returned, but for a translated one, whose binding the other has taken. */
 static struct ct_key *ct_confirm_new(const struct net_pkt *pkt, const struct ct_tuple *tuple,
-                                     uint64_t now)
+                                     uint64_t now, int open)
 {
     const struct ct_path *ct = pkt->ct;
     unsigned nat = ct ? ct->nat : 0;
@@ -728,6 +849,7 @@ static struct ct_key *ct_confirm_new(const struct net_pkt *pkt, const struct ct_
     spin_lock_init(&f->lock, "ct_flow");
     f->ns = pkt->ns;
     f->nat = nat;
+    f->ack = open ? 3 : 0;
     f->dir[0].tuple = nat ? ct->tuple : *tuple;
     ct_tuple_reverse(&f->dir[1].tuple, tuple);
     f->expires = (uint32_t)now + CT_NEW_TICKS;
@@ -749,24 +871,32 @@ static struct ct_key *ct_confirm_new(const struct net_pkt *pkt, const struct ct_
     return key;
 }
 
-/** Confirm an accepted datagram at the end of LOCAL_IN or POST_ROUTING.
- * With no space the packet goes on and no entry is made. */
+/** Confirm an accepted datagram at the end of LOCAL_IN or POST_ROUTING, of
+ * the family `priv` points at, while its namespace is tracked (`ct_tracks`):
+ * with no user the datagram is not read, as Linux registers these hooks with
+ * their first user (nf_ct_netns_do_get). With no space the packet goes on and
+ * no entry is made. */
 static int ct_confirm(void *priv, struct net_pkt *pkt, int point)
 {
     struct ct_key *key;
     struct ct_packet p;
     struct ct_flow *f;
     unsigned state, dir, seconds = 30;
-    uint64_t now = tick_count();
+    uint64_t now;
 
-    (void)priv;
     (void)point;
+    if (!ct_tracks(pkt->ns, *(const int *)priv)) {
+        return NET_ACCEPT;
+    }
+    now = tick_count();
     state = ct_classify(pkt, &p, &key, now);
     if (state != CT_NEW && state != CT_ESTABLISHED) {
         return NET_ACCEPT;
     }
     if (!key) {
-        key = ct_confirm_new(pkt, &p.tuple, now);
+        key =
+            ct_confirm_new(pkt, &p.tuple, now,
+                           p.tuple.proto == IP_PROTO_TCP && !(pkt->data[p.offset + 13] & TCP_SYN));
     }
     if (!key) {
         return pkt->ct && pkt->ct->nat ? NET_DROP : NET_ACCEPT;
@@ -821,7 +951,7 @@ static void ct_row_fill(struct ct_row *out, const struct ct_flow *f, uint64_t no
     out->mark = f->mark;
     out->status = IPS_CONFIRMED | (f->seen_reply ? IPS_SEEN_REPLY : 0) |
                   (f->nat & CT_NAT_SRC ? IPS_SRC_NAT : 0) | (f->nat & CT_NAT_DST ? IPS_DST_NAT : 0);
-    if (f->ack == 3 || (f->dir[0].tuple.proto == IP_PROTO_UDP && f->seen_reply)) {
+    if (f->seen_reply && (f->ack == 3 || f->dir[0].tuple.proto == IP_PROTO_UDP)) {
         out->status |= IPS_ASSURED;
     }
     out->seconds = (f->expires - (uint32_t)now + TICK_HZ - 1) / TICK_HZ;
@@ -878,11 +1008,12 @@ int ct_delete(const struct netns *ns, const struct ct_tuple *tuple, const uint32
 
 void ct_start(void)
 {
+    static int ipv4 = NET_HOOK_IPV4, ipv6 = NET_HOOK_IPV6;
     static struct net_hook_ops ops[] = {
-        {ct_confirm, NULL, NET_HOOK_IPV4, NET_HOOK_LOCAL_IN, 0x7fffffff, NULL},
-        {ct_confirm, NULL, NET_HOOK_IPV4, NET_HOOK_POST_ROUTING, 0x7fffffff, NULL},
-        {ct_confirm, NULL, NET_HOOK_IPV6, NET_HOOK_LOCAL_IN, 0x7fffffff, NULL},
-        {ct_confirm, NULL, NET_HOOK_IPV6, NET_HOOK_POST_ROUTING, 0x7fffffff, NULL}};
+        {ct_confirm, &ipv4, NET_HOOK_IPV4, NET_HOOK_LOCAL_IN, 0x7fffffff, NULL},
+        {ct_confirm, &ipv4, NET_HOOK_IPV4, NET_HOOK_POST_ROUTING, 0x7fffffff, NULL},
+        {ct_confirm, &ipv6, NET_HOOK_IPV6, NET_HOOK_LOCAL_IN, 0x7fffffff, NULL},
+        {ct_confirm, &ipv6, NET_HOOK_IPV6, NET_HOOK_POST_ROUTING, 0x7fffffff, NULL}};
     unsigned i;
 
     salt = krandom_u32();

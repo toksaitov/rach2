@@ -84,6 +84,18 @@ int ct_packet_valid(const struct ct_packet *p, const uint8_t *data);
 /** Fill the reply key for the original key in `tuple`; the two may alias. */
 void ct_tuple_reverse(struct ct_tuple *reply, const struct ct_tuple *tuple);
 
+/** Count one more user of the tracking of `family`, NET_HOOK_IPV4 or
+ * NET_HOOK_IPV6, in `ns`, as Linux's nf_ct_netns_get: the packets of a
+ * namespace and family are read and their flows kept only while it has a
+ * user, and the first finds the TCP flows left from an earlier user open in
+ * both directions. A connection opened before is picked up from its next
+ * segment that is an acknowledgement alone, new until the other end answers.
+ * Returns 0, or -ENOMEM. Process context without net_lock. */
+int ct_netns_get(const struct netns *ns, int family);
+
+/** Give back a count `ct_netns_get` took. The flows stay until they end. */
+void ct_netns_put(const struct netns *ns, int family);
+
 /** Return the connection state and, if requested, its mark. The mark of
  * a packet without a connection is zero. The caller is in a bracket. */
 unsigned ct_state(const struct net_pkt *pkt, uint32_t *mark);

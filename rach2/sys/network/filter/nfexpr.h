@@ -42,6 +42,10 @@ int nft_verdict_read(const struct nlattr *attr, struct nft_verdict *out);
 int nft_program_jumps(const struct nft_program *p, struct nft_set *sets,
                       int (*visit)(void *, const char *), void *arg);
 
+/** Whether the program asks about a packet's connection or changes it: its
+ * state or mark, or a translation. */
+int nft_program_tracks(const struct nft_program *p);
+
 /** Return the CT_NAT_* manipulations requested by the program. */
 unsigned nft_program_nat(const struct nft_program *p);
 
