@@ -2830,9 +2830,13 @@ static int tcp_sack_send(struct tcb *tcb)
 /**
  * Begin recovery after a timeout (RFC 5681, section 3.1): the threshold is
  * half of what was in flight, at least two segments; the congestion window
- * is one segment; the resend starts at the oldest unacknowledged byte. In a
- * recovery already under way the flight is the congestion window, since the
- * data beyond it was presumed lost when that recovery began. No round-trip
+ * is one segment; the resend starts at the oldest unacknowledged byte. The
+ * threshold is cut once for a window of data, as Linux's tcp_enter_loss
+ * cuts it: a timeout inside a fast recovery, which has cut it for the same
+ * loss, and a second timeout in a row leave it, so that a resend lost in a
+ * recovery costs the timeout and not half the rate again. After a timeout's
+ * recovery that made progress the flight is the congestion window, since
+ * the data beyond it was presumed lost when that recovery began. No round-trip
  * sample is taken from data sent again (Karn's algorithm). The SACK
  * ranges are forgotten (RFC 2018, section 8). The caller has doubled the
  * timeout, and it is restarted here.
@@ -2848,8 +2852,8 @@ static void tcp_enter_rto_recovery(struct tcb *tcb)
         new_ss = 2u * tcb->snd_mss;
     if (!tcb->recovering || (tcb->recovering == TCP_RECOVER_RTO && tcb->rto_backoff <= 1)) {
         tcp_undo_begin(tcb);
+        tcb->ssthresh = new_ss;
     }
-    tcb->ssthresh = new_ss;
     tcb->cwnd = tcb->snd_mss;
     tcp_sack_forget(tcb);
     tcb->sack_recovery = 0;
