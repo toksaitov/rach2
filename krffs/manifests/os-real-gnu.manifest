@@ -1,5 +1,5 @@
 # os-real-gnu.manifest: the os-real system that the GNU system is installed
-# over, on an ext2 root (vendor/gnu/Readme.md).
+# over, on an ext4 root (vendor/gnu/Readme.md).
 #
 # This manifest stages the musl system; vendor/gnu/install_root.sh then
 # installs glibc, the ports, GCC, GDB, the SpiderMonkey shell and Debian's
