@@ -1407,9 +1407,9 @@ static void print_notes(FILE *out, int mended)
         "it and runs the rest at every start; ",
         "from the line \"%s\" on there is the rest of a block that a loss of power cut; ",
         "the entry \"%s\" before it may be of that block or a person's own; it stays",
-        "\"%s\" is started at every start with no menu shown; it may be the rest of an entry that "
-        "a "
-        "loss of power cut, or a person's own, and stays until bootctl config puts a menu in",
+        "\"%s\" is started at every start with no menu shown; it may be the rest of an entry "
+        "that a loss of power cut, or a person's own, and stays until bootctl config puts a menu "
+        "in",
         "\"%s\" has no end, and GRUB runs nothing from there on; it stays until a command puts a "
         "block in the menu",
     };
