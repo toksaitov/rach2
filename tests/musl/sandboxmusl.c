@@ -14,8 +14,9 @@
  * /oldroot with MNT_DETACH takes the old root away: the probe's file is gone
  * from under it and no line of mountinfo names it. Then, through a
  * descriptor of the tmpfs root opened first, it pivots to newroot with "."
- * and ".", enters the old root by fchdir, where getcwd fails with ENOENT, and
- * lets go of it by umount2 of "." with MNT_DETACH. In the new root /proc
+ * and ".", enters the old root by fchdir, where getcwd gives "/", since it is
+ * stacked over the new one, and lets go of it by umount2 of "." with
+ * MNT_DETACH. In the new root /proc
  * works and /proc/sys stays read-only, /newroot and /oldroot are gone, a
  * file made at /tmp/sbx.out stays inside, and the probe's own directory
  * cannot be written, since it is not there. Outside, /tmp/sbx.out does not
@@ -74,6 +75,13 @@
  * the old root; its mountinfo lists the same points, /proc and /dev/shm
  * work, and the new root and its bind of the tmpfs, records of its own,
  * take a read-only remount, while the probe's mountinfo does not change.
+ * A child pivots to a tmpfs of its own with the old root at /old, from a
+ * directory of another tmpfs mounted below the old root: getcwd gives that
+ * directory's path below /old, ".." from a descriptor of the old /tmp climbs
+ * to /old and then to the new root, mountinfo has the old root on the new one
+ * and the tmpfs where it was in the old root, a process that stood in the old
+ * root stands in the new one, and one in a chroot stays there. A new root that
+ * is a file is ENOTDIR.
  * Through a sealed bind a writable loop attachment of a file of the tmpfs
  * fails with EROFS and a read-only one is made; through a writable bind a
  * writable attachment holds the bind's read-only remount off with EBUSY
@@ -132,6 +140,7 @@
 #define VIEWED_EXE   VIEWED "/exe"
 #define VIEWED_IMAGE VIEWED "/image"
 #define VIEWED_STAGE VIEWED "/stage"
+#define VIEWED_SIDE  VIEWED "/side"
 
 /* _LINUX_CAPABILITY_VERSION_3, whose data is two cap_data, and the
  * capabilities the rows name. */
@@ -157,7 +166,8 @@ static const char *const rows[] = {
     "bset-drop-eperm",  "bset-drop",         "bset-fork",        "bset-exec",
     "capset-single",    "capset-chown",      "ambient",          "mask-removed",
     "remount-shared",   "private-bind",      "writer-exclusion", "descriptor-lifetime",
-    "descriptor-flags", "root-topology",     "loop-readonly",    "loop-writer",
+    "descriptor-flags", "root-topology",     "pivot-moves",      "loop-readonly",
+    "loop-writer",
 };
 
 #define NROWS ((int)(sizeof(rows) / sizeof(rows[0])))
@@ -381,7 +391,7 @@ static int sandbox(void)
     }
     oldroot = open("/", O_RDONLY | O_DIRECTORY);
     if (oldroot < 0 || chdir("/newroot") != 0 || syscall(SYS_pivot_root, ".", ".") != 0 ||
-        fchdir(oldroot) != 0 || getcwd(path, sizeof(path)) != NULL || errno != ENOENT ||
+        fchdir(oldroot) != 0 || getcwd(path, sizeof(path)) == NULL || strcmp(path, "/") != 0 ||
         umount2(".", MNT_DETACH) != 0 || chdir("/") != 0 || close(oldroot) != 0) {
         return 7;
     }
@@ -1199,6 +1209,146 @@ static int root_row(void)
     return 0;
 }
 
+/** Fork a process that has the root `root`, NULL for the caller's, and stands
+ * in it, and that ends once the pipe `go` closes, with 0 when the name `name`
+ * is in its root and its working directory then. Its pid, once it stands. */
+static pid_t stander(const char *root, const char *name, const int go[2])
+{
+    int up[2];
+    pid_t pid;
+    char c;
+
+    if (pipe(up) != 0) {
+        return -1;
+    }
+    pid = fork();
+    if (pid == 0) {
+        char path[32];
+
+        (void)close(go[1]);
+        if ((root && chroot(root) != 0) || chdir("/") != 0 || write(up[1], "", 1) != 1 ||
+            read(go[0], &c, 1) != 0) {
+            _exit(1);
+        }
+        snprintf(path, sizeof(path), "/%s", name);
+        _exit(access(path, F_OK) == 0 && access(name, F_OK) == 0 ? 0 : 1);
+    }
+    (void)close(up[1]);
+    if (read(up[0], &c, 1) != 1) {
+        pid = -1;
+    }
+    (void)close(up[0]);
+    return pid;
+}
+
+/** The number of the mount at `point` in the mountinfo `path`, and its
+ * parent's in `*up`; or -1. */
+static int mount_number(const char *path, const char *point, int *up)
+{
+    char line[1024], at[256];
+    FILE *f = fopen(path, "r");
+    int id, found = -1;
+
+    while (f && found < 0 && fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "%d %d %*s %*s %255s", &id, up, at) == 3 && strcmp(at, point) == 0) {
+            found = id;
+        }
+    }
+    if (f) {
+        fclose(f);
+    }
+    return found;
+}
+
+/** Whether `path` from the directory `fd` is the directory `dir`. */
+static int leads_to(int fd, const char *path, const char *dir)
+{
+    struct stat a, b;
+
+    return fstatat(fd, path, &a, 0) == 0 && stat(dir, &b) == 0 && a.st_dev == b.st_dev &&
+           a.st_ino == b.st_ino;
+}
+
+/** Whether the working directory, in the tmpfs at VIEWED_SIDE, and the
+ * descriptor `tmp` of the old root's /tmp are below /old, and ".." climbs from
+ * there to the new root and stops. */
+static int moved_dirs(int tmp)
+{
+    char cwd[256];
+
+    return getcwd(cwd, sizeof(cwd)) && strcmp(cwd, "/old" VIEWED_SIDE "/d") == 0 &&
+           leads_to(tmp, "..", "/old") && leads_to(tmp, "../..", "/") &&
+           leads_to(tmp, "../../..", "/");
+}
+
+/** Whether mountinfo has the old root on the new one and the tmpfs at
+ * VIEWED_SIDE on that at VIEWED, both below /old. */
+static int moved_parents(void)
+{
+    static const char table[] = "/old/proc/self/mountinfo";
+    int up, old_up, side_up;
+    int top = mount_number(table, "/", &up), viewed = mount_number(table, "/old" VIEWED, &up);
+
+    return top >= 0 && viewed >= 0 && mount_number(table, "/old", &old_up) >= 0 && old_up == top &&
+           mount_number(table, "/old" VIEWED_SIDE, &side_up) >= 0 && side_up == viewed;
+}
+
+/** In a child: pivot_root moves the mounts and the processes, as the header
+ * says. 0, 1 for a failure to make the mounts, 2 for one of the call, 3 for one
+ * of the working directory or of "..", 4 for one of the mounts' parents, 5 for
+ * one of the other processes, 6 for one of the unmount. */
+static int moved_child(void)
+{
+    int go[2], tmp;
+    pid_t moves, stays;
+
+    if (!own_ns() || mount("tmpfs", VIEWED_SIDE, "tmpfs", 0, NULL) != 0 ||
+        mkdir(VIEWED_SIDE "/d", 0755) != 0 || mount("tmpfs", VIEWED_STAGE, "tmpfs", 0, NULL) != 0 ||
+        mkdir(VIEWED_STAGE "/old", 0755) != 0 ||
+        mknod(VIEWED_STAGE "/new", S_IFREG | 0644, 0) != 0 || chdir(VIEWED_SIDE "/d") != 0 ||
+        pipe(go) != 0) {
+        return 1;
+    }
+    tmp = open("/tmp", O_RDONLY | O_DIRECTORY);
+    moves = stander(NULL, "new", go);
+    stays = stander(VIEWED_SIDE, "d", go);
+    if (tmp < 0 || moves < 0 || stays < 0) {
+        return 1;
+    }
+    if (!refused(syscall(SYS_pivot_root, VIEWED_STAGE "/new", VIEWED_STAGE "/old"), ENOTDIR) ||
+        syscall(SYS_pivot_root, VIEWED_STAGE, VIEWED_STAGE "/old") != 0) {
+        return 2;
+    }
+    if (!moved_dirs(tmp)) {
+        return 3;
+    }
+    if (!moved_parents()) {
+        return 4;
+    }
+    (void)close(go[1]);
+    if (child_status(moves) != 0 || child_status(stays) != 0) {
+        return 5;
+    }
+    return chdir("/") == 0 && umount2("/old", MNT_DETACH) == 0 && rmdir("/old") == 0 ? 0 : 6;
+}
+
+/** Run the row pivot-moves. Returns 0, or 1 after the failure is reported. */
+static int moved_row(void)
+{
+    int st;
+
+    if (mkdir(VIEWED_STAGE, 0755) != 0 || mkdir(VIEWED_SIDE, 0755) != 0) {
+        return fail("mkdir " VIEWED_SIDE);
+    }
+    st = in_child(moved_child);
+    if (rmdir(VIEWED_STAGE) != 0 || rmdir(VIEWED_SIDE) != 0 || st != 0) {
+        printf("sandboxmusl: moved: child %d\n", st);
+        return fail("pivot_root did not move the mounts, or the processes with them");
+    }
+    report_held();
+    return 0;
+}
+
 /* /dev/loop-control's request for the first free device's number. */
 #define LOOP_CTL_GET_FREE 0x4C82
 
@@ -1324,7 +1474,8 @@ static int view_rows(void)
     if (fd < 0 || ftruncate(fd, 65536) != 0 || close(fd) != 0) {
         return fail("open " VIEWED_IMAGE);
     }
-    if (seal_rows(held) != 0 || desc_rows() != 0 || root_row() != 0 || loop_rows() != 0) {
+    if (seal_rows(held) != 0 || desc_rows() != 0 || root_row() != 0 || moved_row() != 0 ||
+        loop_rows() != 0) {
         return 1;
     }
     if (close(held) != 0 || unlink(VIEWED_HELD) != 0 || unlink(VIEWED_EXE) != 0 ||
