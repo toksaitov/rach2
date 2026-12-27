@@ -1376,6 +1376,19 @@ static int tcp_ooo_range_of(const struct tcb *tcb, uint32_t seq)
     return -1;
 }
 
+/** Whether the kept range of index `r` is among the first `n` of `pick`. */
+static int tcp_sack_picked(const uint8_t *pick, uint8_t n, int r)
+{
+    uint8_t i;
+
+    for (i = 0; i < n; i++) {
+        if (pick[i] == r) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /** The blocks a SACK option of `tcb` has room for: TCP_SACK_BLOCKS, or one
  * less beside the timestamps. */
 static uint8_t tcp_sack_room(const struct tcb *tcb)
@@ -1391,18 +1404,17 @@ static uint8_t tcp_sack_room(const struct tcb *tcb)
  */
 static uint8_t tcp_sack_pick(const struct tcb *tcb, uint8_t *pick, uint8_t most)
 {
-    uint8_t n = 0, i, used = 0;
+    uint8_t n = 0, i;
     int r;
 
     for (i = 0; i < tcb->sack_recent_count && n < most; i++) {
         r = tcp_ooo_range_of(tcb, tcb->sack_recent[i]);
-        if (r >= 0 && !(used & (1u << r))) {
-            used |= (uint8_t)(1u << r);
+        if (r >= 0 && !tcp_sack_picked(pick, n, r)) {
             pick[n++] = (uint8_t)r;
         }
     }
     for (i = 0; i < tcb->ooo_count && n < most; i++) {
-        if (!(used & (1u << i))) {
+        if (!tcp_sack_picked(pick, n, i)) {
             pick[n++] = i;
         }
     }

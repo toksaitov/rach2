@@ -974,10 +974,11 @@ static struct tcb *conn_of(struct socket *sock)
 /**
  * Check selective acknowledgements: this side's SYN permits them, and with a
  * peer whose SYN did too, an acknowledgement sent while data past a hole is
- * held names that data, the blocks of the segments that came last first, newest
- * first, until the holes are filled; a segment past a table already full is not
- * named; a peer that did not permit them gets none, and a listener's answer
- * permits them only to a SYN that did.
+ * held names that data, the blocks of the segments that came last first,
+ * newest first, until the holes are filled; a hundred holes at a time have a
+ * range each, and a segment past a table already full is not named; a peer
+ * that did not permit them gets none, and a listener's answer permits them
+ * only to a SYN that did.
  */
 static void sack_rows(void)
 {
@@ -1030,13 +1031,15 @@ static void sack_rows(void)
         }
         CHECK("the blocks of the last four segments kept are named, the newest first",
               sacks_are(want, 4));
-        for (k = 5; k < 9; k++) {
+        for (k = 5; k < TCP_OOO_RANGES + 1; k++) {
+            n_segs = 0;
             rx((uint16_t)89, lport, p + 46 + 10 * k, iss + 1, F_ACK, 65535, "abcde", 5);
         }
         for (k = 0; k < 4; k++) {
-            want[2 * k] = p + 116 - 10 * k;
-            want[2 * k + 1] = p + 121 - 10 * k;
+            want[2 * k] = p + 46 + 10 * (uint32_t)(TCP_OOO_RANGES - 1 - k);
+            want[2 * k + 1] = want[2 * k] + 5;
         }
+        CHECK("a hundred holes at a time have a range each", conn_of(&sock)->ooo_count >= 100);
         CHECK("a segment past a full table is not named, the last one kept is",
               conn_of(&sock)->ooo_count == TCP_OOO_RANGES && sacks_are(want, 4));
     }
