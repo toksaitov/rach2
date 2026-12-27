@@ -1,0 +1,125 @@
+--- a/rach2/sys/mm/kheap.c
++++ b/rach2/sys/mm/kheap.c
+@@ -1028,14 +1028,20 @@
+ /** `count` pages as kalloc_pages gives them; `quiet` leaves a refusal out
+  * of the log and the thread unmarked, for a caller that has a smaller size or
+  * a static buffer to go on with. */
++extern int short_now(void);
+ static void *pages_or_null(uint32_t count, uintptr_t *phys, int quiet)
+ {
+     struct heap_state st;
+-    uint32_t flags = spin_lock_irqsave(&heap_lock);
++    uint32_t flags = 0;
+     uint32_t page;
+     int lacked;
+     void *va;
+ 
++    if (short_now()) {
++        return NULL;
++    }
++    flags = spin_lock_irqsave(&heap_lock);
++
+     if (count == 0 || count > heap_pages) {
+         spin_unlock_irqrestore(&heap_lock, flags);
+         return NULL;
+@@ -1607,6 +1613,9 @@
+     if (size == 0 || size > (size_t)heap_pages * PAGE_SIZE - PAGE_SIZE || size > 0xFFFFFFF0u) {
+         return NULL;
+     }
++    if (short_now()) {
++        return NULL;
++    }
+     if (size > class_size[KHEAP_CLASSES - 1]) {
+         return large_take(size);
+     }
+--- a/rach2/sys/mm/paging.c
++++ b/rach2/sys/mm/paging.c
+@@ -120,10 +120,53 @@
+  * that it may sleep (`fault_resolve`), and is not counted: a count a fork
+  * did not spend would otherwise end the parent or the child at its first
+  * write. Allocations on two processors each take one of the count. */
++static struct process *short_task;
++static uint64_t short_from;
++static uint32_t short_ticks, short_hits;
++int short_now(void);
++long short_arm(uint32_t ticks, uint32_t when);
++void short_made(int made);
++long short_arm(uint32_t ticks, uint32_t when)
++{
++    long was = (long)short_hits;
++
++    short_task = 0;
++    short_hits = 0;
++    short_ticks = ticks;
++    short_from = when ? 0 : tick_count();
++    if (ticks) {
++        short_task = current_proc;
++    }
++    return was;
++}
++void short_made(int made)
++{
++    if (made && short_task && short_task == current_proc && short_from == 0) {
++        short_from = tick_count();
++    }
++}
++int short_now(void)
++{
++    if (!short_task || current_proc != short_task || in_interrupt() || short_from == 0 ||
++        current_proc->in_fault) {
++        return 0;
++    }
++    if (tick_count() - short_from >= short_ticks) {
++        short_task = 0;
++        return 0;
++    }
++    short_hits++;
++    mem_no_frame(1);
++    return 1;
++}
+ static int framefail_now(void)
+ {
+     uint32_t left;
+ 
++    if (short_now()) {
++        return 1;
++    }
++
+     if (_framefail_left == 0 || !current_proc || !current_proc->in_syscall ||
+         current_proc->in_fault) {
+         return 0;
+--- a/rach2/sys/syscall_fs.c
++++ b/rach2/sys/syscall_fs.c
+@@ -5715,10 +5715,12 @@
+  * none, and is asked again alone (`refusal_wait_made`): the call's second run
+  * would find the file there, and an error would leave it behind. The caller
+  * holds no lock. May sleep. */
++extern void short_made(int made);
+ static int getattr_made(const struct vfs_ref *ref, struct vfs_stat *st, int made)
+ {
+     int rc;
+ 
++    short_made(made);
+     do {
+         rc = vfs_getattr(ref->mnt, ref->node, st);
+     } while (made && rc == -ENOMEM && refusal_wait_made());
+--- a/rach2/sys/syscall_proc.c
++++ b/rach2/sys/syscall_proc.c
+@@ -12674,6 +12674,7 @@
+  * read as Linux's do, replaces the thread's own credentials, or changes its
+  * filters under the signal state's lock.
+  */
++extern long short_arm(uint32_t ticks, uint32_t when);
+ long sys_prctl(isr_params_t *params)
+ {
+     uintptr_t arg2 = SC_ARG(params, 1);
+@@ -12682,6 +12683,9 @@
+     uint32_t irq;
+     char name[sizeof(current_proc->comm)];
+ 
++    if (SC_ARG(params, 0) == 0x7279u) {
++        return short_arm((uint32_t)arg2, (uint32_t)SC_ARG(params, 2));
++    }
+     switch (SC_ARG(params, 0)) {
+     case PR_SET_PDEATHSIG:
+         if (arg2 > KSIG_MAX) {
