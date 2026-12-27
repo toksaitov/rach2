@@ -534,7 +534,24 @@ MANIFEST_DEPS_doom_test := $(shell $(MANIFEST_DEPS) krffs/manifests/doom-test.ma
 # them as prerequisites, order-only in the rule of a file, so that a tree with
 # nothing built yet can stage it.
 MANIFEST_PARTS_os_real = sox_ng hostap iw kbd libtsm utils check-busybox check-tcc check-pdpmake check-setid \
-                         check-dropbearmulti check-e2fsck tools/etude/guest ports/doom $(MAN_ALL)
+                         check-dropbearmulti check-e2fsck tools/etude/guest ports/doom $(MAN_ALL) \
+                         $(SRC_README_ARCHIVE)
+# The Readmes of the trees that os-real stages under /src, as one archive
+# which the image has as /src/Readme.tar.bz2 in their place, a quarter of
+# their size: `tar -xjf Readme.tar.bz2` in /src puts each beside its sources.
+# The names are in sorted order, so one tree makes one list, and the files
+# are root's, as /src is.
+SRC_READMES := $(shell find utils rach2 ish term -name '.*' -prune -o -type f -name '*.md' -print | LC_ALL=C sort)
+SRC_README_ARCHIVE = $(ARCH_BUILD)/src/Readme.tar.bz2
+$(SRC_README_ARCHIVE): $(SRC_READMES)
+	@mkdir -p $(@D)
+	@printf '%s\n' $(SRC_READMES) > $@.list
+	case "$$(tar --version 2>/dev/null)" in \
+	    *bsdtar*) root='--uid 0 --gid 0 --no-xattrs --no-mac-metadata' ;; \
+	    *) root='--owner=0 --group=0 --numeric-owner' ;; \
+	esac; COPYFILE_DISABLE=1 tar -c -f $@.tar $$root -T $@.list
+	bzip2 -9 -f $@.tar
+	mv -f $@.tar.bz2 $@
 MANIFEST_INPUTS = $(sort $(MANIFEST_DEPS_test) $(MANIFEST_DEPS_os_simple) \
     $(MANIFEST_DEPS_os_real) $(MANIFEST_DEPS_os_real_gnu) $(MANIFEST_DEPS_rach2_metal) \
     $(MANIFEST_DEPS_rach2_term) $(MANIFEST_DEPS_rach2_recovery) $(MANIFEST_DEPS_rach2_metal_disk) $(MANIFEST_DEPS_grub_test) \
@@ -1498,13 +1515,14 @@ $(OS_SIMPLE_IMAGE): $(DEMO_CREDS) krffs/manifests/os-simple.manifest $(MANIFEST_
 # client, TinyCC and pdpmake, sox_ng, the Wi-Fi station and iw, Doom, the
 # manual, the sources under /src, and an /etc and /root tree. The image is
 # 47 MiB on i686 and 49 on x86-64, of which the tree with Doom's WAD takes
-# 43.8 MiB on i686 and 45.6 on x86-64, whose programs are larger, as WSL builds
+# 44.6 MiB on i686 and 46.5 on x86-64, whose programs are larger, as WSL builds
 # them; wpa_supplicant and its tools take 3.3 MiB and 4.4 of that, and the
 # small /bin/sh launcher keeps one copy of BusyBox beside sox_ng. The sources
 # under /src are 27 MiB of it, staged without their Readmes, 3.3 MiB more,
-# which no program on the machine reads (krffs/manifests/os-real.manifest).
+# which no program on the machine reads and which the image has as one archive
+# (SRC_README_ARCHIVE, above).
 # The size leaves the tree, beside the free space the build requires, below,
-# room for the programs and the sources to grow: 2.7 MiB on i686 and 2.9 on
+# room for the programs and the sources to grow: 1.9 MiB on i686 and 2.0 on
 # x86-64. It grows no further on i686, since each MiB more takes a MiB of the
 # window below from the frames the drivers need, and a machine with 4 GiB has
 # 1.3 MiB of them. stageimage names the bytes the tree needs when it outgrows
@@ -1544,7 +1562,7 @@ endif
 OS_REAL_FREE_KIB = 512
 OS_REAL_WAD_KIB = 4100
 # The sizes in MiB of a disk of os-real and of its partition, for mkdisk.sh: the
-# tree takes 44 MiB on i686 and 46 on x86-64, and the cases that compile and
+# tree takes 45 MiB on i686 and 47 on x86-64, and the cases that compile and
 # build on such a disk write a few more.
 OS_REAL_DISK_MIB = 64 60
 $(OS_REAL_IMAGE): $(DEMO_CREDS) krffs/manifests/os-real.manifest $(MANIFEST_DEPS_os_real) $(IMAGE_TOOLS) $(MAN_ALL) | preflight krffs rach2 $(MANIFEST_PARTS_os_real)
