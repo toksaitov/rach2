@@ -268,6 +268,10 @@ static uint64_t fill_during_write;
 static int drop_at = -1, tear_at = -1, tear_bytes;
 /* The one sector whose write fails, or 0, unlike `fail_writes`' every write. */
 static uint64_t fail_lba;
+/* The device that puts every write off, as a loop device does with reclaim's
+   while its file is locked, or NULL; and the writes it was asked for. */
+static block_device_t *later_dev;
+static int later_asked;
 static uint32_t failed_count; /* the sectors of the last write that failed */
 /* Another process's write of the device fails while the next write sleeps. */
 static int failed_during_write;
@@ -409,6 +413,10 @@ static void hook_marks(block_device_t *d)
  */
 static int fake_write(block_device_t *d, uint64_t lba, uint32_t count, const void *buf)
 {
+    if (d == later_dev) {
+        later_asked++;
+        return -11;
+    }
     if (fail_writes || (fail_lba && lba == fail_lba)) {
         failed_count = count;
         return -5;
@@ -1640,6 +1648,59 @@ static void pointer_wait_rows(void)
           "an owned mark makes a pointer block a leaf again");
     bcache_sync(&vast);
     bcache_invalidate(&vast);
+}
+
+static int wants; /* the calls that asked the flusher for every dirty buffer */
+
+/** Count a call that asks the flusher for every dirty buffer. */
+static void count_want(void)
+{
+    wants++;
+}
+
+/**
+ * Check a shrink's writes to a device that puts them off (`put_off`). The first
+ * answer has it pass over the rest of the device's buffers, which stay dirty
+ * with no failure recorded, and write another device's behind them; the flusher
+ * is asked for the rest. The same answer to a sync is a failure, since only
+ * reclaim may be put off. Once the device takes writes the bytes reach it.
+ */
+static void put_off_rows(void)
+{
+    uint32_t written = 0;
+    int was = wants;
+
+    bcache_invalidate(&vast);
+    bcache_invalidate(&wide);
+    dirty_for(&vast, 21, 0, 0);
+    dirty_for(&vast, 25, 0, 0);
+    dirty_for(&vast, 29, 0, BCACHE_ORDER_FIRST);
+    dirty_for(&vast, 33, 0, BCACHE_ORDER_AFTER);
+    dirty_for(&wide, 5, 0, 0);
+    dirty_for(&wide, 9, 0, 0);
+    bcache_set_flusher(NULL, count_want);
+    later_dev = &vast;
+    later_asked = 0;
+    writes_made = 0;
+    bcache_shrink(BCACHE_BUFFERS, 1, &written);
+    check(later_asked == 1 && written == 2 && writes_made == 2 && writes_lba[0] == 5 * 8 &&
+              writes_lba[1] == 9 * 8,
+          "a shrink whose write is put off goes on to another device's buffers");
+    check(dirty_now(&vast, 21) && dirty_now(&vast, 25) && dirty_now(&vast, 29) &&
+              dirty_now(&vast, 33) && !(vast.flags & BLOCK_WRITE_FAILED),
+          "and leaves the device's dirty, with no failure recorded");
+    check(wants == was + 1 && current_proc->device_try == 0,
+          "and asks the flusher for them, once, with the mark of its writes gone");
+    check(bcache_sync(&vast) == -11 && (vast.flags & BLOCK_WRITE_FAILED),
+          "the same answer to a sync is a failure");
+    later_dev = 0;
+    bcache_set_flusher(NULL, NULL);
+    check(bcache_sync(&vast) == 0 && !dirty_now(&vast, 21) && !dirty_now(&vast, 33) &&
+              image_vast[21 * 4096] == 0xC0 && image_vast[33 * 4096] == 0xC0,
+          "and once the device takes writes, every buffer reaches it");
+    vast.flags &= ~BLOCK_WRITE_FAILED;
+    bcache_invalidate(&vast);
+    bcache_invalidate(&wide);
 }
 
 /**
@@ -2956,14 +3017,6 @@ static void batch_rows(void)
     bcache_set_limit(BCACHE_BUFFERS);
 }
 
-static int wants; /* the calls that asked the flusher for every dirty buffer */
-
-/** Count a call that asks the flusher for every dirty buffer. */
-static void count_want(void)
-{
-    wants++;
-}
-
 /**
  * The rows of reclaim's word to the flusher: 32 dirty buffers met one after
  * another ask it once to write them all, whichever batches met them, and a
@@ -3027,6 +3080,7 @@ static void writeback_rows(void)
     pointer_order_rows();
     written_read_rows();
     pointer_wait_rows();
+    put_off_rows();
     reserve_rows();
     batch_rows();
     stuck_rows();
