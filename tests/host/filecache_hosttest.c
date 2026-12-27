@@ -222,6 +222,25 @@ uint32_t mem_reclaim(void)
     return 0;
 }
 
+/* The frames a reader last wanted room for, and those that such a reclaim has
+ * to give back, the last first. */
+static uint32_t room_wanted, room_count;
+static uintptr_t *room_frames;
+
+/** Give frames of `room_frames` back until `frames` are free above the min
+ * watermark. */
+uint32_t mem_reclaim_ahead(uint32_t frames)
+{
+    uint32_t got = 0;
+
+    room_wanted = frames;
+    while (room_count && frame_free_count() < mem_wmark_min() + frames) {
+        free_frame(room_frames[--room_count]);
+        got++;
+    }
+    return got;
+}
+
 /* How often a group at its limit makes room for a refused page yet. */
 static int limit_rooms;
 
@@ -1133,6 +1152,34 @@ static uint32_t long_ahead(const struct fd_entry *e)
     return filecache_pages() - before;
 }
 
+/** The long window of `e` with memory short: how far it reads and where its
+ * mark goes, with no reclaim for it and with one that makes its room. */
+static void row_long_window_short(const struct fd_entry *e)
+{
+    uintptr_t held[FRAMES];
+    uint32_t n = 0;
+
+    while (frame_free_count() > mem_wmark_min() + 40u) {
+        held[n++] = alloc_user_frame();
+    }
+    check(long_ahead(e) == 41 && frame_free_count() == mem_wmark_min() - 1u,
+          "with memory short it ends where the free frames come to the min watermark");
+    check(!filecache_marked(e, 30) && filecache_marked(e, 31),
+          "and a mark past that end moves to the last quarter of what is read");
+    filecache_forget(&mount, &long_file);
+    room_frames = held;
+    room_count = n;
+    check(long_ahead(e) == LONG_PAGES - 1u && room_wanted == LONG_PAGES && room_count < n &&
+              filecache_marked(e, 60),
+          "it is whole, its mark in place, where reclaim makes the room it asks for");
+    n = room_count;
+    room_count = 0;
+    filecache_forget(&mount, &long_file);
+    while (n) {
+        free_frame(held[--n]);
+    }
+}
+
 /** A window of more than 32 pages: its reads, what it takes when the heap or
  * the frames are short, and how long the disk and the memory let it be. */
 static void row_long_window(void)
@@ -1141,8 +1188,7 @@ static void row_long_window(void)
     static struct fd_entry e;
     static struct block_device disk;
     struct filecache_window look = {30, 40, FILECACHE_NO_MARK, {0}};
-    uint32_t frames = (uint32_t)frame_free_count(), n = 0, i, all = 1;
-    uintptr_t held[FRAMES];
+    uint32_t frames = (uint32_t)frame_free_count(), i, all = 1;
 
     ofd.vmnt = &mount;
     ofd.vnode = &long_file;
@@ -1171,15 +1217,7 @@ static void row_long_window(void)
     check(all, "each of which ends its own pages");
     filecache_forget(&mount, &long_file);
 
-    while (frame_free_count() > mem_wmark_min() + 40u) {
-        held[n++] = alloc_user_frame();
-    }
-    check(long_ahead(&e) == 41 && frame_free_count() == mem_wmark_min() - 1u,
-          "with memory short it ends where the free frames come to the min watermark");
-    filecache_forget(&mount, &long_file);
-    while (n) {
-        free_frame(held[--n]);
-    }
+    row_long_window_short(&e);
 
     check(filecache_window_pages(&e) == 32, "a mount of no disk has windows of 32 pages");
     mount.dev = &disk;
