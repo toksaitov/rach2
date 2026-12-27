@@ -238,13 +238,16 @@ static int32_t show_device(void *obj, int arg, char *buf, uint32_t cap)
 }
 
 /** The alternate setting interface `k` of the entry `u`'s device is on
- * now, or the one it was published with when the device has gone. */
+ * now, or the one it was published with when the device has gone; -ENOMEM. */
 static int alternate_now(const struct usb_entry *u, int k)
 {
     struct usb_sys_device *now = (struct usb_sys_device *)kmalloc(sizeof(*now));
     int alternate = u->dev.interface[k].alternate, i;
 
-    if (now && usb_core_sys_device(u->index, now) == 0 && now->generation == u->dev.generation) {
+    if (!now) {
+        return -ENOMEM;
+    }
+    if (usb_core_sys_device(u->index, now) == 0 && now->generation == u->dev.generation) {
         for (i = 0; i < now->interfaces; i++) {
             if (now->interface[i].number == u->dev.interface[k].number) {
                 alternate = now->interface[i].alternate;
@@ -272,6 +275,9 @@ static int32_t show_iface(void *obj, int arg, char *buf, uint32_t cap)
     case IF_ALTERNATE: {
         int alternate = alternate_now(u, k);
 
+        if (alternate < 0) {
+            return alternate;
+        }
         emit_str(&e, alternate < 10 ? " " : "");
         emit_num(&e, (uint32_t)alternate, 10, 1);
         break;
@@ -564,7 +570,7 @@ static void device_publish(int index, const struct usb_sys_device *dev)
     if (key < 0) {
         return;
     }
-    u = (struct usb_entry *)kzalloc(sizeof(*u));
+    u = (struct usb_entry *)sysfs_memory(sizeof(*u));
     if (!u) {
         klog(KLOG_WARN, "usb", "sysfs: device %d: refused: no memory", index);
         return;
@@ -609,7 +615,7 @@ uint32_t usb_sysfs_changes(void)
 
 void usb_sysfs_sync(void)
 {
-    struct usb_sys_device *dev = (struct usb_sys_device *)kmalloc(sizeof(*dev));
+    struct usb_sys_device *dev = (struct usb_sys_device *)sysfs_memory(sizeof(*dev));
     int i, running;
 
     if (!dev) {

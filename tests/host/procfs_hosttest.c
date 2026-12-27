@@ -26,6 +26,7 @@
  * host-deps: rach2/sys/fs/dpath.c
  * host-deps: tests/host/compat/kirq_none.c
  * host-deps: tests/host/compat/mutex_none.c
+ * host-deps: tests/host/compat/work_wait_none.c
  * host-deps: tests/host/compat/walkseq_host.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/lib/kstd.c

@@ -681,7 +681,8 @@ static void fixed_unmake(struct fixed_dev *f)
     sysfs_anchor_release(f->node, f->key);
 }
 
-/** Make room for one more record in `fixed`: 0, or -ENOMEM. */
+/** Make room for one more record in `fixed`: 0, or -ENOMEM
+ * (`sysfs_memory`). */
 static int fixed_grow(void)
 {
     struct fixed_dev *more;
@@ -690,7 +691,7 @@ static int fixed_grow(void)
     if (fixed_count < fixed_cap) {
         return 0;
     }
-    more = (struct fixed_dev *)kmalloc((size_t)cap * sizeof(*more));
+    more = (struct fixed_dev *)sysfs_memory((size_t)cap * sizeof(*more));
     if (!more) {
         return -ENOMEM;
     }

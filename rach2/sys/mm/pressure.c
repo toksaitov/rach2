@@ -4104,6 +4104,9 @@ int mem_work_wait(uint64_t *since)
 {
     int kernel = proc_is_kthread(current_proc);
 
+    if (!kirq_enabled() || in_interrupt()) {
+        return 0;
+    }
     if (!kernel && mem_call_wait(since)) {
         return 1;
     }

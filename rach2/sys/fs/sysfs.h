@@ -7,6 +7,7 @@
 #ifndef _SYSFS_H_
 #define _SYSFS_H_
 
+#include "../lib/kdef.h"
 #include "../lib/kint.h"
 
 /*
@@ -86,6 +87,16 @@ int sysfs_add_dir(int parent, const char *name);
  * call or by another at the same time: its handle, or -errno as
  * `sysfs_add_dir`; a `parent` that is an error is returned. */
 int sysfs_dir_at(int parent, const char *name);
+
+/**
+ * `size` zeroed bytes from the heap for an entry, a uevent or the record of the
+ * device behind them, or NULL. A device comes or goes once and nobody tells of
+ * it again, so a request that is refused memory waits for reclaim here, in any
+ * thread, for four seconds at most (`refusal_wait_work`), as Linux's allocator
+ * does under device_add. The marks of the caller's call stay as they were. May
+ * sleep.
+ */
+void *sysfs_memory(size_t size);
 
 /* The bits of `mode` in `struct sysfs_attr` above the permission bits: a
  * removal does not wait for a call of its `show`, or of its `store`, as said

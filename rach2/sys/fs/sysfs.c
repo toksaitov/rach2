@@ -11,6 +11,7 @@
 #include "../mm/kheap.h"
 #include "../network/socket/netlink.h"
 #include "../proc/mutex.h"
+#include "../proc/refusal.h"
 #include "../proc/wait_queue.h"
 #include "synthfs.h"
 #include "walkseq.h"
@@ -140,6 +141,21 @@ static int is_dir(const struct sysfs_node *n)
     return n && (n->kind == SYSFS_NODE_DIR || n->kind == SYSFS_NODE_ANCHOR);
 }
 
+void *sysfs_memory(size_t size)
+{
+    struct call_marks was;
+    uint64_t since = 0;
+    void *p;
+
+    call_marks_keep(&was);
+    do {
+        refusals_forget();
+        p = kzalloc(size);
+    } while (!p && refusal_wait_work(&since));
+    call_marks_put(&was);
+    return p;
+}
+
 /** Double the table, from SLOTS_FIRST up to SYSFS_NODES_MAX slots, keeping
  * every slot and generation: 0, also when another call grew it meanwhile, or
  * -ENOSPC at the most, or -ENOMEM. It takes `table_lock` itself, once it has
@@ -153,8 +169,8 @@ static int grow(void)
     if (more > SYSFS_NODES_MAX) {
         return -ENOSPC;
     }
-    n = kzalloc((size_t)more * sizeof(*n));
-    g = kzalloc((size_t)more * sizeof(*g));
+    n = sysfs_memory((size_t)more * sizeof(*n));
+    g = n ? sysfs_memory((size_t)more * sizeof(*g)) : NULL;
     if (!n || !g) {
         kfree(n);
         kfree(g);
@@ -280,7 +296,7 @@ int sysfs_anchor(int node, int key)
     if (h > 0) {
         return h;
     }
-    n = kzalloc(sizeof(*n));
+    n = sysfs_memory(sizeof(*n));
     if (!n) {
         return -ENOMEM;
     }
@@ -336,7 +352,7 @@ static int new_node(const char *name, int kind, struct sysfs_node **out)
     if (len == 0 || len >= SYSFS_NAME_MAX) {
         return len == 0 ? -EINVAL : -ENAMETOOLONG;
     }
-    n = kzalloc(sizeof(*n));
+    n = sysfs_memory(sizeof(*n));
     if (!n) {
         return -ENOMEM;
     }
@@ -1198,7 +1214,7 @@ int32_t sysfs_uevent_path(const char *path, const char *subsystem, const char *a
 
     path += 4; /* "/sys" */
     head = (uint32_t)k_strlen(action) + 1 + (uint32_t)k_strlen(path) + 1;
-    m.buf = kmalloc(head + UEVENT_MAX);
+    m.buf = sysfs_memory(head + UEVENT_MAX);
     if (!m.buf) {
         return -ENOMEM;
     }
@@ -1249,7 +1265,7 @@ int32_t sysfs_uevent(int dir, const char *action, const char *env)
     if (sysfs_node_kind(dir) != SYSFS_NODE_DIR && sysfs_node_kind(dir) != SYSFS_NODE_ANCHOR) {
         return -ENOENT;
     }
-    vars = kmalloc(UEVENT_MAX);
+    vars = sysfs_memory(UEVENT_MAX);
     if (!vars) {
         return -ENOMEM;
     }
