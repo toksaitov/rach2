@@ -315,8 +315,10 @@ or
 .Dv MAP_LOCKED ,
 as on Linux: then the call backs every page before it returns, those of a
 private writable mapping each with a frame of its own, as a write would,
-and the others as a read would, and stops at the first page no memory can
-be had for, leaving the rest to their first touch.
+and the others as a read would.
+A page that finds no memory waits as one of
+.Fn mlock
+does, below, and one left out after that wait comes in at its first touch.
 A device object's pages are always mapped at their first touch.
 .Pp
 The kernel counts committed memory as Linux does, in the
@@ -874,11 +876,13 @@ first touch.
 .Dv MAP_LOCKED
 locks a new mapping as
 .Fn mlock
-would, but waits for no memory and leaves out what finds none, as
-.Dv MAP_POPULATE
-and a new mapping under
+would.
+A mapping made with it or with
+.Dv MAP_POPULATE ,
+the growth of a locked mapping, and under
 .Dv MCL_FUTURE
-do.
+a new mapping and the growth of the heap, wait for a page in the same way
+and succeed without the pages for which the wait was in vain.
 The bytes locked are VmLck of
 .Pa /proc/PID/status
 and the Locked line of each locked region in

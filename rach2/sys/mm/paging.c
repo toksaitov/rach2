@@ -3160,7 +3160,10 @@ static int bring_end(const struct call_marks *was, int rc)
  * made dirty for nothing. A region with no access, device memory or
  * memfd_secret's is passed over, as Linux's populate passes over a VM_IO
  * region and one its get_user_pages refuses, and a guard page stops the
- * populate with -EFAULT, as Linux's get_user_pages fails on one. Each
+ * populate with -EFAULT, as Linux's get_user_pages fails on one. A pending
+ * SIGKILL stops it with -EINTR, as Linux's get_user_pages looks for a fatal
+ * signal before each page: a victim of the OOM killer, whom the reserve refuses
+ * nothing, would otherwise fill the rest of its mapping from it. Each
  * page brought in counts as a fault (`fault_count`), as Linux counts its
  * populate's. The regions' lock is taken to read, as Linux's __mm_populate
  * takes it after the change that asked for the pages has let it go
@@ -3190,6 +3193,10 @@ int vm_populate(uintptr_t start, uintptr_t end, uintptr_t *at)
             rc = -EFAULT;
             break;
         }
+        if (access_sigkill()) {
+            rc = -EINTR;
+            break;
+        }
         write = (vma->prot & VM_PROT_WRITE) && vma->type != VM_SHARED;
         bring_begin(&was);
         rc = bring_end(&was, vm_resolve(page, write) ? 0 : -EIO);
@@ -3198,9 +3205,7 @@ int vm_populate(uintptr_t start, uintptr_t end, uintptr_t *at)
         }
     }
     mmap_unlock(mm);
-    if (at) {
-        *at = page;
-    }
+    *at = page;
     return rc;
 }
 

@@ -1798,7 +1798,7 @@ static void killed_access_rows(void)
  * leave the mark by which the call waits and runs again, that of a page
  * (CALL_PAGE), or of a frame when the refusal marked nothing. An address of no
  * region is -EIO, whatever an earlier request was refused, and leaves that
- * one's marks.
+ * one's marks. A populate ends at a pending SIGKILL.
  */
 static void refused_page_rows(void)
 {
@@ -1857,6 +1857,10 @@ static void refused_page_rows(void)
     check(vm_populate(vma.end, vma.end + PAGE_SIZE, &at) == 0 && at == vma.end + PAGE_SIZE &&
               caller.call_refused == 0,
           "and passes over what no region maps");
+    group.pending = KSIG_BIT(SIGKILL);
+    check(vm_populate(addr, vma.end, &at) == -EINTR && at == addr && caller.call_refused == 0,
+          "and asks for no page once a SIGKILL is pending");
+    group.pending = 0;
 
     ran_out_mark = 0;
     cpu_table[0].current = was;

@@ -8696,6 +8696,83 @@ static int mlock_allowed(void)
     return current_proc->rlim[RLIM_MEMLOCK].cur != 0 || proc_capable(current_proc, CAP_IPC_LOCK);
 }
 
+/* What `populate_wait` does besides bringing in the pages of locked regions. */
+#define POPULATE_ALL  1u /* bring in those of regions that are not locked too */
+#define POPULATE_PAST 2u /* go on past a region that failed */
+
+/**
+ * Bring in the pages of the regions of [start, end) that are locked, or with
+ * POPULATE_ALL of all, but for those locked on fault, as Linux's
+ * populate_vma_page_range passes over VM_LOCKONFAULT. It goes region by region,
+ * so that a lock over a large reservation walks only what is mapped, as Linux's
+ * __mm_populate. A region of memfd_secret fails, since Linux's get_user_pages
+ * refuses one with EFAULT. The first failure ends the walk, the regions before
+ * it brought in, or with POPULATE_PAST the walk goes on past each, as Linux's
+ * mm_populate does for mmap, brk, mremap and mlockall.
+ *
+ * A page refused memory is asked for again once reclaim has had a turn
+ * (`refusal_wait`), as Linux's allocator reclaims before the populate fails,
+ * for four seconds at most in which no page came in. The wait is here, with no
+ * lock held, and not where the call returns, since the pages that came in stay
+ * and all callers but mlock drop the error. Once it was in vain the walk waits
+ * for no other, and a page left out comes at its first touch. The caller holds
+ * no lock. 0, or the first failure: -ENOMEM for memory, -EFAULT at a region of
+ * memfd_secret or a guard page, -EINTR once a SIGKILL is pending, which ends
+ * every walk, or -EIO (`vm_populate`).
+ */
+static int populate_wait(uintptr_t start, uintptr_t end, uint32_t how)
+{
+    struct mm *mm = current_proc->mm;
+    uintptr_t at = start, refused = end;
+    uint64_t since = 0;
+    int rc = 0, vain = 0;
+
+    while (at < end) {
+        const vma_t *r;
+        uintptr_t stop, stopped;
+        uint32_t prot;
+        int got = 0;
+
+        mmap_read_lock(mm);
+        r = vm_lower(&mm->vm, at);
+        if (!r || r->start >= end) {
+            mmap_unlock(mm);
+            break;
+        }
+        if (r->start > at) {
+            at = r->start;
+        }
+        stop = r->end < end ? r->end : end;
+        stopped = at;
+        prot = r->prot;
+        mmap_unlock(mm);
+        if (prot & VM_PROT_LOCKONFAULT) {
+            got = 0;
+        } else if (prot & VM_PROT_SECRET) {
+            got = -EFAULT;
+        } else if ((how & POPULATE_ALL) || (prot & VM_PROT_LOCKED)) {
+            got = vm_populate(at, stop, &stopped);
+        }
+        if (got == -ENOMEM && !vain && current_proc->call_refused) {
+            at = stopped;
+            if (at != refused) {
+                refused = at;
+                since = 0;
+            }
+            vain = !refusal_wait(&since);
+            continue;
+        }
+        if (got != 0 && rc == 0) {
+            rc = got;
+        }
+        if (got == -EINTR || (got != 0 && !(how & POPULATE_PAST))) {
+            break;
+        }
+        at = stop;
+    }
+    return rc;
+}
+
 /**
  * The change of `sys_brk` to the break `req` of the regions `vm`, under
  * the regions' lock held to write: the break the call returns, with
@@ -8767,7 +8844,7 @@ static long brk_change(vm_space_t *vm, uintptr_t req, uintptr_t *old_top_out,
  * shrinking removes the range above the new top and frees its pages. Under
  * mlockall(MCL_FUTURE) the growth is locked and counts against RLIMIT_MEMLOCK,
  * past which the break stays, and its pages are brought in unless MCL_ONFAULT
- * was given, as on Linux.
+ * was given, with a wait for memory (`populate_wait`), as on Linux.
  */
 long sys_brk(isr_params_t *params)
 {
@@ -8789,7 +8866,7 @@ long sys_brk(isr_params_t *params)
         regions_end(mm);
     } while (rc != (long)req && refusal_wait(&since));
     if (populate) {
-        (void)vm_populate(old_top, new_top, NULL);
+        (void)populate_wait(old_top, new_top, POPULATE_PAST);
     }
     return rc;
 }
@@ -9516,7 +9593,7 @@ static uint32_t mmap_charge(uint32_t flags, const struct map_source *src)
  * whatever the range held. Pages are backed on first touch: zeroed, read from
  * the file, or the shared page itself; with MAP_POPULATE, unless
  * MAP_NONBLOCK is given too, or with MAP_LOCKED, they are backed before the
- * call returns, as far as memory allows (`vm_populate`); a device's pages
+ * call returns, waiting for memory (`populate_wait`); a device's pages
  * are always backed on first touch.
  *
  * A mapping with PROT_EXEC alone takes the execute-only protection key, which
@@ -9594,7 +9671,7 @@ long ksys_mmap_pgoff(uintptr_t addr, uintptr_t length, uint32_t prot, uint32_t f
     if ((unsigned long)base < (unsigned long)-4095L &&
         ((locks & VM_PROT_LOCKS) == VM_PROT_LOCKED ||
          (flags & (MAP_POPULATE | MAP_NONBLOCK)) == MAP_POPULATE)) {
-        (void)vm_populate((uintptr_t)base, (uintptr_t)base + len, NULL);
+        (void)populate_wait((uintptr_t)base, (uintptr_t)base + len, POPULATE_ALL | POPULATE_PAST);
     }
     return base;
 }
@@ -10234,7 +10311,8 @@ static long mremap_locked(isr_params_t *params, vm_space_t *vm, int *populate)
  * is; ENOMEM when it cannot grow in place and may not move, when no range is
  * free, or past RLIMIT_AS; EAGAIN when the growth of a locked mapping would
  * take the locked pages past RLIMIT_MEMLOCK. The growth of a locked mapping is
- * locked and brought in, unless it was locked on fault, as on Linux.
+ * locked and brought in, with a wait for memory (`populate_wait`), unless it
+ * was locked on fault, as on Linux.
  * MREMAP_DONTUNMAP is not implemented, and is EINVAL.
  */
 long sys_mremap(isr_params_t *params)
@@ -10252,7 +10330,7 @@ long sys_mremap(isr_params_t *params)
     rc = mremap_locked(params, &mm->vm, &populate);
     regions_end(mm);
     if (populate && (unsigned long)rc < (unsigned long)-4095L) {
-        (void)vm_populate((uintptr_t)rc + old_len, (uintptr_t)rc + new_len, NULL);
+        (void)populate_wait((uintptr_t)rc + old_len, (uintptr_t)rc + new_len, POPULATE_PAST);
     }
     return rc;
 }
@@ -11915,74 +11993,6 @@ static int32_t lock_range(uintptr_t addr, uintptr_t len, uintptr_t *start, uintp
     return *end < *start ? -EINVAL : 0;
 }
 
-/**
- * Bring in the pages of the regions of [start, end) that are locked and not
- * on fault, region by region, so that a lock over a large reservation walks
- * only what is mapped, as Linux's __mm_populate after a lock. A region of
- * memfd_secret not locked on fault fails, since Linux's get_user_pages
- * refuses one with EFAULT. With `go_on` 0, the first failure ends the walk,
- * the regions before it brought in; otherwise the walk goes on past each,
- * as mm_populate does for mlockall.
- *
- * A page refused memory is asked for again once reclaim has had a turn
- * (`refusal_wait`), as Linux's allocator reclaims before the lock fails, for
- * four seconds at most in which no page came in. The wait is here, with no lock
- * held, and not where the call returns, since the pages that came in stay and
- * mlockall drops the error. Once it was in vain the walk waits for no other.
- * 0, or the first failure: -ENOMEM for memory, -EFAULT at a region of
- * memfd_secret or a guard page, or -EIO (`vm_populate`).
- */
-static int lock_populate(uintptr_t start, uintptr_t end, int go_on)
-{
-    struct mm *mm = current_proc->mm;
-    uintptr_t at = start, refused = end;
-    uint64_t since = 0;
-    int rc = 0, vain = 0;
-
-    while (at < end) {
-        const vma_t *r;
-        uintptr_t stop, stopped;
-        uint32_t prot;
-        int got = 0;
-
-        mmap_read_lock(mm);
-        r = vm_lower(&mm->vm, at);
-        if (!r || r->start >= end) {
-            mmap_unlock(mm);
-            break;
-        }
-        if (r->start > at) {
-            at = r->start;
-        }
-        stop = r->end < end ? r->end : end;
-        stopped = at;
-        prot = r->prot;
-        mmap_unlock(mm);
-        if ((prot & VM_PROT_SECRET) && !(prot & VM_PROT_LOCKONFAULT)) {
-            got = -EFAULT;
-        } else if ((prot & VM_PROT_LOCKS) == VM_PROT_LOCKED) {
-            got = vm_populate(at, stop, &stopped);
-        }
-        if (got == -ENOMEM && !vain && current_proc->call_refused) {
-            at = stopped;
-            if (at != refused) {
-                refused = at;
-                since = 0;
-            }
-            vain = !refusal_wait(&since);
-            continue;
-        }
-        if (got != 0 && rc == 0) {
-            rc = got;
-        }
-        if (got != 0 && !go_on) {
-            break;
-        }
-        at = stop;
-    }
-    return rc;
-}
-
 /** The change of `do_mlock` in the regions `vm`, under their lock held to
  * write: 0 or -errno, with the range, page-aligned, in `*start` and
  * `*end`. */
@@ -12018,7 +12028,7 @@ static int32_t mlock_change(vm_space_t *vm, uintptr_t addr, uintptr_t len, uint3
  * privilege whose RLIMIT_MEMLOCK is 0, and ENOMEM when the pages the range
  * would add to those already locked pass it; the pages are then brought in
  * unless locked on fault, and EAGAIN tells that memory ran out first, with
- * the range locked, after a wait for reclaim (`lock_populate`). -ENOMEM for
+ * the range locked, after a wait for reclaim (`populate_wait`). -ENOMEM for
  * a gap, when a split has no room, or, with the rest of the range locked, for
  * a region of memfd_secret, which is left unlocked and uncounted: Linux's
  * mlock_fixup passes such a region over and its populate then fails on it, and
@@ -12045,7 +12055,7 @@ static long do_mlock(uintptr_t addr, uintptr_t len, uint32_t bits)
     if (rc != 0 || start == end || !bits) {
         return rc;
     }
-    rc = lock_populate(start, end, 0);
+    rc = populate_wait(start, end, 0);
     return rc == -EFAULT ? -ENOMEM : rc != 0 ? -EAGAIN : 0;
 }
 
@@ -12089,7 +12099,7 @@ long sys_mlock2(isr_params_t *params)
  * when the whole address space is larger than the limit, as Linux compares
  * total_vm. A flag set replaces the last: MCL_FUTURE given and then left
  * out stops locking new regions. MCL_CURRENT brings the pages in unless
- * MCL_ONFAULT is given, waiting for memory (`lock_populate`), and succeeds
+ * MCL_ONFAULT is given, waiting for memory (`populate_wait`), and succeeds
  * though a page could not be had, as Linux's does.
  */
 long sys_mlockall(isr_params_t *params)
@@ -12122,7 +12132,7 @@ long sys_mlockall(isr_params_t *params)
     }
     mmap_unlock(mm);
     if ((flags & 1u) && !(flags & 4u)) {
-        (void)lock_populate(USER_ADDR_MIN, USER_ADDR_MAX, 1);
+        (void)populate_wait(USER_ADDR_MIN, USER_ADDR_MAX, POPULATE_PAST);
     }
     return 0;
 }
