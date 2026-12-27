@@ -221,7 +221,7 @@ static void tcp_send_flags(struct tcb *tcb, uint8_t flags);
 static int tcp_output(struct tcb *tcb);
 static int tcp_resend(struct tcb *tcb, uint32_t seq, uint32_t most);
 static int tcp_recover_send(struct tcb *tcb);
-static void tcp_ack_grow(struct tcb *tcb);
+static void tcp_ack_grow(struct tcb *tcb, uint32_t acked);
 static void tcp_pump(struct tcb *tcb);
 static void tcp_giveup(struct tcb *tcb);
 static void tcp_close_error(struct tcb *tcb, uint32_t error);
@@ -4929,7 +4929,7 @@ static void tcp_take_ack(struct tcb *tcb, uint32_t ack_num, uint32_t window)
 {
     uint32_t acked = ack_num - tcb->snd_una;
     uint32_t queued = tcb->send_tail - tcb->send_ack;
-    int was_fast = tcb->recovering == TCP_RECOVER_FAST;
+    int was_fast = tcb->recovering == TCP_RECOVER_FAST, was_lost = tcb->recovering != 0;
 
     if (tcb->rtt_start != 0 && (int32_t)(ack_num - tcb->rtt_seq) >= 0) {
         tcp_rtt_ticks(tcb, TCP_NOW() - (tcb->rtt_start - 1));
@@ -4963,7 +4963,7 @@ static void tcp_take_ack(struct tcb *tcb, uint32_t ack_num, uint32_t window)
             net_mib.tcp_fast_retrans += n > 0;
         }
     } else {
-        tcp_ack_grow(tcb);
+        tcp_ack_grow(tcb, was_lost && acked > tcb->snd_mss ? tcb->snd_mss : acked);
     }
 
     if (tcb->snd_una == tcb->snd_nxt) {
@@ -4981,21 +4981,26 @@ static void tcp_take_ack(struct tcb *tcb, uint32_t ack_num, uint32_t window)
 }
 
 /**
- * Grow the congestion window for an acknowledgement of new data (RFC
- * 5681): a segment per acknowledgement in slow start, up to the threshold,
- * and a segment per window after it.
+ * Grow the congestion window for an acknowledgement of `acked` bytes of new
+ * data: by those bytes in slow start, up to the threshold, and by a segment for
+ * each window of them after it, as Linux's tcp_slow_start and
+ * tcp_cong_avoid_ai count what is acknowledged and not the acknowledgements, of
+ * which a peer that joins the segments it receives sends one for many. After a
+ * timeout the caller counts no more than a segment, since such an
+ * acknowledgement may cover data that arrived before the loss (RFC 3465,
+ * section 2.3).
  */
-static void tcp_ack_grow(struct tcb *tcb)
+static void tcp_ack_grow(struct tcb *tcb, uint32_t acked)
 {
     if (tcb->cwnd < tcb->ssthresh) {
-        tcb->cwnd += tcb->snd_mss;
-        if (tcb->cwnd > tcb->ssthresh)
-            tcb->cwnd = tcb->ssthresh;
+        uint32_t room = tcb->ssthresh - tcb->cwnd;
+
+        tcb->cwnd += acked < room ? acked : room;
     } else {
-        uint32_t inc = (uint32_t)tcb->snd_mss * tcb->snd_mss / tcb->cwnd;
-        if (inc == 0)
-            inc = 1;
-        tcb->cwnd += inc;
+        uint32_t segs = tcb->cwnd / tcb->snd_mss;
+        uint32_t inc = acked / (segs ? segs : 1u);
+
+        tcb->cwnd += inc ? inc : 1u;
     }
 }
 
