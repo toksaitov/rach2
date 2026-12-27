@@ -803,6 +803,19 @@ int jbd2_data_add(struct jbd2_handle *h, uint64_t file, uint64_t first, uint64_t
     return rc;
 }
 
+int jbd2_data_due(struct jbd2 *j, uint64_t file, uint32_t *tid)
+{
+    uint32_t flags = spin_lock_irqsave(&j->lock);
+    struct jbd2_tx *tx = j->committing;
+    int due = tx && tx->state <= JBD2_TX_DATA && data_find(tx, file) != 0;
+
+    if (due) {
+        *tid = tx->tid;
+    }
+    spin_unlock_irqrestore(&j->lock, flags);
+    return due;
+}
+
 /** Give back the ranges of `tx`. */
 static void data_free(struct jbd2_tx *tx)
 {
@@ -844,6 +857,7 @@ struct jbd2_tx *jbd2_tx_close(struct jbd2 *j)
         return 0;
     }
     (void)wq_wait_event_nointr(&j->handles_wq, tx_quiet, tx);
+    tx->closed_at = bcache_marks();
     flags = spin_lock_irqsave(&j->lock);
     tx->state = JBD2_TX_DATA;
     j->running = 0;

@@ -1075,10 +1075,18 @@ uint32_t bcache_journal_share(void)
     return share;
 }
 
+/** The cache's count of marks, another at each look. */
+uint64_t bcache_marks(void)
+{
+    static uint64_t marks;
+
+    return ++marks;
+}
+
 /* ---- what the journal asks of the file system ---- */
 
 /** The data of file `file`, which is block `file` of the region. */
-static int ops_data(void *arg, uint64_t file, uint64_t first, uint64_t last)
+static int ops_data(void *arg, uint64_t file, uint64_t first, uint64_t last, uint64_t upto)
 {
     struct vol *v = arg;
     uint32_t at, n = buffer_of(v, (uint32_t)file, &at);
@@ -1086,6 +1094,7 @@ static int ops_data(void *arg, uint64_t file, uint64_t first, uint64_t last)
     int rc;
 
     CHECK(first == 0 && last == v->size - 1, "a range that no file asked for");
+    CHECK(upto != 0 && upto == v->j->committing->closed_at, "data up to another mark");
     b = bcache_get(&v->dev, v->first / (BCACHE_BLOCK_BYTES / v->size) + n);
     rc = bcache_write_unflushed(b);
     bcache_release(b);

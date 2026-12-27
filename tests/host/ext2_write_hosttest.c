@@ -612,7 +612,7 @@ static void commit_finish(void)
     int k;
 
     for (k = 0; k < closed.nfiles && !journal.error; k++) {
-        int rc = ext2_commit_data(em, closed.file[k], 0, ~(uint64_t)0);
+        int rc = ext2_commit_data(em, closed.file[k], 0, ~(uint64_t)0, ~(uint64_t)0);
 
         check(rc == 0, "the data of a commit: %d", rc);
     }
@@ -870,6 +870,13 @@ int ext2_tx_data(struct ext2_mount *m, const struct ext2_node *n, uint64_t from,
     return 0;
 }
 
+/** Drop nothing: a removed file's data goes to the disk like any other. */
+void ext2_tx_data_drop(struct ext2_mount *m, const struct ext2_node *n)
+{
+    (void)m;
+    (void)n;
+}
+
 void ext2_tx_note(struct ext2_mount *m, struct ext2_node *n, int data)
 {
     if (m->journal && h.depth > 0) {
@@ -1014,7 +1021,7 @@ static void (*meanwhile)(void);
 static int meanwhile_early;
 
 /** `ext2_commit_data` for the flusher's turn, with the row's work. */
-static int turn_data(void *arg, uint64_t file, uint64_t first, uint64_t last)
+static int turn_data(void *arg, uint64_t file, uint64_t first, uint64_t last, uint64_t upto)
 {
     void (*work)(void) = meanwhile;
     int rc;
@@ -1023,7 +1030,7 @@ static int turn_data(void *arg, uint64_t file, uint64_t first, uint64_t last)
     if (work && meanwhile_early) {
         work();
     }
-    rc = ext2_commit_data(arg, file, first, last);
+    rc = ext2_commit_data(arg, file, first, last, upto);
     if (work && !meanwhile_early) {
         work();
     }

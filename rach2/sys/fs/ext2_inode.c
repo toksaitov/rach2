@@ -2458,6 +2458,9 @@ int ext2_release_inode(struct ext2_mount *em, struct ext2_node *n)
     if (was_dir) {
         ext2_newdir_drop(em, n->ino);
     }
+    if ((n->mode & S_IFMT_) == S_IFREG_) {
+        ext2_tx_data_drop(em, n);
+    }
     if ((n->mode & S_IFMT_) == S_IFREG_ || was_dir ||
         ((n->mode & S_IFMT_) == S_IFLNK_ && !ext2_fast_link(em, n))) {
         rc = ext2_punch(em, n, 0);

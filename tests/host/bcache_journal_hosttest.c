@@ -920,6 +920,86 @@ static void part_row(block_device_t *d)
           "a whole buffer is its last owner's alone");
 }
 
+/** `data_write` as ext2 does it, which names the file of each sector too. */
+static void file_write(block_device_t *d, uint64_t blk, uint32_t at, uint32_t len, int byte,
+                       uint32_t file)
+{
+    struct bbuf *b = bcache_get(d, blk);
+
+    bcache_data(b, at, len, file, 0);
+    bcache_release(b);
+    data_write(d, blk, at, len, byte, file);
+}
+
+/** A removed file's data goes to no disk with a journal, but for what went
+ * dirty before a mark, what lies in a buffer with another file's, and a held
+ * buffer; what the journal has beside it goes as ever. */
+static void removed_row(void)
+{
+    struct bbuf *b;
+    uint64_t mark;
+
+    begin("a removed file", 64);
+    file_write(&disk, 5, 0, 4096, 0xD7, 7);
+    file_write(&disk, 6, 1024, 1024, 0xD7, 7);
+    file_write(&disk, 7, 0, 4096, 0xD8, 8);
+    bcache_drop_owned(&disk, 7, 0);
+    check(!bcache_cached(&disk, 5) && !bcache_cached(&disk, 6), "its buffers are empty");
+    check(bcache_dirty_count() == 1 && bcache_sync(&disk) == 0 && disk_writes == 1 &&
+              on_disk(&disk, 5, 0, 4096, OLD) && on_disk(&disk, 6, 0, 4096, OLD) &&
+              on_disk(&disk, 7, 0, 4096, 0xD8),
+          "another file's data goes and none of it");
+    file_write(&disk, 5, 0, 4096, 0xE7, 7);
+    file_write(&disk, 6, 0, 1024, 0xE7, 7);
+    mark = bcache_marks();
+    file_write(&disk, 7, 0, 4096, 0xE9, 7);
+    bcache_drop_owned(&disk, 7, mark);
+    check(bcache_sync(&disk) == 0 && on_disk(&disk, 5, 0, 4096, 0xE7) &&
+              on_disk(&disk, 6, 0, 1024, 0xE7) && on_disk(&disk, 7, 0, 4096, 0xD8),
+          "what was dirty before the mark goes");
+    file_write(&disk, 8, 0, 1024, 0xD7, 7);
+    file_write(&disk, 8, 1024, 1024, 0xD8, 8);
+    b = bcache_get(&disk, 9);
+    __builtin_memset(b->data, 0xD7, 4096);
+    bcache_data(b, 0, 4096, 7, 0);
+    bcache_dirty_part(b, 0, 4096, 7);
+    bcache_drop_owned(&disk, 7, 0);
+    bcache_release(b);
+    check(bcache_sync(&disk) == 0 && on_disk(&disk, 8, 0, 1024, 0xD7) &&
+              on_disk(&disk, 8, 1024, 1024, 0xD8) && on_disk(&disk, 9, 0, 4096, 0xD7),
+          "a buffer of two files or a held one goes whole");
+    tx_change(&disk, 10, 1024, 1024, 0x5A);
+    file_write(&disk, 10, 0, 1024, 0xD7, 7);
+    bcache_drop_owned(&disk, 7, 0);
+    check(bcache_dirty_count() == 0 && in_cache(&disk, 10, 1024, 1024, 0x5A),
+          "a block of the journal's beside it stays in the cache");
+    tx_commit(&disk, 10, 1024, 1024);
+    check(bcache_sync(&disk) == 0 && on_disk(&disk, 10, 0, 1024, OLD) &&
+              on_disk(&disk, 10, 1024, 1024, 0x5A),
+          "and goes alone");
+    file_write(&plain, 5, 0, 4096, 0xD7, 7);
+    bcache_drop_owned(&plain, 7, 0);
+    check(bcache_sync(&plain) == 0 && on_disk(&plain, 5, 0, 4096, 0xD7),
+          "without a journal it goes");
+}
+
+/** The sync of a file that ends at a mark: its younger data stays. */
+static void bounded_row(void)
+{
+    uint64_t mark;
+
+    begin("a sync up to a mark", 64);
+    data_write(&disk, 5, 0, 4096, 0xD7, 7);
+    data_write(&disk, 6, 0, 1024, 0xD7, 7);
+    data_write(&disk, 6, 1024, 1024, 0xD8, 8);
+    mark = bcache_marks();
+    data_write(&disk, 5, 0, 4096, 0xE7, 7);
+    data_write(&disk, 7, 0, 4096, 0xE7, 7);
+    check(bcache_sync_owned_upto(&disk, 7, mark) == 0 && on_disk(&disk, 5, 0, 4096, 0xE7) &&
+              on_disk(&disk, 6, 0, 1024, 0xD7) && on_disk(&disk, 7, 0, 4096, OLD),
+          "a file's data dirty since before it goes, as it is now");
+}
+
 /** A write through writes what is marked and not kept, says when all of that is
  * kept, and leaves alone what nobody marked: the journal writes the blocks of
  * its log past the cache, and a buffer that has one beside a block of the
@@ -1214,6 +1294,8 @@ int main(void)
     drop_row();
     part_row(&plain);
     part_row(&disk);
+    removed_row();
+    bounded_row();
     through_row();
     begin_end_row();
     share_row();

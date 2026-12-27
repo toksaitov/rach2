@@ -406,6 +406,8 @@ static int new_make(struct ext2_mount *em, const struct ext2_node *dir, int stor
                           ext2_time_fit(n, EXT2_CRTIME_EXTRA + 4, n->ctime.sec, n->ctime.nsec));
         }
         EXT2_NODE_SET(n, generation, ext2_generation_next(em));
+        n->made_tid = ext2_tx_tid(em);
+        n->made_at = bcache_marks();
         if (is_dir || (w->mode & S_IFMT_) == S_IFREG_) {
             new_tree(em, n);
         }

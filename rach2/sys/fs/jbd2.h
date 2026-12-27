@@ -108,7 +108,8 @@ struct jbd2_tx {
     uint32_t nplaces;
     struct jbd2_data *data;
     struct jbd2_data *by_file[JBD2_FILES]; /* the same, by the file's number */
-    void *revokes;                         /* jbd2_revoke.c's table */
+    uint64_t closed_at; /* the cache's count of marks once its last handle had ended */
+    void *revokes;      /* jbd2_revoke.c's table */
     uint32_t nrevokes;
     uint32_t log_first; /* its first block in the journal */
     /* The journal's blocks it takes, or 0 until its commit has taken them from
@@ -121,11 +122,13 @@ struct jbd2_tx {
 /* What the journal asks of its file system. */
 struct jbd2_ops {
     /** Put the bytes [`first`, `last`] of file `file` on the device, those of
-     * mapped pages too, and wait for them, without the disk's flush. The commit
-     * calls it with no lock, and it takes none of a node. 0, also when the disk
-     * refused some of them and the loss is the file's alone (`image`); or
-     * -errno, which aborts the journal. */
-    int (*data)(void *arg, uint64_t file, uint64_t first, uint64_t last);
+     * mapped pages too, and wait for them, without the disk's flush. What went
+     * dirty after the cache's mark `upto` (`bcache_marks`) no handle of the
+     * transaction named, and it may be left, a new file's under the same number
+     * above all. The commit calls it with no lock, and it takes none of a node.
+     * 0, also when the disk refused some of them and the loss is the file's
+     * alone (`image`); or -errno, which aborts the journal. */
+    int (*data)(void *arg, uint64_t file, uint64_t first, uint64_t last, uint64_t upto);
     /** Why the file system refuses changes, a negative errno, or 0. The commit
      * asks once its transaction's last handle has ended and before anything is
      * written: a call that was refused in the middle of one has left half of
@@ -278,6 +281,16 @@ int jbd2_untake(struct jbd2_handle *h, uint64_t blk);
  * `h`'s transaction commits, since it names blocks new to them. 0 or
  * -ENOMEM. */
 int jbd2_data_add(struct jbd2_handle *h, uint64_t file, uint64_t first, uint64_t last);
+
+/** Whether the transaction that commits, whose ID goes to `*tid`, may still
+ * have to put data of file `file` on the disk (`jbd2_data_add`): then what was
+ * dirty of it as that transaction closed must be written, since a stop after
+ * its commit brings the file back with the blocks it names. No older
+ * transaction needs any, since its commit has written it. The caller has seen
+ * to it that the running one names nothing of the file that a replay would
+ * bring back, as when the file is an orphan in it, and takes no more data for
+ * it. */
+int jbd2_data_due(struct jbd2 *j, uint64_t file, uint32_t *tid);
 
 /* For the commit. */
 

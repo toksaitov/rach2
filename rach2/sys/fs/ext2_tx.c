@@ -356,6 +356,31 @@ int ext2_tx_data(struct ext2_mount *em, const struct ext2_node *n, uint64_t from
     return rc;
 }
 
+/** Leave unwritten what is dirty of regular file `n`, which is removed and has
+ * no holder, as Linux's `ext4_evict_inode` drops the file's pages; nothing
+ * without a journal. The transaction that commits keeps what it waits for
+ * (`jbd2_data_due`), since the removal is in a later one, and a stop between
+ * the two brings the file back. That goes by the inode's number, which a new
+ * file may have at once: of a file made after that transaction nothing is due,
+ * and what was dirty before it was made is the older file's. The caller has no
+ * buffer, and has not given the file's blocks back yet. */
+void ext2_tx_data_drop(struct ext2_mount *em, const struct ext2_node *n)
+{
+    uint64_t since = 0;
+    uint32_t tid;
+
+    if (!em->journal) {
+        return;
+    }
+    if (jbd2_data_due(em->journal, n->ino, &tid)) {
+        if (n->made_tid == 0 || !jbd2_tid_before(tid, n->made_tid)) {
+            return;
+        }
+        since = n->made_at;
+    }
+    bcache_drop_owned(em->dev, n->ino, since);
+}
+
 /** Note in `n` that the caller's handle has changed its inode, for an `fsync`
  * to wait for; with `data` in a way `fdatasync` waits for too, the size or the
  * map and not a time alone, as Linux's `ext4_update_inode_fsync_trans`. The

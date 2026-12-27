@@ -263,6 +263,25 @@ uint32_t bcache_journal_share(void)
     return cache_share;
 }
 
+static uint64_t dirty_marks; /* the cache's count, as a row sets it */
+
+uint64_t bcache_marks(void)
+{
+    return dirty_marks;
+}
+
+/* The drops of a removed file's data, and the last one's file and mark. */
+static uint32_t drops;
+static uint64_t drop_file, drop_since;
+
+void bcache_drop_owned(block_device_t *dev, uint64_t owner, uint64_t since)
+{
+    (void)dev;
+    drops++;
+    drop_file = owner;
+    drop_since = since;
+}
+
 /* ---- the log, and the loss of power ---- */
 
 #define LOG_MOST 4096u
@@ -1453,6 +1472,56 @@ static void data_row(void)
     drop_all();
 }
 
+/** Drop the data of file `ino`, made in transaction `made` at the mark 40: all
+ * of it, what went dirty after `since`, or with `since` -1 nothing. */
+static void drop_look(uint32_t ino, uint32_t made, int since, const char *what)
+{
+    static struct ext2_node n;
+    uint32_t was = drops;
+
+    n.ino = ino;
+    n.made_tid = made;
+    n.made_at = 40;
+    ext2_tx_data_drop(&em, &n);
+    CHECK(drops == was + (since >= 0) &&
+              (since < 0 || (drop_file == ino && drop_since == (uint64_t)since)),
+          "%s: %u drops, since %lu", what, (unsigned)(drops - was), (unsigned long)drop_since);
+}
+
+/** What a removed file has dirty is dropped unless the transaction that commits
+ * has yet to write it, which goes by the number and by who had it then. */
+static void removed_row(void)
+{
+    struct jbd2_tx *closed;
+
+    row = "removed";
+    begin(4096, 1024, 1024, 4);
+    em.journal = &J;
+    drop_look(7, 0, 0, "no transaction");
+    ext2_start(&tx, 1, 0);
+    CHECK(jbd2_data_add(&tx.handle, 7, 0, 4095) == 0, "no range for a file");
+    ext2_tx_end(&tx);
+    drop_look(7, 0, 0, "the running transaction has it");
+    dirty_marks = 30;
+    closed = commit_close();
+    dirty_marks = 50;
+    CHECK(closed->closed_at == 30, "closed at the mark %lu", (unsigned long)closed->closed_at);
+    drop_look(7, 0, -1, "a commit waits for it");
+    drop_look(7, closed->tid, -1, "a commit waits for one it made");
+    drop_look(7, closed->tid + 1, 40, "a file made since has the number");
+    drop_look(8, 0, 0, "a file the commit does not name");
+    closed->tid = 0xffffffffu;
+    drop_look(7, 1, 40, "a file made since the IDs wrapped");
+    drop_look(7, 0xfffffffeu, -1, "a file made before that");
+    closed->state = JBD2_TX_LOGGING;
+    drop_look(7, 0, 0, "the commit has written it");
+    closed->data->file = 0; /* no block of the volume */
+    J.error = -EIO;
+    drop_all();
+    em.journal = 0;
+    drop_look(7, 0, -1, "no journal");
+}
+
 /* ---- the random load ---- */
 
 static int committing; /* the thread is inside a commit, so no start may wait */
@@ -1599,6 +1668,7 @@ int main(int argc, char **argv)
         race_row();
         table_row();
         data_row();
+        removed_row();
         load(300);
         CHECK(copies_frozen > 0 && revokes_back > 0 && waits + asks > 0,
               "void: the load froze %u copies and took %u revokes back", (unsigned)copies_frozen,
