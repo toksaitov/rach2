@@ -5558,6 +5558,7 @@
         {"assertion_id": "cork", "checks": "With TCP_CORK, ten more writes of a byte raise it by at most one, and taking the cork off sends what it held: the peer reads all twenty bytes in order.", "source": "program"},
         {"assertion_id": "maxseg", "checks": "TCP_MAXSEG of the connection is TCP_INFO's tcpi_snd_mss, and not the 536 of an unconnected socket.", "source": "program"},
         {"assertion_id": "linger", "checks": "SO_LINGER on with 0 seconds has the close reset the connection: the peer's read is ECONNRESET.", "source": "program"},
+        {"assertion_id": "timestamps", "checks": "TCP_INFO says that a connection has timestamps, also after a 0 written to tcp_timestamps, and that one opened then has none and twelve bytes more in a segment; the file takes 255 and refuses 256 with EINVAL.", "source": "program"},
         {"assertion_id": "defer-accept", "checks": "TCP_DEFER_ACCEPT on a listener reads back as Linux rounds it: 1 reads 1, -1 reads 0 and 5 reads 7; with 5, a connection whose client sent a byte is accepted, reads 0 and gives the byte.", "source": "program"}
       ],
       "branches": [],
