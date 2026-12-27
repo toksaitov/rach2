@@ -14,6 +14,13 @@
  * environment and counts the prompts. A refusal counts only when the server
  * said `Permission denied`, since a connection that failed, a server that
  * had died and an ssh that could not start print no session either.
+ *
+ * Before the flood come transfers under ChaCha20-Poly1305, the cipher that
+ * dropbear computes with its own code, four blocks at a time on x86-64: by
+ * OpenSSH, whose code is another's, and by dropbear's own client in the
+ * guest. Both ends make the same bytes by themselves, the lines of `seq` cut
+ * at a length, so no file holds them, and what arrives is judged by its
+ * SHA-256.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,6 +37,61 @@
 #define COUNT_LINE                                                                         \
     "if netstat -tn > /tmp/ns 2>&1; then echo FLOOD\"\"N=$(grep -c ESTABLISHED /tmp/ns); " \
     "else echo FLOOD\"\"N=none; fi; "
+
+/* The one cipher a transfer offers, so that a session means it was used. */
+#define CIPHER "chacha20-poly1305@openssh.com"
+
+/* The lengths that go to the server and come back in a session each. A
+ * packet that carries all the bytes of one has 14 bytes more, rounded up to
+ * a multiple of 8, under the cipher: 248, 256 and 264 bytes about the 256
+ * that the code of four blocks takes at a time, 320 and 512, which leave it
+ * whole blocks, 520, and lengths of no such kind up to more than a packet
+ * holds. */
+#define CIPHER_LENGTHS "1 230 240 245 300 495 501 1000 4093 32759 40001"
+
+/* The transfers of one client: 64 MiB each way and the lengths, which is
+ * the count of `same` lines it prints. dropbear's client sends the 64 MiB
+ * and reads them back in one session. */
+#define CIPHER_OPENSSH  13
+#define CIPHER_DBCLIENT 12
+
+/* The bytes both ends make: the first $1 of seq's lines. */
+#define CIPHER_GEN "gen() { seq 1 99999999 | head -c \"$1\"; }; "
+
+/* The client machine's script, with the ssh invocation as "$@": 64 MiB up,
+ * summed by the server, 64 MiB down, made by the server, and each length up
+ * and back through the server's cat. It prints a line for each and exits 1
+ * when a sum differed. */
+#define CIPHER_SCRIPT                                                                           \
+    CIPHER_GEN "sum() { sha256sum | cut -d ' ' -f 1; }; bad=0; "                                \
+               "judge() { if [ -n \"$3\" ] && [ \"$3\" = \"$4\" ]; then echo \"same $1 $2\"; "  \
+               "else echo \"differ $1 $2: $3, not $4\"; bad=1; fi; }; "                         \
+               "n=67108864; want=$(gen $n | sum); "                                             \
+               "judge up $n \"$(gen $n | \"$@\" sha256sum | cut -d ' ' -f 1)\" \"$want\"; "     \
+               "judge down $n \"$(\"$@\" \"seq 1 99999999 | head -c $n\" < /dev/null | sum)\" " \
+               "\"$want\"; "                                                                    \
+               "for n in " CIPHER_LENGTHS "; do "                                               \
+               "judge echo $n \"$(gen $n | \"$@\" cat | sum)\" \"$(gen $n | sum)\"; done; "     \
+               "exit $bad"
+
+/* The guest's script, which a login by OpenSSH runs: make a key for
+ * dropbear's client, let it in as root, and send 64 MiB and each length
+ * through the server's cat over the loopback device. Both ends run the same
+ * code here, so it shows that the client takes the cipher and that the two
+ * agree, and the transfers by OpenSSH show that the bytes are right. */
+#define CIPHER_GUEST                                                                     \
+    CIPHER_GEN "k=/tmp/cipher-key; rm -f $k; "                                           \
+               "dropbearmulti dropbearkey -t ed25519 -f $k > /dev/null 2>&1 || exit 2; " \
+               "mkdir -p ~/.ssh || exit 2; "                                             \
+               "dropbearmulti dropbearkey -y -f $k | grep '^ssh-ed25519 ' "              \
+               ">> ~/.ssh/authorized_keys || exit 2; bad=0; "                            \
+               "for n in 67108864 " CIPHER_LENGTHS "; do "                               \
+               "want=$(gen $n | sha256sum); "                                            \
+               "got=$(gen $n | dropbearmulti dbclient -y -i $k -c " CIPHER               \
+               " -p 22 root@127.0.0.1 cat | sha256sum); "                                \
+               "if [ \"$got\" = \"$want\" ]; then echo \"same echo $n\"; "               \
+               "else echo \"differ echo $n: $got, not $want\"; bad=1; fi; done; "        \
+               "rm -f $k; exit $bad"
 
 /* What one attempt shares among its steps. */
 struct ssh_case {
@@ -199,6 +261,52 @@ static void password_login(struct ssh_case *s)
     net_run_free(&r);
 }
 
+/**
+ * Transfer under ChaCha20-Poly1305 alone, by OpenSSH from the client
+ * machine and by dropbear's client in the guest, and judge each transfer by
+ * the sum of what arrived.
+ */
+static void cipher(struct ssh_case *s)
+{
+    char *openssh[] = {NET_SSH, NET_SSH_KEY(s->key), "-c", CIPHER, "-p",
+                       s->port, "root@127.0.0.1",    NULL};
+    struct net_run r;
+    char line[160];
+
+    if (net_step(&s->u, "cipher-openssh") == ETUDE_OK)
+        net_ssh_shell(&s->u, openssh, CIPHER_SCRIPT, "cipher-openssh", &r);
+    if (net_ok(&s->u)) {
+        net_assert(&s->u, "cipher-openssh",
+                   net_exited0(&r) && net_count(r.out, "same ") == CIPHER_OPENSSH,
+                   "%u of %d transfers by OpenSSH arrived whole: %s", net_count(r.out, "same "),
+                   CIPHER_OPENSSH,
+                   net_find(r.out, "differ ") != NULL
+                       ? net_copy_line(net_find(r.out, "differ "), line, sizeof(line))
+                       : said(&r, line, sizeof(line)));
+        net_run_free(&r);
+    } else {
+        net_assert(&s->u, "cipher-openssh", 0, "");
+    }
+    if (net_step(&s->u, "cipher-dbclient") == ETUDE_OK) {
+        char *login[] = {NET_SSH,          NET_SSH_KEY(s->key), "-p", s->port,
+                         "root@127.0.0.1", CIPHER_GUEST,        NULL};
+
+        net_host(&s->u, login, "cipher-dbclient", &r);
+    }
+    if (!net_ok(&s->u)) {
+        net_assert(&s->u, "cipher-dbclient", 0, "");
+        return;
+    }
+    net_assert(&s->u, "cipher-dbclient",
+               net_exited0(&r) && net_count(r.out, "same ") == CIPHER_DBCLIENT,
+               "%u of %d transfers by dbclient arrived whole: %s", net_count(r.out, "same "),
+               CIPHER_DBCLIENT,
+               net_find(r.out, "differ ") != NULL
+                   ? net_copy_line(net_find(r.out, "differ "), line, sizeof(line))
+                   : said(&r, line, sizeof(line)));
+    net_run_free(&r);
+}
+
 /** The logins that must be refused, each by the server: no credentials at
  * all, the test account's password with a byte added, which tests that the
  * hash is compared, and root's right password, which -g refuses. */
@@ -332,6 +440,7 @@ int etude_scenario(struct etude_case *c)
     key_login(&s);
     password_login(&s);
     refusals(&s);
+    cipher(&s);
     flood(&s);
     return net_end(&s.u);
 }
