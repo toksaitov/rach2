@@ -10,7 +10,9 @@
  * and /boot/kernel, /boot/fallback and /boot/grub/grubenv must exist as
  * short directory entries. Only then does an install write anything, in the
  * order the interruption matrix documents, so a power cut at any point
- * leaves a machine that boots.
+ * leaves a machine that boots. The one file that is made here, the menu's
+ * spare, takes free clusters and a free directory entry in an order that a
+ * power cut can end anywhere, too.
  */
 
 #include "bootslot.h"
@@ -30,6 +32,10 @@
 #define MULTIBOOT2_MAGIC 0xE85250D6u
 #define MULTIBOOT_SEARCH 8192
 #define DIR_DEPTH_MAX    4
+#define SPARE_NAME       "BOOT    BAK"
+#define CASE_LOWER       0x18 /* both parts of a short name shown in lower case */
+#define FSINFO_LEAD      0x41615252u
+#define FSINFO_FREE      0x61417272u
 
 /* The banners diskcmd.c embeds, one per build, which name the disk policy a
  * kernel was compiled with. A machine's kernel must be the read-write build:
@@ -65,6 +71,15 @@ static uint32_t le16(const uint8_t *p)
 static uint32_t le32(const uint8_t *p)
 {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/** Store `v` at `p` as a little-endian 32-bit field. */
+static void put_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
 }
 
 /** The FAT entry for `cluster`, from the copy held in memory. */
@@ -227,14 +242,33 @@ static int name11_eq(const uint8_t *entry, const char *name11)
     return 1;
 }
 
+/** The first cluster of the directory entry `e`. */
+static uint32_t entry_cluster(const uint8_t *e)
+{
+    return (le16(e + 20) << 16) | le16(e + 26);
+}
+
+/** Make `cluster` the first of the directory entry `e`. */
+static void entry_point(uint8_t *e, uint32_t cluster)
+{
+    e[20] = (uint8_t)(cluster >> 16);
+    e[21] = (uint8_t)(cluster >> 24);
+    e[26] = (uint8_t)cluster;
+    e[27] = (uint8_t)(cluster >> 8);
+}
+
 /* The recursive scan's result: where the named files were found. */
 struct scan_state {
     uint32_t kernel_cluster, kernel_size;
     uint32_t fallback_cluster, fallback_size;
     uint32_t grubenv_cluster, grubenv_size;
     uint32_t menu_cluster, menu_size;
+    uint32_t spare_cluster, spare_size;
     uint32_t stub_cluster, stub_size;
     int have_kernel, have_fallback, have_grubenv, have_menu, have_stub;
+    int have_spare;                /* also for an empty file and a directory of the spare's name */
+    uint32_t menu_lba, menu_entry; /* where the menu's directory entry is, */
+    uint32_t spare_lba, spare_entry; /* and its spare's: the sector and the byte */
 };
 
 /**
@@ -256,12 +290,15 @@ static int chain_fits(const struct bootslot *bs, uint32_t len, uint32_t size)
  * directory open at a time. */
 static struct bootslot_file scan_dirs[DIR_DEPTH_MAX + 1];
 
-/** Remember the file of directory entry `e`, at `cluster` with `size` bytes,
- *  in `st` when it is one the walk looks for in the directory `path`, as
- *  `scan_dir` numbers them. */
-static void remember_file(const uint8_t *e, int path, uint32_t cluster, uint32_t size,
+/** Remember the file of the directory entry `at` bytes into `sector`, which
+ *  is the volume's sector `lba`, in `st` when it is one the walk looks for in
+ *  the directory `path`, as `scan_dir` numbers them. */
+static void remember_file(const uint8_t *sector, uint32_t lba, uint32_t at, int path,
                           struct scan_state *st)
 {
+    const uint8_t *e = sector + at;
+    uint32_t cluster = entry_cluster(e), size = le32(e + 28);
+
     if (path == 1 && name11_eq(e, "KERNEL     ")) {
         st->kernel_cluster = cluster;
         st->kernel_size = size;
@@ -281,7 +318,14 @@ static void remember_file(const uint8_t *e, int path, uint32_t cluster, uint32_t
     } else if (path == 1 && name11_eq(e, "BOOT    CFG")) {
         st->menu_cluster = cluster;
         st->menu_size = size;
+        st->menu_lba = lba;
+        st->menu_entry = at;
         st->have_menu = 1;
+    } else if (path == 1 && name11_eq(e, SPARE_NAME)) {
+        st->spare_cluster = cluster;
+        st->spare_size = size;
+        st->spare_lba = lba;
+        st->spare_entry = at;
     }
 }
 
@@ -290,10 +334,11 @@ static void remember_file(const uint8_t *e, int path, uint32_t cluster, uint32_t
  * is proved across the whole reachable namespace), remember the named files
  * when this directory is their parent, and recurse into subdirectories.
  * `path` selects which names are expected here: 0 the root (BOOT), 1 /boot
- * (KERNEL, FALLBACK, BOOT.CFG, GRUB), 2 /boot/grub (GRUBENV, GRUB.CFG), 3
- * anything deeper. Returns 0, or -1 with `err` set. The sector buffer is on the
- * stack, not static, so the recursion does not clobber the sector a frame
- * is still reading; the depth bound keeps that to a few sectors.
+ * (KERNEL, FALLBACK, BOOT.CFG, BOOT.BAK, GRUB), 2 /boot/grub (GRUBENV,
+ * GRUB.CFG), 3 anything deeper. Returns 0, or -1 with `err` set. The sector
+ * buffer is on the stack, not static, so the recursion does not clobber the
+ * sector a frame is still reading; the depth bound keeps that to a few
+ * sectors.
  */
 static int scan_dir(struct bootslot *bs, uint32_t first_cluster, int path, int depth,
                     struct scan_state *st, char *err, size_t errlen)
@@ -328,9 +373,10 @@ static int scan_dir(struct bootslot *bs, uint32_t first_cluster, int path, int d
             if ((e[11] & ATTR_LFN) == ATTR_LFN || (e[11] & ATTR_VOLUME)) {
                 continue; /* long-name or volume-label entries */
             }
-            cluster = (le16(e + 20) << 16) | le16(e + 26);
+            cluster = entry_cluster(e);
             size = le32(e + 28);
             is_dir = (e[11] & ATTR_DIR) != 0;
+            st->have_spare |= path == 1 && name11_eq(e, SPARE_NAME);
 
             if (cluster == 0) {
                 if (!is_dir && size == 0) {
@@ -352,7 +398,7 @@ static int scan_dir(struct bootslot *bs, uint32_t first_cluster, int path, int d
                 continue;
             }
             if (!is_dir) {
-                remember_file(e, path, cluster, size, st);
+                remember_file(sector, file_lba(bs, dir, s), (uint32_t)(i * DIRENT_SIZE), path, st);
             }
 
             if (is_dir) {
@@ -427,10 +473,52 @@ static int resolve_named(struct bootslot *bs, const struct scan_state *st, char 
     if (bs->have_menu && (bs->menu.size == 0 || (bs->menu.size % BOOTSLOT_SECTOR) != 0)) {
         return fail(err, errlen, "the menu slot is not a whole number of sectors");
     }
+    bs->menu_dir = st->menu_lba;
+    bs->menu_entry = st->menu_entry;
+    bs->spare_entry = st->spare_entry;
+    bs->have_spare = st->have_spare ? -1 : 0;
+    if (st->have_menu && st->have_spare && st->spare_size == st->menu_size &&
+        st->spare_lba == st->menu_lba) {
+        if (resolve_file(bs, st->spare_cluster, st->spare_size, &bs->spare, "boot.bak", err,
+                         errlen) != 0) {
+            return -1;
+        }
+        bs->have_spare = 1;
+    }
     if (bs->grubenv.size != ENV_BYTES) {
         return fail(err, errlen, "the environment block is not 1024 bytes");
     }
     return 0;
+}
+
+/**
+ * Judge the sectors of the two FATs from the `s`-th on, `k` of them, the
+ * second's at `second`. They are the same, but that one sector of the second
+ * may have entries that the first has free, as `bootslot_make_spare` leaves
+ * them when it is cut off. No chain that the walk takes has such an entry,
+ * since the walk reads the first. Notes that sector in `bs->fat_ahead`.
+ * Returns whether they pass.
+ */
+static int fats_agree(struct bootslot *bs, uint32_t s, uint32_t k, const uint8_t *second)
+{
+    const uint8_t *first = bs->fat + s * BOOTSLOT_SECTOR;
+    uint32_t i, sector;
+
+    if (memcmp(first, second, k * BOOTSLOT_SECTOR) == 0) {
+        return 1;
+    }
+    for (i = 0; i < k * BOOTSLOT_SECTOR; i += 4) {
+        if (memcmp(first + i, second + i, 4) == 0) {
+            continue;
+        }
+        sector = s + i / BOOTSLOT_SECTOR;
+        if ((le32(first + i) & FAT_ENTRY_MASK) != 0 ||
+            (bs->fat_ahead != bs->fat_sectors && bs->fat_ahead != sector)) {
+            return 0;
+        }
+        bs->fat_ahead = sector;
+    }
+    return 1;
 }
 
 /**
@@ -500,6 +588,8 @@ int bootslot_open(struct bootslot *bs, const struct bootslot_io *io, char *err, 
     bs->total_sectors = total;
     bs->fat_start = reserved;
     bs->fat_sectors = fatsz;
+    bs->fat_ahead = fatsz;
+    bs->fsinfo = le16(bpb + 48) < reserved ? le16(bpb + 48) : 0;
     bs->data_start = reserved + 2 * fatsz;
     bs->cluster_count = (total - bs->data_start) / bs->cluster_sectors;
     if (bs->cluster_count == 0) {
@@ -523,7 +613,7 @@ int bootslot_open(struct bootslot *bs, const struct bootslot_io *io, char *err, 
         if (io->read(io->ctx, bs->fat_start + fatsz + s, k, run_a) != 0) {
             return fail(err, errlen, "the second FAT does not read");
         }
-        if (memcmp(bs->fat + s * BOOTSLOT_SECTOR, run_a, k * BOOTSLOT_SECTOR) != 0) {
+        if (!fats_agree(bs, s, k, run_a)) {
             return fail(err, errlen, "the two FAT copies disagree");
         }
     }
@@ -1028,53 +1118,67 @@ static void menu_sector(const uint8_t *text, uint32_t size, uint32_t n, uint8_t 
     memset(out + have, '#', BOOTSLOT_SECTOR - have);
 }
 
-/** Make sector `n` of the menu slot the bytes at `want`, and read it back;
- *  one that has them already is not written. Returns 0, or -1 with `err`
- *  set. */
-static int menu_put(struct bootslot *bs, uint32_t n, const uint8_t *want, char *err, size_t errlen)
+/** Write the volume's sector `lba` and read it back. Returns 0, or -1 when it
+ *  does not write or does not read back as written. */
+static int sector_put(struct bootslot *bs, uint32_t lba, const uint8_t *want)
 {
     static uint8_t back[BOOTSLOT_SECTOR];
 
-    if (file_read_sector(bs, &bs->menu, n, back) != 0) {
-        return fail(err, errlen, "the menu slot does not read");
-    }
-    if (memcmp(back, want, BOOTSLOT_SECTOR) == 0) {
+    return bs->io.write(bs->io.ctx, lba, 1, want) != 0 ||
+                   bs->io.read(bs->io.ctx, lba, 1, back) != 0 ||
+                   memcmp(back, want, BOOTSLOT_SECTOR) != 0
+               ? -1
+               : 0;
+}
+
+int bootslot_settle(struct bootslot *bs, char *err, size_t errlen)
+{
+    if (bs->fat_ahead == bs->fat_sectors) {
         return 0;
     }
-    if (file_write_sector(bs, &bs->menu, n, want) != 0) {
-        return fail(err, errlen, "the menu slot did not write");
+    if (sector_put(bs, bs->fat_start + bs->fat_sectors + bs->fat_ahead,
+                   bs->fat + bs->fat_ahead * BOOTSLOT_SECTOR) != 0) {
+        return fail(err, errlen, "the second FAT did not read back what was written");
     }
-    if (file_read_sector(bs, &bs->menu, n, back) != 0) {
-        return fail(err, errlen, "the menu slot did not read back");
+    bs->fat_ahead = bs->fat_sectors;
+    return 0;
+}
+
+/** Make sector `n` of `file`, the menu slot or its spare, the bytes at `want`,
+ *  and read it back; one that has them already is not written. Returns 0, or
+ *  -1 with `err` set. */
+static int menu_put(struct bootslot *bs, const struct bootslot_file *file, uint32_t n,
+                    const uint8_t *want, char *err, size_t errlen)
+{
+    static uint8_t now[BOOTSLOT_SECTOR];
+
+    if (file_read_sector(bs, file, n, now) != 0) {
+        return fail(err, errlen, "the menu slot does not read");
     }
-    if (memcmp(back, want, BOOTSLOT_SECTOR) != 0) {
+    if (memcmp(now, want, BOOTSLOT_SECTOR) == 0) {
+        return 0;
+    }
+    if (sector_put(bs, file_lba(bs, file, n), want) != 0) {
         return fail(err, errlen, "the menu slot did not read back what was written");
     }
     return 0;
 }
 
 /**
- * GRUB runs each command of the slot as it reads it, and an `if` once it has
- * read its `fi`. So the end of a block without its `if` is run at every start,
- * its `boot` too, while a menu cut short anywhere runs nothing of the block it
- * is cut in. The old menu is therefore cut short first, from its end back to
- * the first sector that changes, and the new one then written from there on.
+ * Write the menu slot in place. GRUB runs each command of the slot as it reads
+ * it, and an `if` once it has read its `fi`. So the end of a block without its
+ * `if` is run at every start, its `boot` too, while a menu cut short anywhere
+ * runs nothing of the block it is cut in. The old menu is therefore cut short
+ * first, from its end back to the first sector that changes, and the new one
+ * then written from there on. Returns 0, or -1 with `err` set.
  */
-int bootslot_write_menu(struct bootslot *bs, const uint8_t *text, uint32_t size, char *err,
-                        size_t errlen)
+static int menu_overwrite(struct bootslot *bs, const uint8_t *text, uint32_t size, char *err,
+                          size_t errlen)
 {
     static uint8_t sector[BOOTSLOT_SECTOR];
     static uint8_t now[BOOTSLOT_SECTOR];
-    uint32_t slot = bs->menu.size;
-    uint32_t sectors = slot / BOOTSLOT_SECTOR;
+    uint32_t sectors = bs->menu.size / BOOTSLOT_SECTOR;
     uint32_t first, n;
-
-    if (!bs->have_menu) {
-        return fail(err, errlen, "this disk has no menu slot");
-    }
-    if (size > slot) {
-        return fail(err, errlen, "the menu does not fit the slot");
-    }
 
     for (first = 0; first < sectors; first++) {
         if (file_read_sector(bs, &bs->menu, first, now) != 0) {
@@ -1087,16 +1191,251 @@ int bootslot_write_menu(struct bootslot *bs, const uint8_t *text, uint32_t size,
     }
     memset(sector, '#', sizeof(sector));
     for (n = sectors; n > first + 1; n--) {
-        if (menu_put(bs, n - 1, sector, err, errlen) != 0) {
+        if (menu_put(bs, &bs->menu, n - 1, sector, err, errlen) != 0) {
             return -1;
         }
     }
     for (n = first; n < sectors; n++) {
         menu_sector(text, size, n, sector);
-        if (menu_put(bs, n, sector, err, errlen) != 0) {
+        if (menu_put(bs, &bs->menu, n, sector, err, errlen) != 0) {
             return -1;
         }
     }
+    return 0;
+}
+
+/* The first sector of the spare while the others are written, padded with `#`.
+ * It is a comment to GRUB, which reads the spare only when a person renames
+ * it. */
+static const char SPARE_CUT[] = "# bootctl: a loss of power cut the write of this copy\n";
+
+/** Whether `file`, the menu slot or its spare, has the menu of `size` bytes at
+ *  `text`: 1 or 0, or -1 with `err` set when it does not read. */
+static int menu_holds(struct bootslot *bs, const struct bootslot_file *file, const uint8_t *text,
+                      uint32_t size, char *err, size_t errlen)
+{
+    static uint8_t now[BOOTSLOT_SECTOR], want[BOOTSLOT_SECTOR];
+    uint32_t n;
+
+    for (n = 0; n < file->size / BOOTSLOT_SECTOR; n++) {
+        if (file_read_sector(bs, file, n, now) != 0) {
+            return fail(err, errlen, "the menu slot does not read");
+        }
+        menu_sector(text, size, n, want);
+        if (memcmp(now, want, BOOTSLOT_SECTOR) != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/** Make the spare a copy of the menu of `size` bytes at `text`. Its first
+ *  sector says that it is not whole until the others are. Returns 0, or -1
+ *  with `err` set. */
+static int spare_write(struct bootslot *bs, const uint8_t *text, uint32_t size, char *err,
+                       size_t errlen)
+{
+    static uint8_t sector[BOOTSLOT_SECTOR];
+    uint32_t n;
+    int holds = menu_holds(bs, &bs->spare, text, size, err, errlen);
+
+    if (holds != 0) {
+        return holds < 0 ? -1 : 0;
+    }
+    menu_sector((const uint8_t *)SPARE_CUT, sizeof(SPARE_CUT) - 1, 0, sector);
+    if (menu_put(bs, &bs->spare, 0, sector, err, errlen) != 0) {
+        return -1;
+    }
+    for (n = bs->spare.size / BOOTSLOT_SECTOR; n > 0; n--) {
+        menu_sector(text, size, n - 1, sector);
+        if (menu_put(bs, &bs->spare, n - 1, sector, err, errlen) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/** Make the menu slot and its spare change places, by one write of the sector
+ *  that has both directory entries. Returns 0, or -1 with `err` set. */
+static int spare_swap(struct bootslot *bs, char *err, size_t errlen)
+{
+    static uint8_t dir[BOOTSLOT_SECTOR];
+    uint32_t i, was;
+
+    if (bs->io.read(bs->io.ctx, bs->menu_dir, 1, dir) != 0) {
+        return fail(err, errlen, "a directory sector does not read");
+    }
+    entry_point(dir + bs->menu_entry, bs->spare.chain[0]);
+    entry_point(dir + bs->spare_entry, bs->menu.chain[0]);
+    if (sector_put(bs, bs->menu_dir, dir) != 0) {
+        bs->have_menu = 0;
+        return fail(err, errlen, "the menu's directory did not read back what was written");
+    }
+    for (i = 0; i < bs->menu.chain_len; i++) {
+        was = bs->menu.chain[i];
+        bs->menu.chain[i] = bs->spare.chain[i];
+        bs->spare.chain[i] = was;
+    }
+    return 0;
+}
+
+int bootslot_write_menu(struct bootslot *bs, const uint8_t *text, uint32_t size, char *err,
+                        size_t errlen)
+{
+    int holds;
+
+    if (!bs->have_menu) {
+        return fail(err, errlen, "this disk has no menu slot");
+    }
+    if (size > bs->menu.size) {
+        return fail(err, errlen, "the menu does not fit the slot");
+    }
+    if (bs->have_spare != 1) {
+        return menu_overwrite(bs, text, size, err, errlen);
+    }
+    holds = menu_holds(bs, &bs->menu, text, size, err, errlen);
+    if (holds < 0 || (holds == 0 && (spare_write(bs, text, size, err, errlen) != 0 ||
+                                     spare_swap(bs, err, errlen) != 0))) {
+        return -1;
+    }
+    return spare_write(bs, text, size, err, errlen);
+}
+
+int bootslot_read_spare(struct bootslot *bs, uint8_t *out, char *err, size_t errlen)
+{
+    uint32_t s;
+
+    if (!bs->have_menu || bs->have_spare != 1) {
+        return 0;
+    }
+    for (s = 0; s < bs->spare.size / BOOTSLOT_SECTOR; s++) {
+        if (file_read_sector(bs, &bs->spare, s, out + s * BOOTSLOT_SECTOR) != 0) {
+            return fail(err, errlen, "the menu's copy does not read");
+        }
+    }
+    return memcmp(out, SPARE_CUT, sizeof(SPARE_CUT) - 1) != 0;
+}
+
+/**
+ * A free place for an entry in the directory sector `dir`, as its byte offset,
+ * or BOOTSLOT_SECTOR for a sector with none. The entry behind the one that
+ * ends the directory becomes its end, and must be in the same sector, whose
+ * one write then makes both.
+ */
+static uint32_t entry_place(uint8_t *dir)
+{
+    uint32_t at;
+
+    for (at = 0; at < BOOTSLOT_SECTOR; at += DIRENT_SIZE) {
+        if (dir[at] == 0xE5) {
+            return at;
+        }
+        if (dir[at] == 0x00) {
+            if (at + DIRENT_SIZE == BOOTSLOT_SECTOR) {
+                break;
+            }
+            memset(dir + at + DIRENT_SIZE, 0, DIRENT_SIZE);
+            return at;
+        }
+    }
+    return BOOTSLOT_SECTOR;
+}
+
+/** Fill the spare's chain with as many free clusters as the menu slot has,
+ *  all with their entries in one sector of the FAT. Returns that sector, or
+ *  `bs->fat_sectors` when no sector has so many. */
+static uint32_t spare_room(struct bootslot *bs)
+{
+    uint32_t each = BOOTSLOT_SECTOR / 4, s, c, n;
+
+    for (s = 0; s < bs->fat_sectors; s++) {
+        for (c = s * each, n = 0; c < (s + 1) * each && n < bs->menu.chain_len; c++) {
+            if (cluster_legal(bs, c) && fat_entry(bs, c) == 0) {
+                bs->spare.chain[n++] = c;
+            }
+        }
+        if (n == bs->menu.chain_len) {
+            break;
+        }
+    }
+    return s;
+}
+
+/** Take the spare's clusters off the count of free ones that the FSInfo sector
+ *  keeps, unless it keeps none. Returns 0, or -1 when the sector does not read
+ *  or write. */
+static int fsinfo_take(struct bootslot *bs)
+{
+    static uint8_t info[BOOTSLOT_SECTOR];
+    uint32_t count;
+
+    if (bs->fsinfo == 0) {
+        return 0;
+    }
+    if (bs->io.read(bs->io.ctx, bs->fsinfo, 1, info) != 0) {
+        return -1;
+    }
+    count = le32(info + 488);
+    if (le32(info) != FSINFO_LEAD || le32(info + 484) != FSINFO_FREE || count > bs->cluster_count ||
+        count < bs->spare.chain_len) {
+        return 0;
+    }
+    put_le32(info + 488, count - bs->spare.chain_len);
+    return sector_put(bs, bs->fsinfo, info);
+}
+
+int bootslot_make_spare(struct bootslot *bs, char *err, size_t errlen)
+{
+    static uint8_t dir[BOOTSLOT_SECTOR], sector[BOOTSLOT_SECTOR];
+    uint32_t at, s, n, next, *chain = bs->spare.chain;
+    uint8_t *entry;
+
+    if (!bs->have_menu || bs->have_spare != 0) {
+        return 0;
+    }
+    if (bootslot_settle(bs, err, errlen) != 0) {
+        return -1;
+    }
+    if (bs->io.read(bs->io.ctx, bs->menu_dir, 1, dir) != 0) {
+        return fail(err, errlen, "a directory sector does not read");
+    }
+    at = entry_place(dir);
+    s = spare_room(bs);
+    if (at == BOOTSLOT_SECTOR || s == bs->fat_sectors) {
+        return 0;
+    }
+    bs->spare.size = bs->menu.size;
+    bs->spare.chain_len = bs->menu.chain_len;
+    for (n = 0; n < bs->menu.size / BOOTSLOT_SECTOR; n++) {
+        if (file_read_sector(bs, &bs->menu, n, sector) != 0) {
+            return fail(err, errlen, "the menu slot does not read");
+        }
+        if (menu_put(bs, &bs->spare, n, sector, err, errlen) != 0) {
+            return -1;
+        }
+    }
+
+    for (n = 0; n < bs->spare.chain_len; n++) {
+        entry = bs->fat + chain[n] * 4;
+        next = n + 1 < bs->spare.chain_len ? chain[n + 1] : FAT_ENTRY_MASK;
+        put_le32(entry, (le32(entry) & ~FAT_ENTRY_MASK) | next);
+    }
+    if (sector_put(bs, bs->fat_start + bs->fat_sectors + s, bs->fat + s * BOOTSLOT_SECTOR) != 0 ||
+        sector_put(bs, bs->fat_start + s, bs->fat + s * BOOTSLOT_SECTOR) != 0) {
+        return fail(err, errlen, "a FAT did not read back what was written");
+    }
+    if (fsinfo_take(bs) != 0) {
+        return fail(err, errlen, "the count of free clusters did not write");
+    }
+    memcpy(dir + at, dir + bs->menu_entry, DIRENT_SIZE);
+    memcpy(dir + at, SPARE_NAME, 11);
+    dir[at + 12] = CASE_LOWER;
+    entry_point(dir + at, chain[0]);
+    if (sector_put(bs, bs->menu_dir, dir) != 0) {
+        return fail(err, errlen, "the menu's directory did not read back what was written");
+    }
+    bs->spare_entry = at;
+    bs->have_spare = 1;
     return 0;
 }
 

@@ -18,6 +18,12 @@
  * volume fails with a diagnostic that names its fault, and an install
  * writes in the order of the interruption matrix in
  * dev-log/23-install/plan.md.
+ *
+ * Every file keeps its clusters, but for the menu. GRUB finds /boot/boot.cfg
+ * by its name, so a new menu is written whole to a second file of the same
+ * size, /boot/boot.bak, and one write of the sector that has both directory
+ * entries makes the two change places. `bootslot_make_spare` makes that file,
+ * the one thing here that writes the FATs.
  */
 
 /* The sector size the volume must have and the callbacks move. */
@@ -86,13 +92,24 @@ struct bootslot {
     uint32_t cluster_count; /* data clusters, numbered from 2 */
     uint32_t fat_start;
     uint32_t fat_sectors; /* the sectors of one FAT */
-    /* The first FAT, which `bootslot_open` has compared with the second. */
+    /* The first FAT, which `bootslot_open` has compared with the second and
+     * GRUB reads. */
     uint8_t fat[BOOTSLOT_FAT_MAX_SECTORS * BOOTSLOT_SECTOR];
     struct bootslot_file kernel;   /* /boot/kernel, the candidate slot */
     struct bootslot_file fallback; /* /boot/fallback */
     struct bootslot_file grubenv;  /* /boot/grub/grubenv */
     struct bootslot_file menu;     /* /boot/boot.cfg, when `have_menu` */
     int have_menu;                 /* 0 for a volume with no /boot/boot.cfg */
+    struct bootslot_file spare;    /* /boot/boot.bak, when `have_spare` is 1 */
+    int have_spare;                /* 0 for a volume with no /boot/boot.bak, -1 for
+                                    * one that cannot take the menu's place */
+    uint32_t menu_dir;             /* the sector of /boot/boot.cfg's directory entry, */
+    uint32_t menu_entry;           /* the entry's place in it, in bytes, */
+    uint32_t spare_entry;          /* and that of /boot/boot.bak's */
+    uint32_t fsinfo;               /* the FSInfo sector, or 0 for a volume with none */
+    uint32_t fat_ahead;            /* the sector of the FATs in which the second has
+                                    * clusters taken that the first has free, or
+                                    * `fat_sectors` when the two are the same */
     struct bootslot_file stub;     /* /boot/grub/grub.cfg, when `have_stub` */
     int have_stub;                 /* 0 for a volume with none, or an empty one */
     /* The walk's bitmap, a bit for each cluster. */
@@ -123,8 +140,39 @@ int bootslot_layout_current(const struct bootslot *bs, char *err, size_t errlen)
  *  files and requires every reachable chain legal, loop-free and disjoint.
  *  Fails for a volume without /boot/kernel, /boot/fallback or a 1024-byte
  *  /boot/grub/grubenv, and for a /boot/boot.cfg that is empty or not a whole
- *  number of sectors. */
+ *  number of sectors. Two FATs that differ fail it too, but for the state that
+ *  `bootslot_make_spare` leaves when it is cut off, which `fat_ahead` tells. */
 int bootslot_open(struct bootslot *bs, const struct bootslot_io *io, char *err, size_t errlen);
+
+/** Give the second FAT the sector of the first in which `bs->fat_ahead` says
+ *  they differ, which frees the clusters that a cut `bootslot_make_spare` took
+ *  in the second alone. Writes nothing when they are the same. */
+int bootslot_settle(struct bootslot *bs, char *err, size_t errlen);
+
+/**
+ * Make /boot/boot.bak, a copy of the menu slot that can take its place, when
+ * the volume has no file of that name.
+ *
+ * The copy gets free clusters that one sector of the FAT has the entries of,
+ * and a free entry of the directory sector that has /boot/boot.cfg's. Written
+ * in turn are the clusters, that sector of the second FAT and of the first,
+ * the count of free clusters, and the directory's sector. A power cut leaves
+ * at worst those clusters taken by no file, and between the two FATs a
+ * difference that `bootslot_open` bears and `bootslot_settle` ends.
+ *
+ * Returns 0 and sets `bs->have_spare` to 1, or leaves that 0 and writes
+ * nothing when the volume has no menu slot or no room for the copy: the menu
+ * is then written in place. Returns -1 with `err` set when a sector does not
+ * read or write.
+ */
+int bootslot_make_spare(struct bootslot *bs, char *err, size_t errlen);
+
+/**
+ * Read /boot/boot.bak, `bs->menu.size` bytes, into `out`. Returns 1, 0 when the
+ * volume has no such file that can take the menu's place or when a power cut
+ * ended the last write of it, or -1 with `err` set when it does not read.
+ */
+int bootslot_read_spare(struct bootslot *bs, uint8_t *out, char *err, size_t errlen);
 
 /**
  * Check the headers of a kernel a Multiboot loader can load, without changing
@@ -202,25 +250,32 @@ int bootslot_commit(struct bootslot *bs, char *err, size_t errlen);
 int bootslot_fallback(struct bootslot *bs, char *err, size_t errlen);
 
 /**
- * Write `size` bytes of `text` into the menu slot, padding the rest.
+ * Make `size` bytes of `text` the menu, padded to the slot's size, and keep a
+ * copy of it in /boot/boot.bak.
  *
- * The slot is a fixed-size file preallocated at build time, so this overwrites
- * bytes in place and never extends a file or moves a cluster chain: the chain
- * was found once when the volume was opened and does not change. A shorter menu
- * leaves none of a longer one behind, and each sector that changes is read back
- * and compared before the next, so a slot that does not take the write fails
- * here and not at the next boot. The padding is '#' rather than zeros because
- * GRUB reads the whole file, and to GRUB a tail of '#' is a comment.
+ * With `bs->have_spare` at 1 the text is written to /boot/boot.bak and read
+ * back, the two files change places by one write of the directory's sector,
+ * and the text is then written to the other, so that the kept copy is of this
+ * menu. A power cut leaves GRUB the old menu or the new one, whole, and a copy
+ * that was not written whole says so in its first sector. A menu that is there
+ * already is not written, and its copy only when it differs.
  *
- * The sectors after the first that changes are filled with '#' from the last
- * back, and the new text is then written in order, so a write that is cut off
- * leaves the old menu or the new one, whole or cut short, and never the end of
- * one block behind the start of another. The stub defines the required entries
+ * Without that file the slot's bytes are overwritten in place. Each sector
+ * that changes is read back and compared before the next. The sectors after
+ * the first that changes are filled with '#' from the last back, and the new
+ * text is then written in order, so a write that is cut off leaves the old
+ * menu or the new one, whole or cut short, and never the end of one block
+ * behind the start of another. What stands behind the cut is lost.
+ *
+ * The padding is '#' rather than zeros because GRUB reads the whole file, and
+ * to GRUB a tail of '#' is a comment. The stub defines the required entries
  * before sourcing this file. The file is unrestricted GRUB script and can
  * change the variables used to select the default or boot a kernel directly.
  *
  * Fails with nothing written for text larger than the slot and for a volume
- * that has no slot at all.
+ * that has no slot at all. When the directory's sector does not read back as
+ * written, `bs->have_menu` becomes 0, since which file is the menu is then
+ * unknown until the volume is opened again.
  */
 int bootslot_write_menu(struct bootslot *bs, const uint8_t *text, uint32_t size, char *err,
                         size_t errlen);

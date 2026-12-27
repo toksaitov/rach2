@@ -31,8 +31,7 @@
  *                            volumes it left with faults
  *     bootctl fsck UUID[,UUID...]
  *                            run recovery's e2fsck -p on those volumes once
- *     bootctl mend           take out of the menu what GRUB runs at every
- *                            start of a block that is not whole
+ *     bootctl mend           put a damaged menu right, and change nothing else
  *
  * `--target PARTITION` before the verb selects a boot partition other than
  * `/dev/bootpart`, for every verb but `grub` and `commit`.
@@ -90,11 +89,16 @@
  * own, CHECK_KEY, and not `next_entry`, which a trial may need and which
  * `commit` wants empty. `checked`, which recovery's init runs, ends it.
  *
- * `mend` changes nothing but a menu slot of which GRUB runs a part of a block
- * at every start, as an older version of this tool or a loss of power leaves
- * one. Every verb that writes mends such a slot first, but where that part is
- * recovery's check no start comes as far as a verb, so recovery's init runs
- * this before each check.
+ * A menu is written whole to a second file, /boot/boot.bak, and the two change
+ * places by one write (bootslot.h), so that a loss of power leaves the old
+ * menu or the new one; that file is then the menu's kept copy. An older
+ * version of this tool wrote the slot in place, and a loss of power in that
+ * can leave a menu of which GRUB runs a part at every start. Every verb that
+ * writes, `booted` among them, puts such a slot right first: from the kept
+ * copy when that is whole, and else by taking that part out.
+ *
+ * `mend` does that alone. Where the part is recovery's check no start comes as
+ * far as another verb, so recovery's init runs this before each check.
  *
  * `image` is the permanent root image. Its place is the key
  * `rach2_rootimage` of the environment block and not text in the menu slot,
@@ -132,6 +136,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -487,19 +492,50 @@ static void slot_unread(void)
     }
 }
 
+/* The longest record that /dev/kmsg takes is 1024 bytes. */
+#define LOG_LINE_MAX 1000
+
+/**
+ * Print a line of `bootctl: ` and `form` to standard error and, when it is
+ * about this machine's own boot partition, to the kernel's log, which dmesg
+ * reads: init runs `booted` before the system log is up, with the console for
+ * its standard error.
+ */
+static void say(const char *form, ...)
+{
+    char line[KERNEL_LINE_MAX + 128];
+    va_list words;
+    int fd, n;
+
+    n = snprintf(line, sizeof(line), "bootctl: ");
+    va_start(words, form);
+    vsnprintf(line + n, sizeof(line) - (size_t)n, form, words);
+    va_end(words);
+    fprintf(stderr, "%s\n", line);
+    fd = boot_partition == default_boot_partition ? open("/dev/kmsg", O_WRONLY) : -1;
+    if (fd >= 0) {
+        line[LOG_LINE_MAX] = '\0';
+        if (write(fd, line, strlen(line)) < 0) {
+            fprintf(stderr, "bootctl: cannot write the kernel's log: %s\n", strerror(errno));
+        }
+        close(fd);
+    }
+}
+
 /**
  * Open the boot partition for a command that may write it, and validate its
  * volume into `bs`. A verb puts one write before another so that a loss of
  * power between them leaves a disk that boots, and a USB stick may keep the
  * two in its cache in any order, so each write is on the medium when it
- * returns (O_DSYNC). Returns 0, or -1 having said why.
+ * returns (O_DSYNC). Two FATs that a loss of power left different are made the
+ * same. Returns 0, or -1 having said why.
  */
 static int open_volume(void)
 {
     if (open_partition(O_RDWR | O_DSYNC) != 0) {
         return -1;
     }
-    if (slot_read() != 0) {
+    if (slot_read() != 0 || bootslot_settle(&bs, errbuf, sizeof(errbuf)) != 0) {
         slot_unread();
         return -1;
     }
@@ -641,6 +677,11 @@ static const char TRIAL_END[] = "# bootctl rootimage: end\n";
 static uint8_t menu[MENU_MAX];
 static uint32_t menu_len;
 
+/* The same as the slot had it when `menu_read` read it, from which `menu` then
+ * lacks what is taken out. */
+static uint8_t slot_text[MENU_MAX];
+static uint32_t slot_len;
+
 /** Whether `line` is at `at` in `menu`. A carriage return before its newline
  *  is passed over, as GRUB passes over all of them, and the menu's end will do
  *  for the newline. */
@@ -736,6 +777,9 @@ static int taken_count;
 
 /* How often `menu_take` was called. */
 static unsigned int takes;
+
+/* Whether `menu_pack` moved text of a person's since the menu was read. */
+static int packed;
 
 /** Whether the line at `at` in `menu`, from `skip` bytes on, is one of `#`
  *  alone or has nothing in it. */
@@ -1298,33 +1342,60 @@ enum {
     NOTE_JOINED, /* a line without an end that a block's first command joined */
     NOTE_PIECE,  /* the rest of a block without its first line */
     NOTE_ENTRY,  /* a whole entry before it, a person's perhaps, which stays */
-    NOTE_LOOSE   /* what is started at every start, a person's perhaps too */
+    NOTE_LOOSE,  /* what is started at every start, a person's perhaps too */
+    NOTE_OPEN    /* a command of a person's without an end, the menu's last */
 };
 #define NOTES_MAX 4
+#define NOTE_TEXT 64
 static struct {
     int kind;
-    char text[64];
+    char text[NOTE_TEXT];
 } notes[NOTES_MAX];
 static int note_count;
 static int mend_count; /* how many things were left out that GRUB runs so */
+static int open_noted; /* whether one of the notes is a NOTE_OPEN */
+
+/* Whether the slot is as only a loss of power leaves it, and how the line
+ * begins that shows it. */
+static int damaged;
+static char damage[NOTE_TEXT];
+
+/** Put the beginning of the line at `at` in `menu` in `text`. */
+static void menu_quote(uint32_t at, char text[NOTE_TEXT])
+{
+    size_t n = 0;
+
+    while (at < menu_len && isblank(menu[at])) {
+        at++;
+    }
+    for (; at < menu_len && isprint(menu[at]) && n + 1 < NOTE_TEXT; at++) {
+        text[n++] = (char)menu[at];
+    }
+    text[n] = '\0';
+}
+
+/** Note that a loss of power has damaged the slot at the line `at` of `menu`,
+ *  unless it was noted already. */
+static void menu_damage(uint32_t at)
+{
+    if (!damaged) {
+        menu_quote(at, damage);
+    }
+    damaged = 1;
+}
 
 /** Note the line at `at` in `menu` as one of `kind`, a NOTE_ value. */
 static void menu_note(int kind, uint32_t at)
 {
-    size_t n = 0;
-
-    if (note_count == NOTES_MAX) {
-        return;
+    if (kind == NOTE_JOINED || kind == NOTE_PIECE || kind == NOTE_LOOSE) {
+        menu_damage(at);
     }
-    while (at < menu_len && isblank(menu[at])) {
-        at++;
-    }
-    for (; at < menu_len && isprint(menu[at]) && n + 1 < sizeof(notes[0].text); at++) {
-        notes[note_count].text[n++] = (char)menu[at];
-    }
-    notes[note_count].text[n] = '\0';
-    notes[note_count++].kind = kind;
     mend_count += kind == NOTE_JOINED || kind == NOTE_PIECE;
+    open_noted |= kind == NOTE_OPEN;
+    if (note_count < NOTES_MAX) {
+        menu_quote(at, notes[note_count].text);
+        notes[note_count++].kind = kind;
+    }
 }
 
 /** Print what `menu_read` noted to `out`. `mended` says that the slot has been
@@ -1339,6 +1410,8 @@ static void print_notes(FILE *out, int mended)
         "\"%s\" is started at every start with no menu shown; it may be the rest of an entry that "
         "a "
         "loss of power cut, or a person's own, and stays until bootctl config puts a menu in",
+        "\"%s\" has no end, and GRUB runs nothing from there on; it stays until a command puts a "
+        "block in the menu",
     };
     int i;
 
@@ -1618,23 +1691,97 @@ static void menu_unjoin(void)
     }
 }
 
+/** Whether the `len` bytes at `p` are one of a block's lines, or the beginning
+ *  of one, which a cut write leaves. What a `*` stands for may be cut too when
+ *  the words before it are enough to know the line by. */
+static int line_own(const uint8_t *p, uint32_t len)
+{
+    static const char *const *const blocks[] = {trial_lines, fsck_lines};
+    const char *const *form;
+    uint32_t i, k;
+
+    for (k = 0; k < sizeof(blocks) / sizeof(blocks[0]); k++) {
+        for (form = blocks[k]; *form != NULL; form++) {
+            for (i = 0; i < len && p[i] == (uint8_t)(*form)[i]; i++) {
+            }
+            if (i == len || (i > 11 && (*form)[i] == '*') || line_is(p, len, *form)) {
+                return 1;
+            }
+        }
+    }
+    return line_is(p, len, "# bootctl *");
+}
+
+/** Whether `menu` has nothing from `at` on but lines of a block. */
+static int menu_block_only(uint32_t at)
+{
+    uint32_t next, stop;
+
+    for (; at < menu_len; at = next) {
+        next = menu_next(at);
+        stop = menu[next - 1] == '\n' ? line_stop(at, next) : next;
+        if (!menu_own(at) && !line_own(menu + at, stop - at)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /**
- * Read the menu slot of the open volume into `menu`, its length into
- * `menu_len`. What a loss of power cut short is left out. A command that has
- * no end, the user's or a block's, goes with all that was written behind it
- * since (`script_read`): GRUB takes that for a part of the open command and
- * runs none of it, as it would run no block put there now. A block that has
- * lost its last line, there or before, goes alone (`menu_uncut`), and so does
- * one that has lost its first (`menu_unpiece`), and a line joined to a block
- * (`menu_unjoin`); GRUB would run a part of the block at every start, and both
- * are noted. Returns 0, or -1 with the reason in `errbuf`: the disk has no
- * slot, or it does not read.
+ * Judge the text of a menu slot that has been read into `menu`, and set
+ * `menu_len` to its length. What a loss of power cut short is left out. A
+ * command that has no end, the user's or a block's, goes with all that was
+ * written behind it since (`script_read`): GRUB takes that for a part of the
+ * open command and runs none of it, as it would run no block put there now;
+ * one of the user's is noted. A block that has lost its last line, there or
+ * before, goes alone (`menu_uncut`), and so does one that has lost its first
+ * (`menu_unpiece`), and a line joined to a block (`menu_unjoin`); GRUB would
+ * run a part of the block at every start, and both are noted.
+ *
+ * Every write of a menu fills the slot with `#` from the text's last newline
+ * on, or from a sector's start when the power cut it. So a text that ends with
+ * a sector, in a line or in a command, was cut, unless it fills the slot.
  */
-static int menu_read(void)
+static void menu_judge(void)
 {
     unsigned int before;
-    uint32_t len;
+    uint32_t len, open;
+    int ends;
 
+    taken_count = 0;
+    note_count = 0;
+    mend_count = 0;
+    open_noted = 0;
+    packed = 0;
+    damaged = 0;
+    menu_len = bs.menu.size;
+    while (menu_len > 0 && menu[menu_len - 1] == '#') {
+        menu_len--;
+    }
+    ends = menu_len > 0 && menu_len < bs.menu.size && menu_len % BOOTSLOT_SECTOR == 0;
+    if (ends && (menu[menu_len - 1] != '\n' || script_read(0, 0) < menu_len)) {
+        menu_damage(line_start(menu_len));
+    }
+    do {
+        len = menu_len;
+        before = takes;
+        menu_unpiece();
+        open = script_read(0, 0);
+        if (open < menu_len && !menu_block_only(open)) {
+            menu_note(NOTE_OPEN, open);
+        }
+        menu_len = open;
+        menu_uncut();
+    } while (menu_len < len || takes != before);
+    menu_unjoin();
+    menu_loose();
+}
+
+/** Read the menu slot of the open volume into `menu` and judge it. Returns 0,
+ *  or -1 with the reason in `errbuf`: the disk has no slot, or it does not
+ *  read. */
+static int menu_read(void)
+{
     if (!bs.have_menu) {
         snprintf(errbuf, sizeof(errbuf),
                  "this disk has no menu slot; it was built before one existed");
@@ -1647,23 +1794,91 @@ static int menu_read(void)
     if (bootslot_read_menu(&bs, menu, errbuf, sizeof(errbuf)) != 0) {
         return -1;
     }
-    taken_count = 0;
-    note_count = 0;
-    mend_count = 0;
-    menu_len = bs.menu.size;
-    while (menu_len > 0 && menu[menu_len - 1] == '#') {
-        menu_len--;
+    for (slot_len = bs.menu.size; slot_len > 0 && menu[slot_len - 1] == '#'; slot_len--) {
     }
-    do {
-        len = menu_len;
-        before = takes;
-        menu_unpiece();
-        menu_len = script_read(0, 0);
-        menu_uncut();
-    } while (menu_len < len || takes != before);
-    menu_unjoin();
-    menu_loose();
+    memcpy(slot_text, menu, slot_len);
+    menu_judge();
     return 0;
+}
+
+/** Read the menu's kept copy into `menu`, in place of the slot's text, and
+ *  judge it. Returns whether there is one, whole and with nothing to note; if
+ *  not, `menu` has no menu until it is read again. */
+static int kept_menu(void)
+{
+    if (bootslot_read_spare(&bs, menu, errbuf, sizeof(errbuf)) != 1) {
+        return 0;
+    }
+    menu_judge();
+    return !damaged && note_count == 0;
+}
+
+/** Whether `menu` has a line of the `len` bytes at `p`, or with `cut` one that
+ *  begins with them. */
+static int menu_has(const uint8_t *p, uint32_t len, int cut)
+{
+    uint32_t at, end;
+
+    for (at = 0; at < menu_len; at = menu_next(at)) {
+        end = at + len;
+        if (end <= menu_len && memcmp(menu + at, p, len) == 0 &&
+            (cut || end == menu_len || menu[end] == '\r' || menu[end] == '\n')) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/** The place in `slot_text` past the line of `at`; `*stop` is where the line's
+ *  text ends. */
+static uint32_t slot_next(uint32_t at, uint32_t *stop)
+{
+    uint32_t next = at;
+
+    while (next < slot_len && slot_text[next++] != '\n') {
+    }
+    *stop = next - (slot_text[next - 1] == '\n');
+    *stop -= *stop > at && slot_text[*stop - 1] == '\r';
+    return next;
+}
+
+/** Whether the lines of `slot_text` from `at` on are a block's as far as one of
+ *  the comments that bootctl puts around its blocks. */
+static int slot_own(uint32_t at)
+{
+    uint32_t next, stop;
+
+    for (; at < slot_len; at = next) {
+        next = slot_next(at, &stop);
+        if (line_is(slot_text + at, stop - at, "# bootctl *")) {
+            return 1;
+        }
+        if (!line_own(slot_text + at, stop - at)) {
+            break;
+        }
+    }
+    return 0;
+}
+
+/** Say each line that the slot had when it was read and `menu`, which has been
+ *  written over it, has not, but for the lines of bootctl's blocks and lines of
+ *  `#` alone. `why` says where it is missing. */
+static void say_lost(const char *why)
+{
+    uint32_t at, next, stop, p;
+    int own = 0;
+
+    for (at = 0; at < slot_len; at = next) {
+        next = slot_next(at, &stop);
+        own = slot_own(at) || (own && line_own(slot_text + at, stop - at));
+        for (p = at; p < stop && (slot_text[p] == '#' || isblank(slot_text[p])); p++) {
+        }
+        if (!own && p < stop &&
+            !menu_has(slot_text + at, stop - at, stop == slot_len && slot_text[stop - 1] != '\n')) {
+            say("boot.cfg: %s: %.*s", why, (int)(stop - at), (const char *)slot_text + at);
+        }
+        own &= !line_is(slot_text + at, stop - at, "# bootctl *: end");
+    }
 }
 
 /** Take every block out of `menu` that opens with a line beginning `begin` and
@@ -1793,12 +2008,25 @@ static int slot_comment(uint32_t from, uint32_t to, const uint8_t *want)
     return 0;
 }
 
+/** Make the kept copy of the menu when the disk has none and has room for it.
+ *  Returns 0, also when it has no room, or -1 having said why not. */
+static int spare_ready(void)
+{
+    if (bootslot_make_spare(&bs, errbuf, sizeof(errbuf)) != 0) {
+        fprintf(stderr, "bootctl: %s\n", errbuf);
+        return -1;
+    }
+    return 0;
+}
+
 /**
- * Write `menu` to the menu slot: first the comments in place of what was taken
+ * Write `menu` to the menu slot, by way of its kept copy, which leaves the old
+ * menu or the new one at a loss of power. On a disk with no room for that copy
+ * the slot is written in place: first the comments in place of what was taken
  * out in front of a person's text (`slot_comment`), one after another, and then
- * the rest, which begins behind that text. A loss of power leaves all of that
- * text, but for one that `menu_pack` moved. Returns 0, or -1 having said why
- * not.
+ * the rest, which begins behind that text. A loss of power there leaves all of
+ * that text, but for one that `menu_pack` moved. What goes with a command that
+ * had no end is said. Returns 0, or -1 having said why not.
  */
 static int menu_store(void)
 {
@@ -1806,6 +2034,15 @@ static int menu_store(void)
     uint32_t len = menu_len;
     int i, rc = 0;
 
+    if (spare_ready() != 0) {
+        return -1;
+    }
+    if (bs.have_spare == 1) {
+        taken_count = 0;
+    } else if (packed) {
+        say("boot.cfg: the menu is full and the disk has no room for a copy of it; a loss of "
+            "power while it is written can lose its last entries");
+    }
     memcpy(want, menu, len);
     if (taken_count > 0 && bootslot_read_menu(&bs, menu, errbuf, sizeof(errbuf)) != 0) {
         fprintf(stderr, "bootctl: %s\n", errbuf);
@@ -1824,19 +2061,44 @@ static int menu_store(void)
         fprintf(stderr, "bootctl: %s\n", errbuf);
         rc = -1;
     }
+    if (rc == 0 && open_noted) {
+        say_lost("taken out");
+    }
     return rc;
 }
 
 /**
- * Write the menu slot, which `menu_read` has just read, without what makes GRUB
- * run a part of a block at every start, saying so, since such a machine comes
- * to its system no more. A slot with no such thing is not written. Returns 0,
- * or -1 when the slot does not take the write, which is said.
+ * Put the menu slot, which `menu_read` has just read, right when a loss of
+ * power has damaged it, saying so. The kept copy takes its place when it is
+ * whole, and each line of the slot that the copy has not is said. Without such
+ * a copy the slot is written without what makes GRUB run a part of a block at
+ * every start, since such a machine comes to its system no more. A slot with no
+ * such thing is not written. Returns 0, or -1 when the slot does not take the
+ * write, which is said.
  */
 static int slot_mend(void)
 {
-    int rc = mend_count > 0 ? menu_store() : 0;
+    char at[NOTE_TEXT];
+    int rc;
 
+    if (damaged) {
+        strcpy(at, damage);
+        if (kept_menu()) {
+            if (bootslot_write_menu(&bs, menu, menu_len, errbuf, sizeof(errbuf)) != 0) {
+                fprintf(stderr, "bootctl: %s\n", errbuf);
+                return -1;
+            }
+            say("boot.cfg: a loss of power has damaged it at \"%s\"; it is put back from its "
+                "kept copy, boot.bak",
+                at);
+            say_lost("not in the kept copy");
+            return 0;
+        }
+        if (menu_load() != 0) {
+            return -1;
+        }
+    }
+    rc = mend_count > 0 ? menu_store() : 0;
     if (note_count > 0) {
         print_notes(stderr, rc == 0);
     }
@@ -1872,7 +2134,7 @@ static int cmd_mend(void)
 
 /** Take the comments that stand where blocks were out of `menu`, for the room
  *  they have. The text behind them moves up, and a loss of power while it is
- *  written can leave the slot without it. */
+ *  written in place can leave the slot without it. */
 static void menu_pack(void)
 {
     uint32_t at = 0, next;
@@ -1880,6 +2142,7 @@ static void menu_pack(void)
     while ((at = menu_line(at, TAKEN_BEGIN)) < menu_len) {
         next = menu_next(at);
         if (menu_empty(at, strlen(TAKEN_BEGIN))) {
+            packed |= !menu_ours(next);
             memmove(menu + at, menu + next, menu_len - next);
             menu_len -= next - at;
         } else {
@@ -2144,6 +2407,7 @@ static int layout_refused(void)
 struct reading {
     int slot_read; /* whether the volume and its environment block read */
     int menu_read; /* whether the menu slot did, 0 also for a disk without one */
+    int kept;      /* whether it is damaged and has a kept copy to be put back */
     uint8_t env[BOOTSLOT_ENV_BYTES];
 };
 
@@ -2155,6 +2419,10 @@ static void partition_read(struct reading *now)
     now->slot_read =
         slot_read() == 0 && bootslot_read_env(&bs, now->env, errbuf, sizeof(errbuf)) == 0;
     now->menu_read = now->slot_read && bs.have_menu && menu_read() == 0;
+    if (now->menu_read && damaged) {
+        now->kept = kept_menu();
+        now->menu_read = menu_read() == 0;
+    }
 }
 
 /**
@@ -2224,6 +2492,9 @@ static int cmd_status(void)
     } else {
         printf("bootctl: boot.cfg: absent (a disk built before the menu slot existed)\n");
     }
+    if (bs.have_spare == 1) {
+        print_extent("boot.bak", &bs.spare, bs.cluster_sectors, bs.data_start);
+    }
 
     print_env(now.env, "saved_entry", 0);
     print_env(now.env, "next_entry", 1);
@@ -2242,7 +2513,13 @@ static int cmd_status(void)
         print_trial_root();
         print_fsck_check();
         print_left();
-        print_notes(stdout, 0);
+        if (now.kept) {
+            printf("bootctl: boot.cfg: a loss of power has damaged it at \"%s\"; the next command "
+                   "that writes puts it back from its kept copy, boot.bak\n",
+                   damage);
+        } else {
+            print_notes(stdout, 0);
+        }
     }
     print_booted();
     print_slot_size();
@@ -2572,6 +2849,9 @@ static int cmd_config(const char *path, int check)
     }
     if (text[size - 1] != '\n' && size < bs.menu.size && size < sizeof(text)) {
         text[size++] = '\n';
+    }
+    if (spare_ready() != 0) {
+        return 1;
     }
     if (bootslot_write_menu(&bs, text, (uint32_t)size, errbuf, sizeof(errbuf)) != 0) {
         fprintf(stderr, "bootctl: %s\n", errbuf);
@@ -3711,12 +3991,51 @@ static int clear_mark(const uint8_t *env)
     return on_image && forget_fsck() != 0 ? 1 : 0;
 }
 
+/** Whether `menu` has a command outside bootctl's whole blocks. */
+static int menu_person(void)
+{
+    uint32_t at, p;
+
+    for (at = 0; at < menu_len; at = menu_next(at)) {
+        if (menu_at(at, TRIAL_BEGIN) || menu_at(at, FSCK_BEGIN)) {
+            at = menu_line(at, menu_at(at, TRIAL_BEGIN) ? TRIAL_END : FSCK_END);
+            continue;
+        }
+        for (p = at; p < menu_len && isblank(menu[p]); p++) {
+        }
+        if (p < menu_len && menu[p] != '#' && menu[p] != '\r' && menu[p] != '\n') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /**
- * Note that this boot has come up: clear the mark of a failed one
- * (`clear_mark`) and have the next restart mend what this boot's mounts kept
- * for e2fsck (`arm_kept`). Returns 0, or 1 having said why the mark stays; a
- * check that could not be armed is said and fails nothing, since the system
- * runs and its next boot tries again.
+ * Make the kept copy one of the menu that this boot came up with, when that is
+ * whole, as after a write by an older version of this tool or by another
+ * program. A menu with nothing of a person's gets none until a command writes
+ * it. One that has something to note leaves the copy there was. Says why when
+ * the copy is not made.
+ */
+static void menu_keep(void)
+{
+    if (!bs.have_menu || menu_read() != 0 || damaged || note_count > 0 || menu_len != slot_len ||
+        memcmp(menu, slot_text, slot_len) != 0 || (bs.have_spare != 1 && !menu_person()) ||
+        spare_ready() != 0 || bs.have_spare != 1) {
+        return;
+    }
+    if (bootslot_write_menu(&bs, menu, menu_len, errbuf, sizeof(errbuf)) != 0) {
+        fprintf(stderr, "bootctl: %s\n", errbuf);
+    }
+}
+
+/**
+ * Note that this boot has come up: put a damaged menu right (`open_slot`),
+ * clear the mark of a failed boot (`clear_mark`), have the next restart mend
+ * what this boot's mounts kept for e2fsck (`arm_kept`), and keep a copy of the
+ * menu (`menu_keep`). Returns 0, or 1 having said why the mark stays; a check
+ * that could not be armed is said and fails nothing, since the system runs and
+ * its next boot tries again.
  */
 static int cmd_booted(void)
 {
@@ -3730,6 +4049,7 @@ static int cmd_booted(void)
     if (cmdline_has("rach2.slot=candidate") || cmdline_has("rach2.slot=fallback")) {
         arm_kept(env);
     }
+    menu_keep();
     return rc;
 }
 
