@@ -63,7 +63,12 @@ step() {
     [ -z "${ROOM:-}" ] || { guests=${ROOM%%:*} vol=${ROOM##*:} files=${ROOM#*:}; files=${files%:*}; }
 }
 gib() { echo $(($(awk -v k="$1:" '$1 == k { print $2 }' /proc/meminfo) / 1048576)); }
-used() { du -sm build/ 2> /dev/null | awk '{ print int($1 / 1024) }'; }
+# GiB that the disks of the images and of the cases hold now; 0 in a tree
+# that has built nothing.
+used() {
+    du -smc build/images build/x86_64/images build/tests build/x86_64/tests build/nix 2> /dev/null |
+        awk 'END { print int($1 / 1024) }'
+}
 
 [ -f tests/registry ] && [ -f tools/ci/run.sh ] || die 'run it at the top of the worktree'
 [ -f "$list" ] || die "no $list"
