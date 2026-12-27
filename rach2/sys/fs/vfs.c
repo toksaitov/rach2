@@ -11114,6 +11114,16 @@ static int target_check(struct vfs_ref *tref, char *canon, int dir, const char *
     return rc;
 }
 
+/** Whether a place on the mount `m` may take a mount of the caller's: 0,
+ * -ENOENT on a mount that has been unmounted, which a working directory or a
+ * descriptor still shows, or -EINVAL on one of another namespace or of a
+ * detached tree, in the order of Linux's `do_lock_mount` and `check_mnt`
+ * (fs/namespace.c). Under the tree lock. */
+static int place_refused(const struct vfs_mount *m)
+{
+    return vfs_mount_unseen(m) ? -ENOENT : vfs_mount_seen(m) ? 0 : -EINVAL;
+}
+
 /** Whether the caller's mount namespace leaves the node `tref` holds free for
  * a mount, or the place `canon` of a nameless one: 0; 1 for one that a mount
  * covers since the walk of the stamp `st`, which the caller's next walk crosses
@@ -11539,9 +11549,10 @@ static int mount_begin(struct mount_ask *ask, struct vfs_ref *tref, int nameless
     vfs_tree_lock();
     if (!(nameless ? vfs_stamp_still(st) : place_still(st, tref->mnt, ask->canon))) {
         rc = 1;
-    } else if (!vfs_mount_seen(tref->mnt)) {
-        rc = -EINVAL;
     } else {
+        rc = place_refused(tref->mnt);
+    }
+    if (rc == 0) {
         rc = covered_already(tref, nameless, ask->canon, st, &ask->making);
     }
     if (rc == 0) {
@@ -12353,10 +12364,13 @@ static int bind_place(const struct bind_ask *ask, int gone, struct vfs_mount **m
     if (gone && !ask->nameless) {
         return gone;
     }
-    if (!(vfs_mount_seen(tref->mnt) && bind_allowed(ask->sref, bp->full, ask->rec))) {
-        return -EINVAL;
+    rc = place_refused(tref->mnt);
+    if (rc == 0 && !bind_allowed(ask->sref, bp->full, ask->rec)) {
+        rc = -EINVAL;
     }
-    rc = covered_already(tref, ask->nameless, bp->canon, &ask->src->stamp, &bp->making);
+    if (rc == 0) {
+        rc = covered_already(tref, ask->nameless, bp->canon, &ask->src->stamp, &bp->making);
+    }
     if (rc != 0) {
         return rc;
     }
@@ -12769,7 +12783,9 @@ static int move_refs(const struct vfs_ref *sref, struct vfs_ref *tref, const cha
     if (!(nameless ? vfs_stamp_still(st) : place_still(st, tref->mnt, canon))) {
         rc = 1;
     } else {
-        rc = gone && !nameless ? gone : move_check(sref->mnt, tref->mnt);
+        rc = gone && !nameless             ? gone
+             : vfs_mount_unseen(tref->mnt) ? -ENOENT
+                                           : move_check(sref->mnt, tref->mnt);
     }
     if (rc == 0) {
         rc = covered_already(tref, nameless, canon, st, making);
