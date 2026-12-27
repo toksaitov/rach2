@@ -23,6 +23,7 @@
  * host-deps: tests/host/compat/dcache_none.c tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/filemap_none.c
  * host-deps: tests/host/compat/filecache_none.c
+ * host-deps: rach2/sys/mm/kmap.c tests/host/compat/kmap_host.c
  *
  * The test includes the driver's files whole. The mount, a group of 64 blocks
  * and an inode are built in memory, over a cache model with one buffer for each

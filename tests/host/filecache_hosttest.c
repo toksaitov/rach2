@@ -5,6 +5,7 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
+ * host-deps: rach2/sys/mm/kmap.c tests/host/compat/kmap_host.c
  *
  * filecache.c is included whole, so that a row calls `fc_new` and
  * `fc_insert` as `fc_store` does. The frames are a table of host pages with

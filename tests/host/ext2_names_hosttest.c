@@ -40,6 +40,7 @@
  * host-deps: tests/host/compat/dcache_none.c tests/host/compat/psi_none.c
  * host-deps: tests/host/compat/jbd2_abort_host.c
  * host-deps: tests/host/compat/filecache_none.c
+ * host-deps: rach2/sys/mm/kmap.c tests/host/compat/kmap_host.c
  *
  * The test keeps a tree of its own beside the volume: what each name names, and
  * of each inode its number, its type, its count of names, a link's target and a

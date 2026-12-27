@@ -53,6 +53,7 @@
  * fuzz-deps: tests/host/compat/filemap_none.c
  * fuzz-deps: tests/host/compat/psi_none.c
  * fuzz-deps: tests/host/compat/filecache_none.c
+ * fuzz-deps: rach2/sys/mm/kmap.c tests/host/compat/kmap_host.c
  */
 #include "../../rach2/sys/fs/ext2_internal.h"
 #include "../../rach2/sys/fs/crc32c.h"

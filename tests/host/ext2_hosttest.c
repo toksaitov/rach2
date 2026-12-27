@@ -46,6 +46,7 @@
  * host-deps: tests/host/compat/psi_none.c tests/host/compat/overlay_none.c
  * host-deps: tests/host/compat/filemap_none.c tests/host/compat/writes_none.c
  * host-deps: tests/host/compat/filecache_none.c
+ * host-deps: rach2/sys/mm/kmap.c tests/host/compat/kmap_host.c
  * host-first: its interruption matrices run for minutes
  *
  * The volumes are made here from a staged tree by the host's mke2fs with the

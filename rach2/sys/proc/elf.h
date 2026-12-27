@@ -327,13 +327,12 @@ uintptr_t elf_phdr_vaddr(const Elf_Phdr *phdrs, uint16_t phnum, uint32_t phent, 
  * not executable. The image needs at least one PT_LOAD, a program header
  * table inside one, for AT_PHDR, and an entry point inside the window.
  *
- * 0; -ENOEXEC for a malformed image or one outside these rules, one with
- * more than ELF_MAX_PHNUM program headers or ELF_MAX_SEGS PT_LOADs, or a
- * file that ends before the bytes its headers name; -EIO when a read
- * fails; -ENOMEM when a page, a page table or a temporary mapping could not
- * be had; -EINVAL without a reader, a directory or `out`. On failure the
- * pages already mapped stay in `dir`, for the caller to free with the
- * address space.
+ * 0; -ENOEXEC for a malformed image or one outside these rules, one with more
+ * than ELF_MAX_PHNUM program headers or ELF_MAX_SEGS PT_LOADs, or a file that
+ * ends before the bytes its headers name; -EIO when a read fails; -ENOMEM when
+ * a page or a page table could not be had; -EINVAL without a reader, a
+ * directory or `out`. On failure the pages already mapped stay in `dir`, for
+ * the caller to free with the address space.
  */
 int elf_load_image(elf_read_fn read, void *ctx, struct page_dir *dir, elf_image_t *out);
 

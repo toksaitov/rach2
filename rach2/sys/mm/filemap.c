@@ -6,6 +6,7 @@
 #include "../fs/file.h"
 
 #include "kheap.h"
+#include "kmap.h"
 #include "mm.h"
 #include "notify.h"
 #include "paging.h"
@@ -410,21 +411,30 @@ static int filemap_fault_readable(const struct vfs_mount *mnt)
     return (flags & BLOCK_FAULT_SAFE) || ((flags & BLOCK_POLLABLE) && !(flags & BLOCK_CALLER_SYNC));
 }
 
+/* The page `pgoff` of the file `m` maps, which `filemap_read` reads. */
+struct filemap_page {
+    const struct filemap *m;
+    uint32_t pgoff;
+};
+
 /**
- * Read page `pgoff` of the file `m` maps into `page`: the count read, or a
- * negative errno. A file on a device is read as a system call reads it,
- * since a polled read would stop the whole kernel for as long as the disk
- * takes. A thread outside every call, faulting from user mode or writing a
- * signal's frame on its way back there, is marked in a call and runs with
- * interrupts on for the read, as `terminate_current_process` runs a
- * process's end, so the device may sleep it and the timer does not switch
- * away in the middle; the fault holds the file across the read and looks its
- * region up again after (`file_fault`). A thread inside a call with
- * interrupts off cannot sleep: it reads a device in place where
- * `filemap_fault_readable` allows, and its read fails with EIO elsewhere.
+ * Read `n` bytes from byte `done` of a `struct filemap_page` to `to`, a
+ * `kmap_read_fn`: the count read, or a negative errno. A file on a device is
+ * read as a system call reads it, since a polled read would stop the whole
+ * kernel for as long as the disk takes. A thread outside every call, faulting
+ * from user mode or writing a signal's frame on its way back there, is marked
+ * in a call and runs with interrupts on for the read, as
+ * `terminate_current_process` runs a process's end, so the device may sleep it
+ * and the timer does not switch away in the middle; the fault holds the file
+ * across the read and looks its region up again after (`file_fault`). A thread
+ * inside a call with interrupts off cannot sleep: it reads a device in place
+ * where `filemap_fault_readable` allows, and its read fails with EIO
+ * elsewhere.
  */
-static int32_t filemap_read(struct filemap *m, uint8_t *page, uint32_t pgoff)
+static int32_t filemap_read(void *ctx, uint8_t *to, uint32_t n, uint32_t done)
 {
+    const struct filemap_page *p = (const struct filemap_page *)ctx;
+    const struct filemap *m = p->m;
     const struct vfs_mount *mnt = m->real->ofd ? m->real->ofd->vmnt : NULL;
     uint32_t flags = 0;
     int entered = 0;
@@ -440,10 +450,26 @@ static int32_t filemap_read(struct filemap *m, uint8_t *page, uint32_t pgoff)
             return -EIO;
         }
     }
-    got = fs_read_at(m->real, page, PAGE_SIZE, (uint64_t)pgoff * PAGE_SIZE);
+    got = fs_read_at(m->real, to, n, (uint64_t)p->pgoff * PAGE_SIZE + done);
     if (entered) {
         kirq_restore(flags);
         current_proc->in_syscall = 0;
+    }
+    return got;
+}
+
+/** Read page `pgoff` of the file `m` maps into the frame `phys`, the bytes
+ * past the file's end cleared; the count read, or a negative errno. */
+static int32_t filemap_read_page(const struct filemap *m, uint32_t pgoff, uintptr_t phys)
+{
+    struct filemap_page p;
+    int32_t got;
+
+    p.m = m;
+    p.pgoff = pgoff;
+    got = kmap_read(phys, PAGE_SIZE, filemap_read, &p);
+    if (got >= 0 && got < (int32_t)PAGE_SIZE) {
+        kmap_zero(phys + (uint32_t)got, PAGE_SIZE - (uint32_t)got);
     }
     return got;
 }
@@ -465,7 +491,7 @@ static int fill_uncached(const struct filemap *m, uint32_t *key)
 }
 
 /** A page of a private mapping: the copy the file cache has of it, 0, or
- * the page read from the file (`filemap_read`), which the cache then keeps
+ * the page read from the file (`filemap_read_page`), which the cache then keeps
  * a copy of, 1; -1 when the read fails. While reclaim has only a few pages
  * left (`mem_reclaim_tiny`), a page of a file no cache keeps tells the
  * refault history it is back (`lru_refault`), as Linux's `filemap_add_folio`
@@ -476,7 +502,6 @@ static int filemap_fill(struct vm_file *f, uint32_t pgoff, uintptr_t phys)
     const struct open_file *ofd = m->real->ofd;
     uint32_t epoch = ofd ? filecache_epoch(ofd->vmnt, ofd->vnode) : 0;
     uint32_t key = 0;
-    uint8_t *page;
     int32_t got;
     int stall, uncached;
     unsigned long pflags;
@@ -484,23 +509,15 @@ static int filemap_fill(struct vm_file *f, uint32_t pgoff, uintptr_t phys)
     if (filecache_read(m->real, pgoff, phys)) {
         return 0;
     }
-    page = kmap_temp(phys);
-    if (!page) {
-        return -1;
-    }
     uncached = mem_reclaim_tiny() && fill_uncached(m, &key);
     stall = uncached ? lru_refault_workingset(key, pgoff) : filecache_refault(m->real, pgoff);
     if (stall) {
         psi_memstall_enter(&pflags);
     }
-    got = filemap_read(m, page, pgoff);
+    got = filemap_read_page(m, pgoff, phys);
     if (stall) {
         psi_memstall_leave(&pflags);
     }
-    if (got >= 0 && got < (int32_t)PAGE_SIZE) {
-        k_memset(page + got, 0, PAGE_SIZE - (uint32_t)got);
-    }
-    kunmap_temp(page);
     if (got < 0) {
         return -1;
     }
@@ -1621,25 +1638,6 @@ static int disk_next_window(const struct filemap *m, uint32_t pgoff, struct file
     return 1;
 }
 
-/** Read page `pgoff` of the disk file of `m` into the frame `phys` through
- * a mapping of it, the bytes past the file's end cleared; the count read,
- * or a negative errno. */
-static int32_t disk_read_page(struct filemap *m, uint32_t pgoff, uintptr_t phys)
-{
-    uint8_t *page = kmap_temp(phys);
-    int32_t got;
-
-    if (!page) {
-        return -ENOMEM;
-    }
-    got = filemap_read(m, page, pgoff);
-    if (got >= 0 && got < (int32_t)PAGE_SIZE) {
-        k_memset(page + got, 0, PAGE_SIZE - (uint32_t)got);
-    }
-    kunmap_temp(page);
-    return got;
-}
-
 /* The queues on which faults wait for the end of another's read of a page
  * (`disk_read_wait`), by record and read. */
 #define DISK_READ_WAITS 64u
@@ -1767,7 +1765,7 @@ static void disk_read_fill(struct filemap *m, struct disk_read *r)
     if (stall) {
         psi_memstall_enter(&pflags);
     }
-    r->got = disk_read_page(m, r->pgoff, r->phys);
+    r->got = filemap_read_page(m, r->pgoff, r->phys);
     if (stall) {
         psi_memstall_leave(&pflags);
     }
@@ -2053,11 +2051,10 @@ static int disk_run_fetch(struct filemap *m, uint32_t pgoff, uintptr_t *phys)
  * page is then looked for again, as it is after a read of this fault's own,
  * since another fault may have brought it, or a truncation cut it off. A page
  * that a change of the file has reached during the read (`disk_reads_void`) is
- * read again; after `DISK_READ_TRIES` such reads, or when there was a frame but
- * no temporary mapping of it to be had, of which every read under way holds
- * one, it is read under the lock, one read of the file at a time
- * (`disk_page_read`). Linux's truncation waits for a folio's read, and its
- * write for the folio's lock (mm/truncate.c); here neither waits.
+ * read again; after `DISK_READ_TRIES` such reads it is read under the lock,
+ * one read of the file at a time (`disk_page_read`). Linux's truncation waits
+ * for a folio's read, and its write for the folio's lock (mm/truncate.c); here
+ * neither waits.
  *
  * The caller may sleep, and its thread held no lock of a file and none of a
  * mount's namespace before this one. 0 with a mapping's reference in `*phys`
@@ -2092,7 +2089,7 @@ static int disk_page_fetch(struct filemap *m, uint32_t pgoff, uintptr_t *phys)
         vfs_node_lock(&m->file);
         disk_read_end(m->ds, &r);
         rc = disk_page_find(m, pgoff, phys);
-        if (rc == -EAGAIN && !r.changed && !(r.got == -ENOMEM && r.phys)) {
+        if (rc == -EAGAIN && !r.changed) {
             return disk_read_join(m, &r, phys);
         }
         if (r.phys) {

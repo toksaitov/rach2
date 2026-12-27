@@ -41,6 +41,7 @@
  * host-deps: tests/host/compat/filemap_none.c
  * host-deps: tests/host/compat/jbd2_abort_host.c
  * host-deps: tests/host/compat/filecache_none.c
+ * host-deps: rach2/sys/mm/kmap.c tests/host/compat/kmap_host.c
  *
  * The test has a model of the journal in place of ext2_tx.c: a handle counts
  * the blocks it changes against the room it asked for, and its end is a moment

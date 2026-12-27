@@ -994,6 +994,49 @@ static void temp_rows(void)
     }
 }
 
+/** Whether a slot of the mapping at `va` is one that `kmap_hold` leaves to
+ * `kmap_temp`, the last of each four. */
+static int temp_is_left(const uint8_t *va)
+{
+    return ((uint32_t)((uintptr_t)va - KVA_TEMP) / PAGE_SIZE) % 4u == 3u;
+}
+
+/**
+ * The slots of a holder that may sleep: three of four, after which `kmap_hold`
+ * is refused without a sweep and `kmap_temp` still has the rest, and one given
+ * back is swept for the next. Begins and ends with every slot free.
+ */
+static void temp_hold_rows(void)
+{
+    static uint8_t *held[TEMP_POOL_SLOTS / 4 * 3];
+    uint8_t *va;
+    uint32_t i;
+    int wrong = 0;
+
+    for (i = 0; i < TEMP_POOL_SLOTS / 4 * 3; i++) {
+        held[i] = kmap_hold(0x9000000u);
+        wrong |= held[i] == 0 || temp_is_left(held[i]);
+    }
+    check(!wrong, "720 holders that may sleep have a temporary slot, none of them a fourth one");
+    va = kmap_temp(0xA000000u);
+    check(va != 0 && temp_is_left(va), "a copy has a slot while they hold theirs");
+    kunmap_temp(va);
+    kernel_changes = 0;
+    check(kmap_hold(0xA000000u) == 0 && kernel_changes == 0,
+          "one holder more is refused, and sweeps no slot that it could not have");
+    for (i = 0; i < 2 * TEMP_POOL_SLOTS; i++) {
+        va = kmap_temp(0xA000000u);
+        wrong |= va == 0 || !temp_is_left(va);
+        kunmap_temp(va);
+    }
+    check(!wrong, "and copies go on, each with a slot");
+    kunmap_temp(held[5]);
+    check(kmap_hold(0xB000000u) == held[5], "a slot given back is the next holder's");
+    for (i = 0; i < TEMP_POOL_SLOTS / 4 * 3; i++) {
+        kunmap_temp(held[i]);
+    }
+}
+
 /** Unmap every temporary slot and mark each free. */
 static void temp_clear(void)
 {
@@ -1881,6 +1924,7 @@ int main(void)
     mmio_rows();
     window_rows();
     temp_rows();
+    temp_hold_rows();
     temp_cpu_rows();
     fault_rows();
     recovered_rows();

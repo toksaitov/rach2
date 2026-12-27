@@ -414,7 +414,7 @@ void free_frame(uintptr_t phys)
 }
 
 /** The frame's page, or NULL while no slot is free. */
-void *kmap_temp(uintptr_t phys)
+void *kmap_hold(uintptr_t phys)
 {
     return no_slots ? NULL : frame_mem[phys / PAGE_SIZE - 1u];
 }

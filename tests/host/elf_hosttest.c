@@ -3,6 +3,7 @@
  * (`proc/elf.c`).
  *
  * host-deps:
+ * host-deps: rach2/sys/mm/kmap.c tests/host/compat/kmap_host.c
  *
  * Includes elf.c directly and stubs the page and VMA calls, then drives
  * elf_load_image with crafted in-memory images through a readfn over a byte

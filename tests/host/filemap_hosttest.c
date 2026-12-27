@@ -7,6 +7,7 @@
  * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/reclaim_none.c tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/psi_none.c tests/host/compat/overlay_none.c
+ * host-deps: rach2/sys/mm/kmap.c tests/host/compat/kmap_host.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  *
  * filemap.c is included whole, so that a row reads the list of mappings.
@@ -2579,9 +2580,9 @@ static void unlocked_failure_rows(void)
               read_left_nothing(),
           "a fault that gets no frame says so, for its handler to make room");
     maps_refused = 1;
-    check(read_once(1, NULL, &phys) == 1 && reads == 1 && reads_locked == 1 && adopts == 1 &&
-              read_left_nothing(),
-          "one that gets a frame and no mapping of it reads under the lock");
+    check(read_once(1, NULL, &phys) == 1 && reads == PAGE_SIZE / KMAP_PIECE && reads_locked == 0 &&
+              adopts == 1 && read_left_nothing(),
+          "one that gets a frame and no mapping of it reads the page in pieces, without the lock");
 }
 
 /** The reads of a file that a writable shared mapping, `read_map`, stores

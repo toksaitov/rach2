@@ -159,6 +159,7 @@ C_SRC_SHARED = kernel.c \
     sys/mm/psi.c \
     sys/latency.c \
     sys/mm/usercopy.c \
+    sys/mm/kmap.c \
     sys/mm/vm.c \
     sys/mm/commit.c \
     sys/mm/mm.c \

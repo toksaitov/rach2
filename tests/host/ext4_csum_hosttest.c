@@ -44,6 +44,7 @@
  * host-deps: tests/host/compat/jbd2_abort_host.c
  * host-deps: tests/host/compat/filemap_none.c
  * host-deps: tests/host/compat/filecache_none.c
+ * host-deps: rach2/sys/mm/kmap.c tests/host/compat/kmap_host.c
  *
  * made: a volume with each feature alone and with all together, of blocks of 1
  * and 4 KiB, is mounted, and what the driver has of it is held against what

@@ -193,8 +193,8 @@ typedef uint32_t pte_t;
 #define MMU_HUGE         0
 #define KVA_TEMP         0xF8000000u
 /* Policy: the region's 4 MiB of temporary mappings, one page each: the
- * pools `kmap_temp` gives out, whose caller is told when it finds none
- * free, and last a slot for each of NR_CPUS processors (`kmap_cpu`). */
+ * pools `kmap_temp` and `kmap_hold` give out, the second three slots of four,
+ * and last a slot for each of NR_CPUS processors (`kmap_cpu`). */
 #define KVA_TEMP_SLOTS   1024u
 #define KVA_MODULES      0xF8400000u
 #define KVA_MODULES_SIZE 0x04000000u

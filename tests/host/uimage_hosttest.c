@@ -3,6 +3,7 @@
  *
  * host-deps: rach2/sys/proc/uimage.c rach2/sys/lib/kstring.c
  * host-deps: rach2/sys/lib/kctypes.c tests/host/compat/kheap_host.c
+ * host-deps: rach2/sys/mm/kmap.c tests/host/compat/kmap_host.c
  *
  * A frame is a page of a pool here, its physical address one page past its
  * index, and the page directory is a table of the pages mapped. Each row

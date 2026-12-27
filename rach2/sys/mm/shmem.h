@@ -204,9 +204,8 @@ void shmem_set_swap(struct shmem *sh, int on);
  * back first, which may sleep. A caller needs no lock against a truncation:
  * the size is read again once each page is held. The bytes read, fewer at
  * the end of the data or before a byte of `buf` that cannot be written;
- * -EFAULT when that is the first, -EIO when no temporary mapping was free or
- * a page could not be read from swap before a byte was read, or -ENOMEM when
- * no frame could be had for it.
+ * -EFAULT when that is the first, -EIO when a page could not be read from swap
+ * before a byte was read, or -ENOMEM when no frame could be had for it.
  */
 int32_t shmem_read(struct shmem *sh, void *buf, uint32_t count, uint64_t off);
 

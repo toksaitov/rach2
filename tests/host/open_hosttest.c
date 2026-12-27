@@ -20,6 +20,7 @@
  * host-deps: tests/host/compat/dir_held_host.c
  * host-deps: tests/host/compat/devkick_none.c tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/mm_hold_none.c tests/host/compat/work_host.c
+ * host-deps: rach2/sys/mm/kmap.c tests/host/compat/kmap_host.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  *
  * The rows check:

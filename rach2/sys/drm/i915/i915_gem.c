@@ -13,6 +13,7 @@
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
+#include "../../mm/kmap.h"
 #include "../../mm/paging.h"
 #include "../../mm/pin.h"
 #include "../../mm/swap.h"
@@ -473,6 +474,18 @@ uintptr_t i915_gem_object_frame(struct drm_i915_gem_object *obj, uint32_t pgoff)
     return phys;
 }
 
+/** Flush the processor's cache of the `len` bytes at the physical address
+ * `at`, which lie in one frame. */
+static void frame_dma_flush(uintptr_t at, uint32_t len)
+{
+    void *va = kmap_temp(at);
+
+    if (va) {
+        arch_dma_flush(va, len);
+        kunmap_temp(va);
+    }
+}
+
 /**
  * Flush the processor's cache of the object's pages, as Linux's
  * i915_gem_clflush_object: nothing while its pages are not held for the
@@ -489,12 +502,7 @@ static void i915_gem_clflush_object(struct drm_i915_gem_object *obj, int force)
         return;
     }
     for (i = 0; i < n; i++) {
-        void *va = kmap_temp(obj->frames[i]);
-
-        if (va) {
-            arch_dma_flush(va, PAGE_SIZE);
-            kunmap_temp(va);
-        }
+        frame_dma_flush(obj->frames[i], PAGE_SIZE);
     }
     obj->cache_dirty = 0;
 }
@@ -1049,19 +1057,14 @@ static int32_t shmem_pread(struct drm_i915_gem_object *obj, const struct drm_i91
     while (remain && err == 0) {
         uint32_t off = (uint32_t)(at & (PAGE_SIZE - 1));
         uint32_t len = remain < PAGE_SIZE - off ? (uint32_t)remain : PAGE_SIZE - off;
-        uint8_t *va = (uint8_t *)kmap_temp(obj->frames[at >> PAGE_SHIFT]);
+        uintptr_t phys = obj->frames[at >> PAGE_SHIFT] + off;
 
-        if (!va) {
-            err = -ENOMEM;
-            break;
-        }
         if (needs_clflush) {
-            arch_dma_flush(va + off, len);
+            frame_dma_flush(phys, len);
         }
-        if (copy_to_user(user, va + off, len) != 0) {
+        if (kmap_to_user(user, phys, len) != 0) {
             err = -EFAULT;
         }
-        kunmap_temp(va);
         remain -= len;
         user += len;
         at += len;
@@ -1099,19 +1102,11 @@ static int32_t shmem_pwrite_unpinned(struct drm_i915_gem_object *obj,
         uint32_t len = remain < PAGE_SIZE - off ? (uint32_t)remain : PAGE_SIZE - off;
         uint32_t pgoff = (uint32_t)(at >> PAGE_SHIFT);
         uintptr_t phys = shmem_resident(&obj->pages, pgoff);
-        uint8_t *va;
-        int fault;
 
         if (!phys && shmem_allocate(&obj->pages, at - off, PAGE_SIZE) == 0) {
             phys = shmem_resident(&obj->pages, pgoff);
         }
-        va = phys ? (uint8_t *)kmap_temp(phys) : 0;
-        if (!va) {
-            return -ENODEV;
-        }
-        fault = copy_from_user_left(va + off, user, len) != 0; /* the rest stays */
-        kunmap_temp(va);
-        if (fault) {
+        if (!phys || kmap_from_user(phys + off, user, len) != 0) { /* the rest stays */
             return -ENODEV;
         }
         remain -= len;
@@ -1138,21 +1133,16 @@ static int32_t shmem_pwrite(struct drm_i915_gem_object *obj, const struct drm_i9
     while (remain && err == 0) {
         uint32_t off = (uint32_t)(at & (PAGE_SIZE - 1));
         uint32_t len = remain < PAGE_SIZE - off ? (uint32_t)remain : PAGE_SIZE - off;
-        uint8_t *va = (uint8_t *)kmap_temp(obj->frames[at >> PAGE_SHIFT]);
+        uintptr_t phys = obj->frames[at >> PAGE_SHIFT] + off;
 
-        if (!va) {
-            err = -ENOMEM;
-            break;
-        }
         if ((off | len) & partial) {
-            arch_dma_flush(va + off, len);
+            frame_dma_flush(phys, len);
         }
-        if (copy_from_user_left(va + off, user, len) != 0) { /* the rest stays */
+        if (kmap_from_user(phys, user, len) != 0) { /* the rest stays */
             err = -EFAULT;
         } else if (needs_clflush & I915_CLFLUSH_AFTER) {
-            arch_dma_flush(va + off, len);
+            frame_dma_flush(phys, len);
         }
-        kunmap_temp(va);
         remain -= len;
         user += len;
         at += len;
@@ -1632,12 +1622,9 @@ void i915_gem_object_flush_range(struct drm_i915_gem_object *obj, uint64_t start
     for (; at < end; at += PAGE_SIZE) {
         uint64_t from = at < start ? start : at;
         uint64_t to = at + PAGE_SIZE < end ? at + PAGE_SIZE : end;
-        uint8_t *va = (uint8_t *)kmap_temp(obj->frames[at >> PAGE_SHIFT]);
 
-        if (va) {
-            arch_dma_flush(va + (from - at), (uint32_t)(to - from));
-            kunmap_temp(va);
-        }
+        frame_dma_flush(obj->frames[at >> PAGE_SHIFT] + (uint32_t)(from - at),
+                        (uint32_t)(to - from));
     }
 }
 

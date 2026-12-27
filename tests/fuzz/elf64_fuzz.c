@@ -2,7 +2,7 @@
  * Fuzz harness for the x86-64 kernel's ELF64 loader (sys/proc/elf.c): the
  * input is the image.
  *
- * fuzz-deps:
+ * fuzz-deps: rach2/sys/mm/kmap.c tests/host/compat/kmap_host.c
  * fuzz-cflags: -DRACH2_HOST_X86_64
  *
  * Includes elf.c compiled with x86-64's `cpu.h`, so the loader reads ELF64

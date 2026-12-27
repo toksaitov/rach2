@@ -9,6 +9,7 @@
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
 #include "../mm/kheap.h"
+#include "../mm/kmap.h"
 #include "../mm/mm.h"
 #include "../mm/paging.h"
 #include "../mm/usercopy.h"
@@ -152,6 +153,7 @@ static int uimage_copy(struct uimage *u, const char __user *user, const char *ke
 {
     struct uwin w;
     uintptr_t start;
+    uint8_t *dst;
     uint32_t done = 0;
     int rc;
 
@@ -166,28 +168,30 @@ static int uimage_copy(struct uimage *u, const char __user *user, const char *ke
     uwin_open(&w, u);
     while (done < len) {
         uintptr_t addr = start + done;
-        uint32_t chunk = PAGE_SIZE - (uint32_t)(addr & (PAGE_SIZE - 1u));
-        uint8_t *dst = uwin_at(&w, addr);
+        uint32_t in = (uint32_t)(addr & (PAGE_SIZE - 1u));
+        uint32_t chunk = PAGE_SIZE - in;
 
         if (chunk > len - done) {
             chunk = len - done;
         }
-        if (dst == NULL) {
-            return -ENOMEM;
-        }
         if (user != NULL) {
-            if (copy_from_user(dst, user + done, chunk) != 0) {
-                uwin_close(&w);
+            if (kmap_from_user(uimage_frame(u, addr) + in, user + done, chunk) != 0) {
                 return -EFAULT;
             }
         } else {
+            dst = uwin_at(&w, addr);
+            if (dst == NULL) {
+                return -ENOMEM;
+            }
             k_memcpy(dst, kernel + done, chunk);
         }
         done += chunk;
-        if (done == len) {
-            dst[chunk - 1u] = '\0';
-        }
     }
+    dst = uwin_at(&w, start + len - 1u);
+    if (dst == NULL) {
+        return -ENOMEM;
+    }
+    *dst = '\0';
     uwin_close(&w);
     if (u->used == 0) {
         u->execfn = start;

@@ -4,6 +4,7 @@
  */
 
 #include "ext2_internal.h"
+#include "../mm/kmap.h"
 #include "jbd2.h"
 
 /** The `open` of `vfs_ops`: hold the node once more and return its handle.
@@ -454,18 +455,32 @@ static int frame_start(const struct frame_read *fr, uint32_t i, uint32_t run)
     return rc;
 }
 
+/* A page of a node that `frame_copy` reads: the node of `fr` from byte `at`. */
+struct page_copy {
+    const struct frame_read *fr;
+    uint64_t at;
+};
+
+/** The read of `frame_copy`, a `kmap_read_fn` for a `struct page_copy`. */
+static int32_t page_copy_read(void *ctx, uint8_t *to, uint32_t n, uint32_t done)
+{
+    const struct page_copy *c = (const struct page_copy *)ctx;
+
+    return ext2_read(c->fr->mnt, c->fr->n, to, n, c->at + done);
+}
+
 /** Read page `i` of `fr`, at byte `at` of its node, as `ext2_read` reads
  * it, with zeros past what it gives. 0 or the error. */
 static int frame_copy(const struct frame_read *fr, uint32_t i, uint64_t at)
 {
-    uint8_t *page = kmap_temp(fr->frames[i]);
-    int32_t rc = page ? ext2_read(fr->mnt, fr->n, page, PAGE_SIZE, at) : -EIO;
+    struct page_copy c;
+    int32_t rc;
 
+    c.fr = fr;
+    c.at = at;
+    rc = kmap_read(fr->frames[i], PAGE_SIZE, page_copy_read, &c);
     if (rc >= 0 && rc < (int32_t)PAGE_SIZE) {
-        k_memset(page + rc, 0, PAGE_SIZE - (uint32_t)rc);
-    }
-    if (page) {
-        kunmap_temp(page);
+        kmap_zero(fr->frames[i] + (uint32_t)rc, PAGE_SIZE - (uint32_t)rc);
     }
     return rc < 0 ? rc : 0;
 }
@@ -495,7 +510,6 @@ static uint32_t frame_fill(const struct frame_read *fr, uint32_t pg, uint32_t le
     uint64_t size = fr->n->size;
     uint32_t i = 0, run;
     int32_t rc = 0;
-    uint8_t *page;
 
     while (i < left) {
         uint64_t at = (uint64_t)(pg + i) * PAGE_SIZE;
@@ -531,19 +545,8 @@ static uint32_t frame_fill(const struct frame_read *fr, uint32_t pg, uint32_t le
         }
         i += run;
         if (at + (uint64_t)run * PAGE_SIZE > size && plan[i - 1] > EXT2_PAGE_COPY) {
-            page = kmap_temp(fr->frames[i - 1]);
-            if (!page) {
-                rc = -EIO;
-                if (fr->done) {
-                    frame_done(fr, i - run, run, rc);
-                } else {
-                    i--;
-                }
-                break;
-            }
-            k_memset(page + (uint32_t)(size & (PAGE_SIZE - 1)), 0,
-                     PAGE_SIZE - (uint32_t)(size & (PAGE_SIZE - 1)));
-            kunmap_temp(page);
+            kmap_zero(fr->frames[i - 1] + (uint32_t)(size & (PAGE_SIZE - 1)),
+                      PAGE_SIZE - (uint32_t)(size & (PAGE_SIZE - 1)));
         }
         if (fr->done) {
             frame_done(fr, i - run, run, 0);

@@ -2897,9 +2897,9 @@ static void release_out(struct unix_out *out)
 }
 
 /** `iov_copy` between the caller's buffers and the `n` bytes at the physical
- * address `at`, all in one frame, in parts by way of the stack, for when every
- * temporary mapping is held: the processor's own is held across no access to
- * user memory. */
+ * address `at`, all in one frame, in parts by way of the stack, for when
+ * `kmap_hold` has no mapping to give: the processor's own is held across no
+ * access to user memory. */
 static int frame_copy(const struct kernel_iovec *iov, uint32_t iovlen, uint32_t skip, uintptr_t at,
                       uint32_t n, int to_user)
 {
@@ -2955,7 +2955,7 @@ static int msg_copy(const struct kernel_iovec *iov, uint32_t iovlen, uint32_t sk
         in = off % PAGE_SIZE;
         take = PAGE_SIZE - in < end - off ? PAGE_SIZE - in : end - off;
         frame = p->m->frames[off / PAGE_SIZE];
-        page = kmap_temp(frame);
+        page = kmap_hold(frame);
         if (page) {
             rc = iov_copy(iov, iovlen, skip, page + in, take, to_user);
             kunmap_temp(page);

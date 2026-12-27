@@ -4,6 +4,7 @@
  */
 
 #include "elf.h"
+#include "../mm/kmap.h"
 #include "../mm/paging.h"
 #include "../mm/vm.h"
 #include "../lib/kerrno.h"
@@ -360,6 +361,23 @@ struct elf_bytes {
     uint32_t count;
 };
 
+/* The bytes of the file from `off` that `elf_page_read` reads. */
+struct elf_page {
+    elf_read_fn readfn;
+    void *ctx;
+    uint32_t off;
+};
+
+/** Read all of the bytes asked for of a `struct elf_page` with
+ * `elf_read_exact`, a `kmap_read_fn`: `n`, or its error. */
+static int32_t elf_page_read(void *ctx, uint8_t *to, uint32_t n, uint32_t done)
+{
+    const struct elf_page *p = (const struct elf_page *)ctx;
+    int rc = elf_read_exact(p->readfn, p->ctx, to, n, p->off + done);
+
+    return rc == 0 ? (int32_t)n : rc;
+}
+
 /**
  * Back the pages from `pages->start` to `pages->end` in `dir` with zeroed
  * frames, read `bytes` of the file into them, and give them the rights of
@@ -369,9 +387,13 @@ struct elf_bytes {
 static int elf_fill(elf_read_fn readfn, void *ctx, page_dir_t *dir, const elf_seg_t *pages,
                     const struct elf_bytes *bytes)
 {
+    struct elf_page p;
     uintptr_t page_addr;
     uint32_t copied = 0;
-    int rc;
+    int32_t got;
+
+    p.readfn = readfn;
+    p.ctx = ctx;
 
     for (page_addr = pages->start; page_addr < pages->end; page_addr += PAGE_SIZE) {
         uintptr_t phys_addr = alloc_user_page(dir, page_addr);
@@ -387,7 +409,6 @@ static int elf_fill(elf_read_fn readfn, void *ctx, page_dir_t *dir, const elf_se
         uint32_t page_offset = (uint32_t)(curr_vaddr & (PAGE_SIZE - 1));
         uint32_t chunk_size = PAGE_SIZE - page_offset;
         uintptr_t phys_base;
-        uint8_t *page;
 
         if (chunk_size > bytes->count - copied) {
             chunk_size = bytes->count - copied;
@@ -396,14 +417,10 @@ static int elf_fill(elf_read_fn readfn, void *ctx, page_dir_t *dir, const elf_se
         if (!phys_base) {
             return -ENOMEM;
         }
-        page = kmap_temp(phys_base);
-        if (!page) {
-            return -ENOMEM;
-        }
-        rc = elf_read_exact(readfn, ctx, page + page_offset, chunk_size, bytes->off + copied);
-        kunmap_temp(page);
-        if (rc != 0) {
-            return rc;
+        p.off = bytes->off + copied;
+        got = kmap_read(phys_base + page_offset, chunk_size, elf_page_read, &p);
+        if (got < 0) {
+            return got;
         }
         copied += chunk_size;
     }

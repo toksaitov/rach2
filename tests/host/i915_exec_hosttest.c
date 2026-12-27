@@ -17,6 +17,7 @@
  * host-deps: tests/host/compat/i915_rpm_host.c
  * host-deps: tests/host/compat/relax_none.c tests/host/compat/kirq_on.c
  * host-deps: tests/host/compat/mm_hold_none.c
+ * host-deps: rach2/sys/mm/kmap.c tests/host/compat/kmap_host.c
  *
  * The rows, one for each of 78-5b's subtasks: the call's checks and
  * Linux's refusals; relocations as Linux's eb_relocate_entry applies them,

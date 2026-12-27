@@ -7,6 +7,7 @@
 
 #include "filemap.h"
 #include "kheap.h"
+#include "kmap.h"
 #include "lru.h"
 #include "mm.h"
 #include "paging.h"
@@ -845,14 +846,7 @@ int32_t shmem_read(struct shmem *sh, void *buf, uint32_t count, uint64_t off)
             take = (uint32_t)(size - at);
         }
         if (phys) {
-            uint8_t *page = kmap_temp(phys);
-
-            if (!page) {
-                free_frame(phys);
-                return done ? (int32_t)done : -EIO;
-            }
-            left = (uint32_t)copy_to_buffer(out + done, page + in, take, BUFFER_FAULT);
-            kunmap_temp(page);
+            left = (uint32_t)kmap_to_buffer(out + done, phys + in, take);
             if (sh->swap) {
                 lru_mark_accessed(phys);
             }

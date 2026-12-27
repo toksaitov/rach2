@@ -1,7 +1,7 @@
 /**
  * Fuzz harness for the ELF loader (sys/proc/elf.c): the input is the image.
  *
- * fuzz-deps:
+ * fuzz-deps: rach2/sys/mm/kmap.c tests/host/compat/kmap_host.c
  *
  * Includes elf.c directly, as the host test does, with the page and VMA
  * calls stubbed over a pool of host frames, and loads the input through a

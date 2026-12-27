@@ -157,6 +157,12 @@ int paging_framefail_arm(uint32_t count)
 /* The slots of the region `kmap_temp` gives out, those before the slot of
  * each processor's own that `kmap_cpu` maps. */
 #define TEMP_POOL_SLOTS (KVA_TEMP_SLOTS - NR_CPUS)
+/* Policy: the slots of each word of the maps that `kmap_hold` gives out, three
+ * of four. The others are left to the callers of `kmap_temp`, which hold one
+ * for no longer than a copy, so that there are more than the processors hold
+ * at once whatever the threads that sleep have. */
+#define TEMP_HOLD_SLOTS 0x77777777u
+#define TEMP_ANY_SLOTS  0xFFFFFFFFu
 /* The temporary mappings: one bit per slot of the pools set while a caller
  * holds it, and one per slot given back but still mapped, which no caller is
  * given until the next sweep of its pool unmaps it. A pool's lock covers its
@@ -4746,6 +4752,11 @@ void *kmap_temp(uintptr_t phys)
     return phys_to_virt(phys);
 }
 
+void *kmap_hold(uintptr_t phys)
+{
+    return phys_to_virt(phys);
+}
+
 void kunmap_temp(void *va)
 {
     (void)va;
@@ -4794,10 +4805,11 @@ static struct temp_pool *temp_pool_of(uint32_t slot)
 }
 
 /**
- * The first slot of `pool` from its `next` that is neither held nor stale,
- * or `KVA_TEMP_SLOTS` when there is none. The pool's lock is held.
+ * The first slot of `pool` from its `next` that is neither held nor stale and
+ * is one of `these` of its word, or `KVA_TEMP_SLOTS` when there is none. The
+ * pool's lock is held.
  */
-static uint32_t temp_find(struct temp_pool *pool)
+static uint32_t temp_find(struct temp_pool *pool, uint32_t these)
 {
     uint32_t n = pool->end - pool->first;
     uint32_t i;
@@ -4806,7 +4818,7 @@ static uint32_t temp_find(struct temp_pool *pool)
         uint32_t slot = pool->first + (pool->next - pool->first + i) % n;
         uint32_t bit = 1u << (slot % 32);
 
-        if (!((_temp_slots[slot / 32] | _temp_stale[slot / 32]) & bit)) {
+        if ((these & bit) && !((_temp_slots[slot / 32] | _temp_stale[slot / 32]) & bit)) {
             pool->next = slot + 1u < pool->end ? slot + 1u : pool->first;
             return slot;
         }
@@ -4814,45 +4826,54 @@ static uint32_t temp_find(struct temp_pool *pool)
     return KVA_TEMP_SLOTS;
 }
 
+/** Whether a slot of `pool` that is one of `these` of its word is stale, so
+ * that a sweep would free it. The pool's lock is held. */
+static int temp_has_stale(const struct temp_pool *pool, uint32_t these)
+{
+    uint32_t w;
+
+    for (w = pool->first / 32; w < pool->end / 32; w++) {
+        if (_temp_stale[w] & these) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /**
  * Unmap every stale slot of `pool` and drop every processor's translations
  * before returning (`smp_kernel_mapping_changed`): one change of kernel
  * mappings for all the slots of the pool given back since its last sweep,
  * where unmapping each as it was given back would be one change for each.
- * The pool's lock is held; 0 when no slot was stale, and then nothing
- * changed.
+ * The pool's lock is held.
  */
-static int temp_sweep(struct temp_pool *pool)
+static void temp_sweep(const struct temp_pool *pool)
 {
-    uint32_t w, slot, swept = 0;
+    uint32_t w, slot;
 
     for (w = pool->first / 32; w < pool->end / 32; w++) {
         for (slot = w * 32; _temp_stale[w] != 0 && slot < w * 32 + 32; slot++) {
             if (_temp_stale[w] & (1u << (slot % 32))) {
                 *kernel_pte(KVA_TEMP + slot * PAGE_SIZE) = 0;
                 _temp_stale[w] &= ~(1u << (slot % 32));
-                swept++;
             }
         }
     }
-    if (swept == 0) {
-        return 0;
-    }
     arch_space_load(arch_space_root());
     smp_kernel_mapping_changed();
-    return 1;
 }
 
 /**
- * A slot is taken from this processor's pool, sweeping it when nothing in it
- * is free, and then from each other pool in turn the same way, so that one
- * processor may hold every slot of the region. The new entry's translation
- * is dropped on this processor, since a sweep by another processor, or of
- * another's pool, left this one's translations of the slot in place. The
- * others need nothing: a sweep drops every processor's translations before
- * it returns, so none has one of a slot taken after it.
+ * Map the frame at `phys` at a slot that is one of `these` of its word, or
+ * return 0 when each of them is held. It is taken from this processor's pool,
+ * sweeping it when nothing in it is free, and then from each other pool in
+ * turn the same way, so that one processor may hold every slot of the region.
+ * The new entry's translation is dropped on this processor, since a sweep by
+ * another processor, or of another's pool, left this one's translations of the
+ * slot in place. The others need nothing: a sweep drops every processor's
+ * translations before it returns, so none has one of a slot taken after it.
  */
-void *kmap_temp(uintptr_t phys)
+static void *temp_map(uintptr_t phys, uint32_t these)
 {
     uint32_t home = arch_cpu_id() % _temp_pool_count;
     uint32_t slot = KVA_TEMP_SLOTS;
@@ -4863,9 +4884,10 @@ void *kmap_temp(uintptr_t phys)
         struct temp_pool *pool = &_temp_pools[(home + i) % _temp_pool_count];
 
         flags = spin_lock_irqsave(&pool->lock);
-        slot = temp_find(pool);
-        if (slot == KVA_TEMP_SLOTS && temp_sweep(pool)) {
-            slot = temp_find(pool);
+        slot = temp_find(pool, these);
+        if (slot == KVA_TEMP_SLOTS && temp_has_stale(pool, these)) {
+            temp_sweep(pool);
+            slot = temp_find(pool, these);
         }
         if (slot != KVA_TEMP_SLOTS) {
             _temp_slots[slot / 32] |= 1u << (slot % 32);
@@ -4875,12 +4897,26 @@ void *kmap_temp(uintptr_t phys)
         spin_unlock_irqrestore(&pool->lock, flags);
     }
     if (slot == KVA_TEMP_SLOTS) {
-        klog(KLOG_ERR, "vm", "temporary mappings: every slot is held");
         return 0;
     }
     va = KVA_TEMP + slot * PAGE_SIZE;
     arch_tlb_flush_page(va);
     return (void *)(va + (phys & (PAGE_SIZE - 1)));
+}
+
+void *kmap_temp(uintptr_t phys)
+{
+    void *va = temp_map(phys, TEMP_ANY_SLOTS);
+
+    if (!va) {
+        klog(KLOG_ERR, "vm", "temporary mappings: every slot is held");
+    }
+    return va;
+}
+
+void *kmap_hold(uintptr_t phys)
+{
+    return temp_map(phys, TEMP_HOLD_SLOTS);
 }
 
 void kunmap_temp(void *va)

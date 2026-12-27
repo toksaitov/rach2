@@ -45,6 +45,7 @@
  * host-deps: tests/host/compat/dcache_none.c tests/host/compat/psi_none.c
  * host-deps: tests/host/compat/filemap_none.c tests/host/compat/sparse_host.c
  * host-deps: tests/host/compat/filecache_none.c
+ * host-deps: rach2/sys/mm/kmap.c tests/host/compat/kmap_host.c
  *
  * One thread does everything: no thread of the journal runs, so whoever waits
  * for a commit makes it (`jbd2_turn_here`).

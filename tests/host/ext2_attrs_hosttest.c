@@ -41,6 +41,7 @@
  * host-deps: tests/host/compat/jbd2_abort_host.c
  * host-deps: tests/host/compat/filemap_none.c
  * host-deps: tests/host/compat/filecache_none.c
+ * host-deps: rach2/sys/mm/kmap.c tests/host/compat/kmap_host.c
  *
  * debugfs gives files attributes and ACLs in both places, two of them one
  * block together. The test keeps for each file what it has and in which place

@@ -74,6 +74,7 @@
 #include "../latency.h"
 #include "../lib/kstring.h"
 #include "../mm/kheap.h"
+#include "../mm/kmap.h"
 #include "../mm/paging.h"
 #include "../mm/pressure.h"
 #include "../mm/psi.h"
@@ -1316,12 +1317,29 @@ static int req_run_frames(block_device_t *device, uint64_t lba, uint32_t count,
     return status;
 }
 
+/* The sectors from `lba` of `device` that `frame_sectors` reads. */
+struct frame_sectors {
+    block_device_t *device;
+    uint64_t lba;
+};
+
+/** Read whole sectors of a `struct frame_sectors` into one frame, a
+ * `kmap_read_fn`: `n`, or the request's error. */
+static int32_t frame_sectors(void *ctx, uint8_t *to, uint32_t n, uint32_t done)
+{
+    const struct frame_sectors *s = (const struct frame_sectors *)ctx;
+    int rc =
+        block_request(s->device, 0, s->lba + done / BLOCK_SECTOR_SIZE, n / BLOCK_SECTOR_SIZE, to);
+
+    return rc == 0 ? (int32_t)n : rc < 0 ? rc : -EIO;
+}
+
 /**
  * Read `count` sectors at `lba` of `device` into `frames` through a buffer,
  * for a device the frames cannot be given to: a buffer of the heap for up
- * to REQ_KEEP_PAGES pages at a time, or each frame's own page through a
- * temporary mapping when the heap has none, and the bytes copied into the
- * frames. 0, or the first error.
+ * to REQ_KEEP_PAGES pages at a time, whose bytes are copied into the frames,
+ * or straight into each frame (`kmap_read`) when the heap has none. 0, or the
+ * first error.
  */
 static int read_frames_copied(block_device_t *device, uint64_t lba, uint32_t count,
                               const uintptr_t *frames)
@@ -1329,11 +1347,14 @@ static int read_frames_copied(block_device_t *device, uint64_t lba, uint32_t cou
     uint32_t pages = (count + BLOCK_REQ_SECTORS - 1) / BLOCK_REQ_SECTORS;
     uint32_t most = pages < REQ_KEEP_PAGES ? pages : REQ_KEEP_PAGES, i, done = 0;
     uint8_t *buf = most > 1 ? kalloc_pages_try(most, 0) : NULL;
+    struct frame_sectors s;
     uint8_t *page;
+    int32_t got;
     int rc = 0;
 
+    s.device = device;
     while (rc == 0 && done < count) {
-        uint32_t chunk = count - done, n;
+        uint32_t chunk = count - done, n, flags;
 
         if (buf && chunk > most * BLOCK_REQ_SECTORS) {
             chunk = most * BLOCK_REQ_SECTORS;
@@ -1342,13 +1363,10 @@ static int read_frames_copied(block_device_t *device, uint64_t lba, uint32_t cou
         }
         n = (chunk + BLOCK_REQ_SECTORS - 1) / BLOCK_REQ_SECTORS;
         if (!buf) {
-            page = kmap_temp(frames[done / BLOCK_REQ_SECTORS]);
-            if (!page) {
-                rc = -EIO;
-                break;
-            }
-            rc = block_request(device, 0, lba + done, chunk, page);
-            kunmap_temp(page);
+            s.lba = lba + done;
+            got = kmap_read(frames[done / BLOCK_REQ_SECTORS], chunk * BLOCK_SECTOR_SIZE,
+                            frame_sectors, &s);
+            rc = got < 0 ? got : 0;
             done += chunk;
             continue;
         }
@@ -1356,13 +1374,9 @@ static int read_frames_copied(block_device_t *device, uint64_t lba, uint32_t cou
         for (i = 0; rc == 0 && i < n; i++) {
             uint32_t bytes = (chunk - i * BLOCK_REQ_SECTORS) * BLOCK_SECTOR_SIZE;
 
-            page = kmap_temp(frames[done / BLOCK_REQ_SECTORS + i]);
-            if (!page) {
-                rc = -EIO;
-                break;
-            }
+            page = kmap_cpu(frames[done / BLOCK_REQ_SECTORS + i], &flags);
             k_memcpy(page, buf + i * PAGE_SIZE, bytes < PAGE_SIZE ? bytes : PAGE_SIZE);
-            kunmap_temp(page);
+            kunmap_cpu(page, flags);
         }
         done += chunk;
     }

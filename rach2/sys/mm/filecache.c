@@ -48,6 +48,7 @@
 #include "filecache.h"
 
 #include "kheap.h"
+#include "kmap.h"
 #include "lru.h"
 #include "../lib/kstring.h"
 #include "paging.h"
@@ -997,6 +998,21 @@ int filecache_read_node(struct vfs_mount *mnt, void *node, uint32_t pgoff, void 
     return pages && fc_file_of(mnt, node, &f) && fc_read(&f, pgoff, 0, buf);
 }
 
+/* A page of the file open as `ofd`, from byte `at`, that `fc_page_read`
+ * reads. */
+struct fc_page_at {
+    struct open_file *ofd;
+    uint64_t at;
+};
+
+/** Read part of a `struct fc_page_at` with `vfs_read`, a `kmap_read_fn`. */
+static int32_t fc_page_read(void *ctx, uint8_t *to, uint32_t n, uint32_t done)
+{
+    const struct fc_page_at *p = (const struct fc_page_at *)ctx;
+
+    return vfs_read(p->ofd->vmnt, p->ofd->fhandle, to, n, p->at + done);
+}
+
 /**
  * Read pages `first` to `first + count - 1` of the file open as `ofd` into
  * the frames `phys`, each filled whole, with zeros past the end of the
@@ -1007,22 +1023,18 @@ int filecache_read_node(struct vfs_mount *mnt, void *node, uint32_t pgoff, void 
 static int32_t fc_fill(struct open_file *ofd, uint32_t first, uint32_t count, const uintptr_t *phys)
 {
     int32_t got = vfs_read_frames(ofd->vmnt, ofd->fhandle, first, count, phys, NULL);
+    struct fc_page_at p;
     uint32_t i;
-    uint8_t *page;
 
     if (got != -ENOSYS) {
         return got;
     }
+    p.ofd = ofd;
     for (i = 0; i < count; i++) {
-        page = kmap_temp(phys[i]);
-        got = page ? vfs_read(ofd->vmnt, ofd->fhandle, page, PAGE_SIZE,
-                              (uint64_t)(first + i) * PAGE_SIZE)
-                   : -EIO;
+        p.at = (uint64_t)(first + i) * PAGE_SIZE;
+        got = kmap_read(phys[i], PAGE_SIZE, fc_page_read, &p);
         if (got >= 0 && got < (int32_t)PAGE_SIZE) {
-            k_memset(page + got, 0, PAGE_SIZE - (uint32_t)got);
-        }
-        if (page) {
-            kunmap_temp(page);
+            kmap_zero(phys[i] + (uint32_t)got, PAGE_SIZE - (uint32_t)got);
         }
         if (got <= 0) {
             break;
@@ -1955,7 +1967,6 @@ static int32_t fc_read_page(struct open_file *ofd, const struct fc_file *f, uint
     struct fc_page *p = NULL;
     uintptr_t phys = fc_get(ofd, f, pgoff, last, &p);
     int32_t got = PAGE_SIZE, rc = 0;
-    uint8_t *page;
     int temporary = 0;
 
     while (!phys && mem_limit_room()) {
@@ -1969,13 +1980,7 @@ static int32_t fc_read_page(struct open_file *ofd, const struct fc_file *f, uint
             temporary = 1;
         }
     }
-    page = phys ? kmap_temp(phys) : NULL;
-    if (!page) {
-        if (p) {
-            fc_free(p);
-        } else if (phys) {
-            free_frame(phys);
-        }
+    if (!phys) {
         return -ENOMEM;
     }
     if (p || temporary) {
@@ -1999,10 +2004,9 @@ static int32_t fc_read_page(struct open_file *ofd, const struct fc_file *f, uint
             take = (uint32_t)(size - at);
         }
     }
-    if (rc == 0 && take > 0 && copy_to_user(dst, page + in, take) != 0) {
+    if (rc == 0 && take > 0 && kmap_to_user(dst, phys + in, take) != 0) {
         rc = -EFAULT;
     }
-    kunmap_temp(page);
     if (!p) {
         free_frame(phys);
     } else if (got <= 0 || !fc_insert(f, pgoff, p, epoch)) {
@@ -2018,7 +2022,6 @@ int filecache_read_hit(struct open_file *ofd, char __user *buf, uint32_t count, 
     uint64_t size;
     uint32_t pg, in, done;
     uintptr_t phys;
-    uint8_t *page;
 
     if (!buckets || count == 0 || !fc_file_of(ofd->vmnt, ofd->vnode, &f)) {
         return 0;
@@ -2036,11 +2039,7 @@ int filecache_read_hit(struct open_file *ofd, char __user *buf, uint32_t count, 
     }
     pg = (uint32_t)(offset / PAGE_SIZE);
     phys = fc_get(ofd, &f, pg, pg, NULL);
-    page = phys ? kmap_temp(phys) : NULL;
-    if (!page) {
-        if (phys) {
-            free_frame(phys);
-        }
+    if (!phys) {
         return 0;
     }
     size = fc_size_now(ofd, f.size);
@@ -2048,13 +2047,12 @@ int filecache_read_hit(struct open_file *ofd, char __user *buf, uint32_t count, 
         if (count > size - offset) {
             count = (uint32_t)(size - offset);
         }
-        done = count - (uint32_t)copy_to_user_left(buf, page + in, count);
+        done = count - (uint32_t)kmap_to_user(buf, phys + in, count);
         if (done > 0) {
             ofd->ra.prev_pos = offset + done;
         }
         *got = done > 0 ? (int32_t)done : -EFAULT;
     }
-    kunmap_temp(page);
     free_frame(phys);
     return 1;
 }

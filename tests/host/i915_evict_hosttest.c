@@ -11,6 +11,7 @@
  * host-deps: tests/host/compat/i915_rpm_host.c
  * host-deps: tests/host/compat/relax_none.c tests/host/compat/kirq_on.c
  * host-deps: tests/host/compat/mm_hold_none.c
+ * host-deps: rach2/sys/mm/kmap.c tests/host/compat/kmap_host.c
  */
 
 #define MODEL_TEST "i915-evict-test"

@@ -713,10 +713,10 @@ void mmio_usage(size_t *used, size_t *largest);
  * Map the frame at physical `phys` at a temporary kernel address and return
  * it, or 0, with a record, when every slot is held. The mapping lasts until
  * `kunmap_temp`, which any processor may call; a slot is its holder's alone.
- * A holder may sleep and wake on another processor: a sweep of a slot drops
- * every processor's translations before the slot is taken again
- * (`smp_kernel_flush`). Any context. The paths that zero, copy or fill a user
- * frame use these, because on i686 a user frame may lie above the
+ * The holder neither sleeps nor touches user memory before that, so that no
+ * more slots are held than processors run, and one is always free; a caller
+ * that may sleep has `kmap_hold`. Any context. The paths that zero, copy or
+ * fill a user frame use these, because on i686 a user frame may lie above the
  * identity-mapped window. Where the direct map reaches every frame
  * (`ARCH_DIRECT_MAP_ALL`, x86-64), the address is the frame's there and nothing
  * is mapped.
@@ -724,11 +724,22 @@ void mmio_usage(size_t *used, size_t *largest);
 void *kmap_temp(uintptr_t phys);
 
 /**
+ * `kmap_temp` for a holder that may sleep, and wake on another processor: a
+ * sweep of a slot drops every processor's translations before the slot is
+ * taken again (`smp_kernel_flush`). It gives out three slots of four, and 0
+ * with no record when each of them is held, as when some 700 threads sleep in
+ * a read. The caller then does without one, as `kmap_read` and the copies
+ * beside it do (mm/kmap.h): it neither fails nor waits, since a holder of a
+ * slot may wait for a loop device whose thread needs one as well.
+ */
+void *kmap_hold(uintptr_t phys);
+
+/**
  * Map the frame at physical `phys` at a kernel address of this processor's
  * own and return it, with interrupts off from here to `kunmap_cpu`, which
  * restores them as `*flags` saved them. It never fails, so a copy that
  * must reach a frame while holding a file's lock neither fails nor waits
- * for a slot another holder of `kmap_temp` may keep across a sleep on that
+ * for a slot that a holder of `kmap_hold` may keep across a sleep on that
  * lock. Nothing may sleep or fault between the two, and a processor maps
  * one frame so at a time: on i686 each has a slot past the pools of
  * `kmap_temp` that no other processor uses, as Linux's kmap_atomic maps a
@@ -758,11 +769,11 @@ void paging_temp_split(unsigned int cpus);
 int paging_frame_is_device(uintptr_t phys);
 
 /**
- * Release a mapping `kmap_temp` returned. The caller must not use the
- * address again. On i686 the slot stays mapped until its pool is next
- * swept: when a pool has none free, every released slot of it is unmapped
- * at once and every processor drops its translations, once for all the
- * pool's releases, as Linux's `kmap` does with its pool.
+ * Release a mapping `kmap_temp` or `kmap_hold` returned. The caller must not
+ * use the address again. On i686 the slot stays mapped until its pool is next
+ * swept: when a pool has none free, every released slot of it is unmapped at
+ * once and every processor drops its translations, once for all the pool's
+ * releases, as Linux's `kmap` does with its pool.
  */
 void kunmap_temp(void *va);
 
