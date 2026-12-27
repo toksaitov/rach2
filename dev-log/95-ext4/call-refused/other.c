@@ -44,6 +44,8 @@
 
 #define FRA_PRIORITY 6
 #define HELD         300 /* what a caller has of one kind before it lets go */
+#define ADDRESSES    20  /* the same of addresses, each two lines of the kernel's log, so that a
+                          * reader of the log keeps up with it */
 
 #define CALLERS      9
 
@@ -429,7 +431,7 @@ static void other_caller(struct others *c, int first, int last)
     double t;
 
     for (;; kind = kind == last ? first : kind + 1) {
-        most = kind == TIMER ? 60 : HELD;
+        most = kind == TIMER ? 60 : kind == ADDR ? ADDRESSES : HELD;
         for (got = 0; got < most; got++) {
             t = now();
             error = other(kind, got, 1);

@@ -14,6 +14,7 @@
  *   c.tables=N    the page tables of such an address space, 1500 unless given
  *   c.large=N     the processes that fork them, 2 unless given
  *   c.time=N      seconds of the burst, or rounds of the pipes, 6 unless given
+ *   c.rounds=N    rounds of the pipes, when c.time is for programs beside it
  *
  * /dev/disk0 is the ext2 volume with the file big. */
 #define _GNU_SOURCE
@@ -455,8 +456,8 @@ int main(void)
     if (strstr(cmd, "c.load=none")) {
         none();
     } else if (strstr(cmd, "c.load=cache")) {
-        cache(0, option("c.time=", 6));
-        cache(1000, option("c.time=", 6));
+        cache(0, option("c.rounds=", option("c.time=", 6)));
+        cache(1000, option("c.rounds=", option("c.time=", 6)));
     } else {
         burst(option("c.time=", 6));
     }
