@@ -1967,17 +1967,17 @@
         },
         {
           "assertion_id": "virtio_input",
-          "checks": "tests/host/virtio_input_hosttest.c runs the virtio input driver against a model of the configuration of QEMU's virtio keyboard, mouse and tablet: a keyboard and a mouse with no absolute axis bound, the keyboard's keys given to the input layer and its lock LEDs told the device on the status queue, the mouse's packets given to the mouse queue but under a grab, the tablet's axes, a device of no capability bound, and each removal leaving nothing allocated, under ASan and UBSan and exits 0",
+          "checks": "tests/host/virtio_input_hosttest.c runs the virtio input driver against a model of the configuration of QEMU's virtio keyboard, mouse and tablet: a keyboard and a mouse with no absolute axis bound, the keyboard's keys given to the input layer and its lock LEDs told the device on the status queue, the mouse's packets given to the mouse queue but under a grab, the tablet's axes, a device of no capability bound, one bound once there is memory, and each removal leaving nothing allocated, under ASan and UBSan and exits 0",
           "source": "scenario"
         },
         {
           "assertion_id": "virtio_net",
-          "checks": "tests/host/virtio_net_hosttest.c runs the virtio network driver over the virtio core against a model device: the features taken without an offload, the receive queue kept full and told of in batches, frames across mergeable buffers, sends without an interrupt, the link, the MTU, the control queue, stop, a failed bring-up at each allocation, unbind and bind, and a polled device, under ASan and UBSan and exits 0",
+          "checks": "tests/host/virtio_net_hosttest.c runs the virtio network driver over the virtio core against a model device: the features taken without an offload, the receive queue kept full and told of in batches, frames across mergeable buffers, sends without an interrupt, the link, the MTU, the control queue, stop, a failed bring-up at each allocation, unbind and bind, a bind that waits for memory at each allocation, and a polled device, under ASan and UBSan and exits 0",
           "source": "scenario"
         },
         {
           "assertion_id": "virtio_blk",
-          "checks": "tests/host/virtio_blk_hosttest.c runs the virtio block driver over the virtio core against a model device: bring-up and the features it refuses, 512- and 4096-byte blocks, polled and queued requests direct and through indirect tables, a command the device fails or never answers, the cache mode as Linux's virtblk_get_cache_mode takes it with a cache it cannot flush set to writethrough, a change of capacity, read whole between the halves of an i686 store and during the whole-disk window's publication, a polled disk's flush, a write that fails after a part of it reached the cache, and the device going away while its disk is open or at the machine's stop, under ASan and UBSan and exits 0",
+          "checks": "tests/host/virtio_blk_hosttest.c runs the virtio block driver over the virtio core against a model device: bring-up and the features it refuses, 512- and 4096-byte blocks, polled and queued requests direct and through indirect tables, a command the device fails or never answers, the cache mode as Linux's virtblk_get_cache_mode takes it with a cache it cannot flush set to writethrough, a change of capacity, read whole between the halves of an i686 store and during the whole-disk window's publication, a polled disk's flush, a write that fails after a part of it reached the cache, a bind that waits for memory at each allocation, and the device going away while its disk is open or at the machine's stop, under ASan and UBSan and exits 0",
           "source": "scenario"
         },
         {
@@ -1987,7 +1987,7 @@
         },
         {
           "assertion_id": "virtqueue",
-          "checks": "tests/host/virtqueue_hosttest.c runs the virtio core against a model device, which fails any free made while a device whose reset has not ended may reach memory, with indirect tables of 1024 descriptors in runs of pages, with a queue kept from interrupting and a reap's batch, under ASan and UBSan and exits 0",
+          "checks": "tests/host/virtqueue_hosttest.c runs the virtio core against a model device, which fails any free made while a device whose reset has not ended may reach memory, with indirect tables of 1024 descriptors in runs of pages, with a queue kept from interrupting and a reap's batch, and with a queue's memory and a driver's page waited for, under ASan and UBSan and exits 0",
           "source": "scenario"
         },
         {
