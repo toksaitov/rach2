@@ -81,7 +81,10 @@ with an empty path changes what
 is open on, a descriptor opened with
 .Dv O_PATH
 included, or the working directory for
-.Dv AT_FDCWD .
+.Dv AT_FDCWD ;
+a descriptor of a symbolic link gives
+.Er EOPNOTSUPP
+too.
 Any other flag gives
 .Er EINVAL .
 systemd's udevd sets the mode of a device node through it.
@@ -269,7 +272,9 @@ Musl's
 .Dv AT_SYMLINK_NOFOLLOW
 handling, or
 .Fn fchmodat2
-with that flag, met a symbolic link.
+with that flag, met a symbolic link, or an
+.Dv O_PATH
+descriptor of one was named.
 .It Er EPERM
 The caller is neither owner nor root, an unprivileged caller addresses
 fixed metadata, FAT32 or exFAT cannot represent the requested mode, or

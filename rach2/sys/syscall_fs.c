@@ -16766,22 +16766,22 @@ static int32_t chmod_proc_link(const struct vpath *vp, uint32_t mode)
  * caller outside the file's group who lacks privilege, on a directory as on a
  * file. That is the third set-id clear POSIX names, after write and chown, and
  * the one no clear at a write can stand for, since an owner could make a file
- * of group 0 02710 by chmod alone and never write it. With `link_refused`, a
- * symbolic link is -EOPNOTSUPP, as Linux answers for a link's mode. The read,
+ * of group 0 02710 by chmod alone and never write it. A symbolic link is
+ * -EOPNOTSUPP before the owner is judged, however it was named, as Linux's
+ * `notify_change` refuses a link's mode (fs/attr.c). The read,
  * the check and the store are one step under the file's lock (`vfs_node_lock`),
  * and with `st`, the stamp of the walk that found the file, the store is
  * CALL_AGAIN when what the walk found changed before it (`walk_handoff`). 0 or
  * a negative errno.
  */
-static int32_t chmod_vfs(const struct vfs_ref *ref, uint32_t mode, int link_refused,
-                         const struct vfs_stamp *st)
+static int32_t chmod_vfs(const struct vfs_ref *ref, uint32_t mode, const struct vfs_stamp *st)
 {
     struct vfs_stat vst;
     int32_t rc;
 
     vfs_node_lock(ref);
     rc = vfs_getattr(ref->mnt, ref->node, &vst);
-    if (rc == 0 && link_refused && (vst.mode & 0170000u) == 0120000u) {
+    if (rc == 0 && (vst.mode & 0170000u) == 0120000u) {
         rc = -EOPNOTSUPP;
     }
     if (rc == 0 && !inode_owner_or_capable(vst.uid)) {
@@ -16861,7 +16861,7 @@ again:
         }
         return chmod_synth(&vp, mode);
     }
-    rc = chmod_vfs(&ref, mode, !follow, &st);
+    rc = chmod_vfs(&ref, mode, &st);
     if (rc == 0) {
         change_told(&ref, entry, IN_ATTRIB);
     }
@@ -17121,8 +17121,9 @@ again:
 static int32_t chmod_walked(const struct vfs_ref *ref, int follow, const void *arg,
                             uint32_t *events, const struct vfs_stamp *st)
 {
+    (void)follow;
     *events = IN_ATTRIB;
-    return attr_read_only(ref->mnt) ? -EROFS : chmod_vfs(ref, *(const uint32_t *)arg, !follow, st);
+    return attr_read_only(ref->mnt) ? -EROFS : chmod_vfs(ref, *(const uint32_t *)arg, st);
 }
 
 /** `do_chmod` of the canonical `path`, for `attr_change_from_user`. */
@@ -17324,7 +17325,7 @@ static int32_t chmod_fd(fd_entry_t *entry, uint32_t mode)
     if (!fd_attr_file(entry, &file)) {
         return fchmod_synth(entry, mode);
     }
-    rc = chmod_vfs(&file, mode, 0, NULL);
+    rc = chmod_vfs(&file, mode, NULL);
     if (rc == 0) {
         attr_told_desc(entry->ofd, IN_ATTRIB);
     }
