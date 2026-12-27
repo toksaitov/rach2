@@ -782,6 +782,12 @@ int udp_tx(const struct socket *s, net_addr_t ip, uint16_t port, uint8_t *dgram,
     return udp_answer;
 }
 
+/** Take the control block from `s`, whose handshake failed. */
+void tcp_unconnect(struct socket *s)
+{
+    s->tcb = NULL;
+}
+
 /** Give `s` the test's control block, in the state `completion` at once
  * when `immediate` is set and SYN_SENT otherwise; 0. */
 int tcp_connect(struct socket *s, net_addr_t ip, uint16_t port)
@@ -883,10 +889,12 @@ int tcp_queue_bytes(struct socket *sock, int which, uint32_t *out)
  * A blocking connect whose handshake ends ESTABLISHED, or CLOSE_WAIT after
  * a FIN that came before the caller ran, returns 0, and one that ends
  * CLOSED gives the error that ended it, once, as Linux's sock_error, or
- * -ECONNABORTED with none; each waits through its predicate. A nonblocking
- * connect returns 0 when the handshake ended at once and -EINPROGRESS
- * otherwise, and `connect_done` is false while the handshake runs and true
- * once the socket has no connection.
+ * -ECONNABORTED with none, and leaves the socket free to connect again; each
+ * waits through its predicate. A nonblocking connect returns 0 when the
+ * handshake ended at once and -EINPROGRESS otherwise, and `connect_done` is
+ * false while the handshake runs and true once the socket has no connection.
+ * The connect after a nonblocking one gives -EALREADY while the handshake runs
+ * and the error once it has failed, and the one after that begins another.
  */
 static void connects(void)
 {
@@ -914,7 +922,8 @@ static void connects(void)
         completion_error = ends[i].error;
         sock.tcb = NULL;
         CHECK(do_connect(&entry, 16, 16) == ends[i].want, "blocking connect result");
-        CHECK(sock.tcb && sock.tcb->so_error == 0, "the error is given once");
+        CHECK((sock.tcb != NULL) == (ends[i].want == 0),
+              "a handshake that failed leaves the socket free to connect");
     }
     completion_error = 0;
     CHECK(waits == 6, "blocking connects use wait predicate");
@@ -927,6 +936,15 @@ static void connects(void)
     sock.tcb = NULL;
     CHECK(do_connect(&entry, 16, 16) == -EINPROGRESS, "pending nonblocking connect");
     CHECK(!connect_done(&sock), "pending handshake stays asleep");
+    CHECK(do_connect(&entry, 16, 16) == -EALREADY, "a connect during the handshake");
+    control.state = TCP_CLOSED;
+    control.so_error = ECONNREFUSED;
+    control.open_failed = 1;
+    CHECK(do_connect(&entry, 16, 16) == -ECONNREFUSED && !sock.tcb,
+          "the next connect gives the error of the failed handshake");
+    control.open_failed = 0;
+    CHECK(do_connect(&entry, 16, 16) == -EINPROGRESS && sock.tcb,
+          "the connect after it begins another handshake");
     sock.tcb = NULL;
     CHECK(connect_done(&sock), "removed connection wakes caller");
 }

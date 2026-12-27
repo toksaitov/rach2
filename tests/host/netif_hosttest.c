@@ -1301,6 +1301,12 @@ int socket_ns_reaches(const struct socket *s, net_addr_t a, int up)
     return 1;
 }
 
+/** Stands in for the connect that gives up a failed handshake's block. */
+void tcp_unconnect(struct socket *s)
+{
+    (void)s;
+}
+
 /** Fail the row: no row connects a stream. */
 int tcp_connect(struct socket *s, net_addr_t dst_ip, uint16_t dst_port)
 {
