@@ -11,6 +11,7 @@
 #include "../../mm/paging.h"
 #include "../../mm/pressure.h"
 #include "../../mm/usercopy.h"
+#include "../../proc/refusal.h"
 #include "../../rtc.h"
 
 /* The longest validity counted, in seconds, about 126 years; a longer one
@@ -825,6 +826,91 @@ void fuse_cache_written(struct fuse_node *n, const void *buf, uint32_t len, uint
     }
 }
 
+/** Set `args` and its input `in` for a READ of `size` bytes at `pos` of the
+ * file open as `f` into `dst`. */
+static void read_args(struct fuse_file *f, struct fuse_args *args, struct fuse_io_in *in,
+                      uint64_t pos, char *dst, uint32_t size)
+{
+    k_memset(in, 0, sizeof(*in));
+    in->fh = f->fh;
+    in->offset = pos;
+    in->size = size;
+    in->flags = f->flags;
+    k_memset(args, 0, sizeof(*args));
+    args->in = in;
+    args->len = fuse_conn_minor(f->node->fs->conn) < 9 ? FUSE_COMPAT_IO_SIZE : sizeof(*in);
+    args->out = dst;
+    args->max = size;
+}
+
+/* The bytes that a READ brings to a user address with no heap at all. */
+#define READ_SMALL 256u
+
+/** One READ of at most READ_SMALL of the `len` bytes at `pos` to the user
+ * address `dst`, for `read_spans`: the bytes, with `*short_read` set when the
+ * daemon gave fewer, or a negative errno. The connection's spare is given back
+ * before the copy, whose fault may ask for memory or for a page of this mount,
+ * and so for the spare. */
+static int read_small(struct fuse_file *f, uint64_t pos, char *dst, uint32_t len, int *short_read)
+{
+    struct fuse_conn *fc = f->node->fs->conn;
+    struct fuse_args args;
+    struct fuse_io_in in;
+    char small[READ_SMALL];
+    uint32_t size = len < READ_SMALL ? len : READ_SMALL, left;
+    int depth, rc;
+
+    read_args(f, &args, &in, pos, small, size);
+    args.spare = 1;
+    rc = fuse_call(fc, FUSE_READ, f->node->id, &args);
+    if (rc < 0) {
+        return rc;
+    }
+    *short_read = (uint32_t)rc < size;
+    if (rc == 0) {
+        return 0;
+    }
+    depth = fuse_conn_pause(fc);
+    left = (uint32_t)copy_to_user_left((void __user *)dst, small, (uint32_t)rc);
+    fuse_conn_resume(fc, depth);
+    return left == (uint32_t)rc ? -EFAULT : rc - (int)left;
+}
+
+/* The READs that `read_spans` has out at once. */
+struct read_batch {
+    int user;      /* whether they go to a user address */
+    uint32_t most; /* the most bytes of each */
+    struct fuse_args args[FUSE_FILL_REQS];
+    struct fuse_request *sent[FUSE_FILL_REQS];
+};
+
+/** Send the READs of the batch `b` for the `len` bytes at `pos` of the file
+ * open as `f` to `dst`: how many went out, or the errno of the first when none
+ * did. */
+static int batch_submit(struct fuse_file *f, uint64_t pos, char *dst, uint32_t len,
+                        struct read_batch *b)
+{
+    struct fuse_conn *fc = f->node->fs->conn;
+    uint32_t batch = fuse_conn_flags(fc, 0) & FUSE_ASYNC_READ ? FUSE_FILL_REQS : 1u;
+    uint32_t at = 0, i;
+    struct fuse_io_in in;
+
+    for (i = 0; i < batch && at < len; i++) {
+        uint32_t size = len - at < b->most ? len - at : b->most;
+        int rc;
+
+        read_args(f, &b->args[i], &in, pos + at, dst + at, size);
+        b->args[i].out_user = b->user;
+        b->args[i].spare = i == 0 && !b->user;
+        rc = fuse_submit(fc, FUSE_READ, f->node->id, &b->args[i], &b->sent[i]);
+        if (rc < 0) {
+            return i ? (int)i : rc;
+        }
+        at += size;
+    }
+    return (int)i;
+}
+
 /**
  * Read `len` bytes at `pos` of the file open as `f` into `dst`, a user
  * address when `user`, in READs of at most the size INIT and the mount's
@@ -833,60 +919,49 @@ void fuse_cache_written(struct fuse_node *n, const void *buf, uint32_t len, uint
  * short answer, which marks the end of the file, or the first READ's error.
  * `*short_read` is set when an answer was short. The bytes of `dst` past
  * those returned for an error or a short answer stay as they were, whatever
- * the later READs of the batch answered. A READ that finds no memory is made
- * again once reclaim has had a turn (`fuse_conn_refused`), since the caller
- * would take the bytes before it for all there are.
+ * the later READs of the batch answered. The first READ of a batch that finds
+ * no memory is made again for less, which needs none (`spare`, `read_small`),
+ * since the caller would take the bytes before it for all there are.
  */
 static int32_t read_spans(struct fuse_file *f, uint64_t pos, char *dst, uint32_t len, int user,
                           int *short_read)
 {
     struct fuse_fs *fs = f->node->fs;
     struct fuse_conn *fc = fs->conn;
-    uint32_t per = fuse_conn_max_io(fc), batch, done = 0, i;
-    int async = (fuse_conn_flags(fc, 0) & FUSE_ASYNC_READ) != 0;
-    uint64_t since = 0;
+    uint32_t per = fuse_conn_max_io(fc), done = 0;
+    struct read_batch b;
     int32_t error = 0;
 
     if (fs->max_read < per) {
         per = fs->max_read;
     }
+    b.user = user;
+    b.most = per;
     *short_read = 0;
     while (done < len && !error && !*short_read) {
-        struct fuse_request *sent[FUSE_FILL_REQS];
-        struct fuse_args args[FUSE_FILL_REQS];
-        struct fuse_io_in in;
-        uint32_t at = done;
+        struct call_marks was;
+        int count, rc, i;
 
-        batch = async ? FUSE_FILL_REQS : 1u;
-        for (i = 0; i < batch && at < len; i++) {
-            uint32_t size = len - at < per ? len - at : per;
-            int rc;
-
-            k_memset(&in, 0, sizeof(in));
-            in.fh = f->fh;
-            in.offset = pos + at;
-            in.size = size;
-            in.flags = f->flags;
-            k_memset(&args[i], 0, sizeof(args[i]));
-            args[i].in = &in;
-            args[i].len = fuse_conn_minor(fc) < 9 ? FUSE_COMPAT_IO_SIZE : sizeof(in);
-            args[i].out = dst + at;
-            args[i].max = size;
-            args[i].out_user = user;
-            rc = fuse_submit(fc, FUSE_READ, f->node->id, &args[i], &sent[i]);
-            if (rc < 0) {
-                if (i == 0 && !(rc == -ENOMEM && fuse_conn_refused(fc, &since))) {
-                    error = rc;
-                }
-                break;
-            }
-            at += size;
+        call_marks_keep(&was);
+        count = batch_submit(f, pos + done, dst + done, len - done, &b);
+        if (count == -ENOMEM && user) {
+            call_marks_put(&was); /* the call goes on, refused nothing */
+            rc = read_small(f, pos + done, dst + done, len - done, short_read);
+            error = rc < 0 ? rc : 0;
+            done += rc < 0 ? 0 : (uint32_t)rc;
+            continue;
         }
-        batch = i;
-        for (i = 0; i < batch; i++) {
+        if (count == -ENOMEM && b.most > FUSE_SPARE_DATA && len - done > FUSE_SPARE_DATA) {
+            call_marks_put(&was);
+            b.most = FUSE_SPARE_DATA;
+            continue;
+        }
+        b.most = per;
+        error = count < 0 ? count : 0;
+        for (i = 0; i < count; i++) {
             int ended = error || *short_read;
-            int rc = fuse_finish(fc, sent[i], ended ? NULL : &args[i]);
 
+            rc = fuse_finish(fc, b.sent[i], ended ? NULL : &b.args[i]);
             if (ended) {
                 continue;
             }
@@ -894,7 +969,7 @@ static int32_t read_spans(struct fuse_file *f, uint64_t pos, char *dst, uint32_t
                 error = rc;
             } else {
                 done += (uint32_t)rc;
-                *short_read = (uint32_t)rc < args[i].max;
+                *short_read = (uint32_t)rc < b.args[i].max;
             }
         }
     }

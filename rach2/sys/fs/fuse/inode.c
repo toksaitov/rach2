@@ -808,7 +808,9 @@ int fuse_making(const struct fuse_node *n)
 /** Ask for the attributes of `n` with GETATTR, which has no body before
  * minor 9. No signal but SIGKILL ends the wait of the open that has just made
  * the file, which would fail with the file there: the caller's next try with
- * O_EXCL would find it. */
+ * O_EXCL would find it. It needs no memory (`spare`), since many who ask take a
+ * failure for a file without the property they ask for, and hold the lock of
+ * its directory, which is the mount's. */
 static int attr_get(struct fuse_node *n, struct vfs_stat *st)
 {
     struct fuse_args args = {0};
@@ -821,6 +823,7 @@ static int attr_get(struct fuse_node *n, struct vfs_stat *st)
     args.in = in;
     args.len = fuse_conn_minor(n->fs->conn) < 9 ? 0 : sizeof(in);
     args.wait = fuse_making(n) ? FUSE_WAIT_KILL : FUSE_WAIT_SIGNAL;
+    args.spare = 1;
     return attr_call(n, FUSE_GETATTR, &args, st, n->fs->attr_version);
 }
 

@@ -7,6 +7,7 @@
 #include "../../mm/kheap.h"
 #include "../../mm/vm.h"
 #include "../../mm/usercopy.h"
+#include "../../proc/refusal.h"
 #include "../../rtc.h"
 #include "../../syscall_internal.h"
 
@@ -364,45 +365,58 @@ int32_t fuse_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count
     return fuse_cache_read(f, buf, count, offset, user);
 }
 
+/* The bytes of a user's that a WRITE takes with no heap at all. */
+#define WRITE_SMALL 256u
+
 /** Copy the `*size` bytes at the user address `buf` into a buffer of the
- * heap, with the lock of `fc` let go: the buffer, with `*size` the bytes that
- * could be read, or NULL with `*size` 0 for a fault at the first and as it
- * was without memory. */
-static char *write_copy(struct fuse_conn *fc, const void *buf, uint32_t *size)
+ * heap, or the first WRITE_SMALL of them into `small` when the heap has no
+ * room, with the lock of `fc` let go: the buffer, with `*size` the bytes in it,
+ * or NULL for a fault at the first. */
+static char *write_copy(struct fuse_conn *fc, const void *buf, uint32_t *size, char *small)
 {
     int depth = fuse_conn_pause(fc);
-    char *copy = kmalloc(*size);
+    struct call_marks was;
+    char *copy;
 
-    if (copy) {
-        *size -= (uint32_t)copy_from_user_left(copy, (const void __user *)buf, *size);
-        if (!*size) {
-            kfree(copy);
-            copy = NULL;
-        }
+    call_marks_keep(&was);
+    copy = kmalloc(*size);
+    if (!copy) { /* the call goes on, refused nothing */
+        call_marks_put(&was);
+        copy = small;
+        *size = *size < WRITE_SMALL ? *size : WRITE_SMALL;
+    }
+    *size -= (uint32_t)copy_from_user_left(copy, (const void __user *)buf, *size);
+    if (!*size) {
+        kfree(copy != small ? copy : NULL);
+        copy = NULL;
     }
     fuse_conn_resume(fc, depth);
     return copy;
 }
 
-/** One WRITE of `size` bytes, no more than the daemon's max_write, for
- * `fuse_write_through`: the bytes the daemon took or a negative errno. */
-static int write_one(struct fuse_file *f, const void *buf, uint32_t size, uint64_t offset)
+/** One WRITE of `*sent` bytes, no more than the daemon's max_write, for
+ * `fuse_write_through`: the bytes the daemon took or a negative errno, with the
+ * bytes that it was sent in `*sent`, fewer when the heap had no room for a
+ * user's or a later one was not there. One of a page or less needs no memory
+ * (`spare`). */
+static int write_one(struct fuse_file *f, const void *buf, uint32_t *sent, uint64_t offset)
 {
     struct fuse_node *n = f->node;
     struct fuse_conn *fc = n->fs->conn;
     struct fuse_io_in in;
     struct fuse_args args = {0};
-    uint32_t out[2];
-    char *copy = NULL;
+    char *copy = NULL, small[WRITE_SMALL];
+    uint32_t out[2], size;
     int rc;
 
-    if (user_span_ok((uintptr_t)buf, size)) {
-        copy = write_copy(fc, buf, &size);
+    if (user_span_ok((uintptr_t)buf, *sent)) {
+        copy = write_copy(fc, buf, sent, small);
         if (!copy) {
-            return size ? -ENOMEM : -EFAULT;
+            return -EFAULT;
         }
         buf = copy;
     }
+    size = *sent;
     io_input(&in, f, offset, size);
     args.in = &in;
     args.len = io_input_size(fc);
@@ -411,6 +425,7 @@ static int write_one(struct fuse_file *f, const void *buf, uint32_t size, uint64
     args.out = out;
     args.min = sizeof(out);
     args.max = sizeof(out);
+    args.spare = 1;
     rc = fuse_call(fc, FUSE_WRITE, n->id, &args);
     if (rc >= 0) {
         rc = out[0] && out[0] <= size ? (int)out[0] : -EIO;
@@ -426,26 +441,30 @@ static int write_one(struct fuse_file *f, const void *buf, uint32_t size, uint64
         }
         fuse_attr_changed(n);
     }
-    kfree(copy);
+    kfree(copy != small ? copy : NULL);
     return rc;
 }
 
 int32_t fuse_write_through(struct fuse_file *f, const void *buf, uint32_t count, uint64_t offset)
 {
     struct fuse_conn *fc = f->node->fs->conn;
-    uint32_t done = 0, limit = fuse_conn_max_write(fc), size;
-    uint64_t since = 0;
+    uint32_t done = 0, limit = fuse_conn_max_write(fc), most = limit, size;
+    struct call_marks was;
     int rc;
 
     while (done < count) {
         size = count - done;
-        if (size > limit) {
-            size = limit;
+        if (size > most) {
+            size = most;
         }
-        rc = write_one(f, (const char *)buf + done, size, offset + done);
-        if (rc == -ENOMEM && done && fuse_conn_refused(fc, &since)) {
+        call_marks_keep(&was);
+        rc = write_one(f, (const char *)buf + done, &size, offset + done);
+        if (rc == -ENOMEM && size > FUSE_SPARE_DATA) {
+            call_marks_put(&was);
+            most = FUSE_SPARE_DATA;
             continue;
         }
+        most = limit;
         if (rc < 0) {
             return done ? (int32_t)done : rc;
         }

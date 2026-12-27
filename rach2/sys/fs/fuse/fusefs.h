@@ -740,7 +740,10 @@ void fuse_wb_release(struct fuse_file *f);
  * file open as `f`, past the writeback cache, in WRITEs of at most the daemon's
  * max_write: the bytes the daemon took, up to its first short answer, or a
  * negative errno when it took none. The pages kept take the bytes, or a direct
- * write drops theirs, and the size grows to the write's end. */
+ * write drops theirs, and the size grows to the write's end. A WRITE that finds
+ * no memory is made again for a page or less, which needs none: a wait for
+ * reclaim could be with the mount's lock, which an append holds and reclaim
+ * takes to write to a loop device whose file is on the mount. */
 int32_t fuse_write_through(struct fuse_file *f, const void *buf, uint32_t count, uint64_t offset);
 
 /** Send SETATTR of the times kept of `n`, the modification time and, from

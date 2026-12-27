@@ -69,8 +69,9 @@ struct fuse_request {
 #define FUSE_INTERRUPT_BYTES (sizeof(struct fuse_request) + sizeof(uint64_t))
 
 /* The room of a connection's spare request: the input of any request a
- * write-back sends and a page of data, and its reply, which a WRITE's and a
- * SETATTR's fit. */
+ * write-back sends, a GETATTR's and a READ's, a page of data, and the reply,
+ * which that of all but a READ fits. A request with no data has the page for
+ * its reply too. */
 #define FUSE_SPARE_IN    128u
 #define FUSE_SPARE_REPLY 128u
 
@@ -183,19 +184,6 @@ void fuse_conn_resume(struct fuse_conn *fc, int depth)
     }
 }
 
-int fuse_conn_refused(struct fuse_conn *fc, uint64_t *since)
-{
-    int depth, again;
-
-    if (!current_proc || current_proc->in_fault) {
-        return 0;
-    }
-    depth = fuse_conn_pause(fc);
-    again = refusal_wait(since);
-    fuse_conn_resume(fc, depth);
-    return again;
-}
-
 /** Return the current thread's identity in the transport's PID namespace. */
 static uint32_t wire_pid(const struct fuse_conn *fc)
 {
@@ -216,7 +204,7 @@ static uint32_t wire_pid(const struct fuse_conn *fc)
 }
 
 /** Drop the caller's reference to a request. The last one frees it, gives a
- * connection's spare to the next write-back that waits for it, or, for an
+ * connection's spare to the next sender that waits for it, or, for an
  * INTERRUPT, leaves its room free and drops its hold on the request that has
  * it. */
 static void request_put(struct fuse_request *r)
@@ -418,20 +406,25 @@ static int spare_free(void *argument)
     return fc->state == FUSE_DEAD || !fc->spare_busy;
 }
 
-/** Queue a write-back's request in the connection's spare once no other uses
- * it: the request, or NULL when it does not fit or the connection has
- * ended. May sleep. */
+/** Queue a request in the connection's spare once no other uses it, which
+ * SIGKILL does not wait for unless it is a write-back's: the request, or NULL
+ * when it does not fit, the wait was ended or the connection has. It has no
+ * room for an INTERRUPT, so that the daemon is told of no signal. May sleep. */
 static struct fuse_request *enqueue_spare(struct fuse_conn *fc, uint32_t op, uint64_t node,
                                           const struct fuse_args *args)
 {
+    enum fuse_wait how = args->wait == FUSE_WAIT_WRITEBACK ? args->wait : FUSE_WAIT_KILL;
     struct fuse_request *r = fc->spare;
+    uint32_t data = args->data_len ? FUSE_SPARE_DATA : 0;
 
-    if (!r || args->len > FUSE_SPARE_IN || args->data_len > FUSE_SPARE_DATA ||
-        args->max > FUSE_SPARE_REPLY) {
+    if (!r || args->len > FUSE_SPARE_IN || args->data_len > data ||
+        args->max > FUSE_SPARE_DATA - data + FUSE_SPARE_REPLY) {
         return NULL;
     }
     while (!spare_free(fc)) {
-        fuse_conn_wait(fc, &fc->clients, spare_free, fc, FUSE_WAIT_WRITEBACK, NULL);
+        if (fuse_conn_wait(fc, &fc->clients, spare_free, fc, how, NULL) != 0) {
+            return NULL;
+        }
     }
     if (fc->state == FUSE_DEAD) {
         return NULL;
@@ -439,7 +432,7 @@ static struct fuse_request *enqueue_spare(struct fuse_conn *fc, uint32_t op, uin
     fc->spare_busy = 1;
     k_memset(r, 0, sizeof(*r));
     r->spare_of = fc;
-    r->reply = (char *)(r + 1) + FUSE_SPARE_IN + FUSE_SPARE_DATA;
+    r->reply = (char *)(r + 1) + FUSE_SPARE_IN + data;
     queue_request(fc, r, op, node, args);
     return r;
 }
@@ -902,10 +895,6 @@ static void init_flags(struct fuse_conn *fc, const struct fuse_init_out *out, ui
     } else {
         fc->flags2 &= ~FUSE_PASSTHROUGH;
     }
-    if (!(fc->flags & FUSE_WRITEBACK_CACHE)) {
-        kfree(fc->spare);
-        fc->spare = NULL;
-    }
 }
 
 /** Take what INIT's reply `out`, `len` bytes long, settles about transfers:
@@ -1260,7 +1249,7 @@ int fuse_conn_wait(struct fuse_conn *fc, struct wait_queue *wq, int (*cond)(void
         w.cond = cond;
         w.argument = argument;
         wq_wait_event_killable(wq, met_or_killed, &w, name);
-        rc = cond(argument) ? 0 : -EINTR;
+        rc = killed() && !cond(argument) ? -EINTR : 0;
     } else {
         rc = wq_wait_event_nointr(wq, cond, argument);
     }
@@ -1350,11 +1339,14 @@ static int request_wait(struct fuse_conn *fc, struct fuse_request *r, enum fuse_
 
 /** `fuse_submit` with the connection's lock held. A killed thread asks for
  * nothing more, but for a write-back: it may have come here past a wait for
- * a lock of the VFS that its end cut short (`vfs_node_lock`). */
+ * a lock of the VFS that its end cut short (`vfs_node_lock`). A request that
+ * goes in the spare was refused nothing, so the marks of the call stay as they
+ * were. */
 static int submit(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fuse_args *args,
                   struct fuse_request **request)
 {
     struct fuse_request *r;
+    struct call_marks was;
     int rc = fuse_conn_ready(fc);
 
     if (rc != 0) {
@@ -1371,9 +1363,15 @@ static int submit(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct
     if (rc || fc->error) {
         return rc ? rc : fc->error;
     }
+    call_marks_keep(&was);
     r = enqueue(fc, op, node, args, args->wait == FUSE_WAIT_SIGNAL);
-    if (!r && args->wait == FUSE_WAIT_WRITEBACK) {
+    if (!r && (args->spare || args->wait == FUSE_WAIT_WRITEBACK)) {
         r = enqueue_spare(fc, op, node, args);
+        if (r) {
+            call_marks_put(&was);
+        } else if (!fc->error && args->wait != FUSE_WAIT_WRITEBACK && killed()) {
+            return -EINTR;
+        }
     }
     if (!r) {
         return fc->error ? fc->error : -ENOMEM;

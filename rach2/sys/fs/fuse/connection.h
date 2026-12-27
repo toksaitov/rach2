@@ -36,12 +36,6 @@ int fuse_conn_enter_now(struct fuse_conn *fc);
 int fuse_conn_pause(struct fuse_conn *fc);
 void fuse_conn_resume(struct fuse_conn *fc, int depth);
 
-/** Whether a transfer that was just refused memory for a request asks again:
- * once reclaim has had a turn (`refusal_wait`, whose `since` this is), waited
- * for with the lock given back as `fuse_conn_pause` gives it. 0 for a fault's
- * transfer, whose handler waits by itself with no lock held. */
-int fuse_conn_refused(struct fuse_conn *fc, uint64_t *since);
-
 /** The wire user namespace of fc, kept by the caller's connection reference. */
 struct userns *fuse_conn_userns(const struct fuse_conn *fc);
 
@@ -112,22 +106,20 @@ enum fuse_wait {
     FUSE_WAIT_SIGNAL,
     FUSE_WAIT_KILL, /* SIGKILL alone, and the daemon is told of no signal */
     /* Nothing, for the requests of a write-back, whose loss would lose what
-     * a write has already returned for, as Linux's write-back waits. Such a
-     * request also takes the connection's spare when the heap has no room
-     * for one of its own (`FUSE_SPARE_DATA`). */
+     * a write has already returned for, as Linux's write-back waits. */
     FUSE_WAIT_WRITEBACK
 };
 
-/* The most bytes of `data` a write-back's request may carry and still be
- * sent with no heap at all: a page. */
+/* The most bytes a request may carry, as its `data` or as its reply, and still
+ * be sent with no heap at all, in the connection's spare: a page. */
 #define FUSE_SPARE_DATA 4096u
 
 /**
  * Wait on `wq` until `cond(argument)`, which reads the connection's state
  * without its lock, as `how` says, with the lock let go meanwhile
- * (`fuse_conn_pause`): 0, or -EINTR. Another thread may have changed the
- * state by the time the lock is held again, so a caller that needs it as it
- * was asks once more. `name` is the wait's for /proc/PID/wchan.
+ * (`fuse_conn_pause`): 0, or -EINTR when a signal ended the wait. Another
+ * thread may have changed the state by the time it returns 0, so a caller that
+ * needs it as it was asks once more. `name` is the wait's for /proc/PID/wchan.
  */
 int fuse_conn_wait(struct fuse_conn *fc, struct wait_queue *wq, int (*cond)(void *argument),
                    void *argument, enum fuse_wait how, const char *name);
@@ -151,6 +143,14 @@ struct fuse_args {
     void *out;
     uint32_t min, max; /* success reply body size */
     int out_user;      /* copy out in the client's address space */
+    /* Take the connection's spare when the heap has no room for a request that
+     * fits it (`FUSE_SPARE_DATA`), as a write-back's always does: the sender
+     * then waits for whoever has the spare, and so for the daemon, and never
+     * for memory, for which it might wait with a lock that reclaim needs. Not
+     * while the sender has a request out that it has not finished, which may be
+     * the spare's, nor with `out_user`, since the copy may fault with the spare
+     * still held. */
+    int spare;
     /* The request itself, had before (`fuse_request_ahead`) with room for
      * `len` and `data_len`, so that sending it asks for no memory; NULL for
      * one from the heap. For a request with no reply body, whose wait no signal

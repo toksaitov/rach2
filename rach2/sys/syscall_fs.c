@@ -10200,8 +10200,8 @@ static int32_t file_read_plain(struct open_file *ofd, char __user *buf, uint32_t
  * which reclaim does not take. A program takes a short count for the end of the
  * file; Linux's filemap_read waits in the allocation of the page. After a short
  * count of the type's own the file must have more there, and be of a type with
- * locks for its files: FUSE asks again by itself (`fuse_conn_refused`), and its
- * server may answer short and keep a second request waiting.
+ * locks for its files: FUSE goes on by itself (`read_spans`), and its server
+ * may answer short and keep a second request waiting.
  */
 static int read_goes_on(const struct open_file *ofd, int32_t r, uint64_t at, uint64_t *since)
 {

@@ -3,8 +3,6 @@
 
 #include "fusefs.h"
 
-#include "../../proc/refusal.h"
-
 /** Take the lock of the connection that serves `mnt`, and return it for
  * `fuse_conn_leave`. */
 static struct fuse_conn *enter(const struct vfs_mount *mnt)
@@ -25,22 +23,13 @@ static int op_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **
     return rc;
 }
 
-/** The node's attributes. A call whose request to the daemon is refused memory
- * waits for reclaim here, with the connection let go, and asks again
- * (`refusal_wait`), as Linux's waits in the allocator: many who ask take a
- * failure for a file without the property they ask for. A page fault, which
- * waits by itself (`mem_oom_fault`), does not. */
+/** The node's attributes. */
 static int op_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 {
-    uint64_t since = 0;
-    int rc;
+    struct fuse_conn *fc = enter(mnt);
+    int rc = fuse_getattr(mnt, node, st);
 
-    do {
-        struct fuse_conn *fc = enter(mnt);
-
-        rc = fuse_getattr(mnt, node, st);
-        fuse_conn_leave(fc);
-    } while (rc == -ENOMEM && current_proc && !current_proc->in_fault && refusal_wait(&since));
+    fuse_conn_leave(fc);
     return rc;
 }
 

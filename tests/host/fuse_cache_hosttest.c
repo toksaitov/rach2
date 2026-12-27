@@ -184,14 +184,6 @@ void fuse_conn_resume(struct fuse_conn *fc, int depth)
     (void)depth;
 }
 
-/** No wait: a refusal here stands. */
-int fuse_conn_refused(struct fuse_conn *fc, uint64_t *since)
-{
-    (void)fc;
-    (void)since;
-    return 0;
-}
-
 /** The first user namespace. */
 struct userns *fuse_conn_userns(const struct fuse_conn *fc)
 {

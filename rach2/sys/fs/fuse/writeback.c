@@ -8,6 +8,7 @@
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
 #include "../../mm/usercopy.h"
+#include "../../proc/refusal.h"
 #include "../../rtc.h"
 
 /* The flag of a WRITE a write-back sends, in `write_flags` of Linux's
@@ -360,12 +361,16 @@ static void wb_stamp(struct fuse_node *n)
 static int32_t wb_page(struct fuse_file *f, uint32_t index, uint32_t in, const char *chunk,
                        uint32_t part, char **base)
 {
-    int rc = page_base(f, index, in, part, base);
+    struct call_marks was;
+    int rc;
 
+    call_marks_keep(&was);
+    rc = page_base(f, index, in, part, base);
     if (rc >= 0) {
         rc = fuse_cache_dirty(f->node, index, in, chunk, part, rc > 0 ? *base : NULL);
     }
-    if (rc == -ENOMEM) {
+    if (rc == -ENOMEM) { /* the WRITE needs none */
+        call_marks_put(&was);
         return fuse_write_through(f, chunk, part, (uint64_t)index * FUSE_PAGE + in);
     }
     return rc < 0 ? rc : (int32_t)part;
@@ -392,13 +397,16 @@ int32_t fuse_wb_write(struct fuse_file *f, const void *buf, uint32_t count, uint
 {
     struct fuse_node *n = f->node;
     int user = user_span_ok((uintptr_t)buf, count);
-    char *chunk = kmalloc(FUSE_PAGE), *base = NULL;
+    char *chunk, *base = NULL;
+    struct call_marks was;
     uint32_t done = 0;
-    uint64_t since = 0;
     int32_t rc = 0;
 
+    call_marks_keep(&was);
+    chunk = kmalloc(FUSE_PAGE);
     if (!chunk) {
-        return -ENOMEM;
+        call_marks_put(&was);
+        return fuse_write_through(f, buf, count, offset);
     }
     while (done < count) {
         uint64_t at = offset + done;
@@ -419,9 +427,6 @@ int32_t fuse_wb_write(struct fuse_file *f, const void *buf, uint32_t count, uint
             break;
         }
         rc = wb_page(f, (uint32_t)(at / FUSE_PAGE), in, chunk, part, &base);
-        if (rc == -ENOMEM && done && fuse_conn_refused(n->fs->conn, &since)) {
-            continue;
-        }
         if (rc <= 0) {
             break;
         }
