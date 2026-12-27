@@ -4,8 +4,9 @@
  * close, TUNSETIFF on a duplicated descriptor while another call's copy
  * sleeps, as many taps as the stack takes, TUN interfaces, the packet
  * information header, the virtio header with its checksum and TCP
- * segmentation, and a persistent interface delegated to a user or a group,
- * with the stack around the device stood in for.
+ * segmentation, a persistent interface delegated to a user or a group, and
+ * a write whose block the stack keeps (core/rxblock.h), with the stack around
+ * the device stood in for.
  *
  * host-deps: rach2/sys/lib/kstring.c
  * host-deps: rach2/sys/lib/kctypes.c
@@ -33,8 +34,10 @@
 #include "network/driver/netdev.h"
 #include "network/driver/tap.h"
 #include "network/driver/tap.c"
+#include "network/ip/ip.h"
 
 extern int printf(const char *fmt, ...);
+extern long kheap_host_blocks, kheap_host_fail_in;
 
 static int fails;
 
@@ -78,7 +81,18 @@ static struct {
     uint8_t got[4][1514]; /* the last frames received, frame n in got[n % 4] */
     int got_len[4];       /* the bytes of each kept in got, at most 1514 */
     int wakes, carrier, set_ups, last_up, locks;
+    int keeps;     /* ethernet_rx keeps the block of the next frames */
+    uint8_t *kept; /* the last block it kept, */
+    uint32_t at;   /* and where the frame lay in it */
 } k;
+
+/** The context of the model's one processor. */
+struct ip_tx_context *ip_tx_here(void)
+{
+    static struct ip_tx_context here;
+
+    return &here;
+}
 
 /** Keep the node, so that a row opens it. */
 int32_t devfs_node_register(struct devfs_node *node)
@@ -145,7 +159,8 @@ void netdev_carrier_changed(struct netdev *nd)
     k.carrier++;
 }
 
-/** Count a frame received and keep its length. */
+/** Count a frame received and keep its length, and while `keeps` says so the
+ * block it lies in, or a copy in the spare block of a delivery. */
 void ethernet_rx(struct netdev *nd, const uint8_t *data, uint16_t len)
 {
     (void)nd;
@@ -155,6 +170,16 @@ void ethernet_rx(struct netdev *nd, const uint8_t *data, uint16_t len)
     k.rx_first = len > ETH_HDR_SIZE ? data[ETH_HDR_SIZE] : 0;
     k.got_len[(k.rx - 1) % 4] = len < 1514 ? len : 1514;
     k_memcpy(k.got[(k.rx - 1) % 4], data, (size_t)k.got_len[(k.rx - 1) % 4]);
+    if (k.keeps > 0) {
+        uint32_t size = rx_block_size(data);
+
+        k.keeps--;
+        k.kept = (uint8_t *)(size ? rx_block_take() : rx_block_alloc(RX_BLOCK_HEAD + len));
+        k.at = size ? (uint32_t)(data - k.kept) : RX_BLOCK_HEAD;
+        if (!size && k.kept) {
+            k_memcpy(k.kept + k.at, data, len);
+        }
+    }
 }
 
 /** Open a bracket of the stack's lock, counted. */
@@ -587,6 +612,30 @@ static void check_write(void)
     CHECK(k.locks == 0, "every bracket of the stack's lock is closed");
 }
 
+/** A write whose frame the stack keeps while no other memory can be had: the
+ * write's own block goes with it, and the next write takes a new one. */
+static void check_kept(void)
+{
+    struct tap *t = tap_of(&fds[0]);
+    long blocks = kheap_host_blocks;
+    int had = t->spare[0] != 0, i;
+
+    for (i = 0; i < 2; i++) {
+        k.keeps = 1;
+        k.kept = 0;
+        /* the write's block, from the spares or the heap, and no other */
+        kheap_host_fail_in = i == 0 && had ? 1 : 2;
+        CHECK(k.node->ops->write(&fds[0], (const char *)frame_of(1000, 3), 1000) == 1000,
+              "a write whose block the stack keeps");
+        kheap_host_fail_in = 0;
+        CHECK(k.kept && k.at >= RX_BLOCK_HEAD && k.kept[k.at] == 3 &&
+                  k.kept[k.at + 999] == (uint8_t)(3 + 999),
+              "gives it the frame where it was written");
+        kfree(k.kept);
+    }
+    CHECK(kheap_host_blocks <= blocks && k.locks == 0, "and is freed once");
+}
+
 /** The backend takes frames in place of the reader, only when the ring is
  * empty so that order holds, and the ring drains to it. */
 static void check_backend(void)
@@ -609,7 +658,7 @@ static void check_backend(void)
           "and the next waits behind it, so that order holds");
     tap_backend_drain(t);
     CHECK(be.took == 3 && be.first == 9 && t->count == 0, "a drain gives the ring to the backend");
-    CHECK(tap_inject(t, frame_of(60, 1), 60) == 60 && k.rx == 3, "the backend injects a frame");
+    CHECK(tap_inject(t, frame_of(60, 1), 60, 0) == 60 && k.rx == 3, "the backend injects a frame");
 }
 
 /** The close: the backend let go, the interface removed, its record free
@@ -656,7 +705,7 @@ static int32_t late;         /* what a frame its backend had in hand then met */
 static void late_gone(struct tap_backend *b)
 {
     (void)b;
-    late = tap_inject(late_tap, frame_of(60, 1), 60);
+    late = tap_inject(late_tap, frame_of(60, 1), 60, 0);
 }
 
 /** The interface's network namespace ends: no frame a backend still has in
@@ -676,7 +725,7 @@ static void check_ns_gone(void)
     received = k.rx;
     tap_ns_gone(ns);
     CHECK(late == -EBADFD && k.rx == received, "a frame given as the namespace ends is refused");
-    CHECK(tap_inject(late_tap, frame_of(60, 1), 60) == -EBADFD && k.rx == received,
+    CHECK(tap_inject(late_tap, frame_of(60, 1), 60, 0) == -EBADFD && k.rx == received,
           "and so is one after it");
     CHECK(!tap_of(&fds[0]) && late_tap->used, "the record stays the descriptor's");
     k.node->ops->close(&fds[0]);
@@ -771,6 +820,23 @@ static uint8_t *datagram(uint16_t type, uint8_t first, uint16_t len)
     return f;
 }
 
+/** A datagram written to the TUN `t` of descriptor 2 that the stack keeps while
+ * no memory but the write's own can be had: it is received from a copy, for
+ * which the write's block is the spare. */
+static void check_tun_kept(const struct tap *t)
+{
+    k.keeps = 1;
+    k.kept = 0;
+    kheap_host_fail_in = t->spare[0] || t->spare[1] ? 1 : 2; /* any but the write's own */
+    CHECK(k.node->ops->write(&fds[2], (const char *)datagram(0, 0x45, 46) + ETH_HDR_SIZE, 46) ==
+                  46 &&
+              kheap_host_fail_in == 0 && k.kept && k.kept[k.at + ETH_HDR_SIZE] == 0x45 &&
+              k.kept[k.at + ETH_HDR_SIZE + 45] == 45,
+          "one that the stack keeps goes on in the write's block when no other can be had");
+    kheap_host_fail_in = 0;
+    kfree(k.kept);
+}
+
 /** IFF_TUN: an interface of IP datagrams with no station address, whose
  * reader is given the datagram without a header and whose writes are
  * received by their IP version, as Linux's tun_get_user judges it. */
@@ -808,6 +874,7 @@ static void check_tun(void)
                   40 &&
               k.rx_len == 54 && k.rx_type == ETH_TYPE_IPV6,
           "and one of IPv6 as IPv6, by its version");
+    check_tun_kept(t);
     dropped = t->nd.rx_dropped;
     CHECK(k.node->ops->write(&fds[2], (const char *)datagram(0, 0x20, 40) + ETH_HDR_SIZE, 40) ==
                   -EINVAL &&
@@ -1187,6 +1254,7 @@ int main(void)
     check_ring();
     check_write();
     check_backend();
+    check_kept();
     check_close();
     check_race();
     check_ns_gone();

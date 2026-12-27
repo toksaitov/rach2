@@ -110,6 +110,7 @@ int32_t tap_writev(struct fd_entry *e, const struct kernel_iovec *iov, int count
 int32_t tap_readv(struct fd_entry *e, const struct kernel_iovec *iov, int count);
 
 struct tap;
+struct rx_block;
 
 /*
  * A backend that takes the frames the interface sends in place of its
@@ -161,7 +162,13 @@ void tap_backend_drain(struct tap *t);
  * segmentation, counted as an error, or for a TUN's datagram of no IP
  * version with IFF_NO_PI, counted as dropped; -EBADFD once the interface's
  * namespace has ended.
+ *
+ * `block`, unless it is NULL, is the block of the heap that has the bytes at
+ * `frame`, at least RX_BLOCK_HEAD bytes into it (socket.h). Who keeps the frame
+ * may take it (core/rxblock.h), and its `mem` is then NULL: so a frame that the
+ * interface received is not lost for want of memory, as Linux's tun_get_user
+ * takes the memory in the writer's call.
  */
-int32_t tap_inject(struct tap *t, const uint8_t *frame, uint32_t len);
+int32_t tap_inject(struct tap *t, const uint8_t *frame, uint32_t len, struct rx_block *block);
 
 #endif /* _TAP_H_ */

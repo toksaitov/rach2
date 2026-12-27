@@ -9,11 +9,14 @@
  * refill, and one that takes the tap away while the thread gives it a
  * frame. The stand-ins check that each page of the guest's memory is looked
  * up under the device's spinlock, and that a frame goes to the stack, and a
- * refill is made, without it, in the device's turn.
+ * refill is made, without it, in the device's turn. A frame whose block the
+ * stack keeps has the next one read into another, and with no memory for that
+ * one the frames wait in the guest's ring.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/kirq_none.c tests/host/compat/atomic_host.c
+ * host-deps: tests/host/compat/work_wait_none.c
  *
  * The guest's memory is a buffer of the test's, whose host address is the
  * address QEMU would give for it and whose guest-physical address starts at
@@ -36,6 +39,9 @@
 #include "network/driver/vhost_net.c"
 
 extern int printf(const char *fmt, ...);
+
+extern unsigned long kheap_host_largest;
+extern long kheap_host_blocks;
 
 static int fails;
 
@@ -98,6 +104,8 @@ static struct {
     uint8_t queue[4][64];      /* frames waiting in the tap, 60 bytes each */
     int queued;
     void (*in_inject)(void);      /* runs once as the stack takes a frame */
+    int keeps;                    /* the stack keeps the block of the next frames */
+    uint8_t *kept[2];             /* the last blocks it kept, the newest first */
     int unlocked, locked, unheld; /* uses of a page, a tap and a pin out of turn */
 } k;
 
@@ -234,8 +242,9 @@ void tap_backend_drain(struct tap *t)
     }
 }
 
-/** Keep the frame the stack is given. */
-int32_t tap_inject(struct tap *t, const uint8_t *frame, uint32_t len)
+/** Keep a copy of the frame the stack is given, and its block while `keeps`
+ * says so, as a socket does. */
+int32_t tap_inject(struct tap *t, const uint8_t *frame, uint32_t len, struct rx_block *block)
 {
     void (*hook)(void) = k.in_inject;
 
@@ -250,6 +259,12 @@ int32_t tap_inject(struct tap *t, const uint8_t *frame, uint32_t len)
     k.injected++;
     k.inject_len = (int)len;
     k_memcpy(k.inject, frame, len < sizeof(k.inject) ? len : sizeof(k.inject));
+    if (k.keeps > 0) {
+        k.keeps--;
+        k.kept[1] = k.kept[0];
+        k.kept[0] = block->mem;
+        block->mem = 0;
+    }
     return (int32_t)len;
 }
 
@@ -966,6 +981,56 @@ static void test_transmit(void)
     vn_ops.close(&e);
 }
 
+/** Frames whose blocks the stack keeps: the next is read into a block of its
+ * own, and one that no memory is found for stays in the ring until there is
+ * some. The device's own block goes with it. */
+static void test_kept(void)
+{
+    fd_entry_t e;
+    struct vnet *n;
+    long blocks = kheap_host_blocks;
+    int calls;
+
+    printf("kept\n");
+    ready(&e);
+    n = (struct vnet *)e.priv;
+    frame(mem + BUFS + 12, 33);
+    frame(mem + BUFS + 1024 + 12, 34);
+    desc(TX_DESC, 0, BUFS, 72, 0, 0);
+    desc(TX_DESC, 1, BUFS + 1024, 72, 0, 0);
+    offer(TX_AVAIL, TXNUM, 0);
+    offer(TX_AVAIL, TXNUM, 1);
+    k.injected = 0;
+    k.keeps = 2;
+    eventfd_signal(&k.ev[3]);
+    vn_pass();
+    CHECK(k.injected == 2 && k.kept[0] && k.kept[0] != k.kept[1] &&
+              k.kept[1][RX_BLOCK_HEAD + 12] == 33 && k.kept[0][RX_BLOCK_HEAD + 12] == 34,
+          "two frames kept lie in two blocks");
+    kfree(k.kept[0]);
+    kfree(k.kept[1]);
+
+    offer(TX_AVAIL, TXNUM, 0);
+    offer(TX_AVAIL, TXNUM, 1);
+    k.injected = 0;
+    k.keeps = 1;
+    calls = get16(TX_USED + 2);
+    kheap_host_largest = 1;
+    eventfd_signal(&k.ev[3]);
+    vn_pass();
+    CHECK(k.injected == 1 && get16(TX_USED + 2) == calls + 1 && vn_work && n->vq[VN_TX].kicked &&
+              !n->vq[VN_TX].broken,
+          "with no memory the second frame waits in the ring");
+    vn_pass();
+    CHECK(k.injected == 1 && vn_work && n->vq[VN_TX].kicked, "for as long as there is none");
+    kheap_host_largest = 0;
+    vn_pass();
+    CHECK(k.injected == 2 && k.inject[0] == 34 && !vn_work, "and is given once there is");
+    kfree(k.kept[0]);
+    vn_ops.close(&e);
+    CHECK(kheap_host_blocks == blocks, "the close frees the device's block");
+}
+
 /** What takes the rings away: the guest's memory unmapped, the tap's
  * descriptor closed, the kick's eventfd closed, and the close's references. */
 static void test_teardown(void)
@@ -1286,6 +1351,7 @@ int main(void)
     test_memory();
     test_receive();
     test_transmit();
+    test_kept();
     test_teardown();
     test_refill();
     test_reset_race();
