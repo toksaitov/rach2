@@ -28,6 +28,7 @@
 #ifndef RACH2_HOSTTEST
 #include "../arch.h"
 #include "../../panic.h"
+#include "../../platform.h"
 #include "../../udelay.h"
 #endif
 
@@ -650,6 +651,14 @@ static void power_halt_forever(void)
  * machine; the others stop first, so that none goes on writing to a disk or
  * a device the stop leaves behind.
  *
+ * The watchdog's counter stops with the interrupts, as at a panic
+ * (`k_panic_begin`) and as Linux's `native_stop_other_cpus` masks the
+ * caller's counter entry (arch/x86/kernel/smp.c, `disable_local_APIC`):
+ * this processor takes no ticks from here on, and a platform that acts on
+ * the request late, as QEMU on a busy host, would have the wait for it
+ * reported as a hard lockup, which `nmi_watchdog=panic` turns into a panic
+ * and a restart.
+ *
  * Every processor leaves VMX or SVM operation first (`k_panic_hook`): this
  * one here, the others in their stop. A vCPU's VMCS stays active, and VMX
  * on, while the vCPU lives, and VMX operation blocks INIT and makes the
@@ -670,6 +679,7 @@ void power_stop(int how)
 {
     klog_set_screen_level(KLOG_INFO);
     arch_irq_disable();
+    platform_pmu_disable();
     if (k_panic_hook) {
         k_panic_hook();
     }

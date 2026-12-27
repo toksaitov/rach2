@@ -210,8 +210,8 @@ uint32_t platform_pmu_writes(void);
 
 /** Stop this processor's counter and mask its APIC entry, as Linux's
  * `clear_local_APIC` masks APIC_LVTPC; nothing when it is not running.
- * Called with interrupts off, by the detector, at a panic and on each
- * processor a stop halts. */
+ * Called with interrupts off, by the detector, at a panic, on each
+ * processor a stop halts and on the one that stops the machine. */
 void platform_pmu_disable(void);
 
 /**
