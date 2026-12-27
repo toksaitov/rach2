@@ -383,6 +383,13 @@ struct vfs_mount *path_buf_mount(const char **path, void **node)
     return NULL;
 }
 
+/** No path of a row is measured without the directory it begins at. */
+int path_buf_alone(const char *path)
+{
+    (void)path;
+    return 0;
+}
+
 /** Give back a page `path_buf_get` returned. */
 void path_buf_put(char *buf)
 {
