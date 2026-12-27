@@ -93,7 +93,7 @@ The joined path names the place, while the walk starts at the directory itself: 
 
 The second try of an open joins and canonicalizes the copied user path in its own page. An open of a mounted file uses the attributes it read to check the file's type for its permission check too.
 
-An `O_PATH` open of an absolute name or a relative one may finish after a cached walk (`open_cached_path`). For a name that requires `O_DIRECTORY` the walk need not record an entry. On a type that asks for one, KRFFS, the description takes a pin on the node (`vfs_pin`). The description keeps the node, mount and name record selected by the walk, and publishes the descriptor after recording the name. Its file type and final link are checked as in the full open.
+An `O_PATH` open of an absolute name or a relative one may finish after a cached walk (`open_cached_path`). For a name that requires `O_DIRECTORY` the walk need not record an entry. The description keeps the node, mount and name record selected by the walk, and publishes the descriptor after recording the name. Its file type and final link are checked as in the full open.
 
 An empty pathname with `AT_EMPTY_PATH` names the directory or file already held by the descriptor. With `AT_FDCWD` it names the working directory on its original mount, even when another mount covers it. A held proc task directory also keeps the task's identity across PID reuse.
 
@@ -119,7 +119,7 @@ A new node takes the caller's effective ids and the mode under the umask. On KRF
 
 ### The lifetime of a file
 
-Every type keeps a node for its holders itself: a description, a mapping, a bind, a working directory or an address space that runs the file each has a hold on it (`vfs_ref_hold`), as Linux's have a reference on the inode, and an unlink or a rename over the name leaves the node until the last hold is put ([vfs.Readme.md](vfs.Readme.md)). On KRFFS, whose format has no name for a directory that nobody can reach, a description or a bind has a pin beside its hold, and `rmdir` of a directory in use is `EBUSY` ([krffs.Readme.md](krffs.Readme.md#records-and-locks)); [mkdir(2)](../../../man/man2/mkdir.2) gives each type's answer.
+Every type keeps a node for its holders itself: a description, a mapping, a bind, a working directory or an address space that runs the file each has a hold on it (`vfs_ref_hold`), as Linux's have a reference on the inode, and an unlink or a rename over the name leaves the node until the last hold is put ([vfs.Readme.md](vfs.Readme.md)). So does an `rmdir` of a directory in use, which [mkdir(2)](../../../man/man2/mkdir.2) describes.
 
 ### Durability
 

@@ -82,10 +82,9 @@ Its path is the one the descriptor's
 .Li *at
 calls resolve against: a directory of a file system that rebuilds its
 path is named where it is now, after a rename too.
-On KRFFS a directory a descriptor refers to is not removed, as
+A directory a descriptor refers to may be removed, as
 .Xr rmdir 2
-says.
-The other file systems remove it, and
+says, and
 .Fn fchdir
 enters the removed directory, as on Linux:
 .Ql \&.

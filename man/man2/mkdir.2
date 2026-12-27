@@ -86,9 +86,6 @@ A directory that is a process's root directory, which
 .Xr chroot 2
 set, or the root of a bind mount is removed as any other, as on Linux:
 the process and the mount keep the empty directory.
-KRFFS alone, which has no name on the medium for a directory that nobody
-can reach, refuses such a directory with
-.Er EBUSY .
 A nonempty directory returns
 .Er ENOTEMPTY .
 The root returns
@@ -107,23 +104,17 @@ A slash after the final name is allowed, and names the directory; a
 symbolic link so named is not followed and is refused as a
 non-directory.
 .Pp
-KRFFS, the boot root and a mounted volume alike, does not remove a
-directory in use:
-.Fn rmdir
-returns
-.Er EBUSY .
-A directory is in use while a descriptor refers to it, an
+A directory in use is removed as well, as on Linux: one that a descriptor
+refers to, an
 .Dv O_PATH
-one or one in flight on a socket included, or while it is a process's
-working directory, and the refusal comes before the check for
-emptiness.
-ext2, tmpfs, FAT32 and exFAT remove such a directory, as Linux does, and
-leave its descriptors and working directories on an empty directory with
+one or one in flight on a socket included, or that is a process's working
+directory.
+Its descriptors and working directories stay on an empty directory with
 a link count of 0, which takes no new entry and lists as
-.Er ENOENT ;
-ext2 frees its inode, and FAT32 and exFAT its clusters, when the last of
-them lets go.
-POSIX permits either answer.
+.Er ENOENT .
+ext2 frees its inode, FAT32 and exFAT its clusters, and KRFFS its node, when
+the last of them lets go; what a stop of the machine leaves of it is freed at
+the next mount or check of the volume.
 .Pp
 Relative paths are resolved from the current working directory.
 Both calls require search permission on ancestor directories and
@@ -208,17 +199,14 @@ and checks that
 .Pa /ids/cb
 is refused with
 .Er EINVAL .
-On the KRFFS boot root,
 .Pa tests/fdstale.c
-holds a directory by a descriptor opened for reading, then by one opened
-with
+holds a directory by a descriptor opened for reading, then another of its
+name by one opened with
 .Dv O_PATH ,
 then as a child's working directory, then as its own, checks that
 .Fn rmdir
-returns
-.Er EBUSY
-each time, and removes the directory once it has gone back to the root
-and nothing refers to the directory.
+removes it each time, and that the first descriptor lists it as
+.Er ENOENT .
 .Sh ERRORS
 .Bl -tag -width "[ENAMETOOLONG]"
 .It Bq Er EACCES
@@ -232,9 +220,7 @@ that is not open.
 .It Bq Er EBUSY
 Path resolution entered a mount being mounted or unmounted, or
 .Fn rmdir
-selected the root, a mount point, on KRFFS a process's root directory or
-the root of a bind mount, or on KRFFS a directory in use: one a
-descriptor refers to, or a process's working directory.
+selected the root or a mount point.
 .It Bq Er EEXIST
 The name passed to
 .Fn mkdir

@@ -613,11 +613,10 @@ among them, is not opened, a
 file takes no snapshot, and a mounted file system counts no open and no
 release for the descriptor.
 The descriptor keeps its file as an open descriptor does.
-An unlink, or a rename over the file, leaves the file without a name until
-the descriptor's last close; on KRFFS
+An unlink, a rename over the file, or
 .Xr rmdir 2
-of a directory it refers to returns
-.Er EBUSY .
+of a directory leaves the file without a name until the descriptor's last
+close.
 The special paths
 .Pa /fb
 and
