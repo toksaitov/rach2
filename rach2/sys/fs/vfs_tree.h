@@ -197,9 +197,12 @@ void vfs_umount_mark(struct vfs_mount *m);
  * by Linux's `propagate_mount_unlock` (fs/pnode.c). Each comes off the mount it
  * was on, but for a permanent one, one that the caller has begun to unmount,
  * and one locked to a mount that goes too, whose place must not come to light.
- * Nothing is unmounted: `vfs_reap_detached` does that. One change of what paths
- * name. Returns the chain of those that covered a node, for `vfs_places_put`.
- * */
+ * With `named` NULL no unmount names a mount, the marked ones being those over
+ * a name that was removed and the mounts below them: then each that is on
+ * another that goes stays on it, as Linux's `umount_tree` leaves them under
+ * UMOUNT_CONNECTED (fs/namespace.c). Nothing is unmounted: `vfs_reap_detached`
+ * does that. One change of what paths name. Returns the chain of those that
+ * covered a node, for `vfs_places_put`. */
 struct vfs_mount *vfs_umount_take(const struct vfs_mount *named);
 
 /** Take the mount `c`, which has left the view, off the mount it is on: it has

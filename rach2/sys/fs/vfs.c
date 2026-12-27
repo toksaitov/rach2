@@ -382,6 +382,39 @@ struct vfs_mount *vfs_mount_chain(const struct vfs_mount *parent, const void *co
     return *mount_chain(parent, covered);
 }
 
+/*
+ * How many mounts are on the chains, counted at the hash of the node each
+ * covers and at the hash of the base of the mount each is on. A zero says that
+ * no mount of any namespace covers that node, or any node of that file system
+ * through any mount of it, and a removal of a name looks no further
+ * (`vfs_leaf_mount`); Linux finds the mounts on a name by its dentry alone
+ * (`lookup_mountpoint`, fs/namespace.c). They change with the chains. A reader
+ * without the table's lock takes a count that is not zero as a reason to look
+ * under it.
+ */
+static uint32_t covers_node[MOUNT_HASH];
+static uint32_t covers_base[MOUNT_HASH];
+
+/** The count in `counts` at the hash of the node or the base `key`. */
+static uint32_t *covers_at(uint32_t *counts, const void *key)
+{
+    return &counts[((uint32_t)((uintptr_t)key >> 4) * 2654435761u) >> 22];
+}
+
+/** Whether a count of `counts` says that a mount may be over `key`. */
+static int covers_some(uint32_t *counts, const void *key)
+{
+    return *(const volatile uint32_t *)covers_at(counts, key) != 0;
+}
+
+/** Whether the mount `m` is on a chain over the node `covered` of the file
+ * system that `base` is the base of. Under the tree lock or the table's. */
+static int mount_on_node(const struct vfs_mount *m, const struct vfs_mount *base,
+                         const void *covered)
+{
+    return m->hash_at && m->covered == covered && m->hash_base == base;
+}
+
 /** Take `m` off its chain of the hash, if it is on one. Under the tree lock
  * and the table's lock. Its own link stays as it was, for a walk on it. */
 static void chain_off(struct vfs_mount *m)
@@ -394,6 +427,8 @@ static void chain_off(struct vfs_mount *m)
         m->hash_next->hash_at = m->hash_at;
     }
     m->hash_at = NULL;
+    --*covers_at(covers_node, m->covered);
+    --*covers_at(covers_base, m->hash_base);
 }
 
 /** Take `m` off the list of children it is on, if it is on one. Under the tree
@@ -478,6 +513,9 @@ static void mount_attach(struct vfs_mount *m, struct vfs_mount *parent, void *co
         }
         rcu_assign_pointer(*chain, m);
         m->hash_at = chain;
+        m->hash_base = vfs_mount_base(parent);
+        ++*covers_at(covers_node, covered);
+        ++*covers_at(covers_base, m->hash_base);
     }
     spin_unlock_irqrestore(&mount_table_lock, flags);
 }
@@ -1633,17 +1671,31 @@ static int leaf_mounted(struct vfs_mount *mnt, const char *name, const void *cov
     return is;
 }
 
-/** Whether a mount on `mnt` covers a node, and is not nameless. */
-static int mount_covers_any(const struct vfs_mount *mnt)
+/**
+ * Whether a mount that the caller's namespace sees covers `covered`, a node of
+ * the file system `mnt` shows, on another mount of that file system, as on a
+ * second bind of it. Linux judges a mount point by the name alone, whichever
+ * mount the caller reached it through (`is_local_mountpoint`, fs/namespace.c).
+ * Under no spinlock.
+ */
+static int leaf_mounted_beside(const struct vfs_mount *mnt, const void *covered)
 {
-    uint32_t flags = spin_lock_irqsave(&mount_table_lock);
-    const struct vfs_mount *m = mnt->children;
+    const struct vfs_mount *base = vfs_mount_base(mnt);
+    uint32_t flags;
+    int i, is = 0;
 
-    while (m && !m->covered) {
-        m = m->sibling;
+    if (!covers_some(covers_node, covered)) {
+        return 0;
+    }
+    flags = spin_lock_irqsave(&mount_table_lock);
+    for (i = 0; i < mount_slots && !is; i++) {
+        const struct vfs_mount *m = mounts[i];
+
+        is = m && m->state != VFS_FREE && m->parent != mnt && mount_on_node(m, base, covered) &&
+             vfs_mount_seen(m);
     }
     spin_unlock_irqrestore(&mount_table_lock, flags);
-    return m != NULL;
+    return is;
 }
 
 int vfs_leaf_named(struct vfs_mount *mnt, const void *node, const char *name)
@@ -1652,27 +1704,40 @@ int vfs_leaf_named(struct vfs_mount *mnt, const void *node, const char *name)
            leaf_mounted(mnt, name, NULL);
 }
 
-int vfs_leaf_mount(struct vfs_mount *mnt, void *node, const char *name)
+int vfs_leaf_mount_held(struct vfs_mount *mnt, void *node, const char *name, void **held)
 {
+    int based = covers_some(covers_base, mount_base(mnt));
     void *found;
     int is;
 
-    if (!*(struct vfs_mount *const volatile *)&mnt->children) {
+    if (held) {
+        *held = NULL;
+    }
+    if (!based && !*(struct vfs_mount *const volatile *)&mnt->children) {
         return 0;
     }
     if (vfs_leaf_named(mnt, node, name)) {
         return 1;
     }
-    if (!mount_covers_any(mnt) || !mnt->type->ops->lookup) {
+    if (!based || !mnt->type->ops->lookup) {
         return 0;
     }
     is = mnt->type->ops->lookup(mount_base(mnt), node, name, &found);
     if (is != 0) {
         return is == -ENOMEM ? is : 0;
     }
-    is = leaf_mounted(mnt, name, found);
-    node_put(mnt, found);
+    is = leaf_mounted(mnt, name, found) || leaf_mounted_beside(mnt, found);
+    if (is == 0 && held && covers_some(covers_node, found)) {
+        *held = found;
+    } else {
+        node_put(mnt, found);
+    }
     return is;
+}
+
+int vfs_leaf_mount(struct vfs_mount *mnt, void *node, const char *name)
+{
+    return vfs_leaf_mount_held(mnt, node, name, NULL);
 }
 
 int vfs_dir_removed(const struct vfs_mount *mnt, const void *dir)
@@ -13525,6 +13590,55 @@ static int detach_locked(struct vfs_mount *m, int how, uint32_t *nr, struct vfs_
     detach_mark(m, root, !m->parent, *nr);
     *off = vfs_umount_take(m);
     return 0;
+}
+
+/**
+ * Take from every view the mounts that cover `node`, a node of the file system
+ * `base` is the base of, with the mounts below them. They end as after a lazy
+ * unmount, each once nothing is open on it, and one below another stays on it
+ * (`vfs_umount_take`). The caller holds no lock. May sleep.
+ */
+static void covered_detach(const struct vfs_mount *base, const void *node)
+{
+    struct vfs_mount *off = NULL;
+    int i, j, any = 0;
+
+    vfs_tree_lock();
+    for (i = 0; i < mount_slots; i++) {
+        const struct vfs_mount *c = mounts[i];
+
+        if (!c || c->state != VFS_ACTIVE || vfs_mount_unseen(c) || !mount_on_node(c, base, node)) {
+            continue;
+        }
+        klog(KLOG_INFO, "vfs", "detached: %s", log_name(c));
+        for (j = 0; j < mount_slots; j++) {
+            struct vfs_mount *d = mounts[j];
+
+            if (d && d->state == VFS_ACTIVE && !vfs_mount_unseen(d) && mount_below(d, c)) {
+                vfs_umount_mark(d);
+                any = 1;
+            }
+        }
+    }
+    if (any) {
+        off = vfs_umount_take(NULL);
+    }
+    vfs_tree_unlock();
+    if (any) {
+        vfs_places_put(off);
+        reap_after_walks();
+    }
+}
+
+void vfs_covered_gone(struct vfs_mount *mnt, void *held, int gone)
+{
+    if (!held) {
+        return;
+    }
+    if (gone && covers_some(covers_node, held)) {
+        covered_detach(mount_base(mnt), held);
+    }
+    node_put(mnt, held);
 }
 
 /** Resolve a lazy unmount's target and detach its mount tree. See vfs.h. */

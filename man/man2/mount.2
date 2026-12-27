@@ -1,4 +1,4 @@
-.Dd December 25, 2026
+.Dd December 27, 2026
 .Dt MOUNT 2
 .Os
 .Sh NAME
@@ -932,6 +932,11 @@ the old root can be let go of while the new one, which was below it, is
 in use.
 A mount no live mount namespace sees any more is unmounted, as below,
 once nothing holds it.
+A mount whose mount point is removed or replaced in another mount namespace,
+which has no mount on it
+.Pq Xr rmdir 2 , Xr unlink 2 , Xr rename 2 ,
+leaves its own namespace in the same way, with the mounts below it, which stay
+on it.
 A mount with no parent, the root of the mount table or a namespace's copy of it,
 returns
 .Er EINVAL .

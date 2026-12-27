@@ -1,4 +1,4 @@
-.Dd October 3, 2026
+.Dd December 27, 2026
 .Dt MKDIR 2
 .Os
 .Sh NAME
@@ -74,6 +74,14 @@ Linux has no such refusal.
 removes an empty directory without following a symbolic link in the
 final component.
 It cannot remove a mount point or the root directory.
+A mount point is a directory that the caller's mount namespace has a mount
+on, by whichever mount of its file system the path reached it, a second bind
+among them.
+A directory that only another mount namespace has a mount on is removed, as
+on Linux, and that mount leaves its namespace with the mounts below it, as
+after a lazy unmount
+.Pq Xr mount 2 :
+what is open on them still works.
 A directory that is a process's root directory, which
 .Xr chroot 2
 set, or the root of a bind mount is removed as any other, as on Linux:

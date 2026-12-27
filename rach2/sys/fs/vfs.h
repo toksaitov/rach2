@@ -856,6 +856,10 @@ struct vfs_mount {
      * a walk without the tree lock reads the chain under RCU. */
     struct vfs_mount *hash_next;
     struct vfs_mount **hash_at;
+    /* While it is on a chain, the base of the mount it is on, as it was when
+     * the mount went on the chain: compared and never followed, since the
+     * parent's record may go before this one leaves the chain. */
+    const struct vfs_mount *hash_base;
     /* Its place, the path of what it covers from the root of the mount
      * table, at most VFS_COVERED_PATH_MAX bytes: a string of the record
      * (vfs_tree.h). */
@@ -2979,14 +2983,34 @@ int vfs_statfs(struct vfs_mount *mnt, struct vfs_statfs *st);
 /**
  * Whether the caller sees a mount at `name` inside directory `node` of `mnt`: a
  * nameless mount entered by that name, or a mount over the node the name
- * reaches, a mount still being made included. The node is looked up only if a
- * child mount can cover it. This is how a namespace change sees a mount point
- * the type's own lookup cannot know: unlink, rmdir and rename answer EBUSY for
- * it, and a directory cannot be removed or renamed while a constructor sleeps
- * over it. A caller that holds the lock of the node at the name keeps a mount
- * from coming over it (`vfs_cover_lock`). 1, 0, or -ENOMEM. May sleep.
+ * reaches, a mount still being made included, on `mnt` or on another mount of
+ * its file system in the caller's namespace, as Linux's `is_local_mountpoint`
+ * judges the name on whichever mount it was reached (fs/namespace.c). The node
+ * is looked up only if a mount covers a node of the file system at all. This
+ * is how a namespace change sees a mount point the type's own lookup cannot
+ * know: unlink, rmdir and rename answer EBUSY for it, and a directory cannot
+ * be removed or renamed while a constructor sleeps over it. A caller that holds
+ * the lock of the node at the name keeps a mount from coming over it
+ * (`vfs_cover_lock`). 1, 0, or -ENOMEM. May sleep.
  */
 int vfs_leaf_mount(struct vfs_mount *mnt, void *node, const char *name);
+/**
+ * `vfs_leaf_mount` for a call that is about to take the name away, by a
+ * removal or by a rename over it. On an answer of 0, `*held` has the node of
+ * the name, held, when a mount may cover it that the caller does not see,
+ * another namespace's, and NULL otherwise and on every other answer. The
+ * caller gives it to `vfs_covered_gone` once its change has ended.
+ */
+int vfs_leaf_mount_held(struct vfs_mount *mnt, void *node, const char *name, void **held);
+/**
+ * Let go of `held`, a node of `mnt` that `vfs_leaf_mount_held` gave or NULL.
+ * With `gone`, its name was removed or renamed over: the mounts that cover
+ * it, in whichever namespaces, leave every view with the mounts below them,
+ * as after a lazy unmount, since no path leads to them any more; Linux's
+ * `vfs_rmdir`, `vfs_unlink` and `vfs_rename` call `detach_mounts` for this
+ * (fs/namei.c). The caller holds no lock of a node. May sleep.
+ */
+void vfs_covered_gone(struct vfs_mount *mnt, void *held, int gone);
 
 /** Whether the caller sees a nameless mount entered by `name` from `node` of
  * `mnt`, which mkdir and the other calls that make a name answer EEXIST for. A

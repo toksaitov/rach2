@@ -22,7 +22,10 @@
  * a new mount namespace is not seen outside it, and a new IPC namespace has
  * none of the first's System V objects. Forty mount namespaces exist at
  * once, past the 32 Rach2 once had room for, each with a mount of its own
- * that it alone sees. A map of 340 extents, the most Linux takes, written by
+ * that it alone sees. A directory that only another namespace has a mount on
+ * is removed, and that mount leaves its table while a file open on it still
+ * reads; a mount point is EBUSY to remove by its name in a second bind of its
+ * file system. A map of 340 extents, the most Linux takes, written by
  * root from outside the namespace as newuidmap writes one, is taken, a 341st
  * extent is EINVAL, the map reads back sorted by the first id, and ids map
  * through it both ways.
@@ -125,6 +128,10 @@ enum row {
     R_MNT_INSIDE,
     R_MNT_MANY,
     R_MNT_MANY_OWN,
+    R_MNT_GONE_RMDIR,
+    R_MNT_GONE,
+    R_MNT_GONE_OPEN,
+    R_MNT_BESIDE,
     R_MAP_EXTRA,
     R_MAP_TAKEN,
     R_MAP_SORTED,
@@ -183,6 +190,10 @@ static const char *const assertion_id[ROWS] = {"segment",
                                                "mount-seen-inside",
                                                "mount-forty-namespaces",
                                                "mount-forty-own-views",
+                                               "mount-point-rmdir-elsewhere",
+                                               "mount-gone-with-name",
+                                               "mount-gone-file-reads",
+                                               "mount-point-busy-by-bind",
                                                "map-341st-einval",
                                                "map-340-extents",
                                                "map-reads-sorted",
@@ -1098,6 +1109,105 @@ static int slurp(const char *path, char *buf, int cap)
     return n < 0 ? -1 : at;
 }
 
+/* Where `mnt_names` works: a tmpfs of its own. */
+#define GONE "/tmp/nsgone"
+
+/** Whether the caller's mount table has a mount at `place`; -1 when the
+ * table cannot be read. */
+static int mounted_at(const char *place)
+{
+    static char table[32768];
+    char want[64];
+
+    if (slurp("/proc/self/mountinfo", table, sizeof(table)) < 0) {
+        return -1;
+    }
+    snprintf(want, sizeof(want), " %s ", place);
+    return strstr(table, want) != NULL;
+}
+
+/**
+ * The first rows of `mnt_names`: the caller mounts a tmpfs on GONE/at and
+ * opens a file there; a child with a copy of the namespace lets go of its copy
+ * of the mount and removes the directory. Returns 0, or 1 after printing the
+ * failure.
+ */
+static int mnt_gone(void)
+{
+    pid_t pid;
+    int fd, status;
+    char c = 0;
+
+    if (mkdir(GONE "/at", 0755) != 0 || mount("nsmusl", GONE "/at", "tmpfs", 0, NULL) != 0 ||
+        (fd = open(GONE "/at/kept", O_CREAT | O_RDWR, 0644)) < 0 || write(fd, "k", 1) != 1) {
+        return fail(R_MNT_GONE_RMDIR, "a tmpfs on a directory, and a file in it");
+    }
+    fflush(stdout);
+    pid = fork();
+    if (pid == 0) {
+        _exit(unshare(CLONE_NEWNS) != 0 || umount(GONE "/at") != 0 || rmdir(GONE "/at") != 0);
+    }
+    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return fail(R_MNT_GONE_RMDIR, "rmdir of a mount point of another namespace alone");
+    }
+    if (access(GONE "/at", F_OK) == 0 || mounted_at(GONE "/at") != 0) {
+        return fail(R_MNT_GONE, "a mount leaves the table with the directory it was on");
+    }
+    if (pread(fd, &c, 1, 0) != 1 || c != 'k') {
+        return fail(R_MNT_GONE_OPEN, "a file open on such a mount still reads");
+    }
+    close(fd);
+    return 0;
+}
+
+/**
+ * The last row of `mnt_names`: GONE/a is bound on GONE/b and has a mount on
+ * its directory x, which is then a mount point by the name b/x too. Returns 0,
+ * or 1 after printing the failure.
+ */
+static int mnt_beside(void)
+{
+    if (mkdir(GONE "/a", 0755) != 0 || mkdir(GONE "/a/x", 0755) != 0 ||
+        mkdir(GONE "/b", 0755) != 0 || mount(GONE "/a", GONE "/b", NULL, MS_BIND, NULL) != 0 ||
+        mount("nsmusl", GONE "/a/x", "tmpfs", 0, NULL) != 0) {
+        return fail(R_MNT_BESIDE, "a bind of a directory, and a mount in the directory");
+    }
+    if (rmdir(GONE "/b/x") != -1 || errno != EBUSY) {
+        return fail(R_MNT_BESIDE, "rmdir of a mount point by its name in another bind");
+    }
+    if (rename(GONE "/b/x", GONE "/b/y") != -1 || errno != EBUSY) {
+        return fail(R_MNT_BESIDE, "rename of a mount point by its name in another bind");
+    }
+    return 0;
+}
+
+/**
+ * Check what a change of a name does to a mount on it, in a namespace of the
+ * caller's own whose mounts no other receives, on a tmpfs at GONE. A directory
+ * that only another namespace has a mount on may be removed, as on Linux; the
+ * mount then leaves that namespace's table with the name, and a file open on
+ * it still reads. A mount point of the caller's namespace is EBUSY to remove
+ * and to rename by its name in a second bind of its file system as well.
+ * Returns 0, or 1 after printing the failure.
+ */
+static int mnt_names(void)
+{
+    int rc;
+
+    if (unshare(CLONE_NEWNS) != 0 || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) {
+        return fail(R_MNT_GONE_RMDIR, "a mount namespace whose mounts no other receives");
+    }
+    mkdir(GONE, 0755);
+    if (mount("nsmusl", GONE, "tmpfs", 0, NULL) != 0) {
+        rc = fail(R_MNT_GONE_RMDIR, "a tmpfs to work in");
+    } else {
+        rc = mnt_gone() || mnt_beside();
+        umount2(GONE, MNT_DETACH);
+    }
+    rmdir(GONE);
+    return rc;
+}
+
 /** The kernel's real uid of the process `pid`, from its status file, or -1. */
 static long status_uid(pid_t pid)
 {
@@ -1416,9 +1526,9 @@ int main(int argc, char **argv)
     }
     rc = wide_flags() || in_child(uts, R_UTS_LINK) || in_child(pid_ns, R_PID_KEEP) ||
          in_child(net, R_NET) || in_child(ipc, R_IPC) || mnt() || in_child(many_mnt, R_MNT_MANY) ||
-         in_child(long_map, R_MAP_EXTRA) || in_child(sandbox, R_SANDBOX_USER) ||
-         in_child(user, R_USER_BECOME) || in_child(setid, R_SETID_MAP) ||
-         in_child(empty_root, R_FDINFO_OPEN);
+         in_child(mnt_names, R_MNT_GONE_RMDIR) || in_child(long_map, R_MAP_EXTRA) ||
+         in_child(sandbox, R_SANDBOX_USER) || in_child(user, R_USER_BECOME) ||
+         in_child(setid, R_SETID_MAP) || in_child(empty_root, R_FDINFO_OPEN);
     shmctl(id, IPC_RMID, NULL);
     report_rows();
     if (rc) {

@@ -703,6 +703,21 @@ int vfs_leaf_mount(struct vfs_mount *mnt, void *node, const char *name)
     return 0;
 }
 
+/** Nor does another namespace have a mount on one, so no node is held. */
+int vfs_leaf_mount_held(struct vfs_mount *mnt, void *node, const char *name, void **held)
+{
+    *held = NULL;
+    return vfs_leaf_mount(mnt, node, name);
+}
+
+/** Nothing was held, so there is nothing to let go of. */
+void vfs_covered_gone(struct vfs_mount *mnt, void *held, int gone)
+{
+    (void)mnt;
+    (void)held;
+    (void)gone;
+}
+
 /** No name enters a nameless mount. */
 int vfs_leaf_named(struct vfs_mount *mnt, const void *node, const char *name)
 {

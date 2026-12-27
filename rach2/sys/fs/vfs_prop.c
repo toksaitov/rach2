@@ -1298,12 +1298,13 @@ void vfs_hidden_loosen(void)
 }
 
 /** Whether the mount `m`, marked as going, comes off the one it is on
- * (`vfs_umount_take`). The unmount that has begun on a mount takes it off at
- * its end. */
-static int goes_off(const struct vfs_mount *m)
+ * (`vfs_umount_take`): not from one that goes too when it is locked to it, or
+ * with `joined`, when all that goes stays together. The unmount that has
+ * begun on a mount takes it off at its end. */
+static int goes_off(const struct vfs_mount *m, int joined)
 {
     return m->state == VFS_ACTIVE && m->parent && m->on_parent &&
-           !(m->locked && m->parent->mark == MARK_GOES);
+           !((m->locked || joined) && m->parent->mark == MARK_GOES);
 }
 
 struct vfs_mount *vfs_umount_take(const struct vfs_mount *named)
@@ -1311,7 +1312,7 @@ struct vfs_mount *vfs_umount_take(const struct vfs_mount *named)
     struct vfs_mount *over, *q, *off = NULL;
     int i = 0;
 
-    while ((q = spot_next(named, &i)) != NULL) {
+    while (named && (q = spot_next(named, &i)) != NULL) {
         q->locked = 0;
     }
     marks_spread(0);
@@ -1333,7 +1334,7 @@ struct vfs_mount *vfs_umount_take(const struct vfs_mount *named)
         if (m && m->mark == MARK_GOES) {
             vfs_mount_unsee(m);
             m->loose = 1;
-            off = goes_off(m) ? vfs_mount_off(m, off) : off;
+            off = goes_off(m, !named) ? vfs_mount_off(m, off) : off;
         }
     }
     marks_clear();
