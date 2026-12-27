@@ -892,7 +892,8 @@ int sched_spin_on(const struct process *owner, int cpu)
     return 0;
 }
 
-static int cached_cross(struct vfs_ref *cur, int held);
+struct came_by;
+static int cached_cross(struct vfs_ref *cur, const struct came_by *by, int held);
 static int walk_landed(struct walk *w);
 static int walk_from_table(struct walk *w, const struct vfs_ref *start);
 

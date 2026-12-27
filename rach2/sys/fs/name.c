@@ -5,6 +5,7 @@
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
 #include "../lib/spinlock.h"
+#include "../lib/rcu.h"
 #include "../mm/kheap.h"
 
 struct vfs_name {
@@ -12,10 +13,17 @@ struct vfs_name {
     struct vfs_name *prev;
     struct vfs_ref parent;
     uint32_t refs;
+    int mounted; /* it is a mount's (`vfs_name_for_mount`) and in a struct mount_name */
     int deleted;
     uint32_t dir_fold; /* `vfs_ino_fold` of `dir_ino`, 0 while that is not known */
     uint64_t dir_ino;  /* the inode number of `parent` */
     char leaf[VFS_NAME_MAX + 1];
+};
+
+/* A mount's record, freed a grace period after its last put. */
+struct mount_name {
+    struct rcu_head rcu; /* first, so that the callback's head is the block */
+    struct vfs_name name;
 };
 
 /* The lists of records, a power of two. */
@@ -158,6 +166,7 @@ static int name_new(const struct vfs_ref *parent, const char *leaf, struct walk_
     vfs_ref_hold(parent);
     vfs_desc_open(parent->mnt);
     name->refs = 1;
+    name->mounted = 0;
     name->deleted = deleted;
     name->dir_fold = 0;
     while (len < sizeof(name->leaf) - 1 && leaf[len]) {
@@ -231,6 +240,37 @@ struct vfs_name *vfs_name_ref(struct vfs_name *name)
     return name;
 }
 
+/** Free a mount's record, a grace period after its last put. */
+static void mount_name_free(struct rcu_head *head)
+{
+    kfree(head);
+}
+
+/** The directory's hold is taken under the list's lock, as `name_read` takes
+ * it, and the new record goes on the same list in the same hold, so that no
+ * change of the name falls between. */
+int vfs_name_for_mount(const struct vfs_name *entry, struct vfs_name **out)
+{
+    struct mount_name *m = kmalloc(sizeof(*m));
+    struct name_list *list;
+    uint32_t flags;
+
+    *out = NULL;
+    if (!m) {
+        return -ENOMEM;
+    }
+    list = name_lock(entry, &flags);
+    m->name = *entry;
+    m->name.parent.mnt = name_base(entry->parent.mnt);
+    m->name.refs = 1;
+    m->name.mounted = 1;
+    vfs_ref_hold(&m->name.parent);
+    name_list_add(&m->name);
+    spin_unlock_irqrestore(&list->lock, flags);
+    *out = &m->name;
+    return 0;
+}
+
 /**
  * The last put takes the record off its list under the spinlock and then closes
  * its parent, which may sleep, with the lock let go.
@@ -250,6 +290,14 @@ void vfs_name_put(struct vfs_name *name)
     }
     name_list_remove(name);
     spin_unlock_irqrestore(&list->lock, flags);
+    if (name->mounted) {
+        struct vfs_ref dir = name->parent;
+
+        call_rcu((struct rcu_head *)(void *)((char *)name - offsetof(struct mount_name, name)),
+                 mount_name_free);
+        vfs_ref_put(&dir);
+        return;
+    }
     vfs_desc_close(name->parent.mnt, name->parent.node, NULL);
     kfree(name);
 }
@@ -365,6 +413,35 @@ static int name_still_present(const struct vfs_ref *parent, const char *leaf, vo
     return rc;
 }
 
+/** Put a slash and the name `leaf` after the path of its directory in `out`,
+ * of `cap` bytes: 0, or -ENAMETOOLONG. */
+static int leaf_after(char *out, const char *leaf, uint32_t cap)
+{
+    uint32_t n = (uint32_t)k_strlen(out), len = (uint32_t)k_strlen(leaf);
+
+    if (n && out[n - 1] == '/') {
+        n--;
+    }
+    if (n + 1 + len + 1 > cap) {
+        return -ENAMETOOLONG;
+    }
+    out[n++] = '/';
+    k_memcpy(out + n, leaf, len + 1);
+    return 0;
+}
+
+int vfs_name_place(const struct vfs_name *name, struct vfs_mount *mnt, char *out, uint32_t cap)
+{
+    char leaf[VFS_NAME_MAX + 1];
+    struct vfs_ref dir;
+    int rc;
+
+    (void)name_read(name, &dir, leaf);
+    rc = vfs_node_path(mnt, dir.node, out, cap);
+    vfs_ref_put(&dir);
+    return rc != 0 ? rc : leaf_after(out, leaf, cap);
+}
+
 /** Reconstruct one path with its parent held across every sleeping call.
  * Return the lookup or walk error, or 0 with the path and deleted flag. A
  * program that serves the file system is not asked whether the entry is still
@@ -375,7 +452,6 @@ static int name_path_once(struct vfs_name *name, void *node, char *out, uint32_t
 {
     struct vfs_ref parent;
     char entry[VFS_NAME_MAX + 1];
-    uint32_t n, leaf;
     int outside = 0, rc;
 
     *deleted = name_read(name, &parent, entry);
@@ -388,20 +464,8 @@ static int name_path_once(struct vfs_name *name, void *node, char *out, uint32_t
         }
     }
     vfs_ref_put(&parent);
-    if (rc != 0) {
-        return rc;
-    }
-    n = (uint32_t)k_strlen(out);
-    leaf = (uint32_t)k_strlen(entry);
-    if (n && out[n - 1] == '/') {
-        n--;
-    }
-    if (n + 1 + leaf + 1 > cap) {
-        return -ENAMETOOLONG;
-    }
-    out[n++] = '/';
-    k_memcpy(out + n, entry, leaf + 1);
-    return outside ? VFS_NAME_OUTSIDE : 0;
+    rc = rc == 0 ? leaf_after(out, entry, cap) : rc;
+    return rc == 0 && outside ? VFS_NAME_OUTSIDE : rc;
 }
 
 /** Share the base mount's lock before taking any inode lock the reverse
@@ -462,7 +526,7 @@ static int same_leaf(const char *a, const char *b)
 }
 
 /** Match an entry through its underlying file system, including binds. */
-static int names_entry(const struct vfs_name *name, struct vfs_mount *mnt, void *dir,
+static int names_entry(const struct vfs_name *name, const struct vfs_mount *mnt, const void *dir,
                        const char *leaf)
 {
     return !name->deleted && vfs_mount_base(name->parent.mnt) == vfs_mount_base(mnt) &&
@@ -481,8 +545,8 @@ int vfs_name_is(const struct vfs_name *name, const struct vfs_ref *dir, const ch
 
 /** The first record of the entry `leaf` in `dir` that is `after` it on the
  * list, or the first of all for NULL. The list's lock is held. */
-static struct vfs_name *name_find(struct vfs_name *after, struct vfs_mount *mnt, void *dir,
-                                  const char *leaf)
+static struct vfs_name *name_find(struct vfs_name *after, const struct vfs_mount *mnt,
+                                  const void *dir, const char *leaf)
 {
     struct vfs_name *name = after ? after->next : name_list(dir)->first;
 
@@ -490,6 +554,26 @@ static struct vfs_name *name_find(struct vfs_name *after, struct vfs_mount *mnt,
         name = name->next;
     }
     return name;
+}
+
+int vfs_name_mounted(const struct vfs_mount *mnt, const void *dir, const char *leaf)
+{
+    struct name_list *list = name_list(dir);
+    struct vfs_name *name = NULL;
+    uint32_t flags = spin_lock_irqsave(&list->lock);
+
+    while ((name = name_find(name, mnt, dir, leaf)) != NULL && !name->mounted) {
+    }
+    spin_unlock_irqrestore(&list->lock, flags);
+    return name != NULL;
+}
+
+/** One record more of an entry that goes or is replaced, which it tells `name`:
+ * 1 for a user of the file, 0 for a mount's. */
+static int name_gone(struct vfs_name *name)
+{
+    name->deleted = 1;
+    return !name->mounted;
 }
 
 int vfs_name_unlink(struct vfs_mount *mnt, void *dir, const char *leaf)
@@ -500,8 +584,7 @@ int vfs_name_unlink(struct vfs_mount *mnt, void *dir, const char *leaf)
     int users = 0;
 
     while ((name = name_find(name, mnt, dir, leaf)) != NULL) {
-        name->deleted = 1;
-        users++;
+        users += name_gone(name);
     }
     spin_unlock_irqrestore(&list->lock, flags);
     return users;
@@ -517,6 +600,24 @@ int vfs_name_alike(const struct vfs_name *a, const struct vfs_name *b)
     }
     return a == b || (vfs_mount_base(a->parent.mnt) == vfs_mount_base(b->parent.mnt) &&
                       a->parent.node == b->parent.node && same_leaf(a->leaf, b->leaf));
+}
+
+/** Two records that name one entry are on one list, whose lock keeps both as
+ * they are; one on another list names another. */
+int vfs_name_one(const struct vfs_name *a, const struct vfs_name *b)
+{
+    struct name_list *list;
+    uint32_t flags;
+    int one;
+
+    if (!a || !b || a == b) {
+        return 1;
+    }
+    list = name_lock(a, &flags);
+    one = *(void *const volatile *)&b->parent.node == a->parent.node && !a->deleted &&
+          names_entry(b, a->parent.mnt, a->parent.node, a->leaf);
+    spin_unlock_irqrestore(&list->lock, flags);
+    return one || vfs_name_alike(a, b);
 }
 
 int vfs_name_same(struct vfs_mount *mnt, void *from, const char *old, void *to, const char *leaf)
@@ -610,8 +711,7 @@ int vfs_name_rename(struct vfs_mount *mnt, void *from, const char *old, void *to
     }
     flags = dirs_lock(from, to);
     while ((name = name_find(name, mnt, to, leaf)) != NULL) {
-        name->deleted = 1;
-        users++;
+        users += name_gone(name);
     }
     moved = names_give(names_take(mnt, from, old), to, leaf);
     dirs_unlock(from, to, flags);

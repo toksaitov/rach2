@@ -842,6 +842,15 @@ struct vfs_mount {
     struct vfs_mount *sibling_prev;
     struct vfs_mount *listed_on;
     void *covered;
+    /* The entry by which the mount came over `covered`, a file, as a mount on
+     * Linux is on a dentry: the mount is on that name alone and not on another
+     * of the file's (`mount_covers` in vfs.c), follows a rename of it and goes
+     * with it. A mount's record (`vfs_name_for_mount`), or NULL for a
+     * directory, for a file of a type without `link`, which has one name, and
+     * for one whose entry is not known, by whose every name a walk then comes
+     * to the mount. Changed with `covered`, and read in a read section of
+     * RCU. */
+    struct vfs_name *on;
     /* The next mount in the chain of the hash that finds a mount by its parent
      * and the node it covers (`vfs_mount_chain`), as Linux's `lookup_mnt`
      * does, and the link that points at this one, NULL while it covers no
@@ -867,6 +876,7 @@ struct vfs_mount {
     int loose;
     struct vfs_mount *off_next, *off_from;
     void *off_node;
+    struct vfs_name *off_on; /* what `on` was */
     /* Of its references, those of the fspick(2) contexts on the base of its
      * file system, which an unmount does not find busy. */
     uint32_t picks;
@@ -919,6 +929,9 @@ struct vfs_mount {
      * while it brings them up to date. A bind's is its base's. */
     struct sleep_lock rename;
     void *root; /* the mount's root node, held for the mount's life */
+    /* Of a bind of a file, the entry that is its root, as `on` records one: a
+     * mount over that root is on this entry. */
+    struct vfs_name *top;
     void *priv;
     struct fc_inode *filecache_files; /* cached inodes on the base, under fc_lock */
     /* The largest offset a file of the volume takes, Linux's `s_maxbytes`,
@@ -1968,7 +1981,9 @@ struct vfs_rename_hold {
     struct vfs_ref child[2];    /* the nodes of the names, in the order locked */
     void *from;                 /* that of the old name; NULL when both name one file */
     void *to;                   /* that of the new name, or NULL */
-    int dirs;                   /* one of those nodes is a directory */
+    /* One of those nodes is a directory, or a file with a mount on that name of
+     * it or a bind of it by that name (`vfs_name_mounted`). */
+    int dirs;
     /* The paths of the two names within the file system, for the roots of the
      * binds of a part of it (`vfs_binds_ready`); NULL when it has none. */
     char *was, *now;
@@ -1988,16 +2003,16 @@ struct vfs_rename_hold {
  * lock the one above first, or the lower inode number first when neither
  * is; then the nodes of both names, by inode number, each once. A rename
  * within one directory takes the rename lock first too when a name is a
- * directory's, so that no two renames move directories of one file system
- * at once and `vfs_rename_unlock` finds the tree at rest. A node of a
- * name that is a directory above the other directory is left unlocked,
- * since the rename is refused (EINVAL for the source, ENOTEMPTY for the
- * target) and its lock would come after a directory below it. A name that
- * changed while the locks were taken starts the order again. Returns 0 with
- * the locks held, or the walk's error with none, or -ENOMEM when there is no
- * memory for the roots of the binds that the rename may move
- * (`vfs_binds_ready`). The caller looks both names up again under the locks and
- * gives them back with `vfs_rename_unlock`.
+ * directory's or a mount's, on it or its source, so that no two renames move
+ * directories or mounts of one file system at once and `vfs_rename_unlock`
+ * finds the tree at rest. A node of a name that is a directory above the other
+ * directory is left unlocked, since the rename is refused (EINVAL for the
+ * source, ENOTEMPTY for the target) and its lock would come after a directory
+ * below it. A name that changed while the locks were taken starts the order
+ * again. Returns 0 with the locks held, or the walk's error with none, or
+ * -ENOMEM when there is no memory for the roots of the binds that the rename
+ * may move (`vfs_binds_ready`). The caller looks both names up again under the
+ * locks and gives them back with `vfs_rename_unlock`.
  */
 int vfs_rename_lock(const struct vfs_ref *opar, const char *oleaf, const struct vfs_ref *npar,
                     const char *nleaf, struct vfs_rename_hold *h);
@@ -2024,13 +2039,13 @@ void vfs_rename_settle(struct vfs_mount *mnt);
 
 /**
  * Make ready what the rename of `oleaf` in `opar` to `nleaf` in `npar` needs to
- * give the binds of the directories that it moves, and of the files below them,
- * their new roots (`bind_root`): the paths of the names in the hold `h`, and
- * for each bind its new root (`root_next`). A root is a text that no later pass
- * could put right, and after the rename a wait for memory would keep reclaim
- * from the locks held then, which it needs for a loop device whose file lies
- * there. The caller holds the locks `vfs_places_renamed` asks for. 0, or
- * -ENOMEM with nothing kept, before anything has changed. May sleep.
+ * give the binds of what it moves, and of the files below a directory, their
+ * new roots (`bind_root`): the paths of the names in the hold `h`, and for each
+ * bind its new root (`root_next`). A root is a text that no later pass could
+ * put right, and after the rename a wait for memory would keep reclaim from the
+ * locks held then, which it needs for a loop device whose file lies there. The
+ * caller holds the locks `vfs_places_renamed` asks for. 0, or -ENOMEM with
+ * nothing kept, before anything has changed. May sleep.
  */
 int vfs_binds_ready(struct vfs_rename_hold *h, const struct vfs_ref *opar, const char *oleaf,
                     const struct vfs_ref *npar, const char *nleaf);
@@ -2043,11 +2058,12 @@ int vfs_binds_ready(struct vfs_rename_hold *h, const struct vfs_ref *opar, const
 void vfs_binds_renamed(struct vfs_rename_hold *h);
 
 /**
- * Bring up to date the places of the mounts below the directories that renames
- * on the file system of `base` have moved. The caller holds the rename lock of
- * `base`, or its namespace lock on a type without `file_locked`, and no lock of
- * a node. Whether places are owed for want of memory (`place_owed`), which
- * `vfs_places_settle` puts right. May sleep, but not for memory.
+ * Bring up to date the places of the mounts on the files and below the
+ * directories that renames on the file system of `base` have moved. The caller
+ * holds the rename lock of `base`, or its namespace lock on a type without
+ * `file_locked`, and no lock of a node. Whether places are owed for want of
+ * memory (`place_owed`), which `vfs_places_settle` puts right. May sleep, but
+ * not for memory.
  */
 int vfs_places_renamed(struct vfs_mount *base);
 
@@ -2938,15 +2954,16 @@ int vfs_statfs(struct vfs_mount *mnt, struct vfs_statfs *st);
 /**
  * Whether the caller sees a mount at `name` inside directory `node` of `mnt`: a
  * nameless mount entered by that name, or a mount over the node the name
- * reaches, a mount still being made included, on `mnt` or on another mount of
- * its file system in the caller's namespace, as Linux's `is_local_mountpoint`
- * judges the name on whichever mount it was reached (fs/namespace.c). The node
- * is looked up only if a mount covers a node of the file system at all. This
- * is how a namespace change sees a mount point the type's own lookup cannot
- * know: unlink, rmdir and rename answer EBUSY for it, and a directory cannot
- * be removed or renamed while a constructor sleeps over it. A caller that holds
- * the lock of the node at the name keeps a mount from coming over it
- * (`vfs_cover_lock`). 1, 0, or -ENOMEM. May sleep.
+ * reaches, of a file by that name of its names, a mount still being made
+ * included, on `mnt` or on another mount of its file system in the caller's
+ * namespace, as Linux's `is_local_mountpoint` judges the name on whichever
+ * mount it was reached (fs/namespace.c). The node is looked up only if a mount
+ * covers a node of the file system at all. This is how a namespace change sees
+ * a mount point the type's own lookup cannot know: unlink, rmdir and rename
+ * answer EBUSY for it, and a directory cannot be removed or renamed while a
+ * constructor sleeps over it. A caller that holds the lock of the node at the
+ * name keeps a mount from coming over it (`vfs_cover_lock`). 1, 0, or -ENOMEM.
+ * May sleep.
  */
 int vfs_leaf_mount(struct vfs_mount *mnt, void *node, const char *name);
 /**
@@ -2959,12 +2976,11 @@ int vfs_leaf_mount(struct vfs_mount *mnt, void *node, const char *name);
 int vfs_leaf_mount_held(struct vfs_mount *mnt, void *node, const char *name, void **held);
 /**
  * Let go of `held`, a node of `mnt` that `vfs_leaf_mount_held` gave or NULL.
- * With `gone`, its name was removed or renamed over: the mounts that cover
- * it, in whichever namespaces, leave every view with the mounts below them,
+ * With `gone`, its name was removed or renamed over: the mounts on that name,
+ * in whichever namespaces, leave every view with the mounts below them,
  * as after a lazy unmount, since no path leads to them any more; Linux's
  * `vfs_rmdir`, `vfs_unlink` and `vfs_rename` call `detach_mounts` for this
- * (fs/namei.c). A file that has another name still keeps its mounts, since a
- * mount is on the node here and the other name leads to it. The caller holds
+ * (fs/namei.c). A mount on another name of the file stays. The caller holds
  * no lock of a node. May sleep.
  */
 void vfs_covered_gone(struct vfs_mount *mnt, void *held, int gone);

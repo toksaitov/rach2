@@ -26,6 +26,7 @@
 #include "../proc/ns.h"
 #include "../proc/process.h"
 #include "../proc/refusal.h"
+#include "name.h"
 #include "pathbuf.h"
 #include "walkseq.h"
 
@@ -286,12 +287,11 @@ uint32_t vfs_mount_sender(const struct vfs_mount *m, uint32_t ns, const struct v
 
 /* Attaching. */
 
-/* A place a mount is put: the node `covered` of `parent`, NULL for a name
- * of a synthetic directory, its path, and the same place within the file
- * system `parent` shows, "" for that file system's root. */
+/* A place a mount is put: what it is on, with no node for a name of a
+ * synthetic directory, its path, and the same place within the file system
+ * its parent shows, "" for that file system's root. */
 struct spot {
-    struct vfs_mount *parent;
-    void *covered;
+    struct vfs_spot to;
     const char *path;
     const char *inner;
 };
@@ -302,11 +302,12 @@ static const char *inner_root(const struct vfs_mount *m)
     return m->bind_of && m->bind_root[1] != '\0' ? m->bind_root : "";
 }
 
-/** Put the place of `at` on the mount `r`, which shows the same file
- * system, in `*covered` and `*path`: 1, 0 when `r` does not show it, or
+/** Put the place of `at` on the mount `r`, which shows the same file system, in
+ * `*on` and `*path`: 1, 0 when `r` does not show it, or
  * -ENOMEM. The path of a place on a mount of the tree that moves begins with
  * the place that mount is to have (`places_make`). */
-static int spot_on(const struct spot *at, struct vfs_mount *r, void **covered, const char **path)
+static int spot_on(const struct spot *at, struct vfs_mount *r, struct vfs_spot *on,
+                   const char **path)
 {
     const char *front = inner_root(r), *rest = at->inner;
     const char *root = r->place_next ? r->place_next : r->covered_path;
@@ -320,7 +321,9 @@ static int spot_on(const struct spot *at, struct vfs_mount *r, void **covered, c
     if (*front || (*rest && *rest != '/')) {
         return 0;
     }
-    *covered = !*rest ? r->root : r->type->ops->lookup_rest ? NULL : at->covered;
+    on->at.mnt = r;
+    on->at.node = !*rest ? r->root : r->type->ops->lookup_rest ? NULL : at->to.at.node;
+    on->on = at->to.on;
     n = root[1] == '\0' ? 0 : (uint32_t)k_strlen(root);
     place = kmalloc(n + 1);
     if (!place) {
@@ -398,6 +401,15 @@ static const char *twin_place(const struct vfs_mount *src, const struct vfs_moun
     return vfs_text_join(path[1] == '\0' ? "" : path, tail);
 }
 
+/** Put in `to` what the copy of the mount `c` is on: the copy of its parent, at
+ * the same node. */
+static void twin_spot(const struct vfs_mount *c, struct vfs_spot *to)
+{
+    to->at.mnt = c->parent->twin;
+    to->at.node = c->covered;
+    to->on = c->on;
+}
+
 /**
  * Copy the tree `src` onto the mount `r` at the spread's place: peers of the
  * mounts of `src` or, with `slave`, mounts that receive from them, each in a
@@ -413,8 +425,8 @@ static int tree_copy(struct spread *sp, struct vfs_mount *src, struct vfs_mount 
     const struct mntns *ns = mntns_of_id((uint32_t)vfs_mount_ns_id(r));
     struct vfs_mount *s, *n, *top = NULL, *end = NULL;
     const char *path = NULL;
-    void *covered = NULL;
-    int rc = ns->detached ? 0 : spot_on(&sp->at, r, &covered, &path);
+    struct vfs_spot on, below;
+    int rc = ns->detached ? 0 : spot_on(&sp->at, r, &on, &path);
 
     *made = NULL;
     if (rc <= 0) {
@@ -422,9 +434,10 @@ static int tree_copy(struct spread *sp, struct vfs_mount *src, struct vfs_mount 
     }
     for (s = src; s; s = s->tree_next) {
         if (s == src) {
-            n = vfs_mount_clone(s, r, covered, vfs_text_copy(path), ns->id);
+            n = vfs_mount_clone(s, &on, vfs_text_copy(path), ns->id);
         } else {
-            n = vfs_mount_clone(s, s->parent->twin, s->covered, twin_place(src, s, path), ns->id);
+            twin_spot(s, &below);
+            n = vfs_mount_clone(s, &below, twin_place(src, s, path), ns->id);
         }
         s->twin = n;
         if (!n) {
@@ -493,7 +506,7 @@ static int level_peers(struct spread *sp, uint32_t group, struct vfs_mount *from
     for (i = 0; rc == 0 && i < n; i++) {
         struct vfs_mount *r = vfs_mount_at(i), *made;
 
-        if (!in_use(r) || r->group != group || r == sp->at.parent || of_fresh(sp, r)) {
+        if (!in_use(r) || r->group != group || r == sp->at.to.at.mnt || of_fresh(sp, r)) {
             continue;
         }
         rc = tree_copy(sp, *first, r, slave && *first == from, &made);
@@ -548,7 +561,7 @@ static int tree_spread(struct spread *sp, struct vfs_mount *top)
     if (!lv) {
         return -ENOMEM;
     }
-    lv->group = sp->at.parent->group;
+    lv->group = sp->at.to.at.mnt->group;
     rc = level_peers(sp, lv->group, top, 0, &lv->from);
     for (; lv; lv = next) {
         if (rc == 0) {
@@ -560,13 +573,14 @@ static int tree_spread(struct spread *sp, struct vfs_mount *top)
     return rc;
 }
 
-/** Copy the tree `top`, gathered or just made, wherever what is mounted at
- * the place `path` of `parent` belongs too, but with `fresh`, for a tree that
- * was detached, onto none of its own mounts. The copies are linked after `top`
+/** Copy the tree `top`, gathered or just made, wherever what is mounted on
+ * `to`, at the place `path`, belongs too, but with `fresh`, for a tree that was
+ * detached, onto none of its own mounts. The copies are linked after `top`
  * through `trees`. 0, or the error of `tree_copy`. */
-static int spread_from(struct vfs_mount *top, struct vfs_mount *parent, void *covered,
-                       const char *path, int fresh)
+static int spread_from(struct vfs_mount *top, const struct vfs_spot *to, const char *path,
+                       int fresh)
 {
+    const struct vfs_mount *parent = to->at.mnt;
     struct spread sp;
     int rc;
 
@@ -580,8 +594,7 @@ static int spread_from(struct vfs_mount *top, struct vfs_mount *parent, void *co
     if (tree_share(top) != 0) {
         return -ENOMEM;
     }
-    sp.at.parent = parent;
-    sp.at.covered = covered;
+    sp.at.to = *to;
     sp.at.path = path;
     sp.fresh = fresh ? top : NULL;
     sp.at.inner = vfs_text_join(inner_root(parent), path + vfs_place_len(parent));
@@ -610,7 +623,8 @@ static struct vfs_mount *same_place(const struct vfs_mount *m)
 
     for (; c; c = m->covered ? c->hash_next : c->sibling) {
         if (c != m && c->parent == m->parent && c->covered == m->covered && in_use(c) &&
-            (m->covered || place_is(c->covered_path, m->covered_path))) {
+            (m->covered ? vfs_name_one(c->on, m->on)
+                        : place_is(c->covered_path, m->covered_path))) {
             return c;
         }
     }
@@ -623,13 +637,16 @@ static struct vfs_mount *same_place(const struct vfs_mount *m)
 static void trees_publish(struct vfs_mount *top)
 {
     struct vfs_mount *t, *m, *over;
-    struct vfs_ref was;
+    struct vfs_spot was, root;
 
     vfs_seq_begin();
     for (t = top; t; t = t->trees) {
         over = same_place(t);
         if (over) {
-            vfs_mount_put_on(over, t, t->root, &was);
+            root.at.mnt = t;
+            root.at.node = t->root;
+            root.on = t->top;
+            vfs_mount_put_on(over, &root, &was);
             vfs_place_put(&was); /* `t` has another hold on each */
         }
         for (m = t; m; m = m->tree_next) {
@@ -654,10 +671,21 @@ void vfs_tree_drop(struct vfs_mount *top)
     }
 }
 
+/** Put in `to` what the mount `m` is on. */
+static void spot_of(const struct vfs_mount *m, struct vfs_spot *to)
+{
+    to->at.mnt = m->parent;
+    to->at.node = m->covered;
+    to->on = m->on;
+}
+
 int vfs_tree_join(struct vfs_mount *top)
 {
-    int rc = spread_from(top, top->parent, top->covered, top->covered_path, 0);
+    struct vfs_spot to;
+    int rc;
 
+    spot_of(top, &to);
+    rc = spread_from(top, &to, top->covered_path, 0);
     if (rc != 0) {
         vfs_tree_drop(top);
         return rc;
@@ -688,6 +716,7 @@ int vfs_tree_bind(struct vfs_mount *top, struct vfs_mount *from, const char *ful
 {
     uint32_t len = full[1] == '\0' ? 0 : (uint32_t)k_strlen(full);
     struct vfs_mount *c, *n, *last = top;
+    struct vfs_spot to;
     char *front;
     int rc = 0;
 
@@ -704,8 +733,8 @@ int vfs_tree_bind(struct vfs_mount *top, struct vfs_mount *from, const char *ful
         if (!c->parent->twin || c == top || c->unbindable) {
             continue;
         }
-        n = vfs_mount_clone(c, c->parent->twin, c->covered,
-                            vfs_text_join(front, c->covered_path + len),
+        twin_spot(c, &to);
+        n = vfs_mount_clone(c, &to, vfs_text_join(front, c->covered_path + len),
                             (uint32_t)vfs_mount_ns_id(top));
         c->twin = n;
         if (n) {
@@ -947,8 +976,8 @@ static void places_take(struct vfs_mount *top)
     }
 }
 
-int vfs_tree_move(struct vfs_mount *m, struct vfs_mount *parent, void *covered, const char *path,
-                  struct vfs_ref *old, const char **was)
+int vfs_tree_move(struct vfs_mount *m, const struct vfs_spot *to, const char *path,
+                  struct vfs_spot *old, const char **was)
 {
     const char *place = vfs_text_copy(m->covered_path);
     uint32_t id = (uint32_t)vfs_mount_ns_id(m);
@@ -959,10 +988,10 @@ int vfs_tree_move(struct vfs_mount *m, struct vfs_mount *parent, void *covered, 
     m->trees = NULL;
     vfs_seq_begin();
     if (rc == 0) {
-        rc = tree_view(m, (uint32_t)vfs_mount_ns_id(parent));
+        rc = tree_view(m, (uint32_t)vfs_mount_ns_id(to->at.mnt));
     }
     if (rc == 0) {
-        rc = spread_from(m, parent, covered, path, fresh);
+        rc = spread_from(m, to, path, fresh);
     }
     if (rc != 0) {
         (void)tree_view(m, id);
@@ -975,7 +1004,7 @@ int vfs_tree_move(struct vfs_mount *m, struct vfs_mount *parent, void *covered, 
         tree_shared(m, 0);
         return rc;
     }
-    vfs_mount_put_on(m, parent, covered, old);
+    vfs_mount_put_on(m, to, old);
     places_take(m);
     trees_publish(m);
     vfs_seq_end();
@@ -1047,8 +1076,9 @@ static int pivot_places(const struct vfs_mount *to, const struct vfs_mount *old,
 }
 
 int vfs_tree_pivot(struct vfs_mount *to, struct vfs_mount *old, const struct vfs_ref *at,
-                   int nameless, const char *path, struct vfs_ref was[2])
+                   int nameless, const char *path, struct vfs_spot was[2])
 {
+    struct vfs_spot place;
     const char *put = vfs_text_join(old->covered_path[1] == '\0' ? "" : old->covered_path,
                                     path + vfs_place_len(to));
     int rc = put ? pivot_places(to, old, put) : -ENOMEM;
@@ -1062,8 +1092,12 @@ int vfs_tree_pivot(struct vfs_mount *to, struct vfs_mount *old, const struct vfs
         to->locked = 1;
         old->locked = 0;
     }
-    vfs_mount_put_on(to, old->parent, old->covered, &was[0]); /* first: no ring of parents */
-    vfs_mount_put_on(old, at->mnt, nameless ? NULL : at->node, &was[1]);
+    spot_of(old, &place);
+    vfs_mount_put_on(to, &place, &was[0]); /* first: no ring of parents */
+    place.at.mnt = at->mnt;
+    place.at.node = nameless ? NULL : at->node;
+    place.on = NULL;
+    vfs_mount_put_on(old, &place, &was[1]);
     pivot_places_end(1);
     vfs_seq_end();
     return 0;
@@ -1312,15 +1346,15 @@ static int has_mounts(const struct vfs_mount *m, struct vfs_mount **over)
 
 /** Whether the mount `q` on `r` is at the place that `m` is at on its own
  * parent, which shows the same file system as `r`. Two nodes of it are
- * compared; a name of a synthetic directory, which is no node, is compared
- * as the place within the file system. */
+ * compared, with the entries of a file; a name of a synthetic directory, which
+ * is no node, is compared as the place within the file system. */
 static int same_spot(const struct vfs_mount *m, const struct vfs_mount *q)
 {
     const char *a[2], *b[2];
     int i = 0, j = 0;
 
     if (m->covered && q->covered) {
-        return m->covered == q->covered;
+        return m->covered == q->covered && vfs_name_one(m->on, q->on);
     }
     a[0] = inner_root(m->parent);
     a[1] = m->covered_path + vfs_place_len(m->parent);
@@ -1527,7 +1561,7 @@ void vfs_umount_mark(struct vfs_mount *m)
  * (`vfs_places_put`). */
 static void topper_stays(struct vfs_mount *over, struct vfs_mount *m)
 {
-    struct vfs_ref was;
+    struct vfs_spot to, was;
 
     while (m->parent && m->parent->mark == MARK_GOES) {
         m = m->parent;
@@ -1539,7 +1573,8 @@ static void topper_stays(struct vfs_mount *over, struct vfs_mount *m)
         over->place_owed = 1;
         vfs_places_owed = 1;
     }
-    vfs_mount_put_on(over, m->parent, m->covered, &was);
+    spot_of(m, &to);
+    vfs_mount_put_on(over, &to, &was);
     vfs_place_put(&was); /* the mount that goes holds its root and is not reaped yet */
 }
 

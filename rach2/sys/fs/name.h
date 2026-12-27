@@ -75,10 +75,38 @@ int vfs_name_path(struct vfs_name *name, void *node, char *out, uint32_t cap, in
  * in the same directory. The caller holds both; it takes no lock. */
 int vfs_name_alike(const struct vfs_name *a, const struct vfs_name *b);
 
+/**
+ * A record in `*out` of the entry `entry` names now, for a mount: over that
+ * file, whose `on` it becomes, or of it, whose `top` it becomes (struct
+ * vfs_mount). A rename and a removal change it as they do an open file's. It
+ * holds the directory's node and no mount, so that no unmount finds one busy
+ * for it: the mount whose record it is keeps the file system. It is no user of
+ * the file for `vfs_name_unlink`. A walk compares it in a read section of RCU
+ * with no reference, so its memory goes a grace period after the last put.
+ * 0, or -ENOMEM.
+ */
+int vfs_name_for_mount(const struct vfs_name *entry, struct vfs_name **out);
+
+/** Whether `a` and `b` record one entry, which is there still or was removed
+ * (`vfs_name_alike`), or either is NULL, for one that is not known. The caller
+ * holds both, or reads one in a read section of RCU. */
+int vfs_name_one(const struct vfs_name *a, const struct vfs_name *b);
+
+/** Whether a mount has a record of the entry `leaf` of `dir`, a directory of
+ * the file system `mnt` shows (`vfs_name_for_mount`). */
+int vfs_name_mounted(const struct vfs_mount *mnt, const void *dir, const char *leaf);
+
+/** The path of the entry that `name` records, a mount's, as `mnt` shows it,
+ * into `out` of `cap` bytes: the path of its directory (`vfs_node_path`) and
+ * its name. 0, -ENAMETOOLONG or the error of the directory's path. May
+ * sleep. */
+int vfs_name_place(const struct vfs_name *name, struct vfs_mount *mnt, char *out, uint32_t cap);
+
 /* Namespace notifications run only after successful mutation, under its
  * lock. A same-inode rename leaves both original entries unchanged. The unlink
- * and the rename return how many records named the entry removed or replaced:
- * 0 when no open file and no walk holds the file by it. */
+ * and the rename return how many records named the entry removed or replaced,
+ * but for those of mounts: 0 when no open file and no walk holds the file by
+ * it. */
 int vfs_name_unlink(struct vfs_mount *mnt, void *dir, const char *leaf);
 
 /** Whether the entries `old` of `from` and `leaf` of `to` are one inode, when a

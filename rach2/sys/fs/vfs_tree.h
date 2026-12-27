@@ -40,30 +40,35 @@ void vfs_text_free(const char *s);
  * with: 0 for "/", after which theirs begin with a slash of their own. */
 uint32_t vfs_place_len(const struct vfs_mount *m);
 
+/* What a mount is on: the mount `at.mnt`, its parent, NULL for none; the node
+ * `at.node` there, NULL for a nameless mount; and the entry that a file was
+ * reached by (`on` of struct vfs_mount), or NULL. */
+struct vfs_spot {
+    struct vfs_ref at;
+    struct vfs_name *on;
+};
+
 /**
  * Another mount of what the mount `c` shows, from the same root and with the
- * same flags, propagation and source, on `parent`, NULL for none, over its
- * node `covered`, NULL for a nameless mount, at the place `path`, which it
+ * same flags, propagation and source, on `to` at the place `path`, which it
  * takes over. The namespace of id `id` sees it once it is active; it is
- * VFS_MOUNTING. It holds its root and covered node and counts on its parent
- * and its base. NULL, with `path` given back, when the heap has no room or
- * `path` is NULL. Under the tree lock.
+ * VFS_MOUNTING. It holds its root and covered node, counts on its parent
+ * and its base and has references of its own to the entries. NULL, with `path`
+ * given back, when the heap has no room or `path` is NULL. Under the tree lock.
  */
-struct vfs_mount *vfs_mount_clone(struct vfs_mount *c, struct vfs_mount *parent, void *covered,
-                                  const char *path, uint32_t id);
+struct vfs_mount *vfs_mount_clone(struct vfs_mount *c, const struct vfs_spot *to, const char *path,
+                                  uint32_t id);
 
-/** Put the mount `m` on `parent`, over `covered` or nameless, or with a NULL
- * `parent` on none, with the counts and the hold of the new place, and those of
- * the old one in `*was`, for `vfs_place_put`. `m` keeps its string. Under the
- * tree lock, inside a change of what paths name. */
-void vfs_mount_put_on(struct vfs_mount *m, struct vfs_mount *parent, void *covered,
-                      struct vfs_ref *was);
+/** Put the mount `m` on `to`, with the counts and the holds of the new place,
+ * and those of the old one in `*was`, for `vfs_place_put`. `m` keeps its
+ * string. Under the tree lock, inside a change of what paths name. */
+void vfs_mount_put_on(struct vfs_mount *m, const struct vfs_spot *to, struct vfs_spot *was);
 
-/** Give back the count and the hold of a place a mount was on. The put may
+/** Give back the count and the holds of a place a mount was on. The put may
  * sleep when nothing else holds the node, and the count may be the last on a
  * detached mount: the caller then does not hold the tree lock and reaps after
  * it (`vfs_reap_detached`). */
-void vfs_place_put(struct vfs_ref *was);
+void vfs_place_put(struct vfs_spot *was);
 
 /** The first mount of the chain that holds those covering the node
  * `covered` on `parent`, the rest through `hash_next`. The chain holds
@@ -132,16 +137,16 @@ void vfs_tree_drop(struct vfs_mount *top);
  * checked. */
 int vfs_tree_propagation(struct vfs_mount *m, uint32_t type, int rec);
 
-/** Move the mount `m`, with what is below it, onto the node `covered` of
- * `parent`, NULL for a name of a synthetic directory, at the place `path`,
- * and copy it to the mounts that receive from `parent`. The namespace that
- * sees `parent` sees the tree from then on. The caller has made
- * the checks and holds the covered node's lock. 0 with what `m` held of its
- * old place in `*old`, for `vfs_place_put`, and the path of that place in
- * `*was`, for `vfs_tree_moved`; or -ENOMEM or -ENOSPC with nothing moved, for
- * the caller to reap the copies (`vfs_reap_detached`). */
-int vfs_tree_move(struct vfs_mount *m, struct vfs_mount *parent, void *covered, const char *path,
-                  struct vfs_ref *old, const char **was);
+/** Move the mount `m`, with what is below it, onto `to`, whose node is NULL for
+ * a name of a synthetic directory, at the place `path`, and copy it to the
+ * mounts that receive from the parent there. The namespace that sees that
+ * parent sees the tree from then on. The caller has made the checks and holds
+ * the covered node's lock. 0 with what `m` held of its old place in `*old`, for
+ * `vfs_place_put`, and the path of that place in `*was`, for `vfs_tree_moved`;
+ * or -ENOMEM or -ENOSPC with nothing moved, for the caller to reap the copies
+ * (`vfs_reap_detached`). */
+int vfs_tree_move(struct vfs_mount *m, const struct vfs_spot *to, const char *path,
+                  struct vfs_spot *old, const char **was);
 
 /** Move the mounts as pivot_root(2) does, each with what is below it: `to`,
  * a mount below the old root `old`, to the place of `old`, or to no place when
@@ -153,7 +158,7 @@ int vfs_tree_move(struct vfs_mount *m, struct vfs_mount *parent, void *covered, 
  * `was`, for `vfs_place_put`; or -ENAMETOOLONG for a mount whose place would
  * have too long a path, or -ENOMEM, with nothing moved. */
 int vfs_tree_pivot(struct vfs_mount *to, struct vfs_mount *old, const struct vfs_ref *at,
-                   int nameless, const char *path, struct vfs_ref was[2]);
+                   int nameless, const char *path, struct vfs_spot was[2]);
 
 /* What a pivot_root moved, for the directories of the processes: the new root
  * and the old one, which the caller holds, the places they were at, whether the

@@ -181,15 +181,14 @@ void vfs_mount_leave(struct vfs_mount *m, int slave)
 /** vfs.c's clone, as far as the views go: a record in the first free slot
  * past the permanent ones, being made, seen by `id` alone, with the flags of
  * `c`. */
-struct vfs_mount *vfs_mount_clone(struct vfs_mount *c, struct vfs_mount *parent, void *covered,
-                                  const char *path, uint32_t id)
+struct vfs_mount *vfs_mount_clone(struct vfs_mount *c, const struct vfs_spot *to, const char *path,
+                                  uint32_t id)
 {
     struct vfs_mount *m;
     int i;
 
     for (i = VFS_PERMANENT; i < SLOTS && table[i]; i++) {
     }
-    (void)covered;
     (void)path;
     m = i < SLOTS ? calloc(1, sizeof(*m)) : NULL;
     if (!m || idset_add(&m->ns_seen, id) != 0) {
@@ -201,7 +200,7 @@ struct vfs_mount *vfs_mount_clone(struct vfs_mount *c, struct vfs_mount *parent,
     }
     m->state = VFS_MOUNTING;
     m->flags = c->flags;
-    m->parent = parent;
+    m->parent = to->at.mnt;
     table[i] = m;
     copies++;
     return m;

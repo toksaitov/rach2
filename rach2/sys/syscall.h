@@ -120,6 +120,12 @@ struct fd_kept *fd_keep_copy(struct fd_entry *copy, struct fd_entry **entry);
  * holds no namespace lock. */
 void fd_unkeep(struct fd_kept *kept);
 
+struct vfs_name;
+
+/** The entry that the file of the descriptor `kept` was opened by, for as long
+ * as that is kept, or NULL for a directory and anything else that has none. */
+const struct vfs_name *fd_kept_name(const struct fd_kept *kept);
+
 /** Transfer through an io_uring request's held file. `pos` is -1 for the
  * description's position; `count` names bytes or iovec elements as `vector`
  * says. Returns a byte count or -errno. May sleep. The caller keeps the entry

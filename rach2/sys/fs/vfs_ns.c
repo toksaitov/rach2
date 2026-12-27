@@ -196,9 +196,13 @@ static int parent_at(const struct vfs_mount *m, struct vfs_mount *const *orig, i
 static struct vfs_mount *copy_made(struct vfs_mount *c, struct vfs_mount *parent, uint32_t to,
                                    int less)
 {
-    struct vfs_mount *m =
-        vfs_mount_clone(c, parent, c->covered, vfs_text_copy(c->covered_path), to);
+    struct vfs_spot at;
+    struct vfs_mount *m;
 
+    at.at.mnt = parent;
+    at.at.node = c->covered;
+    at.on = c->on;
+    m = vfs_mount_clone(c, &at, vfs_text_copy(c->covered_path), to);
     if (!m) {
         return NULL;
     }

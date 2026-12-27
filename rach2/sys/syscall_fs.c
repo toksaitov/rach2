@@ -4214,6 +4214,11 @@ void fd_unkeep(struct fd_kept *kept)
     }
 }
 
+const struct vfs_name *fd_kept_name(const struct fd_kept *kept)
+{
+    return kept && kept->e.ofd ? kept->e.ofd->name : NULL;
+}
+
 /** Check a descriptor target against NO_XDEV's mount, or allow no rule.
  * The description's mount is stable while nothing sleeps; anonymous
  * objects have no file-system mount and cannot stay on the link's. */

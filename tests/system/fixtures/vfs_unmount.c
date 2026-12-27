@@ -70,6 +70,7 @@ typedef struct block_device block_device_t;
 struct vfs_mount;
 struct walk_record;
 struct fd_kept;
+struct vfs_name;
 struct vfs_ops {
     int (*sync)(struct vfs_mount *);
     int (*prepare_unmount)(struct vfs_mount *);
@@ -90,6 +91,7 @@ struct vfs_mount {
     struct vfs_type *type;
     struct vfs_mount *parent;
     void *root, *covered;
+    struct vfs_name *on, *top; /* the entries of files, of which no case has one */
     const char *covered_path, *source;
     int state, inprogress, draining, claim;
     uint32_t own_visits; /* of `inprogress`, the kernel's own */
@@ -99,6 +101,7 @@ struct vfs_mount {
     struct vfs_mount *children, *sibling; /* those on it, for the cases of loose ones */
     struct vfs_mount *off_next, *off_from;
     void *off_node;
+    struct vfs_name *off_on;
     int locked;      /* the caller may not take it off */
     int outwaited;   /* an unmount waits for its operations no more */
     uint32_t asking; /* of `inprogress`, the syncs that wait for a server */
@@ -291,6 +294,13 @@ static int vfs_node_path(struct vfs_mount *m, void *node, char *out, uint32_t ca
 static void node_put(struct vfs_mount *m, void *node)
 {
     put(m, node);
+}
+
+/** No case has a mount on a file, so there is no entry to let go of. */
+static void vfs_name_put(struct vfs_name *name)
+{
+    if (name)
+        abort();
 }
 
 /* The lock of the mounts' tree, which is taken once at a time. */
@@ -576,9 +586,10 @@ static void vfs_seq_end(void)
 
 /** Take `m`, the first of the mounts on its parent, off it; the unmount puts a
  * mount nowhere else. */
-static void mount_attach(struct vfs_mount *m, struct vfs_mount *parent, void *covered)
+static void mount_attach(struct vfs_mount *m, struct vfs_mount *parent, void *covered,
+                         struct vfs_name *on)
 {
-    if (parent || covered || m->parent->children != m)
+    if (parent || covered || on || m->parent->children != m)
         abort();
     m->parent->children = m->sibling;
     m->parent = NULL;

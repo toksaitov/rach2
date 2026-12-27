@@ -1462,9 +1462,18 @@ static int path_error(int rc)
     return rc == -EIO || rc == -ENOMEM;
 }
 
+/** Whether `m` is a bind of a file by a name that has been removed, though the
+ * file may have another. The caller holds the mount or the tree of mounts. */
+static int root_name_gone(const struct vfs_mount *m)
+{
+    return m->top && vfs_name_deleted(m->top);
+}
+
 /** Reconstruct the executable's present path, or an open file's, from the
  * reader's root (`dpath_seen`), with its description held. A memfd has no
- * path and is deleted, as Linux shows it (`memfd_path`).
+ * path and is deleted, as Linux shows it (`memfd_path`). The file a bind shows
+ * is deleted too once the name it was bound by is removed, at the place of the
+ * bind.
  * A named file on a file-locked mount uses the rename sequence and waits
  * for changes with the namespace lock free. Other paths use that lock
  * (`path_ns_lock`), but for a directory's (`dpath_dir`).
@@ -1475,13 +1484,14 @@ static char *exe_file_path(struct open_file *file, int *deleted, int *err)
 {
     struct vfs_stat st;
     char *path = NULL;
-    int rc, lock_mount, seen = 0;
+    int rc, lock_mount, gone, seen = 0;
 
     *deleted = 0;
     *err = 0;
     if (!file || !file->vmnt) {
         return NULL;
     }
+    gone = file->vnode == file->vmnt->root && root_name_gone(file->vmnt);
     path = memfd_path(file, err);
     if (path || *err != 0) {
         *deleted = 1;
@@ -1510,7 +1520,7 @@ static char *exe_file_path(struct open_file *file, int *deleted, int *err)
             vfs_ns_unlock(file->vmnt);
         }
         *deleted = rc == 0 && st.nlink == 0;
-        if (!path_error(rc) && !*deleted) {
+        if (!path_error(rc) && (!*deleted || gone)) {
             path = kmalloc(VFS_PATH_MAX);
             rc = path ? node_path_of(file, &st, path, &seen) : -ENOMEM;
         }
@@ -1518,6 +1528,7 @@ static char *exe_file_path(struct open_file *file, int *deleted, int *err)
     if (rc == 0 && path && !seen) {
         rc = dpath_seen(file->vmnt, path) == -ENOMEM ? -ENOMEM : 0;
     }
+    *deleted |= gone;
     *err = path_error(rc) ? rc : 0;
     if (rc != 0) {
         kfree(path);
@@ -6519,8 +6530,8 @@ static void ap_mount_ids(struct procfs_text *t, int i, const struct vfs_mount *m
  * parent; one whose parent is outside the process's root gives that parent's
  * id, as Linux does. A bind mount has the device of the mount it shows and the
  * path of its root within that file system, with "//deleted" after it once
- * that directory is removed, as Linux's `seq_dentry` writes it. Under the lock
- * of the tree of mounts.
+ * that directory, or the name the file was bound by, is removed, as Linux's
+ * `seq_dentry` writes it. Under the lock of the tree of mounts.
  */
 static int procfs_gen_mountinfo(struct procfs_text *t, const struct mount_view *v)
 {
@@ -6540,7 +6551,7 @@ static int procfs_gen_mountinfo(struct procfs_text *t, const struct mount_view *
         ap_mount_ids(t, places[k].slot, m);
         ap_ch(t, ' ');
         ap_mangled(t, m->bind_of ? m->bind_root : "/");
-        if (m->bind_of && vfs_dir_removed(m, m->root)) {
+        if (m->bind_of && (vfs_dir_removed(m, m->root) || root_name_gone(m))) {
             ap_str(t, "//deleted");
         }
         ap_ch(t, ' ');

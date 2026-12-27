@@ -39,6 +39,35 @@ int vfs_name_deleted(const struct vfs_name *name)
     return 0;
 }
 
+/** Without a record no entry is a mount's. */
+int vfs_name_mounted(const struct vfs_mount *mnt, const void *dir, const char *leaf)
+{
+    (void)mnt;
+    (void)dir;
+    (void)leaf;
+    return 0;
+}
+
+/** Without a record none is of an entry. */
+int vfs_name_is(const struct vfs_name *name, const struct vfs_ref *dir, const char *leaf)
+{
+    (void)dir;
+    (void)leaf;
+    if (name) {
+        __builtin_trap();
+    }
+    return 0;
+}
+
+/** A name that is not known may be any. */
+int vfs_name_one(const struct vfs_name *a, const struct vfs_name *b)
+{
+    if (a || b) {
+        __builtin_trap();
+    }
+    return 1;
+}
+
 /** Without a record no two are of one entry. */
 int vfs_name_alike(const struct vfs_name *a, const struct vfs_name *b)
 {

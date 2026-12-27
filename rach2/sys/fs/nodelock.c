@@ -3,6 +3,7 @@
 
 #include "vfs.h"
 #include "dcache.h"
+#include "name.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
 #include "../proc/process.h"
@@ -344,7 +345,6 @@ static int rename_children(const struct rename_names *r, struct vfs_rename_hold 
 
     rename_child(base, r->opar, r->oleaf, &c, &c2, &cdir);
     rename_child(base, r->npar, r->nleaf, &t, &t2, &tdir);
-    h->dirs = cdir || tdir;
     if (h->dir[1].mnt && (c2 != seen->cino || t2 != seen->tino)) {
         if (c.node) {
             put_node(base, c.node);
@@ -381,6 +381,8 @@ static int rename_children(const struct rename_names *r, struct vfs_rename_hold 
         vfs_node_lock(&h->child[1]);
         sleep_lock_subclass(0);
     }
+    h->dirs = cdir || tdir || vfs_name_mounted(base, ref_node(r->opar), r->oleaf) ||
+              vfs_name_mounted(base, ref_node(r->npar), r->nleaf);
     return 0;
 }
 

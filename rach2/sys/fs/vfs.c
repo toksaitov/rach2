@@ -483,9 +483,11 @@ static void mount_unlist(struct vfs_mount *m)
  * the parent's list of children when it was not on it already, and on the
  * chain of the pair in the hash. Under the tree lock; the links change under
  * the table's lock too. A move of a mount must change the walk sequence, since
- * a walk can see the empty hash bucket between the removal and the
- * insertion. */
-static void mount_attach(struct vfs_mount *m, struct vfs_mount *parent, void *covered)
+ * a walk can see the empty hash bucket between the removal and the insertion.
+ * `on` is the entry of a file covered, whose reference the caller has taken for
+ * the record, as it lets go of the one there was. */
+static void mount_attach(struct vfs_mount *m, struct vfs_mount *parent, void *covered,
+                         struct vfs_name *on)
 {
     struct vfs_mount **chain;
     uint32_t flags = spin_lock_irqsave(&mount_table_lock);
@@ -496,6 +498,7 @@ static void mount_attach(struct vfs_mount *m, struct vfs_mount *parent, void *co
     }
     m->parent = parent;
     m->covered = covered;
+    rcu_assign_pointer(m->on, on);
     if (parent && m->listed_on != parent) {
         m->sibling = NULL;
         m->sibling_prev = parent->children_last;
@@ -1501,24 +1504,53 @@ static int mount_in_view(const struct vfs_mount *m)
     return parent && !vfs_mount_seen(parent) && idset_same(&m->ns_seen, &parent->ns_seen);
 }
 
+/* How a walk came to a node: by the name `leaf` of the directory `dir`, or by a
+ * descriptor open on the entry `entry`, either NULL when it was not so. */
+struct came_by {
+    struct vfs_ref dir;
+    const char *leaf;
+    const struct vfs_name *entry;
+};
+
+/** Whether the mount `m` is over `node` of `mnt` for a walk that came to it as
+ * `by` says. One on an entry of a file (`on`) is so for that entry alone, but
+ * at the root of `mnt`, to which one entry leads; with a NULL `by`, of a walk
+ * that came by no name, such a mount is over none. In a read section of RCU or
+ * under the tree lock or the table's. */
+static int mount_covers(const struct vfs_mount *m, const struct vfs_mount *mnt, const void *node,
+                        const struct came_by *by)
+{
+    const struct vfs_name *on;
+
+    if (m->parent != mnt || m->covered != node) {
+        return 0;
+    }
+    on = rcu_dereference(const struct vfs_name, m->on);
+    if (!on || node == mnt->root) {
+        return 1;
+    }
+    return by && (by->entry ? vfs_name_one(on, by->entry)
+                            : by->leaf && vfs_name_is(on, &by->dir, by->leaf));
+}
+
 /**
- * The mount whose root replaces `node` when the walk arrives at it: a child
- * of `mnt` covering that node in the walk's view (`mount_in_view`). A
- * mount being made is not, so that a walk finds the covered directory until
- * the mount is made whole and becomes active, in one change of what paths
- * name (`mount_state_set`), as a Linux mount is attached only once its
- * super block is filled. A mount being unmounted is returned, which the
- * walk enters while the unmount is not decided (`vfs_enter`); once it is,
- * the mount is active again or out of view. A nameless mount covers no node;
- * it is entered by name instead (`mount_named_at`).
+ * The mount whose root replaces `node` when the walk arrives at it as `by`
+ * says: a child of `mnt` over that node (`mount_covers`) in the walk's view
+ * (`mount_in_view`). A mount being made is not, so that a walk finds the
+ * covered directory until the mount is made whole and becomes active, in one
+ * change of what paths name (`mount_state_set`), as a Linux mount is attached
+ * only once its super block is filled. A mount being unmounted is returned,
+ * which the walk enters while the unmount is not decided (`vfs_enter`); once it
+ * is, the mount is active again or out of view. A nameless mount covers no
+ * node; it is entered by name instead (`mount_named_at`).
  */
-static struct vfs_mount *mount_covering(struct vfs_mount *mnt, void *node)
+static struct vfs_mount *mount_covering(struct vfs_mount *mnt, void *node, const struct came_by *by)
 {
     struct vfs_mount *m;
 
     for (m = node ? *mount_chain(mnt, node) : NULL; m; m = m->hash_next) {
-        if (m->state != VFS_FREE && m->state != VFS_MOUNTING && m->parent == mnt &&
-            m->covered == node && mount_in_view(m)) {
+        if (m->state != VFS_FREE && m->state != VFS_MOUNTING && mount_covers(m, mnt, node, by) &&
+            mount_in_view(m)) {
             return m;
         }
     }
@@ -1649,21 +1681,21 @@ int vfs_named_mount(const struct vfs_mount *parent, int n, char name[VFS_NAME_MA
     return m != NULL;
 }
 
-/** Whether a mount on `mnt` that the caller sees stands over the node
- * `covered`, one being made included, or with NULL is a nameless one that
- * `name` enters from the root directory (`mount_named_at`). A change of what a
- * namespace sees holds the table's lock too, so the sets are read as they
- * stand. Under no spinlock. */
-static int leaf_mounted(struct vfs_mount *mnt, const char *name, const void *covered)
+/** Whether a mount on `mnt` that the caller sees stands over the name `by`
+ * tells, whose node is `covered`, one being made included, or with NULL is a
+ * nameless one that the name enters from the root directory (`mount_named_at`).
+ * A change of what a namespace sees holds the table's lock too, so the sets are
+ * read as they stand. Under no spinlock. */
+static int leaf_mounted(struct vfs_mount *mnt, const struct came_by *by, const void *covered)
 {
     uint32_t flags = spin_lock_irqsave(&mount_table_lock);
     struct vfs_mount *m = covered ? *mount_chain(mnt, covered) : mnt->children;
     int is = 0;
 
     for (; m && is == 0; m = covered ? m->hash_next : m->sibling) {
-        int at = covered ? m->state != VFS_FREE && m->parent == mnt && m->covered == covered
+        int at = covered ? m->state != VFS_FREE && mount_covers(m, mnt, covered, by)
                          : (m->state == VFS_ACTIVE || m->draining) && !m->covered &&
-                               streq(mount_entry_name(m), name);
+                               streq(mount_entry_name(m), by->leaf);
 
         if (at) {
             is = mount_in_view(m);
@@ -1674,13 +1706,14 @@ static int leaf_mounted(struct vfs_mount *mnt, const char *name, const void *cov
 }
 
 /**
- * Whether a mount that the caller's namespace sees covers `covered`, a node of
- * the file system `mnt` shows, on another mount of that file system, as on a
- * second bind of it. Linux judges a mount point by the name alone, whichever
- * mount the caller reached it through (`is_local_mountpoint`, fs/namespace.c).
- * Under no spinlock.
+ * Whether a mount that the caller's namespace sees covers the name `by` tells,
+ * whose node is `covered`, of the file system `mnt` shows, on another mount of
+ * that file system, as on a second bind of it. Linux judges a mount point by
+ * the name alone, whichever mount the caller reached it through
+ * (`is_local_mountpoint`, fs/namespace.c). Under no spinlock.
  */
-static int leaf_mounted_beside(const struct vfs_mount *mnt, const void *covered)
+static int leaf_mounted_beside(const struct vfs_mount *mnt, const struct came_by *by,
+                               const void *covered)
 {
     const struct vfs_mount *base = vfs_mount_base(mnt);
     uint32_t flags;
@@ -1694,7 +1727,7 @@ static int leaf_mounted_beside(const struct vfs_mount *mnt, const void *covered)
         const struct vfs_mount *m = mounts[i];
 
         is = m && m->state != VFS_FREE && m->parent != mnt && mount_on_node(m, base, covered) &&
-             vfs_mount_seen(m);
+             (!m->on || vfs_name_is(m->on, &by->dir, by->leaf)) && vfs_mount_seen(m);
     }
     spin_unlock_irqrestore(&mount_table_lock, flags);
     return is;
@@ -1702,13 +1735,17 @@ static int leaf_mounted_beside(const struct vfs_mount *mnt, const void *covered)
 
 int vfs_leaf_named(struct vfs_mount *mnt, const void *node, const char *name)
 {
+    struct came_by by = {{NULL, NULL}, NULL, NULL};
+
+    by.leaf = name;
     return node == mnt->root && *(const volatile uint32_t *)&mnt->nameless &&
-           leaf_mounted(mnt, name, NULL);
+           leaf_mounted(mnt, &by, NULL);
 }
 
 int vfs_leaf_mount_held(struct vfs_mount *mnt, void *node, const char *name, void **held)
 {
     int based = covers_some(covers_base, mount_base(mnt));
+    struct came_by by;
     void *found;
     int is;
 
@@ -1728,7 +1765,11 @@ int vfs_leaf_mount_held(struct vfs_mount *mnt, void *node, const char *name, voi
     if (is != 0) {
         return is == -ENOMEM ? is : 0;
     }
-    is = leaf_mounted(mnt, name, found) || leaf_mounted_beside(mnt, found);
+    by.dir.mnt = mnt;
+    by.dir.node = node;
+    by.leaf = name;
+    by.entry = NULL;
+    is = leaf_mounted(mnt, &by, found) || leaf_mounted_beside(mnt, &by, found);
     if (is == 0 && held && covers_some(covers_node, found)) {
         *held = found;
     } else {
@@ -1747,10 +1788,21 @@ int vfs_dir_removed(const struct vfs_mount *mnt, const void *dir)
     return dir && mnt->type->ops->dir_removed && mnt->type->ops->dir_removed(dir);
 }
 
-/* What a bind knows of its source besides the place: the path the walk
- * recorded (`vfs_resolve_real`) and the walk's stamp. */
+/* What the walk to a bind's operand gives besides the place (`bind_resolve`),
+ * for `bind_end_drop`: its path from the root of the mount table, in the
+ * caller's VFS_PATH_MAX bytes; the copy of the descriptor it went through, or
+ * NULL; and the entry of a file, as a mount records one (`on` in struct
+ * vfs_mount), or NULL. */
+struct bind_end {
+    char *real;
+    struct fd_kept *kept;
+    struct vfs_name *name;
+};
+
+/* What a bind knows of its source besides the place: what the walk gave and its
+ * stamp. */
 struct bind_source {
-    const char *real;
+    struct bind_end end;
     struct vfs_stamp stamp; /* the source walk's, checked under the cover lock */
 };
 
@@ -1866,29 +1918,31 @@ int vfs_node_path(struct vfs_mount *mnt, void *node, char *out, uint32_t cap)
     return 0;
 }
 
-/** The mount covering `node` of `mnt` (`mount_covering`), entered, into `*m`,
- * or NULL there for none: 0, or -EBUSY, with it there, for one that cannot be
- * entered. The caller has entered `mnt` and holds `node`. An unmount that finds
- * that its mount goes takes it from view in the same hold of the tree lock, so
- * a mount that is going is looked for again under that lock, and -EBUSY is left
- * for one whose unmount has waited a second for its operations. One that binds
- * keep may be entered again once it is out of view, so without that lock the
- * mount is looked for once more after the entry. May sleep. */
-static int covering_enter(struct vfs_mount *mnt, void *node, struct vfs_mount **m)
+/** The mount over `node` of `mnt` for a walk that came to it as `by` says
+ * (`mount_covering`), entered, into `*m`, or NULL there for none: 0, or -EBUSY,
+ * with it there, for one that cannot be entered. The caller has entered `mnt`
+ * and holds `node`. An unmount that finds that its mount goes takes it from
+ * view in the same hold of the tree lock, so a mount that is going is looked
+ * for again under that lock, and -EBUSY is left for one whose unmount has
+ * waited a second for its operations. One that binds keep may be entered again
+ * once it is out of view, so without that lock the mount is looked for once
+ * more after the entry. May sleep. */
+static int covering_enter(struct vfs_mount *mnt, void *node, const struct came_by *by,
+                          struct vfs_mount **m)
 {
     int rc;
 
     rcu_read_lock();
-    *m = mount_covering(mnt, node);
+    *m = mount_covering(mnt, node, by);
     rc = *m ? vfs_enter(*m) : 0;
-    if (*m && rc == 0 && mount_covering(mnt, node) != *m) {
+    if (*m && rc == 0 && mount_covering(mnt, node, by) != *m) {
         vfs_leave(*m);
         rc = -EBUSY;
     }
     rcu_read_unlock();
     if (rc != 0) {
         vfs_tree_lock();
-        *m = mount_covering(mnt, node);
+        *m = mount_covering(mnt, node, by);
         rc = *m ? vfs_enter(*m) : 0;
         vfs_tree_unlock();
     }
@@ -1932,18 +1986,18 @@ static int mount_named(struct vfs_mount *mnt, const char *comp, uint32_t len)
 }
 
 /**
- * Move `cur`, a held node of a mount that is entered, onto the root of the
- * mount that covers it, and on through each mount over that root in turn, to
- * the last, which is the one a path through this place reaches. 0, or -EBUSY
- * for a mount that is not active, with `cur` on the last one reached. May
- * sleep.
+ * Move `cur`, a held node of a mount that is entered, which the caller came to
+ * as `by` says (`mount_covers`), onto the root of the mount that covers it, and
+ * on through each mount over that root in turn, to the last, which is the one a
+ * path through this place reaches. 0, or -EBUSY for a mount that is not active,
+ * with `cur` on the last one reached. May sleep.
  */
-static int ref_cross(struct vfs_ref *cur)
+static int ref_cross(struct vfs_ref *cur, const struct came_by *by)
 {
     struct vfs_mount *m;
     int rc;
 
-    while ((rc = covering_enter(cur->mnt, cur->node, &m)) == 0 && m) {
+    while ((rc = covering_enter(cur->mnt, cur->node, by, &m)) == 0 && m) {
         struct vfs_mount *was = cur->mnt;
         struct vfs_ref next;
 
@@ -3093,7 +3147,7 @@ static int cached_take(struct vfs_mount *mnt, void *node, struct vfs_ref *cur)
     return 0;
 }
 
-static int cached_cross(struct vfs_ref *cur, int held);
+static int cached_cross(struct vfs_ref *cur, const struct came_by *by, int held);
 
 /** Whether the walk may stand on `at`, found in its RCU read section: a node
  * of an active mount of a type `walk_cacheable` admits. */
@@ -3121,22 +3175,23 @@ static int cached_reach(struct vfs_mount *mnt, int held, struct vfs_ref *next)
 }
 
 /**
- * Move a cached walk from `cur` onto the root of the mount covering its node,
- * and on through each mount made over that root in turn, as Linux's
- * `__follow_mount_rcu` does (fs/namei.c:1521-1563). The mount is found on the
- * chain of the hash for its parent and node (`mount_chain`), as
- * `mount_covering` finds it, with no lock: the read section keeps the records
- * of the chain, and with `held` set, for a walk that holds `cur`, the one it
- * moves to stays because it is entered (`cached_reach`). A chain that changed
- * meanwhile, or an empty one, is no answer until the places' sequence has been
- * checked. 0, with `cur` where a path through this place arrives; or
- * WALK_AGAIN, with `cur` on the last mount reached, for a mount the walk may
- * not stand on, one being unmounted among them, and for two that the caller's
- * namespace sees, between which `mount_covering` chooses in WALK_BIG. The
- * caller checks that sequence before using the answer. With `held` it may
- * sleep, to drop a hold it moved off (`cached_put`).
+ * Move a cached walk from `cur`, which it came to as `by` says, onto the root
+ * of the mount covering its node (`mount_covers`), and on through each mount
+ * made over that root in turn, as Linux's `__follow_mount_rcu` does
+ * (fs/namei.c:1521-1563). The mount is found on the chain of the hash for its
+ * parent and node (`mount_chain`), as `mount_covering` finds it, with no lock:
+ * the read section keeps the records of the chain, and with `held` set, for a
+ * walk that holds `cur`, the one it moves to stays because it is entered
+ * (`cached_reach`). A chain that changed meanwhile, or an empty one, is no
+ * answer until the places' sequence has been checked. 0, with `cur` where a
+ * path through this place arrives; or WALK_AGAIN, with `cur` on the last mount
+ * reached, for a mount the walk may not stand on, one being unmounted among
+ * them, and for two that the caller's namespace sees, between which
+ * `mount_covering` chooses in WALK_BIG. The caller checks that sequence before
+ * using the answer. With `held` it may sleep, to drop a hold it moved off
+ * (`cached_put`).
  */
-static int cached_cross(struct vfs_ref *cur, int held)
+static int cached_cross(struct vfs_ref *cur, const struct came_by *by, int held)
 {
     for (;;) {
         struct vfs_mount *m, *over = NULL;
@@ -3146,8 +3201,8 @@ static int cached_cross(struct vfs_ref *cur, int held)
         rcu_read_lock();
         for (m = rcu_dereference(struct vfs_mount, *mount_chain(cur->mnt, cur->node)); m && rc == 0;
              m = rcu_dereference(struct vfs_mount, m->hash_next)) {
-            if (m->state == VFS_FREE || m->state == VFS_MOUNTING || m->parent != cur->mnt ||
-                m->covered != cur->node || !mount_in_view(m)) {
+            if (m->state == VFS_FREE || m->state == VFS_MOUNTING ||
+                !mount_covers(m, cur->mnt, cur->node, by) || !mount_in_view(m)) {
                 continue;
             }
             rc = over ? WALK_AGAIN : 0;
@@ -3516,30 +3571,31 @@ static int walk_go_up(struct walk *w)
 
 /** `walk_cross` from the first mount that the walk may not judge or stand on
  * by the counts of its own path: in WALK_BIG. */
-static int walk_cross_big(struct walk *w)
+static int walk_cross_big(struct walk *w, const struct came_by *by)
 {
     struct vfs_mount *m;
     int rc = walk_big(w, NULL);
 
-    while (rc == 0 && (rc = covering_enter(w->cur.mnt, w->cur.node, &m)) == 0 && m) {
+    while (rc == 0 && (rc = covering_enter(w->cur.mnt, w->cur.node, by, &m)) == 0 && m) {
         walk_go_entered(w, m, m->root);
     }
     return rc;
 }
 
 /**
- * Move the walk, on a node it has just arrived at, onto the root of the mount
+ * Move the walk, on a node it has just come to as `by` says, or NULL for a
+ * directory or a mount's root, which is on one name, onto the root of the mount
  * that covers it, and on through each mount over that root in turn, as Linux's
  * `__follow_mount_rcu` and `__traverse_mounts` do (fs/namei.c:1521-1563):
  * by the counts of its own path while it can (`cached_cross`), and else in
  * WALK_BIG. 0, WALK_AGAIN, or -EBUSY for a mount that is not active.
  */
-static __inline__ int walk_cross(struct walk *w)
+static __inline__ int walk_cross(struct walk *w, const struct came_by *by)
 {
-    if (w->mode != WALK_BIG && cached_cross(&w->cur, w->mode == WALK_KEEPS) == 0) {
+    if (w->mode != WALK_BIG && cached_cross(&w->cur, by, w->mode == WALK_KEEPS) == 0) {
         return 0;
     }
-    return walk_cross_big(w);
+    return walk_cross_big(w, by);
 }
 
 /** The root of the walk into `root`, not held: its anchor for a scoped walk,
@@ -4018,20 +4074,25 @@ static int proc_walk_rest(const struct vfs_ref *cur, const char *p, uint32_t len
                           const char **left, int real);
 
 /**
- * Move the walk to `found`, which it keeps, on the mount it stands on, and
- * across the mounts over it (`walk_cross`). The directory it leaves is kept for
- * a `..` when `more` of the path comes and the walk is not in WALK_BIG, and
- * let go of otherwise. A file bound over the last name is the bind's root, on
- * another mount, which the entry recorded for the name does not name, so a
- * crossing drops what was recorded, as Linux's `__follow_mount_rcu` replaces
- * the mount and the dentry together (fs/namei.c:1544-1556). 0, or as
- * `walk_cross` returns, with `found` let go of when the walk could not move.
+ * Move the walk to `found`, which it keeps and has by the name `leaf` of the
+ * directory it stands on, and across the mounts over that name (`walk_cross`).
+ * The directory it leaves is kept for a `..` when `more` of the path comes and
+ * the walk is not in WALK_BIG, and let go of otherwise. A file bound over the
+ * last name is the bind's root, on another mount, which the entry recorded for
+ * the name does not name, so a crossing drops what was recorded, as Linux's
+ * `__follow_mount_rcu` replaces the mount and the dentry together
+ * (fs/namei.c:1544-1556). 0, or as `walk_cross` returns, with `found` let go of
+ * when the walk could not move.
  */
-static int walk_down(struct walk *w, void *found, int more)
+static int walk_down(struct walk *w, void *found, const char *leaf, int more)
 {
     struct vfs_mount *from = w->cur.mnt;
+    struct came_by by;
     int rc;
 
+    by.dir = w->cur;
+    by.leaf = leaf;
+    by.entry = NULL;
     if (!more || w->mode == WALK_BIG) {
         walk_put(w, from, w->cur.node);
     } else if (w->mode == WALK_KEEPS && vfs_enter(from) != 0) {
@@ -4041,7 +4102,7 @@ static int walk_down(struct walk *w, void *found, int more)
         walk_dots_push(w);
     }
     w->cur.node = found;
-    rc = walk_cross(w);
+    rc = walk_cross(w, &by);
     if (rc == 0 && w->cur.mnt != from) {
         walk_record_clear(w->record, 1);
     }
@@ -4097,7 +4158,7 @@ static int walk_found(struct walk *w, const char *comp, void *found)
         walk_put(w, w->cur.mnt, found);
         return rc;
     }
-    return walk_down(w, found, *rest != '\0');
+    return walk_down(w, found, comp, *rest != '\0');
 }
 
 /* `cached_named`'s answer for a nameless mount it found. */
@@ -4232,7 +4293,7 @@ static int walk_into_named(struct walk *w, const char *comp, const struct vfs_re
     }
     w->p = left;
     w->cur = *next;
-    return walk_cross(w);
+    return walk_cross(w, NULL);
 }
 
 /**
@@ -4273,7 +4334,7 @@ static int walk_named(struct walk *w, const char *comp)
     }
     walk_name_add(&w->name, comp, (uint32_t)k_strlen(comp));
     walk_go_entered(w, m, m->root);
-    return walk_cross(w);
+    return walk_cross(w, NULL);
 }
 
 /**
@@ -4310,7 +4371,7 @@ static int walk_up_mount(struct walk *w)
         return spliced;
     }
     rc = walk_go_up(w);
-    return rc != 0 || spliced ? rc : walk_cross(w);
+    return rc != 0 || spliced ? rc : walk_cross(w, NULL);
 }
 
 /**
@@ -4358,7 +4419,7 @@ static int walk_up(struct walk *w)
         walk_drop(w, &w->cur);
         w->dots.n--;
         w->cur = w->dots.up[w->dots.n];
-        return walk_cross(w);
+        return walk_cross(w, NULL);
     }
     if (w->cur.node == w->cur.mnt->root) {
         return walk_up_mount(w);
@@ -4682,7 +4743,7 @@ static int walk_rest(struct walk *w)
         }
         m = found;
         walk_go_entered(w, m, m->root);
-        return walk_cross(w);
+        return walk_cross(w, NULL);
     }
     w->p = rc == VFS_LINK ? left : from + len;
     return walk_rest_found(w, from, found, rc);
@@ -4788,7 +4849,21 @@ static int walk_plain_last(struct walk *w, void *found, const char *p, size_t le
         walk_put(w, w->cur.mnt, found);
         return rc;
     }
-    return walk_down(w, found, 0);
+    return walk_down(w, found, w->comp, 0);
+}
+
+/** Cross the mounts over the node the plain step by the name p[0..len) has just
+ * come to (`walk_cross`), from the directory it kept last. */
+static int walk_plain_cross(struct walk *w, const char *p, size_t len)
+{
+    struct came_by by;
+
+    k_memcpy(w->comp, p, len);
+    w->comp[len] = '\0';
+    by.dir = w->dots.up[w->dots.n - 1];
+    by.leaf = w->comp;
+    by.entry = NULL;
+    return walk_cross(w, &by);
 }
 
 /**
@@ -4847,7 +4922,7 @@ static int walk_plain(struct walk *w)
         w->dots.up[w->dots.n++] = w->cur;
         w->cur.node = found;
         if (node_covered(mnt, found)) {
-            return walk_cross(w);
+            return walk_plain_cross(w, p, len);
         }
     } while (*w->p != '\0');
     return 0;
@@ -7651,12 +7726,13 @@ static int place_moved(const struct vfs_mount *c, const char *now)
 }
 
 /** What the mount in slot `i` is over, when that is a node of the file system
- * `base` shows, held and its mount entered, into `at`: 1, or 0 for none.
+ * `base` shows, held, with its mount entered and a reference of the entry, into
+ * `at`, for `place_let`: 1, or 0 for none.
  *
  * The parent is counted in use whatever its state (`vfs_enter` would refuse
  * one that an unmount drains): that unmount finds the mount on it, once the
  * count is given back, and leaves the parent as it was. */
-static int place_hold(int i, const struct vfs_mount *base, struct vfs_ref *at)
+static int place_hold(int i, const struct vfs_mount *base, struct vfs_spot *at)
 {
     const struct vfs_mount *c;
     int on;
@@ -7665,13 +7741,31 @@ static int place_hold(int i, const struct vfs_mount *base, struct vfs_ref *at)
     c = vfs_mount_at(i);
     on = place_on(c, base);
     if (on) {
-        at->mnt = c->parent;
-        mount_visit(at->mnt);
-        at->node = c->covered;
-        vfs_ref_hold(at);
+        at->at.mnt = c->parent;
+        mount_visit(at->at.mnt);
+        at->at.node = c->covered;
+        vfs_ref_hold(&at->at);
+        at->on = vfs_name_ref(c->on);
     }
     vfs_tree_unlock();
     return on;
+}
+
+/** Give back what `place_hold` took. May sleep. */
+static void place_let(struct vfs_spot *at)
+{
+    vfs_name_put(at->on);
+    vfs_ref_release(&at->at);
+}
+
+/** The path of `at` from the root of the mount table, into `now` of
+ * VFS_COVERED_PATH_MAX bytes: of a file by its entry, but at the root of the
+ * mount it is on, whose place is the path. 0, or an errno. May sleep. */
+static int place_path(const struct vfs_spot *at, char *now)
+{
+    return at->on && at->at.node != at->at.mnt->root
+               ? vfs_name_place(at->on, at->at.mnt, now, VFS_COVERED_PATH_MAX)
+               : vfs_node_path(at->at.mnt, at->at.node, now, VFS_COVERED_PATH_MAX);
 }
 
 /**
@@ -7688,7 +7782,7 @@ static int places_pass(const struct vfs_mount *base, char *now, int *refused)
 
     for (i = 0; i < vfs_mount_slots(); i++) {
         struct vfs_mount *c;
-        struct vfs_ref at;
+        struct vfs_spot at;
         int rc;
 
         rcu_read_lock();
@@ -7697,10 +7791,11 @@ static int places_pass(const struct vfs_mount *base, char *now, int *refused)
         if (!rc || !place_hold(i, base, &at)) {
             continue;
         }
-        rc = vfs_node_path(at.mnt, at.node, now, VFS_COVERED_PATH_MAX);
+        rc = place_path(&at, now);
         vfs_tree_lock();
         c = vfs_mount_at(i);
-        if (place_on(c, base) && c->parent == at.mnt && c->covered == at.node) {
+        if (place_on(c, base) && c->parent == at.at.mnt && c->covered == at.at.node &&
+            c->on == at.on) {
             if (rc == 0 && !streq(now, c->covered_path)) {
                 rc = place_moved(c, now);
                 moved |= rc > 0;
@@ -7710,7 +7805,7 @@ static int places_pass(const struct vfs_mount *base, char *now, int *refused)
             }
         }
         vfs_tree_unlock();
-        vfs_ref_release(&at);
+        place_let(&at);
         *refused |= rc == -ENOMEM;
     }
     return moved;
@@ -7779,10 +7874,11 @@ static int name_inner(const struct vfs_ref *dir, const char *name, char *out)
 }
 
 /** Whether `m` is a bind on the file system `base` whose root there is the path
- * `top` or below it. Under the tree lock. */
+ * `top` or below it, and not a file whose name there was removed, which may be
+ * another's now. Under the tree lock. */
 static int bind_within(const struct vfs_mount *m, const struct vfs_mount *base, const char *top)
 {
-    return m && m->bind_of == base &&
+    return m && m->bind_of == base && !(m->top && vfs_name_deleted(m->top)) &&
            (streq(m->bind_root, top) || path_under(m->bind_root, top, (uint32_t)k_strlen(top)));
 }
 
@@ -7915,9 +8011,9 @@ void vfs_binds_renamed(struct vfs_rename_hold *h)
 
 /** Whether the rename of `oldname` in `opar`, or with `swap` the exchange with
  * `newname` in `npar`, whose hold is `h`, is to move a directory that may be
- * above a mount or the source of a bind: by the nodes the hold has locked, or
- * on a type whose nodes have no locks by a lookup, once `places_on` finds one.
- * 1, 0, or -ENOMEM. */
+ * above a mount or the source of a bind, or a file that has one on its name or
+ * is one's source by it: by what the hold has found, or on a type whose nodes
+ * have no locks by a lookup, once `places_on` finds one. 1, 0, or -ENOMEM. */
 static int rename_moves_dir(const struct vfs_ref *opar, const char *oldname,
                             const struct vfs_ref *npar, const char *newname, int swap,
                             const struct vfs_rename_hold *h)
@@ -7931,6 +8027,9 @@ static int rename_moves_dir(const struct vfs_ref *opar, const char *oldname,
     }
     if (!places_on(mount_base(mnt))) {
         return 0;
+    }
+    if (vfs_name_mounted(mnt, opar->node, oldname) || vfs_name_mounted(mnt, npar->node, newname)) {
+        return 1;
     }
     rc = watched_entry(mnt, opar->node, oldname, &st, NULL);
     if (swap && rc != -ENOMEM && !(rc == 0 && watched_isdir(&st))) {
@@ -10439,7 +10538,7 @@ static void install(int idx, const struct vfs_type *type, const char *path, cons
     m->dev = 0;
     m->flags = 0;
     m->mnt_rdonly = 0;
-    mount_attach(m, parent, NULL);
+    mount_attach(m, parent, NULL, NULL);
     m->seq = (uint32_t)idx;
     mount_texts_free(m);
     m->covered_path = vfs_text_copy(path);
@@ -10663,10 +10762,10 @@ int vfs_root_over_image(const struct vfs_type *type, struct block_device *dev, c
     spin_unlock_irqrestore(&mount_table_lock, flags);
     for (j = 1; j < VFS_PERMANENT; j++) {
         if (mounts[j] && mounts[j]->parent == old) {
-            mount_attach(mounts[j], m, mounts[j]->covered);
+            mount_attach(mounts[j], m, mounts[j]->covered, mounts[j]->on);
         }
     }
-    mount_attach(old, m, NULL);
+    mount_attach(old, m, NULL, NULL);
     old->on_parent = 1;
     old->seq = ++mount_seq;
     vfs_mount_place_set(old, at);
@@ -11111,22 +11210,24 @@ static int place_refused(const struct vfs_mount *m)
     return vfs_mount_unseen(m) ? -ENOENT : vfs_mount_seen(m) ? 0 : -EINVAL;
 }
 
-/** Whether the caller's mount namespace leaves the node `tref` holds free for
- * a mount, or the place `canon` of a nameless one: 0; 1 for one that a mount
- * covers since the walk of the stamp `st`, which the caller's next walk crosses
- * onto; 1 too for a mount being made there, whose number goes into `*making`
- * and which the caller waits for first (`walk_again`), since its own belongs on
- * top of it; or -EBUSY for a mount that the walk did not cross. Under the
- * node's lock and the tree lock. */
-static int covered_already(const struct vfs_ref *tref, int nameless, const char *canon,
-                           const struct vfs_stamp *st, uint32_t *making)
+/** Whether the caller's mount namespace leaves `to` free for a mount, on the
+ * entry of a file alone, or the place `canon` of a nameless one: 0; 1 for one
+ * that a mount covers since the walk of the stamp `st`, which the caller's next
+ * walk crosses onto; 1 too for a mount being made there, whose number goes into
+ * `*making` and which the caller waits for first (`walk_again`), since its own
+ * belongs on top of it; or -EBUSY for a mount that the walk did not cross.
+ * Under the node's lock and the tree lock. */
+static int covered_already(const struct vfs_spot *to, const char *canon, const struct vfs_stamp *st,
+                           uint32_t *making)
 {
-    const void *covered = nameless ? NULL : tref->node;
-    const struct vfs_mount *m = covered ? *mount_chain(tref->mnt, covered) : tref->mnt->children;
+    struct vfs_mount *on = to->at.mnt;
+    const void *covered = to->at.node;
+    const struct vfs_mount *m = covered ? *mount_chain(on, covered) : on->children;
 
     for (; m; m = covered ? m->hash_next : m->sibling) {
-        if (m->state != VFS_FREE && m->covered == covered && m->parent == tref->mnt &&
-            vfs_mount_seen(m) && (covered || streq(m->covered_path, canon))) {
+        if (m->state != VFS_FREE && m->covered == covered && m->parent == on && vfs_mount_seen(m) &&
+            (covered ? covered == on->root || vfs_name_one(m->on, to->on)
+                     : streq(m->covered_path, canon))) {
             *making = m->state == VFS_MOUNTING ? m->seq : 0;
             return *making || !vfs_stamp_still(st) ? 1 : -EBUSY;
         }
@@ -11156,13 +11257,17 @@ static int fd_how(int flags)
 
 /**
  * Finish a walk of `flags` at `object`, what a descriptor is open on, whose
- * copy `fw` keeps: at the mounts over it, when the flags ask for them. 1 with
- * the place in `ref`, or an errno with nothing held or kept.
+ * copy `fw` keeps: at the mounts over it, of a file by the name it was opened
+ * by, when the flags ask for them. 1 with the place in `ref`, or an errno with
+ * nothing held or kept.
  */
 static int fd_walk_end(struct vfs_ref *object, int flags, struct vfs_ref *ref, struct fd_walk *fw)
 {
-    int rc = (flags & VFS_WALK_COVER) ? ref_cross(object) : 0;
+    struct came_by by = {{NULL, NULL}, NULL, NULL};
+    int rc;
 
+    by.entry = fd_kept_name(fw->kept);
+    rc = (flags & VFS_WALK_COVER) ? ref_cross(object, &by) : 0;
     if (rc == 0 && (flags & VFS_WALK_MOUNT) && !vfs_mount_seen(object->mnt) &&
         !((flags & VFS_WALK_TREE) && vfs_mount_detached(object->mnt))) {
         rc = -EINVAL;
@@ -11201,7 +11306,7 @@ static int resolve_fd_path(const struct vfs_ref *start, const char *path, int fl
     }
     vp = vfs_synth_vpath(ref->mnt, ref->node);
     if (!vp || vp->kind != VNODE_PROC_FD_LINK || (flags & kept) == kept) {
-        rc = (flags & VFS_WALK_COVER) ? ref_cross(ref) : 0;
+        rc = (flags & VFS_WALK_COVER) ? ref_cross(ref, NULL) : 0;
         if (rc != 0) {
             vfs_ref_release(ref);
         }
@@ -11271,20 +11376,23 @@ static struct vfs_place place_of(const char *path)
     return at;
 }
 
+/* Where a mount with no parent is. */
+static const struct vfs_spot nowhere = {{NULL, NULL}, NULL};
+
 /**
- * A record in a free slot for a mount of `t` over the node `covered` of
- * `parent`, recorded at `canon` and from `source`, with `flags`, mounting
- * and seen in the caller's mount namespace: the parts every mount has.
- * It counts on its parent and keeps the covered node's hold, which the
- * caller has taken. NULL when the heap has no room. Under the covered node's
- * lock (`vfs_node_lock`), the parent's namespace lock on a type without
- * `file_locked`, and the tree lock. A NULL `parent` is for a mount that has no
+ * A record in a free slot for a mount of `t` on `to`, recorded at `canon` and
+ * from `source`, with `flags`, mounting and seen in the caller's mount
+ * namespace: the parts every mount has. It counts on its parent, has a
+ * reference of its own to the entry and keeps the covered node's hold, which
+ * the caller has taken. NULL when the heap has no room. Under the covered
+ * node's lock (`vfs_node_lock`), the parent's namespace lock on a type without
+ * `file_locked`, and the tree lock. A NULL parent is for a mount that has no
  * place.
  */
-static struct vfs_mount *mount_place(struct vfs_mount *parent, void *covered,
-                                     const struct vfs_type *t, const char *canon,
-                                     const char *source, uint32_t flags)
+static struct vfs_mount *mount_place(const struct vfs_spot *to, const struct vfs_type *t,
+                                     const char *canon, const char *source, uint32_t flags)
 {
+    struct vfs_mount *parent = to->at.mnt;
     int i = mount_new_slot();
     struct vfs_mount *m = i < 0 ? NULL : mounts[i];
 
@@ -11301,7 +11409,7 @@ static struct vfs_mount *mount_place(struct vfs_mount *parent, void *covered,
     m->flags = flags;
     m->mnt_rdonly = (flags & VFS_MS_RDONLY) != 0;
     m->state = VFS_MOUNTING;
-    mount_attach(m, parent, covered);
+    mount_attach(m, parent, to->at.node, vfs_name_ref(to->on));
     m->on_parent = parent != NULL;
     mount_lock_init(m);
     m->claim = -1;
@@ -11314,19 +11422,22 @@ static struct vfs_mount *mount_place(struct vfs_mount *parent, void *covered,
 
 /** Take the record `m`, whose mount has ended or was not made, from the table,
  * with its counts on its parent and, for a bind, on its base, and then give
- * back its hold on the node it covers, whose put may sleep while it frees a
- * directory removed since the mount left the view. No walk and no rename
- * (`place_on`) finds the node by the record any more, and an operation on the
- * parent keeps it until the put is done. The caller reaps the detached mounts
- * afterwards, since either count may have been the last on one. May sleep. */
+ * back its holds on the node it covers and the entry, whose put may sleep while
+ * it frees a directory removed since the mount left the view. No walk and no
+ * rename (`place_on`) finds the node by the record any more, and an operation
+ * on the parent keeps it until the put is done. The caller reaps the detached
+ * mounts afterwards, since either count may have been the last on one. May
+ * sleep. */
 static void mount_remove(struct vfs_mount *m)
 {
     struct vfs_mount *parent;
+    struct vfs_name *on;
     void *covered;
 
     vfs_tree_lock();
     parent = m->parent;
     covered = m->covered;
+    on = m->on;
     if (covered) {
         mount_visit_own(parent);
     }
@@ -11342,6 +11453,7 @@ static void mount_remove(struct vfs_mount *m)
     mount_release(m);
     vfs_tree_unlock();
     if (covered) {
+        vfs_name_put(on);
         node_put(parent, covered);
         vfs_leave_own(parent);
     }
@@ -11352,7 +11464,8 @@ struct vfs_mount *vfs_mount_off(struct vfs_mount *c, struct vfs_mount *off)
     struct vfs_mount *from = c->parent;
     void *covered = c->covered;
 
-    mount_attach(c, NULL, NULL);
+    c->off_on = c->on;
+    mount_attach(c, NULL, NULL, NULL);
     if (c->on_parent) {
         c->on_parent = 0;
         vfs_mount_put(from);
@@ -11445,6 +11558,7 @@ void vfs_places_put(struct vfs_mount *off)
     while (off) {
         struct vfs_mount *next = off->off_next, *from = off->off_from;
 
+        vfs_name_put(off->off_on);
         node_put(from, off->off_node);
         vfs_leave_own(from);
         vfs_leave_own(off);
@@ -11453,26 +11567,28 @@ void vfs_places_put(struct vfs_mount *off)
     vfs_places_settle();
 }
 
-/** Take back `mount_place` in the hold of the tree lock it was made in; the
- * covered node's hold is the caller's again. */
+/** Take back `mount_place`, and the entry of a bind's root (`bind_fill`), in
+ * the hold of the tree lock they were made in; the covered node's hold is the
+ * caller's again, who has other references to both entries. */
 static void mount_unplace(struct vfs_mount *m)
 {
+    vfs_name_put(m->on);
+    vfs_name_put(m->top);
     if (m->parent) {
         vfs_mount_put(m->parent);
     }
     mount_release(m);
 }
 
-/* What one mount(2) asks: the two names, the type and its options, and the
- * pages for the target's path as the walk took it and as the mount records
- * it. */
+/* What one mount(2) asks: the two names, the type and its options, and the page
+ * for the target's path as the mount records it. */
 struct mount_ask {
     const char *source;
     const char *target;
     const struct vfs_type *type;
     const char *subtype; /* after the type's name and a dot, or NULL */
     const char *options;
-    char *real;
+    struct bind_end end; /* what the walk to the target gives */
     char *canon;
     int sourced;         /* the source has been found and claimed (`mount_claim`) */
     uint32_t flags;      /* read-only for a read-only device (`mount_source`) */
@@ -11491,18 +11607,17 @@ static int type_in_memory(const struct vfs_type *type)
 }
 
 /** Make the record of the mount `ask`, whose source is claimed
- * (`mount_source`), over the node `covered` of `parent`, by `mount_place`: 0
- * with it in `*made`, which has the claim, or an errno, -EBUSY for a device
- * with a mount already. Under the tree lock. */
-static int mount_sourced(struct mount_ask *ask, struct vfs_mount *parent, void *covered,
-                         struct vfs_mount **made)
+ * (`mount_source`), on `to`, by `mount_place`: 0 with it in `*made`, which has
+ * the claim, or an errno, -EBUSY for a device with a mount already. Under the
+ * tree lock. */
+static int mount_sourced(struct mount_ask *ask, const struct vfs_spot *to, struct vfs_mount **made)
 {
     struct vfs_mount *m;
 
     if (device_mounted(ask->dev)) {
         return -EBUSY;
     }
-    m = mount_place(parent, covered, ask->type, ask->canon, ask->source, ask->flags);
+    m = mount_place(to, ask->type, ask->canon, ask->source, ask->flags);
     if (m && ask->subtype) {
         m->subtype = vfs_text_copy(ask->subtype);
         if (!m->subtype) {
@@ -11522,6 +11637,16 @@ static int mount_sourced(struct mount_ask *ask, struct vfs_mount *parent, void *
     return 0;
 }
 
+/** Put in `to` the place `tref` holds, a name of a synthetic directory with
+ * `nameless`, or a file reached by the entry `on`. */
+static void spot_at(struct vfs_spot *to, const struct vfs_ref *tref, int nameless,
+                    struct vfs_name *on)
+{
+    to->at.mnt = tref->mnt;
+    to->at.node = nameless ? NULL : tref->node;
+    to->on = nameless ? NULL : on;
+}
+
 /** Give the directory `tref` holds, at the place `ask->canon`, a mount
  * (`mount_sourced`): 0 with the record in `*made`, and the references of
  * `tref` taken over, the node's by the record; or, with them still the
@@ -11531,8 +11656,10 @@ static int mount_sourced(struct mount_ask *ask, struct vfs_mount *parent, void *
 static int mount_begin(struct mount_ask *ask, struct vfs_ref *tref, int nameless,
                        const struct vfs_stamp *st, struct vfs_mount **made)
 {
+    struct vfs_spot to;
     int rc;
 
+    spot_at(&to, tref, nameless, NULL);
     vfs_tree_lock();
     if (!(nameless ? vfs_stamp_still(st) : place_still(st, tref->mnt, ask->canon))) {
         rc = 1;
@@ -11540,10 +11667,10 @@ static int mount_begin(struct mount_ask *ask, struct vfs_ref *tref, int nameless
         rc = place_refused(tref->mnt);
     }
     if (rc == 0) {
-        rc = covered_already(tref, nameless, ask->canon, st, &ask->making);
+        rc = covered_already(&to, ask->canon, st, &ask->making);
     }
     if (rc == 0) {
-        rc = mount_sourced(ask, tref->mnt, nameless ? NULL : tref->node, made);
+        rc = mount_sourced(ask, &to, made);
     }
     vfs_tree_unlock();
     return rc;
@@ -11651,8 +11778,17 @@ static int walk_again(uint32_t *making, int *lost)
     return signal_kill_pending() ? -EINTR : 1;
 }
 
-static int bind_resolve(const struct vfs_place *at, int flags, struct vfs_ref *ref, char *real,
-                        struct fd_kept **kept);
+static int bind_resolve(const struct vfs_place *at, int flags, struct vfs_ref *ref,
+                        struct bind_end *end);
+
+/** Let go of what `bind_resolve` left in `end`, whose page stays. May sleep. */
+static void bind_end_drop(struct bind_end *end)
+{
+    vfs_name_put(end->name);
+    fd_unkeep(end->kept);
+    end->name = NULL;
+    end->kept = NULL;
+}
 
 /** The device of the source of `ask`, claimed for its mount
  * (`mount_source`), or nothing more once it is: 0 or an errno. */
@@ -11668,7 +11804,7 @@ static int mount_claim(struct mount_ask *ask)
 }
 
 /**
- * vfs_do_mount of `ask`, with the copy a descriptor target keeps in `*kept`.
+ * vfs_do_mount of `ask`, which keeps what the walk to the target gives.
  *
  * The covered check and the reservation of the slot are made in one hold of
  * the tree lock, under the covered directory's lock (`vfs_node_lock`), so that
@@ -11680,9 +11816,9 @@ static int mount_claim(struct mount_ask *ask)
  * may sleep on the device and another process could remove or rename the
  * target meanwhile: the slot keeps the covered node's hold, which the walk
  * took, and counts on the parent, and the walk's count of operations in
- * progress is given back. The target is recorded by the path
- * `vfs_node_path` gives rather than by the path that named it, which may
- * pass through a link or start at a root chroot gave the caller.
+ * progress is given back. The target is recorded by the path `vfs_node_path`
+ * gives rather than by the path that named it, which may pass through a link or
+ * start at a root chroot gave the caller.
  *
  * The source is claimed once the target is found, so that a target that is not
  * there is -ENOENT whatever has the source, as Linux walks to it first
@@ -11693,7 +11829,7 @@ static int mount_claim(struct mount_ask *ask)
  * read-only, and the type learns it from the flags. A proc mount shows the PID
  * namespace of its mounter.
  */
-static int mount_new(struct mount_ask *ask, struct fd_kept **kept)
+static int mount_new(struct mount_ask *ask)
 {
     struct vfs_place at = place_of(ask->target);
     struct vfs_ref tref;
@@ -11701,13 +11837,13 @@ static int mount_new(struct mount_ask *ask, struct fd_kept **kept)
     struct vfs_stamp st;
     int nameless, rc;
 
-    rc = bind_resolve(&at, VFS_WALK_COVER, &tref, ask->real, kept);
+    rc = bind_resolve(&at, VFS_WALK_COVER, &tref, &ask->end);
     if (rc != 0) {
         return rc;
     }
     vfs_stamp_get(&st);
     walk_gate(WALK_GATE_HANDOFF);
-    rc = target_check(&tref, ask->canon, 1, ask->real, &nameless);
+    rc = target_check(&tref, ask->canon, 1, ask->end.real, &nameless);
     if (rc != 0) {
         return rc;
     }
@@ -11748,7 +11884,6 @@ static int mount_new(struct mount_ask *ask, struct fd_kept **kept)
 int vfs_do_mount(const char *source, const char *target, const char *type, uint32_t flags,
                  const char *options, int *own)
 {
-    struct fd_kept *kept = NULL;
     struct mount_ask ask;
     char *pages;
     int rc, lost = 0;
@@ -11769,7 +11904,7 @@ int vfs_do_mount(const char *source, const char *target, const char *type, uint3
     ask.subtype = type_subtype(type);
     ask.options = options;
     ask.flags = flags;
-    ask.real = pages;
+    ask.end.real = pages;
     ask.canon = pages + VFS_PATH_MAX;
     ask.making = 0;
     ask.own = 0;
@@ -11777,9 +11912,8 @@ int vfs_do_mount(const char *source, const char *target, const char *type, uint3
     ask.dev = NULL;
     ask.claim = -1;
     do {
-        rc = mount_new(&ask, &kept);
-        fd_unkeep(kept);
-        kept = NULL;
+        rc = mount_new(&ask);
+        bind_end_drop(&ask.end);
     } while (rc == 1 && (rc = walk_again(&ask.making, &lost)) == 1);
     devfs_window_release(ask.dev, ask.claim);
     kfree(pages);
@@ -11816,14 +11950,13 @@ int vfs_fs_make(const char *type, const char *source, uint32_t flags, const char
     ask.subtype = type_subtype(type);
     ask.options = options;
     ask.flags = flags;
-    ask.real = NULL;
     ask.canon = top;
     ask.sourced = 0;
     rc = mount_claim(&ask);
     if (rc == 0) {
         do {
             vfs_tree_lock();
-            rc = mount_sourced(&ask, NULL, NULL, &m);
+            rc = mount_sourced(&ask, &nowhere, &m);
             vfs_tree_unlock();
         } while (rc == -ENOMEM && mem_ask_again(&since));
         devfs_window_release(ask.dev, ask.claim);
@@ -11926,7 +12059,7 @@ int vfs_fs_mount(struct vfs_mount *base, uint32_t flags, struct mntns *ns, struc
     int rc = -ENOMEM;
 
     vfs_tree_lock();
-    m = vfs_mount_clone(base, NULL, NULL, vfs_text_copy("/"), ns->id);
+    m = vfs_mount_clone(base, &nowhere, vfs_text_copy("/"), ns->id);
     if (m) {
         m->flags = flags & (VFS_MS_MOUNT | VFS_MS_RDONLY);
         rc = vfs_tree_join(m);
@@ -11942,6 +12075,7 @@ int vfs_fs_mount(struct vfs_mount *base, uint32_t flags, struct mntns *ns, struc
 int vfs_mount_in_sys(const struct vfs_type *t, const char *path, const char *source, uint32_t flags)
 {
     struct vfs_mount *sys, *m;
+    struct vfs_spot to = {{NULL, NULL}, NULL};
     int rc;
 
     if (!vfs_root_mounted()) {
@@ -11953,8 +12087,9 @@ int vfs_mount_in_sys(const struct vfs_type *t, const char *path, const char *sou
         path[vfs_place_len(sys)] != '/' || k_strlen(path) >= VFS_COVERED_PATH_MAX) {
         return -EINVAL;
     }
+    to.at.mnt = sys;
     vfs_tree_lock();
-    m = mount_place(sys, NULL, t, path, source, flags);
+    m = mount_place(&to, t, path, source, flags);
     vfs_tree_unlock();
     if (!m) {
         return -ENOMEM;
@@ -12094,11 +12229,13 @@ static int bind_source(const struct vfs_ref *sref, char *full, char *inner, cons
 }
 
 /** Make `m`, placed already, a bind showing the file system of `from` from
- * its node `root`, held for it, at `inner` within that file system, in the
+ * its node `root`, held for it, at `inner` within that file system, by the
+ * entry `top`, NULL but for a file, to which it takes a reference, in the
  * peer group of `from` and receiving from where it does. The bind is a
  * reference on the base, so the file system it shows lives while it does. 0,
  * or -ENOMEM with nothing made. */
-static int bind_fill(struct vfs_mount *m, struct vfs_mount *from, void *root, const char *inner)
+static int bind_fill(struct vfs_mount *m, struct vfs_mount *from, void *root, const char *inner,
+                     struct vfs_name *top)
 {
     struct vfs_mount *base = mount_base(from);
 
@@ -12110,6 +12247,7 @@ static int bind_fill(struct vfs_mount *m, struct vfs_mount *from, void *root, co
     m->dev = base->dev;
     m->priv = base->priv;
     m->root = root;
+    m->top = vfs_name_ref(top);
     m->bind_of = base;
     m->group = from->group;
     m->master = from->master;
@@ -12117,30 +12255,34 @@ static int bind_fill(struct vfs_mount *m, struct vfs_mount *from, void *root, co
     return 0;
 }
 
-void vfs_mount_put_on(struct vfs_mount *m, struct vfs_mount *parent, void *covered,
-                      struct vfs_ref *was)
+void vfs_mount_put_on(struct vfs_mount *m, const struct vfs_spot *to, struct vfs_spot *was)
 {
-    was->mnt = m->on_parent ? m->parent : NULL;
-    was->node = m->covered;
-    if (covered) {
-        node_hold(parent, covered);
+    struct vfs_mount *parent = to->at.mnt;
+    struct vfs_name *on = vfs_name_ref(to->on);
+
+    was->at.mnt = m->on_parent ? m->parent : NULL;
+    was->at.node = m->covered;
+    was->on = m->on;
+    if (to->at.node) {
+        node_hold(parent, to->at.node);
     }
     if (parent) {
         vfs_mount_get(parent);
     }
     vfs_seq_begin();
-    mount_attach(m, parent, covered);
+    mount_attach(m, parent, to->at.node, on);
     vfs_seq_end();
     m->on_parent = parent != NULL;
 }
 
-void vfs_place_put(struct vfs_ref *was)
+void vfs_place_put(struct vfs_spot *was)
 {
-    if (was->mnt) {
-        if (was->node) {
-            node_put(was->mnt, was->node);
+    if (was->at.mnt) {
+        vfs_name_put(was->on);
+        if (was->at.node) {
+            node_put(was->at.mnt, was->at.node);
         }
-        vfs_mount_put(was->mnt);
+        vfs_mount_put(was->at.mnt);
     }
 }
 
@@ -12149,9 +12291,10 @@ void vfs_place_put(struct vfs_ref *was)
  * or the one attached whose place this copy takes on another mount, so no
  * `rmdir` removes it.
  */
-struct vfs_mount *vfs_mount_clone(struct vfs_mount *c, struct vfs_mount *parent, void *covered,
-                                  const char *path, uint32_t id)
+struct vfs_mount *vfs_mount_clone(struct vfs_mount *c, const struct vfs_spot *to, const char *path,
+                                  uint32_t id)
 {
+    struct vfs_mount *parent = to->at.mnt;
     int i = path ? mount_new_slot() : -1;
     struct vfs_mount *m = i < 0 ? NULL : mounts[i];
 
@@ -12162,14 +12305,14 @@ struct vfs_mount *vfs_mount_clone(struct vfs_mount *c, struct vfs_mount *parent,
     m->covered_path = path;
     m->source = vfs_text_copy(mount_base(c)->source);
     if (!m->source || vfs_mount_view_add(m, id) != 0 ||
-        bind_fill(m, c, c->root, c->bind_of ? c->bind_root : "/") != 0) {
+        bind_fill(m, c, c->root, c->bind_of ? c->bind_root : "/", c->top) != 0) {
         mount_release(m);
         return NULL;
     }
     m->type = c->type;
     m->flags = vfs_mount_flags(c);
     m->state = VFS_MOUNTING;
-    mount_attach(m, parent, covered);
+    mount_attach(m, parent, to->at.node, vfs_name_ref(to->on));
     mount_lock_init(m);
     m->claim = -1;
     m->seq = ++mount_seq;
@@ -12180,8 +12323,8 @@ struct vfs_mount *vfs_mount_clone(struct vfs_mount *c, struct vfs_mount *parent,
         vfs_mount_get(parent);
         m->on_parent = 1;
     }
-    if (covered) {
-        node_hold(parent, covered);
+    if (to->at.node) {
+        node_hold(parent, to->at.node);
     }
     node_hold(c, c->root);
     return m;
@@ -12258,36 +12401,36 @@ static int bind_allowed(const struct vfs_ref *sref, const char *full, int rec)
            (rec || !hides_locked(sref->mnt, full));
 }
 
-/** Make a bind of `sref`, the place `bp->inner` of its file system, over the
- * node `covered` of `parent` at the place `canon`: 0 with the record in
- * `*made`, which has the source's node for its root, or -ENOMEM. */
-static int bind_record(const struct vfs_ref *sref, const struct bind_paths *bp,
-                       struct vfs_mount *parent, void *covered, const char *canon,
+/* A bind asked for, from its operands' walks to its place in the tree. */
+struct bind_ask {
+    struct vfs_ref *sref, *tref; /* what the walks hold */
+    int rec;                     /* the mounts below the source too */
+    struct bind_source *src;
+    struct vfs_name *on; /* the target's entry, for a file */
+    struct bind_paths *bp;
+    int nameless;
+};
+
+/** Make the bind `ask`, of the place `bp->inner` of its source's file system,
+ * on `to` at the place `canon`: 0 with the record in `*made`, which has the
+ * source's node for its root, or -ENOMEM. */
+static int bind_record(const struct bind_ask *ask, const struct vfs_spot *to, const char *canon,
                        struct vfs_mount **made)
 {
-    struct vfs_mount *m =
-        mount_place(parent, covered, sref->mnt->type, canon, vfs_mount_base(sref->mnt)->source,
-                    vfs_mount_flags(sref->mnt));
+    const struct vfs_ref *sref = ask->sref;
+    struct vfs_mount *m = mount_place(to, sref->mnt->type, canon, vfs_mount_base(sref->mnt)->source,
+                                      vfs_mount_flags(sref->mnt));
 
     if (!m) {
         return -ENOMEM;
     }
-    if (bind_fill(m, sref->mnt, sref->node, bp->inner) != 0) {
+    if (bind_fill(m, sref->mnt, sref->node, ask->bp->inner, ask->src->end.name) != 0) {
         mount_unplace(m);
         return -ENOMEM;
     }
     *made = m;
     return 0;
 }
-
-/* A bind asked for, from its operands' walks to its place in the tree. */
-struct bind_ask {
-    struct vfs_ref *sref, *tref; /* what the walks hold */
-    int rec;                     /* the mounts below the source too */
-    struct bind_source *src;
-    struct bind_paths *bp;
-    int nameless;
-};
 
 /** Place the bind `ask` at its target, whose lock the caller holds with the
  * answer `gone` of `vfs_cover_lock`: 0 with the record in `*made`, which covers
@@ -12298,8 +12441,10 @@ static int bind_place(const struct bind_ask *ask, int gone, struct vfs_mount **m
 {
     const struct vfs_ref *tref = ask->tref;
     struct bind_paths *bp = ask->bp;
+    struct vfs_spot to;
     int rc;
 
+    spot_at(&to, tref, ask->nameless, ask->on);
     if (!(ask->nameless ? vfs_stamp_still(&ask->src->stamp)
                         : place_still(&ask->src->stamp, ask->sref->mnt, bp->full) &&
                               place_still(&ask->src->stamp, tref->mnt, bp->canon))) {
@@ -12313,13 +12458,20 @@ static int bind_place(const struct bind_ask *ask, int gone, struct vfs_mount **m
         rc = -EINVAL;
     }
     if (rc == 0) {
-        rc = covered_already(tref, ask->nameless, bp->canon, &ask->src->stamp, &bp->making);
+        rc = covered_already(&to, bp->canon, &ask->src->stamp, &bp->making);
     }
-    if (rc != 0) {
-        return rc;
-    }
-    return bind_record(ask->sref, bp, tref->mnt, ask->nameless ? NULL : tref->node, bp->canon,
-                       made);
+    return rc != 0 ? rc : bind_record(ask, &to, bp->canon, made);
+}
+
+/** `vfs_cover_lock` of `tref`, which was reached by the entry `on` when that is
+ * not NULL: -ENOENT too for a file whose name `on` was removed before the lock
+ * was had, though it has another, as Linux's `d_set_mounted` refuses an
+ * unhashed dentry (fs/dcache.c). */
+static int entry_cover_lock(const struct vfs_ref *tref, const struct vfs_name *on)
+{
+    int rc = vfs_cover_lock(tref);
+
+    return rc == 0 && on && vfs_name_deleted(on) ? -ENOENT : rc;
 }
 
 /** Give the bind `m`, a record of `ask`, the mounts below its source with
@@ -12373,18 +12525,19 @@ static int bind_change(const struct bind_ask *ask, int gone, int two, struct vfs
  * Place a bind of the place `sref` holds over the one `tref` holds, both
  * walks' references taken over: the mounts below the source too with `rec`
  * (`vfs_tree_bind`), and the whole at the same place wherever the target's
- * mounts are passed on. `src` has the source's real path and the stamp of the
- * source's walk, checked once the target's cover lock is held
- * (`vfs_stamp_still`). Once the bind is placed, the walks' counts of operations
- * in progress are given back; the hold on the covered node stays with the slot,
- * or is put back for a nameless bind, which covers no node (`target_check`),
- * and the hold on the source's node stays with the bind, as its root. On an
- * error both references are released, unless the bind was placed. 0, 1 when
- * what a path names changed since the walks, with everything given back for the
- * call to walk again, or the errors `vfs_do_bind` lists.
+ * mounts are passed on. `to` is what the target's walk gave. `src` has the
+ * source's real path and the stamp of the source's walk, checked once the
+ * target's cover lock is held (`vfs_stamp_still`). Once the bind is placed, the
+ * walks' counts of operations in progress are given back; the hold on the
+ * covered node stays with the slot, or is put back for a nameless bind, which
+ * covers no node (`target_check`), and the hold on the source's node stays with
+ * the bind, as its root. On an error both references are released, unless the
+ * bind was placed. 0, 1 when what a path names changed since the walks, with
+ * everything given back for the call to walk again, or the errors `vfs_do_bind`
+ * lists.
  */
 static int bind_refs(struct vfs_ref *sref, struct vfs_ref *tref, int rec, struct bind_source *src,
-                     const char *treal, struct bind_paths *bp)
+                     const struct bind_end *to, struct bind_paths *bp)
 {
     struct vfs_mount *m = NULL;
     struct bind_ask ask;
@@ -12395,11 +12548,12 @@ static int bind_refs(struct vfs_ref *sref, struct vfs_ref *tref, int rec, struct
     ask.tref = tref;
     ask.rec = rec;
     ask.src = src;
+    ask.on = to->name;
     ask.bp = bp;
     ask.nameless = 0;
-    rc = bind_source(sref, bp->full, bp->inner, src->real, &dir);
+    rc = bind_source(sref, bp->full, bp->inner, src->end.real, &dir);
     if (rc == 0) {
-        rc = target_check(tref, bp->canon, dir, treal, &ask.nameless);
+        rc = target_check(tref, bp->canon, dir, to->real, &ask.nameless);
     } else {
         vfs_ref_release(tref);
     }
@@ -12408,7 +12562,7 @@ static int bind_refs(struct vfs_ref *sref, struct vfs_ref *tref, int rec, struct
         return rc;
     }
     walk_gate(WALK_GATE_HANDOFF);
-    gone = vfs_cover_lock(tref);
+    gone = entry_cover_lock(tref, to->name);
     two = bind_in_two();
     rc = bind_change(&ask, gone, two, &m);
     vfs_node_unlock(tref);
@@ -12493,29 +12647,55 @@ static int table_path(char *path)
     return rc;
 }
 
+/** Put in `end->name` the entry by which the walk that gave `end` the rest came
+ * to `ref`, a file: that of the mount whose root it is; or a record made of the
+ * walk's own, `entry`, or of the one a descriptor is open on. NULL for a
+ * directory, and on a type without `link`, whose files have one name. 0, or
+ * -ENOMEM. */
+static int bind_end_name(struct bind_end *end, const struct vfs_ref *ref,
+                         const struct vfs_name *entry)
+{
+    if (ref->node == ref->mnt->root) {
+        end->name = vfs_name_ref(ref->mnt->top);
+        return 0;
+    }
+    entry = end->kept ? fd_kept_name(end->kept) : entry;
+    return entry && ref->mnt->type->ops->link ? vfs_name_for_mount(entry, &end->name) : 0;
+}
+
 /**
- * Resolve and hold a bind operand, with its path from the mount table.
+ * Resolve and hold a bind operand, with its path from the mount table and the
+ * rest of `end`, which the caller drops after an error too (`bind_end_drop`).
  * A final proc descriptor link gives the held object (`procfs_fd_ref`), and
  * for the source, which VFS_WALK_SOURCE in `flags` says, a final
  * /proc/PID/ns/KIND link the namespace's own file (`nsfs_source`). 0 with `ref`
  * to release or to give to a bind (`bind_refs`), or an error with nothing held.
  */
-static int bind_resolve(const struct vfs_place *at, int flags, struct vfs_ref *ref, char *real,
-                        struct fd_kept **kept)
+static int bind_resolve(const struct vfs_place *at, int flags, struct vfs_ref *ref,
+                        struct bind_end *end)
 {
     struct walk_record record;
+    struct vfs_name *entry = NULL;
     struct fd_walk fw;
     int link, rc;
 
-    record.real = real;
-    record.entry = NULL;
+    record.real = end->real;
+    record.entry = &entry;
     record.scope = NULL;
     record.dir = NULL;
-    fw.path = real;
+    fw.path = end->real;
+    fw.kept = NULL;
     link = place_walk(at, VFS_WALK_MOUNT | flags, ref, &record, &fw);
-    *kept = fw.kept;
+    end->kept = fw.kept;
+    end->name = NULL;
     if (link < 0) {
         return link;
+    }
+    rc = bind_end_name(end, ref, entry);
+    vfs_name_put(entry);
+    if (rc != 0) {
+        vfs_ref_release(ref);
+        return rc;
     }
     if (link) {
         return 0;
@@ -12526,7 +12706,7 @@ static int bind_resolve(const struct vfs_place *at, int flags, struct vfs_ref *r
             return rc;
         }
     }
-    rc = table_path(real);
+    rc = table_path(end->real);
     if (rc != 0) {
         vfs_ref_release(ref);
     }
@@ -12548,9 +12728,10 @@ static int tree_open_held(struct vfs_ref *sref, struct bind_source *src, int rec
     ask.tref = NULL;
     ask.rec = rec;
     ask.src = src;
+    ask.on = NULL;
     ask.bp = bp;
     ask.nameless = 1;
-    rc = bind_source(sref, bp->full, bp->inner, src->real, &dir);
+    rc = bind_source(sref, bp->full, bp->inner, src->end.real, &dir);
     if (rc != 0) {
         vfs_ref_release(sref);
         return rc;
@@ -12562,7 +12743,7 @@ static int tree_open_held(struct vfs_ref *sref, struct bind_source *src, int rec
     } else if (!bind_allowed(sref, bp->full, rec)) {
         rc = -EINVAL;
     } else {
-        rc = bind_record(sref, bp, NULL, NULL, "/", &m);
+        rc = bind_record(&ask, &nowhere, "/", &m);
     }
     if (rc == 0 && (rc = vfs_mount_view_move(m, id)) != 0) {
         vfs_mount_put(m->bind_of);
@@ -12597,21 +12778,20 @@ int vfs_tree_open(const struct vfs_place *source, int rec, struct mntns *ns,
 {
     struct bind_paths *bp = kmalloc(sizeof(*bp));
     char *real = kmalloc(VFS_PATH_MAX);
-    struct fd_kept *kept;
     struct bind_source src;
     struct vfs_ref sref;
     int rc, lost = 0;
 
-    src.real = real;
+    k_memset(&src, 0, sizeof(src));
+    src.end.real = real;
     do {
-        kept = NULL;
-        rc = bp && real ? bind_resolve(source, VFS_WALK_SOURCE, &sref, real, &kept) : -ENOMEM;
+        rc = bp && real ? bind_resolve(source, VFS_WALK_SOURCE, &sref, &src.end) : -ENOMEM;
         if (rc == 0) {
             vfs_stamp_get(&src.stamp);
             vfs_rename_settle(sref.mnt);
             rc = tree_open_held(&sref, &src, rec, ns->id, bp, made);
         }
-        fd_unkeep(kept);
+        bind_end_drop(&src.end);
         if (rc == 1) {
             walk_lost(&lost);
         }
@@ -12625,41 +12805,41 @@ int vfs_do_bind(const char *source, const char *target, int rec)
 {
     struct vfs_place from = place_of(source), to = place_of(target);
     struct vfs_ref sref, tref;
-    struct fd_kept *skept = NULL, *tkept = NULL;
     struct bind_source src;
+    struct bind_end tend;
     struct bind_paths *bp = kmalloc(sizeof(*bp));
     char *sreal = kmalloc(VFS_PATH_MAX), *treal = kmalloc(VFS_PATH_MAX);
     int dir, rc, lost = 0;
 
-    src.real = sreal;
+    k_memset(&src, 0, sizeof(src));
+    k_memset(&tend, 0, sizeof(tend));
+    src.end.real = sreal;
+    tend.real = treal;
     if (bp) {
         bp->making = 0;
     }
 again:
     vfs_stamp_init(&src.stamp, 0, 0);
-    rc =
-        bp && sreal && treal ? bind_resolve(&from, VFS_WALK_SOURCE, &sref, sreal, &skept) : -ENOMEM;
+    rc = bp && sreal && treal ? bind_resolve(&from, VFS_WALK_SOURCE, &sref, &src.end) : -ENOMEM;
     if (rc == 0) {
         vfs_stamp_get(&src.stamp);
         vfs_rename_settle(sref.mnt);
         rc = bind_source(&sref, bp->full, bp->inner, sreal, &dir);
         if (rc == 0) {
-            rc = bind_resolve(&to, VFS_WALK_COVER, &tref, treal, &tkept);
+            rc = bind_resolve(&to, VFS_WALK_COVER, &tref, &tend);
         }
         if (rc != 0) {
             vfs_ref_release(&sref);
         } else {
-            rc = bind_refs(&sref, &tref, rec, &src, treal, bp);
+            rc = bind_refs(&sref, &tref, rec, &src, &tend, bp);
         }
     }
-    fd_unkeep(tkept);
-    fd_unkeep(skept);
+    bind_end_drop(&tend);
+    bind_end_drop(&src.end);
     if (rc == -EINVAL && bp && lost < WALK_TRIES && !vfs_stamp_holds(&src.stamp)) {
         rc = 1; /* perhaps for a path that a move has made old */
     }
     if (rc == 1) {
-        tkept = NULL;
-        skept = NULL;
         rc = walk_again(&bp->making, &lost);
         if (rc == 1) {
             goto again;
@@ -12686,16 +12866,16 @@ static int move_check(const struct vfs_mount *m, const struct vfs_mount *parent)
     return vfs_mount_within(parent, m) ? -ELOOP : 0;
 }
 
-/** Move the mount whose root `sref` holds to the place `tref` holds, the
- * reference of `tref` taken over and `sref` left to the caller. `st` is the
- * stamp of the first walk. 0, 1 as `bind_refs` gives it, with `*making` as
- * `covered_already` sets it, or an errno. */
-static int move_refs(const struct vfs_ref *sref, struct vfs_ref *tref, const char *treal,
+/** Move the mount whose root `sref` holds to the place `tref` holds, whose walk
+ * gave `end` too, the reference of `tref` taken over and `sref` left to the
+ * caller. `st` is the stamp of the first walk. 0, 1 as `bind_refs` gives it,
+ * with `*making` as `covered_already` sets it, or an errno. */
+static int move_refs(const struct vfs_ref *sref, struct vfs_ref *tref, const struct bind_end *end,
                      const struct vfs_stamp *st, char *canon, uint32_t *making)
 {
     struct vfs_stat dir;
     const char *was = NULL;
-    struct vfs_ref old;
+    struct vfs_spot to, old;
     int nameless, gone, rc;
 
     rc = sref->node != sref->mnt->root ? -EINVAL : vfs_getattr(sref->mnt, sref->node, &dir);
@@ -12703,12 +12883,13 @@ static int move_refs(const struct vfs_ref *sref, struct vfs_ref *tref, const cha
         vfs_ref_release(tref);
         return rc;
     }
-    rc = target_check(tref, canon, VFS_IS_DIR(dir.mode), treal, &nameless);
+    rc = target_check(tref, canon, VFS_IS_DIR(dir.mode), end->real, &nameless);
     if (rc != 0) {
         return rc == -ENOTDIR ? -EINVAL : rc;
     }
     walk_gate(WALK_GATE_HANDOFF);
-    gone = vfs_cover_lock(tref);
+    spot_at(&to, tref, nameless, end->name);
+    gone = entry_cover_lock(tref, end->name);
     vfs_tree_lock();
     if (!(nameless ? vfs_stamp_still(st) : place_still(st, tref->mnt, canon))) {
         rc = 1;
@@ -12718,10 +12899,10 @@ static int move_refs(const struct vfs_ref *sref, struct vfs_ref *tref, const cha
                                            : move_check(sref->mnt, tref->mnt);
     }
     if (rc == 0) {
-        rc = covered_already(tref, nameless, canon, st, making);
+        rc = covered_already(&to, canon, st, making);
     }
     if (rc == 0) {
-        rc = vfs_tree_move(sref->mnt, tref->mnt, nameless ? NULL : tref->node, canon, &old, &was);
+        rc = vfs_tree_move(sref->mnt, &to, canon, &old, &was);
     }
     vfs_tree_unlock();
     vfs_node_unlock(tref);
@@ -12736,7 +12917,8 @@ static int move_refs(const struct vfs_ref *sref, struct vfs_ref *tref, const cha
 int vfs_do_move(const struct vfs_place *source, const struct vfs_place *target)
 {
     struct vfs_ref sref, tref;
-    struct fd_kept *skept = NULL, *tkept = NULL;
+    struct fd_kept *skept = NULL;
+    struct bind_end tend;
     struct vfs_stamp st;
     char *pages = kmalloc(VFS_PATH_MAX + VFS_COVERED_PATH_MAX);
     uint32_t making = 0;
@@ -12745,13 +12927,15 @@ int vfs_do_move(const struct vfs_place *source, const struct vfs_place *target)
     if (!pages) {
         return -ENOMEM;
     }
+    k_memset(&tend, 0, sizeof(tend));
+    tend.real = pages;
     do {
         rc = vfs_place_resolve(source, VFS_WALK_MOUNT | VFS_WALK_TREE, &sref, &skept);
         if (rc >= 0) {
             vfs_stamp_get(&st);
-            rc = bind_resolve(target, VFS_WALK_COVER, &tref, pages, &tkept);
+            rc = bind_resolve(target, VFS_WALK_COVER, &tref, &tend);
             if (rc == 0) {
-                rc = move_refs(&sref, &tref, pages, &st, pages + VFS_PATH_MAX, &making);
+                rc = move_refs(&sref, &tref, &tend, &st, pages + VFS_PATH_MAX, &making);
             }
             if (rc == 0 && !sref.mnt->bind_of) {
                 klog(KLOG_INFO, "vfs", "moved: %s",
@@ -12759,9 +12943,8 @@ int vfs_do_move(const struct vfs_place *source, const struct vfs_place *target)
             }
             vfs_ref_release(&sref);
         }
-        fd_unkeep(tkept);
+        bind_end_drop(&tend);
         fd_unkeep(skept);
-        tkept = NULL;
         skept = NULL;
     } while (rc == 1 && (rc = walk_again(&making, &lost)) == 1);
     kfree(pages);
@@ -13471,11 +13654,12 @@ static int detach_locked(struct vfs_mount *m, int how, uint32_t *nr, struct vfs_
 
 /**
  * Take from every view the mounts that cover `node`, a node of the file system
- * `base` is the base of, with the mounts below them. They end as after a lazy
- * unmount, each once nothing is open on it, and one below another stays on it
- * (`vfs_umount_take`). The caller holds no lock. May sleep.
+ * `base` is the base of, by an entry that was removed, or by no known one
+ * unless the node is still `named`, with the mounts below them. They end as
+ * after a lazy unmount, each once nothing is open on it, and one below another
+ * stays on it (`vfs_umount_take`). The caller holds no lock. May sleep.
  */
-static void covered_detach(const struct vfs_mount *base, const void *node)
+static void covered_detach(const struct vfs_mount *base, const void *node, int named)
 {
     struct vfs_mount *off = NULL;
     int i, j, any = 0;
@@ -13484,7 +13668,8 @@ static void covered_detach(const struct vfs_mount *base, const void *node)
     for (i = 0; i < mount_slots; i++) {
         const struct vfs_mount *c = mounts[i];
 
-        if (!c || c->state != VFS_ACTIVE || vfs_mount_unseen(c) || !mount_on_node(c, base, node)) {
+        if (!c || c->state != VFS_ACTIVE || vfs_mount_unseen(c) || !mount_on_node(c, base, node) ||
+            (c->on ? !vfs_name_deleted(c->on) : named)) {
             continue;
         }
         klog(KLOG_INFO, "vfs", "detached: %s", log_name(c));
@@ -13524,8 +13709,8 @@ void vfs_covered_gone(struct vfs_mount *mnt, void *held, int gone)
     if (!held) {
         return;
     }
-    if (gone && covers_some(covers_node, held) && !names_left(mnt, held)) {
-        covered_detach(mount_base(mnt), held);
+    if (gone && covers_some(covers_node, held)) {
+        covered_detach(mount_base(mnt), held, names_left(mnt, held));
     }
     node_put(mnt, held);
 }
@@ -13753,6 +13938,7 @@ struct pivot_work {
 static int pivot_walk(struct pivot_work *w, const char *new_root, const char *put_old)
 {
     struct vfs_place at = place_of(put_old);
+    struct bind_end end;
     struct vfs_stat st;
     struct vfs_ref ref;
     uint64_t seq;
@@ -13773,7 +13959,10 @@ static int pivot_walk(struct pivot_work *w, const char *new_root, const char *pu
     if (!VFS_IS_DIR(st.mode)) {
         return -ENOTDIR;
     }
-    rc = bind_resolve(&at, VFS_WALK_COVER, &ref, w->real, &w->kept[1]);
+    end.real = w->real;
+    rc = bind_resolve(&at, VFS_WALK_COVER, &ref, &end);
+    w->kept[1] = end.kept;
+    vfs_name_put(end.name); /* of a file, which `target_check` refuses */
     if (rc == 0) {
         rc = target_check(&ref, w->canon, 1, w->real, &w->nameless);
     }
@@ -13850,11 +14039,13 @@ static void root_pass(struct vfs_mount *to, struct vfs_mount *was)
  * root was read: 0 with the change left open in the walk sequence and what the
  * two mounts held of their old places in `was`; 1 when something has, or for a
  * mount being made at the place (`covered_already`); or an errno. */
-static int pivot_change(struct pivot_work *w, struct vfs_ref was[2])
+static int pivot_change(struct pivot_work *w, struct vfs_spot was[2])
 {
     struct vfs_mount *to = w->moved.to.mnt, *old = w->moved.old.mnt;
     int gone = vfs_cover_lock(&w->at), rc = 1;
+    struct vfs_spot at;
 
+    spot_at(&at, &w->at, w->nameless, NULL);
     vfs_tree_lock();
     if (vfs_stamp_begin(&w->since)) {
         w->moved.machine = old == root_record;
@@ -13862,7 +14053,7 @@ static int pivot_change(struct pivot_work *w, struct vfs_ref was[2])
         w->moved.old_was = vfs_text_copy(old->covered_path);
         rc = gone && !w->nameless ? gone : pivot_check(w);
         if (rc == 0) {
-            rc = covered_already(&w->at, w->nameless, w->canon, &w->since, &w->making);
+            rc = covered_already(&at, w->canon, &w->since, &w->making);
         }
         if (rc == 0 && (!w->moved.to_was || !w->moved.old_was)) {
             rc = -ENOMEM;
@@ -13889,7 +14080,7 @@ static int pivot_change(struct pivot_work *w, struct vfs_ref was[2])
 /** `vfs_do_pivot` with its scratch in `w`, zeroed but for the path pages. */
 static int pivot_run(struct pivot_work *w, const char *new_root, const char *put_old)
 {
-    struct vfs_ref was[2];
+    struct vfs_spot was[2];
     int rc, lost = 0;
 
     do {
@@ -13943,8 +14134,15 @@ int vfs_do_pivot(const char *new_root, const char *put_old)
  */
 static void unmount_bind(struct vfs_mount *m)
 {
+    struct vfs_name *top = m->top;
     uint32_t opens, releases;
 
+    if (top) {
+        vfs_tree_lock(); /* under which others look at it */
+        m->top = NULL;
+        vfs_tree_unlock();
+        vfs_name_put(top);
+    }
     node_put(m, m->root);
     opens = lines_sum(m, offsetof(struct vfs_visits, opens));
     releases = lines_sum(m, offsetof(struct vfs_visits, releases));
