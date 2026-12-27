@@ -46,9 +46,10 @@ it returns
 .Er EEXIST ,
 as the root does.
 These come before the refusals of a read-only mount, of
-.Pa /dev
+.Pa /dev ,
+.Pa /proc
 and
-.Pa /proc ,
+.Pa /sys ,
 and of a file system without symbolic links.
 .Pp
 ext2 and tmpfs, whose mounts include
@@ -56,13 +57,21 @@ ext2 and tmpfs, whose mounts include
 support creation of symbolic links.
 The parent directory must permit writing, and path resolution requires
 search permission on ancestor directories.
-A read-only mount or synthetic namespace returns
-.Er EROFS ,
-except the directories of
+A read-only mount returns
+.Er EROFS .
+The directories of
 .Pa /dev
 that
 .Xr mkdir 2
-names, which take a link under the write permission of the parent.
+names take a link under the write permission of the parent.
+A new name in
+.Pa /proc
+returns
+.Er ENOENT
+and one in
+.Pa /sys
+.Er EPERM ,
+as on Linux.
 Writable KRFFS, FAT32, and exFAT mounts return
 .Er EPERM
 because they have no symbolic-link creation operation.
@@ -257,8 +266,10 @@ A copied or reconstructed path, component, target, or link expansion
 exceeds its buffer.
 .It Bq Er ENOENT
 A pathname or creation target is empty, a required component is absent,
-the new link's name has a slash after it and nothing has that name, or
-the process or descriptor referred to by a proc link no longer exists.
+the new link's name has a slash after it and nothing has that name, the
+new name is in
+.Pa /proc ,
+or the process or descriptor referred to by a proc link no longer exists.
 .It Bq Er ENOMEM
 A required file-system node or the text buffer of a proc link cannot be
 allocated.
@@ -273,9 +284,11 @@ or
 .Pa \&..
 reaches something else.
 .It Bq Er EPERM
-The writable file system does not support symbolic-link creation.
+The writable file system does not support symbolic-link creation,
+.Pa /sys
+among them.
 .It Bq Er EROFS
-Creation was requested on a read-only mount or in a synthetic namespace.
+Creation was requested on a read-only mount.
 .El
 .Sh SEE ALSO
 .Xr link 2 ,

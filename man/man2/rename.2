@@ -168,24 +168,13 @@ A directory and a nondirectory cannot replace each other.
 FAT32 and exFAT find a name whatever the case of its letters, and a name that
 is replaced keeps the spelling it has, as on Linux's vfat.
 .Pp
-The root itself,
-.Pa / ,
-as either path is refused with
-.Er EBUSY ,
-and as the new path under
-.Dv RENAME_NOREPLACE
-with
-.Er EEXIST ,
-as on Linux, though before either path is walked, where Linux walks
-both first.
 A path whose last component is
 .Pa \&.
 or
 .Pa \&.. ,
-.Pa /.\&
-and
-.Pa /..\&
-among them, returns
+or that names the root,
+.Pa / ,
+returns
 .Er EBUSY
 once both paths are walked and found on one mount, and a
 .Fa newpath
@@ -193,12 +182,11 @@ so named returns
 .Er EEXIST
 under
 .Dv RENAME_NOREPLACE ,
-as on Linux: before the parent write checks, and before the
-.Er EROFS
-of
-.Pa /dev
+as on Linux: before the parent write checks, and before the refusals of
+.Pa /dev ,
+.Pa /proc
 and
-.Pa /proc .
+.Pa /sys .
 A slash after either final name requires the source to be a directory:
 anything else, a symbolic link to a directory among them, returns
 .Er ENOTDIR ,
@@ -218,16 +206,27 @@ that exists, a mount point among them, returns
 first, whether or not
 .Fa oldpath
 is a mount point, as on Linux.
-The synthetic
-.Pa /dev
-and
+Nothing in
 .Pa /proc
-namespaces are read-only: a rename in either returns
+or
+.Pa /sys
+can be renamed: a name that exists returns
+.Er EPERM ,
+or
+.Er EACCES
+where the caller may not write the directory, and in
+.Pa /proc
+a
+.Fa newpath
+that does not exist returns
+.Er ENOENT ,
+as on Linux.
+In
+.Pa /dev
+a rename returns
 .Er EROFS
 after the parent write checks, except a rename of a directory or link made
-under
-.Pa /dev
-to a name that no device has, within the directories that
+there to a name that no device has, within the directories that
 .Xr mkdir 2
 names.
 A file that backs an attached loop device may be renamed and may be
@@ -283,14 +282,15 @@ A relative path's directory descriptor is not open.
 .Dv RENAME_NOREPLACE
 was given and
 .Fa newpath
-exists, is the root, or has
+exists, or is the root or has
 .Pa \&.
 or
 .Pa \&..
-as its last component.
+as its last component on the mount of
+.Fa oldpath .
 .It Er EBUSY
 A path entered a mount being mounted or unmounted, either entry is a
-mount point, either path is the root or has
+mount point, or either path, both being on one mount, is the root or has
 .Pa \&.
 or
 .Pa \&..
@@ -357,14 +357,20 @@ slash follows either final name and the source is not a directory.
 .It Er ENOTEMPTY
 A directory destination is not empty on ext2, FAT32, or exFAT.
 .It Er EPERM
-The source is a directory on KRFFS, a sticky-directory
+The source is a directory on KRFFS, the names are in
+.Pa /proc
+or
+.Pa /sys ,
+a sticky-directory
 rule forbids removal or replacement, or an immutable or append-only flag
 forbids it: on the old directory, on the name moved, on a file the new
 name replaces, immutable on the new directory, or append-only on it when
 the new name replaces a file.
 .It Er EROFS
 The mount is read-only, the file system has no rename operation,
-either parent is synthetic, or an exFAT directory involved in the
+the rename is of a device's name in
+.Pa /dev ,
+or an exFAT directory involved in the
 rename cannot be modified.
 .It Er EXDEV
 The parent directories are on different mounts.

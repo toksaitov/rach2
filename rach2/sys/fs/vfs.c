@@ -2795,8 +2795,8 @@ static int walk_sys_link_kept(const struct vpath *vp, int rc, int flags, const c
  * type's `lookup_rest` gave with `rc`, whose /proc meaning is `vp`, before
  * the leaf of a parent walk (`parent`): WALK_REST_OBJECT to the object of a
  * /proc link, WALK_REST_THROUGH or WALK_REST_LINK through a link it
- * follows, a link of /sys the type handed over among them, or 0 when it
- * stays at the node.
+ * follows, a link of /sys the type handed over and /proc/self before a leaf
+ * among them, or 0 when it stays at the node.
  */
 static int walk_rest_kind(const struct vpath *vp, int rc, struct vfs_mount *mnt, void *found,
                           int parent, int flags)
@@ -2807,7 +2807,7 @@ static int walk_rest_kind(const struct vpath *vp, int rc, struct vfs_mount *mnt,
     if (walk_rest_through(rc, mnt, found) || (rc == VFS_LINK && vp->kind == VNODE_SYS_LINK)) {
         return WALK_REST_THROUGH;
     }
-    if (!parent && !(flags & VFS_WALK_NOFOLLOW) && walk_is_link(mnt, found)) {
+    if ((parent || !(flags & VFS_WALK_NOFOLLOW)) && walk_is_link(mnt, found)) {
         return WALK_REST_LINK;
     }
     return 0;

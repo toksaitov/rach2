@@ -118,15 +118,22 @@ FAT32 and exFAT have no such nodes and refuse every kind but a regular
 file with
 .Er EPERM .
 Nothing is made under
-.Pa /dev
+.Pa /dev ,
+.Pa /proc
 or
-.Pa /proc ,
-which answer
-.Er EROFS
-after the answers above for a path that names a directory by its end,
-and after
+.Pa /sys .
+After the answers above for a path that names a directory by its end, and
+after
 .Er EEXIST
-for a name that exists there, as on Linux.
+for a name that exists there, as on Linux,
+.Pa /dev
+answers
+.Er EROFS ,
+.Pa /proc
+.Er ENOENT
+and
+.Pa /sys
+.Er EPERM .
 .Pp
 The i386 system call numbers are 14 for
 .Fn mknod
@@ -209,12 +216,11 @@ has the type bits of a directory, a device node other than the character
 device 0:0 was asked for by a caller whose effective user ID is not 0 or
 was refused by the device policy, or the file system cannot
 keep the kind: a device node on KRFFS, any kind but a regular file on
-FAT32 and exFAT.
+FAT32 and exFAT, and any kind in
+.Pa /sys .
 .It Bq Er EROFS
 The mount is read-only, or the parent is under
-.Pa /dev
-or
-.Pa /proc .
+.Pa /dev .
 .El
 .Sh SEE ALSO
 .Xr bind 2 ,

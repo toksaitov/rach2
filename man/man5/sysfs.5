@@ -10,8 +10,9 @@ The kernel mounts a synthetic file system at
 as Linux systems mount sysfs there, and
 .Xr mount 2
 mounts it elsewhere.
-Nothing in it can be made or removed, and through a read-only mount an
-attribute cannot be written,
+Nothing in it can be made or removed,
+.Er EPERM ,
+and through a read-only mount an attribute cannot be written,
 .Er EROFS .
 It has the parts of Linux's tree that
 BusyBox's

@@ -143,8 +143,21 @@ Neither call changes
 .Pa /proc ,
 .Pa /sys ,
 or the devices of
-.Pa /dev ,
-which return
+.Pa /dev .
+As on Linux, a directory cannot be made in
+.Pa /proc ,
+which has no such name,
+.Er ENOENT ,
+nor in
+.Pa /sys ,
+.Er EPERM ,
+and removing one of either returns
+.Er EPERM ,
+or
+.Er EACCES
+where the caller may not write its parent;
+.Pa /dev
+returns
 .Er EROFS .
 .Pa /dev ,
 .Pa /dev/input ,
@@ -282,11 +295,15 @@ The directory is not empty, or the last component of the path given to
 is
 .Pa \&.. .
 .It Bq Er EPERM
-The sticky-directory rule forbids removal, or the directory or the entry
-to be removed is immutable or append-only.
+The sticky-directory rule forbids removal, the directory or the entry
+to be removed is immutable or append-only, or it is in
+.Pa /proc
+or
+.Pa /sys .
 .It Bq Er EROFS
-The operation requires a change to a read-only mount or synthetic
-namespace, or the file system does not implement the operation.
+The operation requires a change to a read-only mount or to the devices of
+.Pa /dev ,
+or the file system does not implement the operation.
 exFAT also refuses removal of a directory it has marked unwritable.
 .El
 .Sh SEE ALSO

@@ -5237,6 +5237,8 @@ static int name_present(struct vfs_mount *mnt, void *dir, const char *name)
     return 1;
 }
 
+static int32_t synth_make_refused(const struct vfs_ref *parent);
+
 /**
  * Make the file `w->leaf` in the directory `w->dir` that a walk of stamp
  * `w->st` found, of the permission bits `mode`, for an open with `flags`: the
@@ -5248,8 +5250,10 @@ static int name_present(struct vfs_mount *mnt, void *dir, const char *name)
  * with `entry` not NULL, its name's record in `*entry`; 1 when
  * another creator held the lock first and O_EXCL is clear; CALL_AGAIN when what
  * the walk found changed before the lock was taken (`walk_handoff`); or a
- * negative errno: -EROFS under /dev or /proc or on a read-only mount, the
- * permission's, or the type's.
+ * negative errno: the refusal of a directory of /dev, /proc or /sys
+ * (`synth_make_refused`), -EROFS on a read-only mount, the permission's, or the
+ * type's. Linux's open answers a type that makes no file with -EACCES, where
+ * mknod(2) and bind(2) have -EPERM.
  */
 static int create_in(const struct name_walk *w, int flags, uint32_t mode, void **made,
                      struct vfs_name **entry)
@@ -5259,7 +5263,8 @@ static int create_in(const struct name_walk *w, int flags, uint32_t mode, void *
     int rc;
 
     if (vfs_synth_vpath(parent->mnt, parent->node)) {
-        return -EROFS; /* nothing is created under /dev or /proc */
+        rc = synth_make_refused(parent);
+        return rc == -EPERM && (mode & S_IFMT) == 0 ? -EACCES : rc;
     }
     rc = vfs_mount_rdonly(parent->mnt) ? -EROFS : (int)cred_access_ref(parent, CRED_W, 0);
     if (rc != 0) {
@@ -11282,15 +11287,18 @@ static int synth_dev_parent(const struct vfs_ref *parent)
     return DEVTREE_NONE;
 }
 
+static int32_t synth_remove_refused(const struct vfs_ref *parent, const char *path, int dir,
+                                    int slash);
+
 /**
  * Make `leaf` in the synthetic directory `parent`, as mkdir(2) and
  * symlink(2) do under /dev: a directory with the permission bits of `mode`
  * when `target` is NULL, else a link to the `target` text, owned by the
  * caller's file-system ids (devtree.h). The caller has refused a name the
  * directory has; a directory of /dev's table that is absent now is -EEXIST
- * too, since its name is the table's. 0, -EROFS for a directory that takes
- * no entry
- * (`synth_dev_parent`), the write permission's error, or `devtree_make`'s.
+ * too, since its name is the table's. 0, the refusal of a directory that takes
+ * no entry (`synth_make_refused`), the write permission's error, or
+ * `devtree_make`'s.
  */
 static int32_t synth_dev_make(const struct vfs_ref *parent, const char *leaf, uint32_t mode,
                               const char *target)
@@ -11299,7 +11307,7 @@ static int32_t synth_dev_make(const struct vfs_ref *parent, const char *leaf, ui
     int32_t rc;
 
     if (where == DEVTREE_NONE) {
-        return -EROFS;
+        return synth_make_refused(parent);
     }
     if (where <= DEVTREE_ROOT &&
         synth_dev_dir_child(where == DEVTREE_ROOT ? -1 : DEVTREE_ROW(0) - where, leaf,
@@ -11314,18 +11322,22 @@ static int32_t synth_dev_make(const struct vfs_ref *parent, const char *leaf, ui
 }
 
 /**
- * The answer of unlink(2) to `leaf/`, `leaf` an entry root made in the
- * synthetic directory `parent`, for which it removes nothing: -EISDIR for a
- * directory, -ENOTDIR for a link, which Linux judges by the name itself,
- * -EROFS for a name that is no such entry, or -ENOENT for one that is gone.
+ * The answer of unlink(2) to `leaf/`, the last name of `path` in the synthetic
+ * directory `parent`, for which it removes nothing: for an entry root made
+ * -EISDIR for a directory, -ENOTDIR for a link, which Linux judges by the name
+ * itself, or -ENOENT for one that is gone; and `synth_remove_refused`'s for any
+ * other name.
  */
-static int32_t synth_dev_slash(const struct vfs_ref *parent, const char *leaf)
+static int32_t synth_dev_slash(const struct vfs_ref *parent, const char *leaf, const char *path)
 {
     int where = synth_dev_parent(parent);
     int id = where == DEVTREE_NONE ? 0 : devtree_child(where, leaf, (uint32_t)k_strlen(leaf));
     int dir = id ? devtree_is_dir(id) : 0;
 
-    return !id ? -EROFS : dir < 0 ? dir : dir ? -EISDIR : -ENOTDIR;
+    if (!id) {
+        return synth_remove_refused(parent, path, 0, 1);
+    }
+    return dir < 0 ? dir : dir ? -EISDIR : -ENOTDIR;
 }
 
 /* renameat2's flags: do not replace the new name, swap the two names, and
@@ -11377,18 +11389,20 @@ static int32_t synth_dev_rename(const struct vfs_ref *opar, const char *oleaf,
 }
 
 /**
- * Remove `leaf`, an entry root made, from the synthetic directory `parent`,
- * as unlink(2) does when `dir` is 0 and rmdir(2) when it is 1. 0; -EROFS for
- * a name that is not such an entry, a device among them; the write
- * permission's error, or `devtree_remove`'s.
+ * Remove `leaf`, the last name of `path`, an entry root made, from the
+ * synthetic directory `parent`, as unlink(2) does when `dir` is 0 and rmdir(2)
+ * when it is 1. 0; the refusal of a name that is not such an entry
+ * (`synth_remove_refused`); the write permission's error, or
+ * `devtree_remove`'s.
  */
-static int32_t synth_dev_remove(const struct vfs_ref *parent, const char *leaf, int dir)
+static int32_t synth_dev_remove(const struct vfs_ref *parent, const char *leaf, const char *path,
+                                int dir)
 {
     int where = synth_dev_parent(parent);
     int32_t rc;
 
     if (where == DEVTREE_NONE || !devtree_child(where, leaf, (uint32_t)k_strlen(leaf))) {
-        return -EROFS;
+        return synth_remove_refused(parent, path, dir, 0);
     }
     rc = cred_access_ref(parent, CRED_W, 0);
     return rc != 0 ? rc : devtree_remove(where, leaf, dir);
@@ -17882,6 +17896,153 @@ static int synth_name_fixed(const char *path)
     return rc == -ENOMEM ? rc : rc != -ENOENT;
 }
 
+/** Whether the held directory `ref` is /sys's. */
+static int synth_in_sys(const struct vfs_ref *ref)
+{
+    return vfs_mount_base(ref->mnt)->type == &vfs_sysfs_type;
+}
+
+/** Whether the held directory `ref` is /proc's: one of its mounts, or /dev/fd,
+ * which is the caller's /proc/self/fd. */
+static int synth_in_proc(const struct vfs_ref *ref)
+{
+    const struct vpath *vp = vfs_synth_vpath(ref->mnt, ref->node);
+
+    return vfs_mount_base(ref->mnt)->type == &vfs_procfs_type ||
+           (vp && vp->kind == VNODE_PROC_FD_DIR);
+}
+
+/** Whether the held directories `a` and `b` of one mount of /proc or /sys,
+ * whose nodes are made for each walk, are the same one. */
+static int synth_same_dir(const struct vfs_ref *a, const struct vfs_ref *b)
+{
+    struct kstat ka, kb;
+
+    return a->node == b->node ||
+           (synth_stat(vfs_synth_vpath(a->mnt, a->node), &ka, 0) == 0 &&
+            synth_stat(vfs_synth_vpath(b->mnt, b->node), &kb, 0) == 0 && ka.st_ino == kb.st_ino);
+}
+
+/** The right to change a name in the directory `parent` of /proc or /sys: 0;
+ * -EPERM in a process's directory, which Linux makes immutable; -EACCES in one
+ * of /proc/sys, which root may not write either; the descriptor directory's own
+ * answer, by either of its names; or `cred_access_ref`'s. */
+static int32_t synth_dir_write(const struct vfs_ref *parent)
+{
+    const struct vpath *vp = vfs_synth_vpath(parent->mnt, parent->node);
+
+    if (vp->kind == VNODE_PROC_PID) {
+        return -EPERM;
+    }
+    if (vp->kind == VNODE_PROC_FD_DIR) {
+        return procfs_fd_dir_access(vp->kind, procfs_resolve_id(vp), CRED_W | CRED_X, 0);
+    }
+    return vp->kind == VNODE_PROC_SYS_DIR ? -EACCES
+                                          : (int32_t)cred_access_ref(parent, CRED_W | CRED_X, 0);
+}
+
+/** The refusal of a new name, which is not there, in the synthetic directory
+ * `parent`, in Linux's order: in /proc -ENOENT, the lookup's; in /sys -EROFS on
+ * a read-only mount, the write permission's error, or -EPERM; and -EROFS in
+ * /dev, where it is of a directory that takes no entry (`synth_dev_parent`). */
+static int32_t synth_make_refused(const struct vfs_ref *parent)
+{
+    int32_t rc;
+
+    if (synth_in_proc(parent)) {
+        return -ENOENT;
+    }
+    if (vfs_mount_rdonly(parent->mnt) || !synth_in_sys(parent)) {
+        return -EROFS;
+    }
+    rc = synth_dir_write(parent);
+    return rc == 0 ? -EPERM : rc;
+}
+
+/**
+ * The refusal of unlink(2), or with `dir` of rmdir(2), of the name `path`, the
+ * last in the synthetic directory `parent` and no entry root made in /dev, in
+ * the order of Linux's `do_unlinkat` and `may_delete` (fs/namei.c): -EROFS on a
+ * read-only mount, the lookup's -ENOENT, -EISDIR or -ENOTDIR for a path with a
+ * slash after the name, `slash`, given to unlink, the right to change the
+ * directory (`synth_dir_write`), -EPERM for a process's directory, -ENOTDIR or
+ * -EISDIR for the other call's kind, and -EPERM. A mount point is a directory,
+ * -EBUSY for rmdir, and a device of /dev -EROFS, where Linux removes its node.
+ */
+static int32_t synth_remove_refused(const struct vfs_ref *parent, const char *path, int dir,
+                                    int slash)
+{
+    const struct vpath *vp;
+    struct vfs_ref at;
+    struct kstat kst;
+    int is_dir, mounted, process;
+    int32_t rc;
+
+    if (vfs_mount_rdonly(parent->mnt)) {
+        return -EROFS;
+    }
+    rc = vfs_resolve(0, path, VFS_WALK_NOFOLLOW, &at, 0, 0);
+    if (rc != 0) {
+        return rc;
+    }
+    vp = vfs_synth_vpath(at.mnt, at.node);
+    mounted = at.mnt != parent->mnt;
+    rc = mounted || !vp ? 0 : synth_stat(vp, &kst, 0);
+    is_dir = mounted || !vp || (rc == 0 && (kst.st_mode & S_IFMT) == S_IFDIR);
+    process = is_dir && vp && vp->kind == VNODE_PROC_PID;
+    vfs_ref_release(&at);
+    if (rc != 0) {
+        return rc;
+    }
+    if (slash && !dir) {
+        return is_dir ? -EISDIR : -ENOTDIR;
+    }
+    if (!synth_in_proc(parent) && !synth_in_sys(parent)) {
+        return mounted ? (dir ? -EBUSY : -EISDIR) : -EROFS;
+    }
+    rc = synth_dir_write(parent);
+    if (rc == 0 && (process || is_dir == (dir != 0))) {
+        rc = mounted ? -EBUSY : -EPERM;
+    }
+    return rc != 0 ? rc : is_dir ? -EISDIR : -ENOTDIR;
+}
+
+/**
+ * The answer of a rename in /proc or /sys, of the name `oldpath` in `opar` to
+ * `newpath` in `npar`, both on one mount, with renameat2's `flags`, in the
+ * order of Linux's `do_renameat2`: -EROFS on a read-only mount, -ENOENT for an
+ * old name that is not there, and in /proc for a new one, -EEXIST for a new one
+ * that is under RENAME_NOREPLACE, 0 for two spellings of one name, `same`, the
+ * right to change each directory (`synth_dir_write`), and -EPERM.
+ */
+static int32_t synth_rename_refused(const struct vfs_ref *opar, const char *oldpath,
+                                    const struct vfs_ref *npar, const char *newpath, int same,
+                                    int flags)
+{
+    int32_t rc, there;
+
+    if (vfs_mount_rdonly(opar->mnt)) {
+        return -EROFS;
+    }
+    rc = synth_name_exists(oldpath);
+    there = rc == -EEXIST ? synth_name_exists(newpath) : rc;
+    if (rc != -EEXIST || (there != -EEXIST && there != -ENOENT)) {
+        return rc != -EEXIST ? rc : there;
+    }
+    if (there == -EEXIST ? (flags & RENAME_NOREPLACE) != 0
+                         : synth_in_proc(npar) || (flags & RENAME_EXCHANGE)) {
+        return there;
+    }
+    if (same) {
+        return 0;
+    }
+    rc = synth_dir_write(opar);
+    if (rc == 0) {
+        rc = synth_dir_write(npar);
+    }
+    return rc == 0 ? -EPERM : rc;
+}
+
 /**
  * The answer of a call that makes a node other than a directory, `leaf` in
  * the held directory `parent`, the last name of `path`, when `path` named a
@@ -17929,7 +18090,8 @@ static int32_t make_dir_end(const struct vfs_ref *parent, const char *leaf, int 
  * so a name that exists is -EEXIST before the refusals of a read-only mount,
  * of /dev, /proc and /sys, of another mount, of a file system without the
  * kind, and of the write permission. A directory of /dev, /proc or /sys has
- * the name looked up by `path` (`synth_name_exists`).
+ * the name looked up by `path` (`synth_name_exists`), and in /proc a name that
+ * is not there is the lookup's -ENOENT, as on Linux.
  */
 static int32_t new_name_taken(const struct vfs_ref *parent, const char *leaf, const char *path)
 {
@@ -17937,7 +18099,7 @@ static int32_t new_name_taken(const struct vfs_ref *parent, const char *leaf, co
 
     if (vfs_synth_vpath(parent->mnt, parent->node)) {
         rc = synth_name_exists(path);
-        return rc == -ENOENT ? 0 : rc;
+        return rc == -ENOENT && !synth_in_proc(parent) ? 0 : rc;
     }
     if (vfs_leaf_named(parent->mnt, parent->node, leaf)) {
         return -EEXIST;
@@ -18332,9 +18494,10 @@ static int32_t symlink_in(const struct vfs_ref *parent, const char *leaf, const 
  * root as the new name (`new_name_parent`); for a new name that named a
  * directory by its end, `end`, what `make_dir_end` answers; -EEXIST for a new
  * name that exists (`new_name_taken`); then a directory of /dev takes the link
- * (`synth_dev_make`), and the rest of /dev, /proc and /sys and a read-only
- * mount are -EROFS, -EPERM on a type without symbolic links, and the
- * directory's write permission. The type makes the link under the directory's
+ * (`synth_dev_make`), and the rest of /dev, /proc and /sys refuses it
+ * (`synth_make_refused`), a read-only mount is -EROFS, a type without symbolic
+ * links -EPERM, and then the directory's write permission is asked. The type
+ * makes the link under the directory's
  * lock (`dir_lock`), once the call has checked there that nothing has changed
  * what a path names since its walk (`walk_handoff`); the call runs again from
  * the walk when something has.
@@ -21876,6 +22039,50 @@ long sys_creat(isr_params_t *params)
                           O_CREAT | 1 /* O_WRONLY */ | O_TRUNC, (uint32_t)SC_ARG(params, 1));
 }
 
+/** Whether `leaf`, a name of the directory `parent` that something is mounted
+ * on, is a directory: 1 or 0, or the lookup's error. A nameless mount's name,
+ * which the type may not have, is one. */
+static int mount_point_is_dir(const struct vfs_ref *parent, const char *leaf)
+{
+    int32_t rc = vfs_leaf_named(parent->mnt, parent->node, leaf) ? 0 : leaf_dir_check(parent, leaf);
+
+    return rc == 0 ? 1 : rc == -ENOTDIR ? 0 : rc;
+}
+
+/**
+ * The refusal of unlink(2), or with `dir` of rmdir(2), of `leaf` in `parent`,
+ * on which something is mounted, in the order of Linux's `do_unlinkat` and
+ * `vfs_unlink` (fs/namei.c), which come to the mount last: -EROFS on a
+ * read-only mount; -EISDIR or -ENOTDIR for a path with a slash after the name,
+ * `slash`, given to unlink; the write permission on the directory and the
+ * removal rules of `cred_remove_ref`; -EISDIR or -ENOTDIR for the other call's
+ * kind; and -EBUSY.
+ */
+static int32_t mount_point_refused(const struct vfs_ref *parent, const char *leaf, int dir,
+                                   int slash)
+{
+    int is_dir = mount_point_is_dir(parent, leaf);
+    int32_t rc;
+
+    if (is_dir < 0) {
+        return is_dir;
+    }
+    if (vfs_mount_rdonly(parent->mnt)) {
+        return -EROFS;
+    }
+    if (slash && !dir) {
+        return is_dir ? -EISDIR : -ENOTDIR;
+    }
+    rc = cred_access_ref(parent, CRED_W | CRED_X, 0);
+    if (rc == 0) {
+        rc = cred_remove_ref(parent, leaf);
+    }
+    if (rc != 0) {
+        return rc;
+    }
+    return is_dir == (dir != 0) ? -EBUSY : is_dir ? -EISDIR : -ENOTDIR;
+}
+
 /* What `unlink_locked` says of a removal that is to wait for files given to
  * another volume (`vfs_removal_waits`). */
 #define UNLINK_WAITS 1
@@ -21928,15 +22135,14 @@ static int32_t unlink_in(const struct vfs_ref *parent, const char *leaf, const c
     void *covered;
     int32_t rc;
 
-    (void)path;
     (void)arg;
     if (leaf_is_dot(leaf)) {
         rc = -EISDIR;
     } else if (vfs_synth_vpath(parent->mnt, parent->node)) {
-        rc = end == PATH_END_SLASH ? synth_dev_slash(parent, leaf) : walk_handoff(st);
-        rc = rc == 0 && end != PATH_END_SLASH ? synth_dev_remove(parent, leaf, 0) : rc;
+        rc = end == PATH_END_SLASH ? synth_dev_slash(parent, leaf, path) : walk_handoff(st);
+        rc = rc == 0 && end != PATH_END_SLASH ? synth_dev_remove(parent, leaf, path, 0) : rc;
     } else if ((rc = vfs_leaf_mount_held(parent->mnt, parent->node, leaf, &covered)) != 0) {
-        rc = rc > 0 ? -EBUSY : rc;
+        rc = rc > 0 ? mount_point_refused(parent, leaf, 0, end == PATH_END_SLASH) : rc;
     } else {
         rc = unlink_locked(parent, leaf, end, st, 1);
         if (rc == UNLINK_WAITS) {
@@ -21957,7 +22163,9 @@ static int32_t unlink_in(const struct vfs_ref *parent, const char *leaf, const c
  * The walk gives -ENOENT for a missing component and -ENOTDIR for a file in
  * the middle of the path. The root, a last name of "." or "..", and any
  * directory are -EISDIR, which tells a caller to use rmdir; an empty path is
- * -EINVAL, a name in /dev, /proc or /sys -EROFS, and a mount point -EBUSY.
+ * -EINVAL, a name in /proc or /sys mostly -EPERM and a device of /dev -EROFS
+ * (`synth_remove_refused`), and a file with a mount on it -EBUSY
+ * (`mount_point_refused`).
  * A path with a slash after its last name, `end` PATH_END_SLASH, names a
  * directory too: a name there that is not one, a symbolic link to one among
  * them, is -ENOTDIR, as on Linux. The removal rules are `cred_remove_ref`'s
@@ -22270,13 +22478,13 @@ int32_t fs_core_file(int signo, unsigned long limit)
  * caller's walk reached: the body of `do_mkdir` and of a mkdir's first try,
  * with the permission bits, a uint32_t, at `arg`. A last name of "." or ".." is
  * -EEXIST. A name that exists in /dev, /proc or /sys is -EEXIST too, before the
- * -EROFS of a name that does not, as on Linux; a directory of /dev takes a new
- * directory (`synth_dev_make`). The directory's lock covers the creation alone,
- * with the permission and the mounts checked again under it (`dir_lock`), so a
- * name made meanwhile is the type's -EEXIST. Under the lock of the creation,
- * and before it, the call checks that nothing has changed what a path names
- * since the walk of stamp `st` (`walk_handoff`). Returns 0, CALL_AGAIN, or a
- * negative errno.
+ * refusal of a name that does not (`synth_make_refused`); a directory of /dev
+ * takes a new directory (`synth_dev_make`). The directory's lock covers the
+ * creation alone, with the permission and the mounts checked again under it
+ * (`dir_lock`), so a name made meanwhile is the type's -EEXIST. Under the lock
+ * of the creation, and before it, the call checks that nothing has changed what
+ * a path names since the walk of stamp `st` (`walk_handoff`). Returns 0,
+ * CALL_AGAIN, or a negative errno.
  */
 static int32_t mkdir_in(const struct vfs_ref *parent, const char *leaf, const char *path, int end,
                         const void *arg, const struct vfs_stamp *st)
@@ -22438,12 +22646,12 @@ struct mknod_arg {
  * The refusals come in Linux's order: a path that named a directory by its
  * end, `end`, as `make_dir_end` answers it, a name that exists (EEXIST, a
  * symbolic link included, `new_name_taken`), then /dev, /proc and /sys, where
- * nothing is made (EROFS), a read-only mount, the write permission on the
- * directory, a device node made by a caller without CAP_MKNOD (EPERM), and last
- * the device policy's refusal of it (`mknod_policy`). A file system that cannot
- * keep the kind answers EPERM. Under the directory's lock the call checks that
- * nothing has changed what a path names since its walk, of stamp `st`
- * (`walk_handoff`).
+ * nothing is made (`synth_make_refused`), a read-only mount, the write
+ * permission on the directory, a device node made by a caller without CAP_MKNOD
+ * (EPERM), and last the device policy's refusal of it (`mknod_policy`). A file
+ * system that cannot keep the kind answers EPERM. Under the directory's lock
+ * the call checks that nothing has changed what a path names since its walk, of
+ * stamp `st` (`walk_handoff`).
  */
 static int32_t mknod_in(const struct vfs_ref *parent, const char *leaf, const char *path, int end,
                         const void *arg, const struct vfs_stamp *st)
@@ -22459,7 +22667,7 @@ static int32_t mknod_in(const struct vfs_ref *parent, const char *leaf, const ch
         return rc;
     }
     if (vfs_synth_vpath(parent->mnt, parent->node)) {
-        return -EROFS;
+        return synth_make_refused(parent);
     }
     if (vfs_mount_rdonly(parent->mnt)) {
         rc = -EROFS;
@@ -22561,16 +22769,15 @@ static int32_t rmdir_in(const struct vfs_ref *parent, const char *leaf, const ch
     void *covered;
     int32_t rc;
 
-    (void)path;
     (void)end;
     (void)arg;
     if (leaf_is_dot(leaf)) {
         rc = leaf[1] == '\0' ? -EINVAL : -ENOTEMPTY;
     } else if (vfs_synth_vpath(parent->mnt, parent->node)) {
         rc = walk_handoff(st);
-        rc = rc == 0 ? synth_dev_remove(parent, leaf, 1) : rc;
+        rc = rc == 0 ? synth_dev_remove(parent, leaf, path, 1) : rc;
     } else if ((rc = vfs_leaf_mount_held(parent->mnt, parent->node, leaf, &covered)) != 0) {
-        rc = rc > 0 ? -EBUSY : rc;
+        rc = rc > 0 ? mount_point_refused(parent, leaf, 1, 0) : rc;
     } else {
         struct vfs_ref victim;
 
@@ -22604,9 +22811,10 @@ static int32_t rmdir_in(const struct vfs_ref *parent, const char *leaf, const ch
  * (-ENOENT, -ENOTDIR, -EBUSY, -ENOTEMPTY). The root is -EBUSY, a last name
  * of "." -EINVAL and one of ".." -ENOTEMPTY once the walk to them is made, as
  * on Linux, whatever the directory holds. A mount point is -EBUSY, and on
- * KRFFS a directory in use (`kv_rmdir`). A directory in /dev,
- * /proc or /sys is -EROFS but one root made under /dev (`synth_dev_remove`),
- * and any path is -ENOENT before the root file system is mounted.
+ * KRFFS a directory in use (`kv_rmdir`). A directory in /proc or /sys is
+ * mostly -EPERM and one of /dev's own -EROFS (`synth_remove_refused`), but one
+ * root made under /dev goes (`synth_dev_remove`), and any path is -ENOENT
+ * before the root file system is mounted.
  *
  * The removal holds the parent's lock, the mount's namespace lock on a type
  * whose files have none, and on a type that sets `file_locked` then the
@@ -22681,15 +22889,14 @@ long sys_unlinkat(isr_params_t *params)
 }
 
 /**
- * The refusals RENAME_NOREPLACE and RENAME_EXCHANGE in `flags` add to a
- * rename: -ENOENT for a source that is not there, as the rename would
- * answer, then under RENAME_NOREPLACE -EEXIST for a new name that is, and
- * under RENAME_EXCHANGE -ENOENT for a new name that is not, a mount point
- * being there for either, before the EBUSY a mount point is otherwise, as
- * Linux's `do_renameat2` orders them (fs/namei.c in 6.12). The caller holds
- * the rename's locks from this check through the rename
- * (`vfs_rename_lock`), and every change of a name takes its directory's, so
- * no name can appear or go between the two.
+ * What the names of a rename answer before anything else is judged: -ENOENT for
+ * a source that is not there, then with `flags` under RENAME_NOREPLACE -EEXIST
+ * for a new name that is, and under RENAME_EXCHANGE -ENOENT for a new name that
+ * is not, a mount point being there for either, before the EBUSY a mount point
+ * is otherwise, as Linux's `do_renameat2` orders them (fs/namei.c in 6.12). The
+ * caller holds the rename's locks from this check through the rename
+ * (`vfs_rename_lock`), and every change of a name takes its directory's, so no
+ * name can appear or go between the two.
  */
 static int32_t rename_presence(const struct vfs_ref *opar, const char *oleaf,
                                const struct vfs_ref *npar, const char *nleaf, int flags)
@@ -22766,6 +22973,21 @@ static int32_t rename_dir_write(const struct vfs_ref *parent, const char *leaf)
     return rc;
 }
 
+/** The removal rules of `cred_remove_ref` for both names of a rename, whose
+ * locks are held: 0 or a negative errno. A refusal of the new name gives way to
+ * -ENOENT when the old one is not there, since Linux looks both up first. */
+static int32_t rename_removal(const struct vfs_ref *opar, const char *oleaf,
+                              const struct vfs_ref *npar, const char *nleaf)
+{
+    int32_t rc = cred_remove_ref(opar, oleaf);
+
+    if (rc != 0) {
+        return rc;
+    }
+    rc = cred_remove_ref(npar, nleaf);
+    return rc != 0 && name_present(opar->mnt, opar->node, oleaf) == 0 ? -ENOENT : rc;
+}
+
 /**
  * Rename `oleaf` in `opar` to `nleaf` in `npar` on a mounted type, for
  * `rename_in`: it holds the rename's locks
@@ -22781,7 +23003,7 @@ static int32_t rename_dir_write(const struct vfs_ref *parent, const char *leaf)
  * slash, the new one first, as Linux's `do_renameat2` judges them. Two
  * names of one node then change nothing under RENAME_EXCHANGE and
  * RENAME_WHITEOUT, as Linux's `vfs_rename` returns before it looks further;
- * then come the removal rules of `cred_remove_ref` for both names, write
+ * then come the removal rules for both names (`rename_removal`), write
  * permission on each directory that changes parent (`rename_dir_write`),
  * and, before the rename, CALL_AGAIN when anything changed what a path names
  * since the first of the rename's walks, of stamp `st` (`walk_handoff`),
@@ -22821,10 +23043,7 @@ static int32_t rename_mounted_names(const struct vfs_ref *opar, const char *olea
         return 0;
     }
     if (rc == 0) {
-        rc = cred_remove_ref(opar, oleaf);
-    }
-    if (rc == 0) {
-        rc = cred_remove_ref(npar, nleaf);
+        rc = rename_removal(opar, oleaf, npar, nleaf);
     }
     if (rc == 0 && opar->node != npar->node) {
         rc = rename_dir_write(opar, oleaf);
@@ -22844,33 +23063,49 @@ static int32_t rename_mounted_names(const struct vfs_ref *opar, const char *olea
     return rc;
 }
 
-/** RENAME_NOREPLACE or RENAME_EXCHANGE when a name of the rename is a mount
- * point: `rename_presence`'s -ENOENT or -EEXIST, -EBUSY otherwise, or the
+/** The refusal of a rename when either of its names is a mount point, in the
+ * order of Linux's `do_renameat2` and `vfs_rename` (fs/namei.c), which come to
+ * the mount last: `rename_presence`'s -ENOENT or -EEXIST; the removal rules
+ * for both names (`rename_removal`); but under RENAME_EXCHANGE -EISDIR or
+ * -ENOTDIR for a new name of another kind than the old one; and -EBUSY. Or the
  * locks' error. */
 static int32_t rename_on_mount(const struct vfs_ref *opar, const char *oleaf,
                                const struct vfs_ref *npar, const char *nleaf, int flags)
 {
     struct vfs_rename_hold h;
     int32_t rc;
+    int is_dir, onto;
 
     rc = vfs_rename_lock(opar, oleaf, npar, nleaf, &h);
-    if (rc == 0) {
-        rc = rename_presence(opar, oleaf, npar, nleaf, flags);
-        vfs_rename_unlock(&h);
+    if (rc != 0) {
+        return rc;
     }
-    return rc == 0 ? -EBUSY : rc;
+    rc = rename_presence(opar, oleaf, npar, nleaf, flags);
+    if (rc == 0) {
+        rc = rename_removal(opar, oleaf, npar, nleaf);
+    }
+    is_dir = rc == 0 ? mount_point_is_dir(opar, oleaf) : rc;
+    onto = is_dir >= 0 ? mount_point_is_dir(npar, nleaf) : is_dir;
+    vfs_rename_unlock(&h);
+    if (onto < 0 && onto != -ENOENT) {
+        return onto;
+    }
+    if (onto >= 0 && onto != is_dir && !(flags & RENAME_EXCHANGE)) {
+        return onto ? -EISDIR : -ENOTDIR;
+    }
+    return -EBUSY;
 }
 
 /**
  * Rename the name `from` to the name `to`, whose directories the call's walks
  * found: the body of `do_rename` and of a rename's first try, with
  * `do_rename`'s `flags` and `slash`, and its refusals after the walks.
- * `new_buf` is the whole new path, which a directory of /dev alone asks for.
- * The stamp is the first walk's, `from->st`. 0, a negative errno, or CALL_AGAIN
- * with nothing changed.
+ * `old_buf` and `new_buf` are the whole paths, which a directory of /dev, /proc
+ * or /sys alone asks for. The stamp is the first walk's, `from->st`. 0, a
+ * negative errno, or CALL_AGAIN with nothing changed.
  */
 static int32_t rename_in(const struct name_walk *from, const struct name_walk *to, int flags,
-                         int slash, const char *new_buf)
+                         int slash, const char *old_buf, const char *new_buf)
 {
     const struct vfs_ref *opar = &from->dir, *npar = &to->dir;
     void *moved = NULL, *covered = NULL;
@@ -22883,6 +23118,12 @@ static int32_t rename_in(const struct name_walk *from, const struct name_walk *t
     }
     if (leaf_is_dot(from->leaf) || leaf_is_dot(to->leaf)) {
         return (!leaf_is_dot(from->leaf) && (flags & RENAME_NOREPLACE)) ? -EEXIST : -EBUSY;
+    }
+    if (vfs_synth_vpath(opar->mnt, opar->node) && (synth_in_proc(opar) || synth_in_sys(opar))) {
+        int same = path_starts(from->leaf, to->leaf) && path_starts(to->leaf, from->leaf) &&
+                   synth_same_dir(opar, npar);
+
+        return synth_rename_refused(opar, old_buf, npar, new_buf, same, flags);
     }
     rc = cred_access_ref(opar, CRED_W, 0);
     if (rc == 0) {
@@ -22900,9 +23141,7 @@ static int32_t rename_in(const struct name_walk *from, const struct name_walk *t
     rc = vfs_leaf_mount_held(opar->mnt, opar->node, from->leaf, &moved);
     rc = rc == 0 ? vfs_leaf_mount_held(npar->mnt, npar->node, to->leaf, &covered) : rc;
     if (rc > 0) {
-        rc = (flags & (RENAME_NOREPLACE | RENAME_EXCHANGE))
-                 ? rename_on_mount(opar, from->leaf, npar, to->leaf, flags)
-                 : -EBUSY;
+        rc = rename_on_mount(opar, from->leaf, npar, to->leaf, flags);
     } else if (rc == 0) {
         vfs_name_lock_changes(opar->mnt);
         rc = rename_mounted_names(opar, from->leaf, npar, to->leaf, flags, slash, &from->st);
@@ -22916,6 +23155,19 @@ static int32_t rename_in(const struct name_walk *from, const struct name_walk *t
     return rc;
 }
 
+/** Walk to the directory of the last name of `path`, one of a rename's, into
+ * `w->dir` and the name into `w->leaf`: 0 or the walk's error. The root is a
+ * directory whose last name is ".". */
+static int32_t rename_parent(const char *path, struct name_walk *w)
+{
+    if (path_name(path)[0] != '\0') {
+        return vfs_resolve(0, path, VFS_WALK_PARENT, &w->dir, w->leaf, sizeof(w->leaf));
+    }
+    w->leaf[0] = '.';
+    w->leaf[1] = '\0';
+    return vfs_resolve(0, path, 0, &w->dir, 0, 0);
+}
+
 /**
  * Rename `old_buf` to `new_buf`, both absolute canonical paths: the core of
  * rename(2), renameat(2) and renameat2(2), whose RENAME_NOREPLACE in `flags`
@@ -22925,17 +23177,14 @@ static int32_t rename_in(const struct name_walk *from, const struct name_walk *t
  * them (`rename_mounted_names`). `slash` has SLASH_OLD and SLASH_NEW for
  * the paths that had a slash after their last name. Returns 0 or -errno.
  *
- * Either path naming the root is -EBUSY, or -EEXIST for the new path under
- * RENAME_NOREPLACE, before either path is walked, where Linux walks both
- * first: the path copy canonicalizes the root to "/", which has no last name
- * for a walk to the parent to give. The walks give -ENOENT for a missing
- * parent and -ENOTDIR for a file used as a directory, and two mounts are
- * -EXDEV, after which a program copies and unlinks. A last name of "." or
- * ".." in either path, which the walk to its parent returns as the name, is
- * then -EBUSY, and in the new path -EEXIST under RENAME_NOREPLACE, as on
- * Linux, which checks these before it asks for write access: before the
- * write bits, and before the -EROFS of /dev, /proc and /sys, where nothing
- * is renamed.
+ * The walks give -ENOENT for a missing parent and -ENOTDIR for a file used as
+ * a directory, and two mounts are -EXDEV, after which a program copies and
+ * unlinks. A last name of "." or ".." in either path, which the walk to its
+ * parent returns as the name, is then -EBUSY, and in the new path -EEXIST under
+ * RENAME_NOREPLACE, as on Linux, which checks these before it asks for write
+ * access: before the write bits, and before the refusals of /dev, /proc and
+ * /sys. A path that names the root, which has no last name, is walked to the
+ * root itself and answered as "." there (`rename_parent`).
  *
  * A rename writes both directories, the entry leaving one and landing in the
  * other, so both write bits are checked before either name is looked up, as
@@ -22968,23 +23217,19 @@ static int32_t do_rename(const char *old_buf, const char *new_buf, int flags, in
     struct name_walk from, to;
     int32_t rc;
 
-    if (path_name(old_buf)[0] == '\0' || path_name(new_buf)[0] == '\0') {
-        return (path_name(old_buf)[0] != '\0' && (flags & RENAME_NOREPLACE)) ? -EEXIST : -EBUSY;
-    }
-
 again:
-    rc = vfs_resolve(0, old_buf, VFS_WALK_PARENT, &from.dir, from.leaf, sizeof(from.leaf));
+    rc = rename_parent(old_buf, &from);
     if (rc != 0) {
         return rc;
     }
     vfs_stamp_get(&from.st);
-    rc = vfs_resolve(0, new_buf, VFS_WALK_PARENT, &to.dir, to.leaf, sizeof(to.leaf));
+    rc = rename_parent(new_buf, &to);
     if (rc != 0) {
         vfs_ref_release(&from.dir);
         return rc;
     }
     walk_gate(WALK_GATE_HANDOFF);
-    rc = rename_in(&from, &to, flags, slash, new_buf);
+    rc = rename_in(&from, &to, flags, slash, old_buf, new_buf);
     vfs_ref_release(&to.dir);
     vfs_ref_release(&from.dir);
     if (rc == CALL_AGAIN) {
@@ -23017,7 +23262,7 @@ static int32_t rename_unlocked(int olddirfd, char *rawold, int newdirfd, char *r
             if (rc == 0) {
                 from.st.also = &to.up.seen;
                 walk_gate(WALK_GATE_HANDOFF);
-                rc = rename_in(&from, &to, flags, rename_slash(from.end, to.end), NULL);
+                rc = rename_in(&from, &to, flags, rename_slash(from.end, to.end), NULL, NULL);
                 name_walk_end(&to);
                 name_walk_end(&from);
                 continue;
@@ -25078,7 +25323,7 @@ static int kernel_path_cwd(char *buf, const char *path, int *end)
  * absolute canonical path that named a directory by its end as `end` says,
  * once the walk to its parent is made and before the file is: `make_dir_end`'s
  * for such an end, -EEXIST for the root (`new_name_parent`), and -EEXIST for
- * a name that exists (`new_name_taken`), before the -EROFS of a read-only
+ * a name that exists (`new_name_taken`), before the refusals of a read-only
  * mount and of /dev, /proc and /sys that `open_create` would give, as on
  * Linux. 0 when the name may be made.
  */
