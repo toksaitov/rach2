@@ -1361,6 +1361,7 @@ static void rack_rows(void)
 }
 
 static int sent_ts(unsigned i, uint32_t *val, uint32_t *ecr);
+static unsigned tick_until_sent(unsigned before, unsigned most);
 static struct tcb *open_ts_conn(struct socket *sock, uint16_t port, uint32_t *peer_seq,
                                 uint16_t *lport);
 
@@ -1370,8 +1371,10 @@ static struct tcb *open_ts_conn(struct socket *sock, uint16_t port, uint32_t *pe
  * that sends the hole again, and an acknowledgement short of the recovery's
  * end that echoes the timestamp of the first send, older than the
  * retransmission's, says that the path reorders, counted in TCPTSReorder,
- * with the distance as the connection's `reordering`; one that echoes the
- * retransmission's says nothing.
+ * with the distance as the connection's `reordering`, and, nothing sent
+ * again being still out, ends the recovery with the window as it was before
+ * it, counted in TCPPartialUndo; one that echoes the retransmission's says
+ * nothing and takes nothing back.
  */
 static void rack_ts_rows(void)
 {
@@ -1380,7 +1383,7 @@ static void rack_ts_rows(void)
     for (late = 1; late >= 0; late--) {
         struct socket sock;
         struct tcb *conn;
-        uint32_t peer_seq = 16000, s0, b[2], seen_was, first, again, ecr;
+        uint32_t peer_seq = 16000, s0, b[2], seen_was, first, again, ecr, cwnd_was, undo_was;
         uint16_t lport;
         static uint8_t bytes[10 * (TCP_MSS - 12)];
         const uint32_t mss = TCP_MSS - 12;
@@ -1392,6 +1395,8 @@ static void rack_ts_rows(void)
         grow_window(&sock, conn, 100, lport, peer_seq, 12 * mss);
         forget_rtt(conn);
         seen_was = net_mib.tcp_ts_reorder;
+        undo_was = net_mib.tcp_partial_undo;
+        cwnd_was = conn->cwnd;
         s0 = conn->snd_una;
         kernel_ticks += TCP_MS(40);
         CHECK("ten segments with timestamps go out",
@@ -1409,7 +1414,7 @@ static void rack_ts_rows(void)
         CHECK("three segments held past a hole begin a recovery that sends it again",
               conn->recovering == TCP_RECOVER_FAST && conn->sack_recovery && n_segs == 1 &&
                   read32be(segs[0].data + 4) == s0 + mss && sent_ts(0, &again, &ecr) &&
-                  (int32_t)(again - first) > 0);
+                  (int32_t)(again - first) > 0 && conn->cwnd < cwnd_was);
         kernel_ticks++;
         peer_tsecr = late ? first : again;
         rx(100, lport, peer_seq, s0 + 5 * mss, F_ACK, 65535, (const char *)0, 0);
@@ -1417,13 +1422,137 @@ static void rack_ts_rows(void)
             CHECK("an acknowledgement that echoes the first send says the path reorders",
                   conn->reord_seen == 1 && net_mib.tcp_ts_reorder == seen_was + 1 &&
                       conn->reordering == 4);
+            CHECK("and ends the recovery with the window as it was before",
+                  conn->recovering == 0 && conn->cwnd >= cwnd_was &&
+                      net_mib.tcp_partial_undo == undo_was + 1);
         } else {
             CHECK("one that echoes the retransmission says nothing",
                   conn->reord_seen == 0 && net_mib.tcp_ts_reorder == seen_was &&
                       conn->reordering == TCP_REORDERING);
+            CHECK("and takes nothing back", conn->recovering == TCP_RECOVER_FAST &&
+                                                conn->cwnd < cwnd_was &&
+                                                net_mib.tcp_partial_undo == undo_was);
         }
         peer_ts = 0;
     }
+    reset_all();
+}
+
+/**
+ * Check that a cut of the window is taken back when the peer reports having
+ * received twice every segment the recovery sent again (D-SACK, RFC 2883).
+ * Three segments held past a hole begin a recovery that sends the hole
+ * again and ends with the window cut; the peer's report of that segment,
+ * below what it acknowledges, then puts the window back, counted in
+ * TCPDSACKRecv and TCPDSACKUndo, and is no duplicate acknowledgement. With
+ * `seen`, the path was seen to reorder before, the hole is lost only by the
+ * timer, and the report also adds a step to the reordering window at the
+ * next acknowledgement of new data. A report of more segments than were
+ * ever sent again counts for nothing.
+ */
+static void undo_dsack_rows(int seen)
+{
+    struct socket sock;
+    struct tcb *conn;
+    uint32_t peer_seq = 17000, s0, b[2], cwnd_was, undo_was, recv_was;
+    uint16_t lport;
+    static uint8_t bytes[10 * TCP_MSS];
+    uint8_t info[TCP_INFO_SIZE];
+
+    reset_all();
+    peer_sack = 1;
+    conn = open_conn(&sock, 101, &peer_seq, &lport);
+    peer_sack = 0;
+    grow_window(&sock, conn, 101, lport, peer_seq, 12 * TCP_MSS);
+    forget_rtt(conn);
+    conn->reord_seen = (uint32_t)seen;
+    undo_was = net_mib.tcp_dsack_undo;
+    recv_was = net_mib.tcp_dsack_recv;
+    cwnd_was = conn->cwnd;
+    s0 = conn->snd_una;
+    (void)tcp_send(&sock, bytes, (int)sizeof(bytes), TCP_SEND_PLAIN);
+    kernel_ticks += TCP_MS(20);
+    rx(101, lport, peer_seq, s0 + TCP_MSS, F_ACK, 65535, (const char *)0, 0);
+    n_segs = 0;
+    b[0] = s0 + 2 * TCP_MSS;
+    b[1] = s0 + 5 * TCP_MSS;
+    rx_sacks(101, lport, peer_seq, s0 + TCP_MSS, b, 1);
+    if (seen) {
+        (void)tick_until_sent(0, 8);
+    }
+    CHECK("a hole below three segments held is sent again",
+          conn->recovering == TCP_RECOVER_FAST && n_segs == 1 &&
+              read32be(segs[0].data + 4) == s0 + TCP_MSS && conn->undo_retrans == 1);
+    rx(101, lport, peer_seq, s0 + 10 * TCP_MSS, F_ACK, 65535, (const char *)0, 0);
+    CHECK("and the recovery ends with the window cut",
+          conn->recovering == 0 && conn->cwnd < cwnd_was && conn->undo_on);
+    b[0] = s0 + TCP_MSS;
+    b[1] = s0 + 2 * TCP_MSS;
+    rx_sacks(101, lport, peer_seq, s0 + 10 * TCP_MSS, b, 1);
+    tcp_info_get(&sock, info);
+    CHECK("the peer's report that it had the segment twice puts the window back",
+          conn->cwnd >= cwnd_was && net_mib.tcp_dsack_undo == undo_was + 1 &&
+              net_mib.tcp_dsack_recv == recv_was + 1 && info[216] == 1 && conn->dup_acks == 0 &&
+              conn->sack_count == 0);
+    CHECK("and asks for a step of the reordering window only on a path seen to reorder",
+          conn->dsack_seen == seen && conn->reo_steps == 1);
+    (void)tcp_send(&sock, bytes, TCP_MSS, TCP_SEND_PLAIN);
+    rx(101, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
+    CHECK("which the next acknowledgement of new data gives it, for sixteen recoveries",
+          conn->reo_steps == 1 + seen && conn->dsack_seen == 0 &&
+              conn->reo_persist == (seen ? TCP_RACK_RECOVERY_THRESH : 1));
+    rx_sacks(101, lport, peer_seq, conn->snd_nxt, b, 1);
+    CHECK("a report of more segments than were ever sent again is counted and takes no part",
+          net_mib.tcp_dsack_recv == recv_was + 2 && conn->dsack_seen == 0);
+    reset_all();
+}
+
+/**
+ * Check that a timeout's cut is taken back when the data was only late: the
+ * timeout sets the window to a segment and sends the oldest again, and an
+ * acknowledgement that echoes the timestamp of the first send, older than
+ * the retransmission's, ends the recovery with the windows as they were,
+ * counted in TCPLossUndo; with `late` 0 it echoes the retransmission's and
+ * the recovery goes on.
+ */
+static void undo_loss_rows(int late)
+{
+    struct socket sock;
+    struct tcb *conn;
+    uint32_t peer_seq = 18000, s0, first, again, ecr, cwnd_was, undo_was;
+    uint16_t lport;
+    static uint8_t bytes[10 * (TCP_MSS - 12)];
+    const uint32_t mss = TCP_MSS - 12;
+
+    reset_all();
+    peer_sack = 1;
+    conn = open_ts_conn(&sock, 102, &peer_seq, &lport);
+    peer_sack = 0;
+    grow_window(&sock, conn, 102, lport, peer_seq, 12 * mss);
+    undo_was = net_mib.tcp_loss_undo;
+    cwnd_was = conn->cwnd;
+    s0 = conn->snd_una;
+    kernel_ticks += TCP_MS(40);
+    (void)tcp_send(&sock, bytes, (int)sizeof(bytes), TCP_SEND_PLAIN);
+    CHECK("ten segments go out and are not acknowledged", n_segs == 10 && sent_ts(0, &first, &ecr));
+    n_segs = 0;
+    (void)tick_until_sent(0, 2 * TCP_RTO_INIT);
+    CHECK("the timeout sets the window to a segment and sends the oldest again",
+          conn->recovering == TCP_RECOVER_RTO && conn->cwnd == mss && n_segs == 1 &&
+              read32be(segs[0].data + 4) == s0 && sent_ts(0, &again, &ecr) &&
+              (int32_t)(again - first) > 0);
+    peer_tsecr = late ? first : again;
+    rx(102, lport, peer_seq, s0 + 3 * mss, F_ACK, 65535, (const char *)0, 0);
+    if (late) {
+        CHECK("an acknowledgement that echoes the first send takes the timeout's cut back",
+              conn->recovering == 0 && conn->cwnd >= cwnd_was &&
+                  net_mib.tcp_loss_undo == undo_was + 1);
+    } else {
+        CHECK("one that echoes the retransmission leaves the recovery to go on",
+              conn->recovering == TCP_RECOVER_RTO && conn->cwnd < cwnd_was &&
+                  net_mib.tcp_loss_undo == undo_was);
+    }
+    peer_ts = 0;
     reset_all();
 }
 
@@ -5255,6 +5384,10 @@ int main(void)
     sack_refused_row();
     rack_rows();
     rack_ts_rows();
+    undo_dsack_rows(0);
+    undo_dsack_rows(1);
+    undo_loss_rows(1);
+    undo_loss_rows(0);
     nagle_rows();
     half_close_rows();
     ephemeral_rows();
