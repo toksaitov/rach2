@@ -61,7 +61,7 @@ done
 # without memory also that nobody may be ended for it.
 refusals='no room or no frame|lines of refusals suppressed|user page: (refused: free|no free) frames|: no memory'
 case $load in
-none-*) refusals="$refusals|memory: oom: (refused|stall)" ;;
+none-*) refusals="$refusals|memory: oom: (refused|stall)|bcache: get: no free buffer" ;;
 esac
 began=$(date +%s)
 ended=0
