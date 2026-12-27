@@ -39,7 +39,12 @@ file 0600 /etc/shadow krffs/shadow
 text 0644 /etc/group root:x:0:\ntest:x:1000:\n
 text 0644 /etc/shells /bin/sh\n
 text 0644 /etc/profile export PATH=/bin:/usr/bin\n
+# For the cases that leave the root, which put BusyBox's init in place of
+# init-shell: it reads this table, and init-shell does not.
+text 0644 /etc/inittab ::sysinit:/bin/sh /root/leave\n::restart:/left/bin/busybox sh /left/left\n
 
 dir 0755 /root
+file 0644 /root/leave tests/system/krffs_leave.sh
+file 0644 /root/left tests/system/krffs_left.sh
 dir 0755 /home
 dir 0700:1000:1000 /home/test

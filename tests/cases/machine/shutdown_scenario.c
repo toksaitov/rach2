@@ -1,10 +1,12 @@
 /*
  * shutdown_scenario.c: the scenario of machine.shutdown, in which userland
  * stops the machine from a root shell on a disk fixture: a power-off, a
- * halt, a reset, a refused halt and the death of init, each judged by how
- * QEMU ended or what it says of the processors, and the disk by fsck.krffs.
+ * halt, a reset, a refused halt, the death of init and a restart from a root
+ * in memory, each judged by how QEMU ended or what it says of the processors,
+ * and the disk by fsck.krffs.
  */
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "lifecycle.h"
@@ -162,6 +164,60 @@ static void init_death(struct lc *l)
         lc_fsck(l, disk, 1, "fsck-dirty");
 }
 
+/** Take the medium from the disk of `m`, whose writes all fail from then on.
+ * @return 1 when QEMU did. */
+static int lose_disk(struct lc *l, struct etude_case_machine *m)
+{
+    char *reply = NULL;
+    enum etude_status st =
+        etude_qmp(m, "human-monitor-command", "{\"command-line\": \"drive_del ide0-hd0\"}", &reply);
+
+    free(reply);
+    if (st != ETUDE_OK)
+        lc_halt(l, st, "the monitor's drive_del");
+    return st == ETUDE_OK;
+}
+
+/**
+ * Run a case that leaves the KRFFS root before the restart. The first boot
+ * puts BusyBox's init in place of the copy's; on the second it goes on in
+ * memory, unmounts the root and restarts (tests/system/krffs_leave.sh and
+ * krffs_left.sh). With `lost` the disk fails before the unmount, so that a page
+ * of the root stays dirty and its writes fail after it, and the copy stays
+ * dirty; else the shutdown marks the copy clean.
+ */
+static void leave(struct lc *l, int lost)
+{
+    struct etude_case_machine *m;
+    struct etude_termination end;
+    uint64_t at = 0;
+
+    if (lc_step(l, "replace") && (m = lc_boot(l, "fixture")) != NULL &&
+        lc_wait(l, m, prompt, &at, NULL) &&
+        lc_type(l, m,
+                "cp /bin/busybox /sbin/init.new; mv /sbin/init.new /sbin/init; "
+                "poweroff -n -f\r") &&
+        lc_end(l, m, &end)) {
+        at = 0;
+        if (lc_step(l, "leave") && (m = lc_boot(l, "fixture")) != NULL &&
+            lc_wait(l, m, "left: type a line", &at, NULL) && (!lost || lose_disk(l, m)) &&
+            lc_type(l, m, "\r") && lc_wait(l, m, "vfs: unmounted /old:", &at, "root-unmounted") &&
+            lc_wait(l, m, "left: filled", &at, "filled") && lc_end(l, m, &end)) {
+            lc_assert(l, "reset-status", end.end == ETUDE_END_RESET,
+                      "the event's reason is not a reset");
+            lc_find(l, m, "said-restart", restart, at, 1);
+            if (lost) {
+                lc_find(l, m, "write-failed", "pagecache: writeback failed", at, 1);
+                lc_find(l, m, "stays-dirty", "image stays dirty", at, 1);
+            } else {
+                lc_find(l, m, "clean-unmount", clean, at, 1);
+            }
+        }
+    }
+    if (lc_step(l, "fsck"))
+        lc_fsck(l, disk, lost, lost ? "fsck-dirty" : "fsck-clean");
+}
+
 int etude_scenario(struct etude_case *c)
 {
     static const char *const stops[] = {
@@ -182,6 +238,12 @@ int etude_scenario(struct etude_case *c)
     static const char *const deaths[] = {"four-online", "init-survives-kill", "init-died",
                                          "four-halted", "ended-by-quit",      "fsck-dirty",
                                          NULL};
+    static const char *const leaves[] = {
+        "root-unmounted", "filled", "reset-status", "said-restart", "clean-unmount",
+        "fsck-clean",     NULL};
+    static const char *const losses[] = {
+        "root-unmounted", "filled",      "reset-status", "said-restart",
+        "write-failed",   "stays-dirty", "fsck-dirty",   NULL};
     const char *name = case_name(c);
     struct lc l;
 
@@ -204,6 +266,12 @@ int etude_scenario(struct etude_case *c)
     } else if (strcmp(name, "init-death") == 0) {
         lc_begin(&l, c, deaths);
         init_death(&l);
+    } else if (strcmp(name, "left-root") == 0) {
+        lc_begin(&l, c, leaves);
+        leave(&l, 0);
+    } else if (strcmp(name, "left-root-lost") == 0) {
+        lc_begin(&l, c, losses);
+        leave(&l, 1);
     } else {
         return 1;
     }

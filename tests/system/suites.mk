@@ -2432,8 +2432,10 @@ $(IMAGES_DIR)/dhcp-test.disk: $(DEMO_CREDS) krffs/manifests/os-real.manifest $(M
 # `tests/run shutdown`: userland stopping the machine, on a disk fixture, with
 # every claim of a stop asserted on QEMU's event, and every claim of a halt on
 # the processors halted in QEMU's monitor, rather than on a token, every disk
-# checked by offline fsck afterwards, and init killed on four processors
-# leaving all four halted with interrupts off and the disk dirty. Its cases
+# checked by offline fsck afterwards, init killed on four processors leaving
+# all four halted with interrupts off and the disk dirty, and a pid 1 that
+# leaves the KRFFS root for one in memory and unmounts it, on a disk that works
+# and on one that fails, restarting without a panic. Its cases
 # (tests/cases/machine.shutdown.json) boot copies of this disk.
 SHUTDOWN_TEST_DISK = $(IMAGES_DIR)/shutdown-test.disk
 $(SHUTDOWN_TEST_DISK): $(DEMO_CREDS) krffs/manifests/shutdown-test.manifest \
