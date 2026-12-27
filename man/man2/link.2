@@ -76,6 +76,13 @@ the refusals of a directory source and of a file system without hard
 links, and
 .Er EROFS ,
 as on Linux.
+A
+.Fa newpath
+in a directory that was removed returns
+.Er ENOENT ,
+and one in a directory the caller may not write
+.Er EACCES ,
+before the refusal of a directory source.
 .Pp
 .Fn link
 and

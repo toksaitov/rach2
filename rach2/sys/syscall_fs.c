@@ -17975,12 +17975,13 @@ static int32_t may_linkat(const struct vfs_ref *src, const struct vfs_stat *st)
  * new path, which a directory of /dev, /proc or /sys alone asks for. Returns 0
  * or a negative errno.
  *
- * The refusals come in this order: a new name that named a directory by its
- * end, as `make_dir_end` answers it; a new name that exists, EEXIST
- * (`new_name_taken`); another mount, EXDEV; a source in /dev, /proc or /sys,
- * whose types have no links, and a directory, EPERM; a read-only mount, EROFS;
- * fs.protected_hardlinks, EPERM (`may_linkat`); and the parent's write
- * permission. The type makes the link under the parent's lock
+ * The refusals come in Linux's order (`do_linkat` and `vfs_link`,
+ * fs/namei.c): a new name that named a directory by its end, as `make_dir_end`
+ * answers it; a new name that exists, EEXIST (`new_name_taken`); a read-only
+ * mount, EROFS; another mount, EXDEV; a source in /dev, /proc or /sys, whose
+ * types have no links, EPERM; fs.protected_hardlinks, EPERM (`may_linkat`); a
+ * parent that was removed, ENOENT; the parent's write permission; and a source
+ * that is a directory, EPERM. The type makes the link under the parent's lock
  * (`vfs_node_lock`), and under the source's after it on a type that sets
  * `file_locked`, and one without links answers EPERM. Under those locks, and
  * before the link, the call checks that nothing has changed what a path names
@@ -17999,23 +18000,26 @@ static int32_t link_in(const struct vfs_ref *src, const struct name_walk *to, co
     if (rc != 0) {
         return rc;
     }
-    st.mode = 0;
-    if (parent->mnt != src->mnt) {
+    if (vfs_mount_rdonly(parent->mnt)) {
+        rc = -EROFS;
+    } else if (parent->mnt != src->mnt) {
         rc = -EXDEV;
     } else if (vfs_synth_vpath(src->mnt, src->node)) {
         rc = -EPERM;
     } else {
         rc = vfs_getattr(src->mnt, src->node, &st);
     }
-    if (rc == 0 && (st.mode & 0170000u) == 0040000u) {
-        rc = -EPERM;
-    } else if (rc == 0 && vfs_mount_rdonly(parent->mnt)) {
-        rc = -EROFS;
-    } else if (rc == 0) {
+    if (rc == 0) {
         rc = may_linkat(src, &st);
+    }
+    if (rc == 0 && vfs_dir_removed(parent->mnt, parent->node)) {
+        rc = -ENOENT;
     }
     if (rc == 0) {
         rc = (int32_t)cred_access_ref(parent, CRED_W, 0);
+    }
+    if (rc == 0 && (st.mode & 0170000u) == 0040000u) {
+        rc = -EPERM;
     }
     if (rc != 0) {
         return rc;
