@@ -4466,8 +4466,8 @@ static void hystart_rows(unsigned grown)
  * after a round of twenty segments at a round trip of 20 ms, the
  * acknowledgements of the next come `gap` microseconds apart. At 2000 they
  * are one train, and the seventh, more than half the round trip after the
- * first, ends the slow start with the window as the threshold; at 3000 no
- * two belong together, and none does.
+ * first, ends the slow start with the window as the threshold; at 7000,
+ * more than 2 ms and a tick, no two belong together, and none does.
  */
 static void hystart_train_rows(uint32_t gap)
 {
@@ -4633,7 +4633,7 @@ static void ack_rows(void)
     hystart_rows(8);
     hystart_rows(4);
     hystart_train_rows(2000);
-    hystart_train_rows(3000);
+    hystart_train_rows(7000);
     sack_many_rows();
 }
 
