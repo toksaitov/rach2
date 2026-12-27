@@ -1033,9 +1033,9 @@ static int name_find(uint32_t i)
     int rc;
 
     memcpy(name, name_of(i), strlen(name_of(i)) + 1);
-    ext2_dir_share(dir);
+    ext2_node_lock_shared(dir);
     rc = ext2_dir_find(em, dir, name, &at, &prev_at, &sc);
-    ext2_dir_unshare(dir);
+    ext2_node_unlock_shared(dir);
     return rc;
 }
 

@@ -728,6 +728,7 @@ static int inode_load(struct ext2_mount *em, uint32_t ino, struct ext2_node *n, 
     }
     n->ino = ino;
     n->extent.count = 0;
+    n->extent.turns = 0;
     n->fresh = 0;
     n->extra_isize = 0;
     if (em->inode_size > EXT2_GOOD_OLD) {

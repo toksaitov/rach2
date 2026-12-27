@@ -305,15 +305,46 @@ int32_t ext2_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count
 #define EXT2_PAGE_HOLE   ((uint64_t)0)
 #define EXT2_PAGE_COPY   ((uint64_t)1)
 
+/* The run of a file's blocks that a plan found last, from block `index` on and
+ * no further than block `end`, where the plan ends, so that it asks the file's
+ * map once for each run and not for each block; no blocks before its first
+ * look. */
+struct plan_run {
+    uint32_t index, end;
+    struct ext2_run run;
+};
+
+/** `data_block` for a plan, from the run `kept` or, past it, from the next,
+ * which `kept` then has. */
+static int plan_block(struct ext2_mount *em, const struct ext2_node *n, uint32_t index,
+                      struct plan_run *kept, ext2_blk_t *out)
+{
+    uint32_t in = index - kept->index;
+    int rc;
+
+    if (in >= kept->run.count) {
+        kept->run.count = 0;
+        rc = ext2_map_find(em, n, index, kept->end - index, &kept->run);
+        if (rc != 0) {
+            kept->run.count = 0;
+            return rc;
+        }
+        kept->index = index;
+        in = 0;
+    }
+    *out = (kept->run.state & (EXT2_RUN_HOLE | EXT2_RUN_UNWRITTEN)) ? 0 : kept->run.phys + in;
+    return 0;
+}
+
 /**
  * Find the blocks of page `pg` of `n`, for `frame_plan`: `*first` is the
  * first one's, 0 for a page of zeros, and EXT2_PAGE_COPY when they are neither
- * all without data (`data_block`) nor one run on the device, which only blocks
+ * all without data (`plan_block`) nor one run on the device, which only blocks
  * smaller than a page can be. A block past the file's end has no data, and one
  * past the largest file no place in a map. 0, or the errors of `ext2_map`.
  */
 static int frame_blocks(struct ext2_mount *em, const struct ext2_node *n, uint32_t pg,
-                        uint64_t *first)
+                        struct plan_run *kept, uint64_t *first)
 {
     uint64_t at = ((uint64_t)pg * PAGE_SIZE) >> em->block_shift;
     uint32_t per = em->block_size < PAGE_SIZE ? (uint32_t)PAGE_SIZE >> em->block_shift : 1u;
@@ -324,7 +355,7 @@ static int frame_blocks(struct ext2_mount *em, const struct ext2_node *n, uint32
 
     *first = 0;
     for (i = 0; i < per; i++) {
-        rc = at + i < end ? data_block(em, n, (uint32_t)(at + i), &b) : 0;
+        rc = at + i < end ? plan_block(em, n, (uint32_t)(at + i), kept, &b) : 0;
         if (rc != 0) {
             return rc;
         }
@@ -340,26 +371,26 @@ static int frame_blocks(struct ext2_mount *em, const struct ext2_node *n, uint32
     return 0;
 }
 
-/**
- * Find where page `pg` of `n` lies, for `ext2_read_frames`: the device
- * sector its bytes start at, when they are one run of sectors no other copy
- * of which may be newer, EXT2_PAGE_HOLE for a hole, or EXT2_PAGE_COPY for a
- * page `ext2_read` must read: a block the batch has an image of or the
- * cache holds, either of which may be newer than the device, or a page of
- * smaller blocks that are not one run, as Linux's `do_mpage_readpage` gives
- * such a page to `block_read_full_folio`. 0, or the errors of `ext2_map`.
- * The caller holds `n`'s lock, so that no write of the file changes a
- * block after the look; a drain of another file's write moves this file's
- * images into the cache before it lets them go, so a block is in one or the
- * other at every look.
+/** Find where page `pg` of `n` lies, for `ext2_read_frames`: the device sector
+ * its bytes start at, when they are one run of sectors no other copy of which
+ * may be newer, EXT2_PAGE_HOLE for a hole, or EXT2_PAGE_COPY for a page
+ * `ext2_read` must read: a block the batch has an image of or the cache holds,
+ * either of which may be newer than the device, or a page of smaller blocks
+ * that are not one run, as Linux's `do_mpage_readpage` gives such a page to
+ * `block_read_full_folio`. 0, or the errors of `ext2_map`. The caller holds
+ * `n`'s lock or shares it, so that no write of the file changes a block after
+ * the look; a drain of another file's write moves this file's images into the
+ * cache before it lets them go, so a block is in one or the other at every
+ * look.
  */
-static int frame_plan(struct ext2_mount *em, const struct ext2_node *n, uint32_t pg, uint64_t *plan)
+static int frame_plan(struct ext2_mount *em, const struct ext2_node *n, uint32_t pg,
+                      struct plan_run *kept, uint64_t *plan)
 {
     uint64_t off, b;
     uint32_t k;
     int rc;
 
-    rc = frame_blocks(em, n, pg, &b);
+    rc = frame_blocks(em, n, pg, kept, &b);
     if (rc != 0 || b == EXT2_PAGE_HOLE || b == EXT2_PAGE_COPY) {
         *plan = b;
         return rc;
@@ -394,11 +425,16 @@ static int frame_map_turns(const struct ext2_mount *em, const struct ext2_node *
 static uint32_t frames_plan(struct ext2_mount *em, const struct ext2_node *n, uint32_t pg,
                             uint32_t left, uint64_t *plan, int *err)
 {
+    struct plan_run kept;
     uint32_t i;
 
     *err = 0;
+    kept.index = 0;
+    kept.end =
+        (uint32_t)(((uint64_t)(pg + left) * PAGE_SIZE + em->block_size - 1) >> em->block_shift);
+    kept.run.count = 0;
     for (i = 0; i < left && !(i > 0 && frame_map_turns(em, n, pg + i)); i++) {
-        *err = frame_plan(em, n, pg + i, &plan[i]);
+        *err = frame_plan(em, n, pg + i, &kept, &plan[i]);
         if (*err != 0) {
             break;
         }
@@ -487,9 +523,10 @@ static int frame_copy(const struct frame_read *fr, uint32_t i, uint64_t at)
 
 /**
  * Read `left` pages of `fr` from page `pg` of its node, under the node's
- * lock: a run of pages whose sectors follow each other in one transfer
- * straight into the frames (`block_read_frames`), a hole as zeros and a
- * copied page through `ext2_read`; the bytes past the file's size are
+ * lock, held alone when one of them is copied: a run of pages whose sectors
+ * follow each other in one transfer straight into the frames
+ * (`block_read_frames`), a hole as zeros and a copied page through
+ * `ext2_read`, which takes the lock; the bytes past the file's size are
  * cleared. The pages filled, from the first, with `*err` the error that
  * stopped the fill, or 0.
  *
@@ -556,6 +593,78 @@ static uint32_t frame_fill(const struct frame_read *fr, uint32_t pg, uint32_t le
     return i;
 }
 
+/* A call of `ext2_read_frames`: what it was asked for, the pages done so far,
+ * and the room of its plans. */
+struct frames_ask {
+    struct vfs_mount *mnt;
+    struct ext2_node *n;
+    uint32_t first, count;
+    const uintptr_t *frames;
+    const struct block_frames_done *done_with;
+    uint32_t done;
+    uint64_t *plan;
+    uint32_t room; /* the pages `plan` has room for */
+};
+
+/* What `frames_read` answers when it has come to a page to be copied. */
+#define FRAMES_COPY 1
+
+/** Whether a page of the `count` planned in `plan` is to be copied. */
+static int plan_copies(const uint64_t *plan, uint32_t count)
+{
+    uint32_t i;
+
+    for (i = 0; i < count && plan[i] != EXT2_PAGE_COPY; i++) {
+    }
+    return i < count;
+}
+
+/** Read the pages of `*a` from `a->done` on, a plan at a time, and count them
+ * there. The caller holds the node's lock, `alone` or shared; one that shares
+ * it gets FRAMES_COPY at a plan with a page that `ext2_read` reads
+ * (`frame_copy`), which takes the lock. Else 0, or the error that ended the
+ * read. */
+static int frames_read(struct frames_ask *a, int alone)
+{
+    struct ext2_mount *em = ext2_em_of(a->mnt);
+    uint32_t pages = (uint32_t)((data_end(em, a->n) + PAGE_SIZE - 1) >> 12), count, left, i, got;
+    struct block_frames_done at;
+    struct frame_read fr;
+    int rc = 0, err = 0;
+
+    if (a->n->fenced) {
+        return -EIO;
+    }
+    count = a->first >= pages ? 0 : pages - a->first;
+    count = count < a->count ? count : a->count;
+    while (rc == 0 && err == 0 && a->done < count) {
+        left = count - a->done < a->room ? count - a->done : a->room;
+        i = frames_plan(em, a->n, a->first + a->done, left, a->plan, &rc);
+        if (i == 0) {
+            break;
+        }
+        if (!alone && plan_copies(a->plan, i)) {
+            return FRAMES_COPY;
+        }
+        fr.mnt = a->mnt;
+        fr.n = a->n;
+        fr.plan = a->plan;
+        fr.frames = a->frames + a->done;
+        fr.done = NULL;
+        if (a->done_with) {
+            at = *a->done_with;
+            at.index += a->done;
+            fr.done = &at;
+        }
+        got = frame_fill(&fr, a->first + a->done, i, &err);
+        a->done += got;
+        if (got < i) {
+            break;
+        }
+    }
+    return err != 0 ? err : rc;
+}
+
 /**
  * The `read_frames` of `vfs_ops`: pages `first` to `first + count - 1` of a
  * regular file into `frames`, ending at the size, as Linux's
@@ -570,12 +679,14 @@ static uint32_t frame_fill(const struct frame_read *fr, uint32_t pg, uint32_t le
  * the batch and the cache, so the device's bytes of a block that neither
  * holds are the file's.
  *
- * The node's lock is held across each plan and its transfers, so that no
- * write, truncation or free of the file changes a planned block before it
- * is read, as Linux's locked folio holds off a truncation of its page until
- * its read ends (`truncate_inode_pages_range`, mm/truncate.c). The pages
- * filled, 0 at or past the end, -EISDIR, -EIO for a fenced node
- * (`n->fenced`), found under the lock, or the first page's error.
+ * The node's lock is shared with other such reads across each plan and its
+ * transfers, so that no write, truncation or free of the file changes a planned
+ * block before it is read, as Linux's locked folio holds off a truncation of
+ * its page until its read ends (`truncate_inode_pages_range`, mm/truncate.c).
+ * From the first plan with a page that `ext2_read` reads, which takes the lock,
+ * it is held alone (`frames_read`). The pages filled, 0 at or past the end,
+ * -EISDIR, -EIO for a fenced node (`n->fenced`), found under the lock, or the
+ * first page's error.
  *
  * With `done_with` not NULL the runs go to the device without a wait and the
  * answer is the pages started, its completion being called for each as
@@ -590,70 +701,43 @@ static uint32_t frame_fill(const struct frame_read *fr, uint32_t pg, uint32_t le
 int32_t ext2_read_frames(struct vfs_mount *mnt, void *handle, uint32_t first, uint32_t count,
                          const uintptr_t *frames, const struct block_frames_done *done_with)
 {
-    struct ext2_mount *em = ext2_em_of(mnt);
+    uint64_t small[EXT2_FRAMES_PLAN];
     struct ext2_node *n = handle;
-    struct block_frames_done at;
-    struct frame_read fr;
-    uint64_t small[EXT2_FRAMES_PLAN], *plan = small, size;
-    uint32_t done = 0, pages, left, i, room = EXT2_FRAMES_PLAN, got;
-    int rc = 0, err;
+    struct frames_ask a;
+    int rc;
 
     if ((n->mode & S_IFMT_) != S_IFREG_) {
         return (n->mode & S_IFMT_) == S_IFDIR_ ? -EISDIR : -EINVAL;
     }
-    if (count > room) {
-        room = count < EXT2_FRAMES_MOST ? count : EXT2_FRAMES_MOST;
-        plan = kmalloc(room * sizeof(*plan));
-        if (!plan) {
-            plan = small;
-            room = EXT2_FRAMES_PLAN;
+    a.mnt = mnt;
+    a.n = n;
+    a.first = first;
+    a.count = count;
+    a.frames = frames;
+    a.done_with = done_with;
+    a.done = 0;
+    a.plan = small;
+    a.room = EXT2_FRAMES_PLAN;
+    if (count > a.room) {
+        a.room = count < EXT2_FRAMES_MOST ? count : EXT2_FRAMES_MOST;
+        a.plan = kmalloc(a.room * sizeof(*a.plan));
+        if (!a.plan) {
+            a.plan = small;
+            a.room = EXT2_FRAMES_PLAN;
         }
     }
-    ext2_node_lock(n);
-    size = data_end(em, n);
-    pages = (uint32_t)((size + PAGE_SIZE - 1) >> 12);
-    rc = n->fenced ? -EIO : 0;
-    if (rc != 0 || first >= pages) {
+    ext2_node_lock_shared(n);
+    rc = frames_read(&a, 0);
+    ext2_node_unlock_shared(n);
+    if (rc == FRAMES_COPY) {
+        ext2_node_lock(n);
+        rc = frames_read(&a, 1);
         ext2_node_unlock(n);
-        if (plan != small) {
-            kfree(plan);
-        }
-        return rc;
     }
-    if (count > pages - first) {
-        count = pages - first;
+    if (a.plan != small) {
+        kfree(a.plan);
     }
-    while (done < count) {
-        left = count - done < room ? count - done : room;
-        i = frames_plan(em, n, first + done, left, plan, &rc);
-        if (i == 0) {
-            break;
-        }
-        fr.mnt = mnt;
-        fr.n = n;
-        fr.plan = plan;
-        fr.frames = frames + done;
-        fr.done = NULL;
-        if (done_with) {
-            at = *done_with;
-            at.index += done;
-            fr.done = &at;
-        }
-        got = frame_fill(&fr, first + done, i, &err);
-        if (got == 0) {
-            rc = err;
-            break;
-        }
-        done += got;
-        if (got < i || err != 0 || rc != 0) {
-            break;
-        }
-    }
-    ext2_node_unlock(n);
-    if (plan != small) {
-        kfree(plan);
-    }
-    return done > 0 ? (int32_t)done : rc;
+    return a.done > 0 ? (int32_t)a.done : rc;
 }
 
 /* ---- the operations ---- */

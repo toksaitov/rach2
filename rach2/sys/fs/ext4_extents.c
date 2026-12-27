@@ -386,24 +386,55 @@ static void run_from(const struct ext4_extent_cache *found, uint32_t index, uint
     run->state = found->state;
 }
 
+/** Copy the run kept of `n` to `*kept`: 1, or 0 when another reader that shares
+ * `n`'s lock sets it meanwhile, with nothing in `*kept` to go by. */
+static int run_kept(const struct ext2_node *n, struct ext4_extent_cache *kept)
+{
+    unsigned int turns = n->extent.turns;
+
+    k_barrier();
+    *kept = n->extent;
+    k_barrier();
+    return !(turns & 1u) && n->extent.turns == turns;
+}
+
+/** Keep the run `found` of the regular file `n` for the next look, unless
+ * another reader that shares `n`'s lock keeps one at this moment. */
+static void run_keep(struct ext2_node *n, const struct ext4_extent_cache *found)
+{
+    unsigned int turns = n->extent.turns;
+
+    if ((turns & 1u) || arch_atomic_cmpxchg(&n->extent.turns, turns, turns + 1u) != turns) {
+        return;
+    }
+    k_barrier();
+    n->extent.phys = found->phys;
+    n->extent.index = found->index;
+    n->extent.count = found->count;
+    n->extent.state = found->state;
+    n->extent.epoch = found->epoch;
+    k_barrier();
+    n->extent.turns = turns + 2u;
+}
+
 /**
  * The run of a regular file is kept in its node, for the next look: a write or
- * a read of a file goes on where the last one ended. A directory's readers
- * share its lock, so nothing of theirs is kept.
+ * a read of a file goes on where the last one ended. Nothing is kept of a
+ * directory, whose readers look in many places.
  */
 int ext4_extent_find(struct ext2_mount *em, const struct ext2_node *n, uint32_t index,
                      uint32_t most, struct ext2_run *run)
 {
-    struct ext4_extent_cache found = n->extent;
+    struct ext4_extent_cache found;
     uint32_t epoch = em->dir_check_epoch;
     struct tree_path path;
-    int rc;
+    int rc, kept = run_kept(n, &found);
 
     if (index == TREE_END) {
         run->count = 0;
         return -EFBIG;
     }
-    if (index - found.index < found.count && found.epoch == epoch) {
+    if (kept && index - found.index < found.count && found.epoch == epoch) {
         run_from(&found, index, most, run);
         return 0;
     }
@@ -427,7 +458,7 @@ int ext4_extent_find(struct ext2_mount *em, const struct ext2_node *n, uint32_t 
     run_from(&found, index, most, run);
     if ((n->mode & S_IFMT_) == S_IFREG_) {
         /* What is kept is no part of the file, which `const` speaks of. */
-        ((struct ext2_node *)(uintptr_t)n)->extent = found;
+        run_keep((struct ext2_node *)(uintptr_t)n, &found);
     }
     return 0;
 }

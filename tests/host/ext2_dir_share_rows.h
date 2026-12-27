@@ -1,6 +1,7 @@
 /*
  * ext2_dir_share_rows.h: what goes on in a directory while others share its
- * lock, and a listing in batches against one by single entries.
+ * lock, and a listing in batches against one by single entries; and a read of a
+ * file into page frames while others share its lock.
  */
 
 #ifndef EXT2_DIR_SHARE_ROWS_H_
@@ -138,7 +139,7 @@ static void share_judge(struct ext2_node *d)
     static struct share_listing single, batch;
     int sizes[] = {1, 7, 100, SHARE_LIST}, i, same = 1;
 
-    ext2_dir_share(d);
+    ext2_node_lock_shared(d);
     current_proc = &proc_b;
     check(share_finds(d), "a process finds each name while another shares the directory's lock");
     check(share_list(d, &single, 0) && single.count == SHARE_NAMES - SHARE_NAMES / 7 + 1,
@@ -151,7 +152,7 @@ static void share_judge(struct ext2_node *d)
     check(same, "a listing in batches of any size gives the same entries and cursors");
     check(!sleep_lock_try(&d->lock), "nobody takes the lock alone meanwhile");
     current_proc = &proc_a;
-    ext2_dir_unshare(d);
+    ext2_node_unlock_shared(d);
     check(d->lock.state == SLEEP_LOCK_FREE && proc_a.file_locks == 0 && proc_b.file_locks == 0,
           "every share of the lock is given back");
 }
@@ -184,6 +185,84 @@ static void dir_share_rows(void)
         share_judge(d);
         names_end_volume(d, 0, "the volume of the shared directory is clean");
     }
+}
+
+#define SHARE_PAGES 8
+
+/** Fill the pages of `want`, with page 3 full of `mark`. */
+static void share_fill(uint8_t (*want)[4096], uint8_t mark)
+{
+    uint32_t i;
+
+    for (i = 0; i < SHARE_PAGES; i++) {
+        memset(want[i], i == 3 ? mark : (int)(i + 1), 4096);
+    }
+}
+
+/** Whether `read_frames` fills eight frames with the bytes of `want` from the
+ * open file `h`. */
+static int share_reads(void *h, uint8_t (*want)[4096])
+{
+    static uint8_t got[SHARE_PAGES + 1][4096];
+    uintptr_t at = ((uintptr_t)got + 4095) & ~(uintptr_t)4095, frames[SHARE_PAGES];
+    uint32_t i;
+
+    for (i = 0; i < SHARE_PAGES; i++) {
+        frames[i] = at + i * 4096;
+    }
+    memset(got, 0xEE, sizeof(got));
+    return OPS->read_frames(&mnt, h, 0, SHARE_PAGES, frames, 0) == SHARE_PAGES &&
+           memcmp((void *)at, want, SHARE_PAGES * 4096) == 0;
+}
+
+/** A process reads a file into page frames while another shares the file's
+ * lock, and one whose blocks are in the cache, newer than the device, once
+ * nobody does; on blocks of `bs` bytes. */
+static void file_share_judge(uint32_t bs)
+{
+    static uint8_t want[SHARE_PAGES][4096];
+    uint64_t bytes = build_image(wimg, bs, 128, PROFILE, 16, "tree");
+    struct ext2_node *n = 0;
+    void *d = 0, *h = 0;
+    int ok;
+
+    use_image(wimg, bytes);
+    share_fill(want, 4);
+    ok = mount_flags(0) == 0 && OPS->create(&mnt, mnt.root, "frames", 0644, &d) == 0 &&
+         write_at(d, want, sizeof(want), 0) == 0;
+    if (d) {
+        OPS->put(&mnt, d);
+    }
+    ok = ok && unmount_rw() == 0 && bcache_invalidate(&dev) == 0 && mount_flags(0) == 0 &&
+         (d = names_find(mnt.root, "frames")) && OPS->open(&mnt, d, 2, &h) == 0;
+    check(ok, "a file of eight pages is made, and its volume mounted anew");
+    if (!ok) {
+        return;
+    }
+    n = d;
+    ext2_node_lock_shared(n);
+    current_proc = &proc_b;
+    check(share_reads(h, want), "a process reads a file while another shares the file's lock");
+    check(!sleep_lock_try(&n->lock) && proc_b.file_locks == 0, "and shares it for the time");
+    current_proc = &proc_a;
+    ext2_node_unlock_shared(n);
+    check(n->lock.state == SLEEP_LOCK_FREE && proc_a.file_locks == 0,
+          "every share of the file's lock is given back");
+    share_fill(want, 0x99);
+    check(OPS->write(&mnt, h, want[3], 4096, 3 * 4096) == 4096 && share_reads(h, want),
+          "a page newer in the cache than on the device is read with those round it");
+    check(n->lock.state == SLEEP_LOCK_FREE && proc_a.file_locks == 0,
+          "and the lock, held alone from there on, is given back");
+    OPS->release(&mnt, h);
+    OPS->put(&mnt, d);
+    check(unmount_rw() == 0, "the volume of the shared file is unmounted");
+}
+
+/** `file_share_judge` on blocks of a page and on smaller ones. */
+static void file_share_rows(void)
+{
+    file_share_judge(4096);
+    file_share_judge(1024);
 }
 
 #endif

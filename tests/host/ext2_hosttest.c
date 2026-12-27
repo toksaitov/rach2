@@ -12094,6 +12094,7 @@ static const struct {
     {"--dir-scale-only", dir_hint_scale_row},
     {"--dir-room-only", dir_room_rows},
     {"--dir-share-only", dir_share_rows},
+    {"--file-share-only", file_share_rows},
     {"--times-only", time_rows},
     {"--cache-partial-only", cache_partial_row},
     {"--pressure-only", pressure_writeback_row},
@@ -12297,6 +12298,7 @@ int main(int argc, char **argv)
     dir_hint_rows();
     dir_room_rows();
     dir_share_rows();
+    file_share_rows();
     fence_rows();
     newname_rows();
     kept_rows();

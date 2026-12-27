@@ -1343,6 +1343,29 @@ static void plan_judge(struct ext2_node *n)
     check(rc == 0 && i == rd16(root + 6) + 1, "a plan ends in %u rounds: %d", i, rc);
 }
 
+/** Judge a look at the file `n`, whose blocks `r` says, while another reader
+ * that shares the file's lock sets the run kept: what stands there is neither
+ * gone by nor written over, and the next look after it keeps its own. */
+static void kept_judge(struct ext2_node *n, const struct ref *r)
+{
+    struct ext2_run want = ref_run(r, 6);
+
+    n->extent.index = 0;
+    n->extent.count = 0xFFFFFFu;
+    n->extent.phys = want.phys + 1000;
+    n->extent.state = 0;
+    n->extent.epoch = em->dir_check_epoch;
+    n->extent.turns = 7;
+    check(find_right(n, r, 6, 1), "a look goes by a run that another reader is setting");
+    check(n->extent.count == 0xFFFFFFu && n->extent.phys == want.phys + 1000 &&
+              n->extent.turns == 7,
+          "a look writes over a run that another reader is setting");
+    n->extent.turns = 8;
+    n->extent.count = 0;
+    check(find_right(n, r, 6, 1) && n->extent.count != 0 && n->extent.turns == 10,
+          "a look keeps no run once the other reader is done");
+}
+
 /** Files of mke2fs, with trees of no level to three, and those that debugfs
  * gave unwritten blocks, up to the last a file may have. */
 static void read_rows(void)
@@ -1372,9 +1395,10 @@ static void read_rows(void)
             ino = v_find("comb");
             ref_read(&r, ino);
             check(ref_run(&r, 41).state == EXT2_RUN_UNWRITTEN, "debugfs left block 41 as it was");
-            ref_free(&r);
 
             n = node_hold(ino);
+            kept_judge(n, &r);
+            ref_free(&r);
             plan_judge(n);
             check(n->extent.count != 0 && ((struct ext2_node *)mnt.root)->extent.count == 0,
                   "a run is kept for a file, and none for a directory, whose readers share it");
