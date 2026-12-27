@@ -265,16 +265,28 @@ With 0 its anonymous pages stay in memory, and at
 .Pa memory.max
 a process is ended once there are no pages of files to give back.
 Pages in swap when the limit is lowered stay there.
+.It Pa memory.swap.high
+The bytes in swap past which a process that takes memory in the cgroup is
+slowed down, or
+.Li max ,
+the default.
+It sleeps on its way back to user mode, for longer the further the cgroup, or
+one above it, is over the limit, and at most two seconds with the sleep for
+.Pa memory.high .
+No page is refused its place in swap and no process is ended for this limit,
+which leaves time for a program that watches the cgroup to do something about
+it.
 .It Pa memory.swap.events
 The counts of
+.Li high ,
+the sleeps reckoned for
+.Pa memory.swap.high ,
 .Li max ,
 the pages refused for
 .Pa memory.swap.max ,
 and
 .Li fail ,
-those and the pages that found no free slot;
-.Li high
-is 0.
+those and the pages that found no free slot.
 A change issues an
 .Dv IN_MODIFY
 event.

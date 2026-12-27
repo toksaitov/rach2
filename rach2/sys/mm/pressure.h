@@ -524,10 +524,11 @@ int mem_short(void);
  * low_breached: reclaim found nothing but protected frames and took them,
  *   as Linux's memcg_low_reclaim; count the event.
  * high_delay: the calling process took `pages` in charge batches while its
- *   group or one above it was past memory.high (`memcg_high` in its
- *   record): reclaim those groups' own frames (`mem_reclaim_in`) and return
- *   the ticks it should sleep, Linux's penalty, or 0. With interrupts on, at
- *   the process's return to user mode.
+ *   group or one above it was past memory.high or memory.swap.high
+ *   (`memcg_high` in its record): reclaim the own frames of those past
+ *   memory.high (`mem_reclaim_in`) and return the ticks it should sleep,
+ *   Linux's penalty, or 0. With interrupts on, at the process's return to user
+ *   mode.
  * swap_charge: charge a slot of swap to `id`, which keeps the group's record
  *   until `swap_uncharge`, also once the group is removed: 0, or -1 when a
  *   memory.swap.max at or above `id` refuses it. These two, `swap_count` and
@@ -685,8 +686,8 @@ uint32_t mem_reclaim_in_whole(const struct mem_target *t, uint32_t want, uint64_
 
 /**
  * At the return to user mode of a process whose charges went past
- * memory.high (WORK_MEMHIGH): reclaim for its group and sleep the penalty
- * the controller gives, at most two seconds, as Linux's
+ * memory.high or memory.swap.high (WORK_MEMHIGH): reclaim for its group and
+ * sleep the penalty the controller gives, at most two seconds, as Linux's
  * mem_cgroup_handle_over_high. With interrupts on.
  */
 void mem_high_return(void);
