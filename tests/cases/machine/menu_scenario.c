@@ -1,24 +1,26 @@
 /*
  * menu_scenario.c: the scenario of machine.menu.staged
- * (tests/cases/machine.menu.json): the boot menu that bootctl rewrites in
- * place, and the stub menu that it cannot, in four boots of one GRUB disk.
+ * (tests/cases/machine.menu.json): the boot menu that bootctl writes anew
+ * and keeps a copy of, and the stub menu that it cannot, in four boots of one
+ * GRUB disk.
  *
  * GRUB reads two files on the disk. /boot/grub/grub.cfg, the stub, is
  * written once when the disk is made; it defines every entry the machine
- * needs and then sources /boot/boot.cfg, the slot that `bootctl config`
- * overwrites in place. The stub's entries are defined first, so they keep
- * the low numbers whatever the slot holds, and `set fallback` takes a
- * number, that of the stub's submenu "Advanced options", whose first entry
- * is the previous kernel. The first boot stages a menu of two entries the
- * stub lacks, round-trips a grubenv key and destroys the candidate kernel;
- * the second must fall back to the stub's submenu and boot its previous
- * kernel, with both staged entries listed after the stub's; the third,
- * with the slot torn from the host, must still boot through the stub; the
- * fourth reads the slot's extent back.
+ * needs and then sources /boot/boot.cfg, the menu that `bootctl config`
+ * writes to the spare file /boot/boot.bak before the two change places. The
+ * stub's entries are defined first, so they keep the low numbers whatever the
+ * menu holds, and `set fallback` takes a number, that of the stub's submenu
+ * "Advanced options", whose first entry is the previous kernel. The first
+ * boot stages a menu of two entries the stub lacks, round-trips a grubenv key
+ * and destroys the candidate kernel; the second must fall back to the stub's
+ * submenu and boot its previous kernel, with both staged entries listed after
+ * the stub's; the third, with the menu cut from the host as a loss of power
+ * cut one that an older bootctl wrote in place, must still boot through the
+ * stub, and its system puts the menu back from the copy; the fourth has both
+ * staged entries again.
  *
- * No boot lets the staged file choose the default, and it cannot: a slot
- * overwritten in place is not written atomically, so a torn file must not
- * be able to point the machine at anything.
+ * No boot lets the staged file choose the default: a file that is damaged all
+ * the same must not be able to point the machine at anything.
  */
 #include <ctype.h>
 #include <stdio.h>
@@ -27,21 +29,27 @@
 
 #include "netcase.h"
 
-/* The bytes of the slot that bootctl overwrites. */
-#define SLOT_BYTES 8192
+/* The bytes of /boot/boot.cfg, and of a sector, the most that a disk writes
+ * at once. */
+#define SLOT_BYTES   8192
+#define SECTOR_BYTES 512
 
 /* The first line of the staged menu, which the host finds on the disk. */
 #define STAGED_HEAD "menuentry stagedone --id stagedone"
 
 /* The staged menu, in two lines typed apart, since one line holding both
  * would overrun the buffer of the console's line discipline; printf's %b
- * turns each \n into a newline. */
+ * turns each \n into a newline. The second entry has a comment of
+ * STAGED_COMMENT bytes, so that the menu's first sector ends in it. */
+#define STAGED_COMMENT "420"
 #define MENU_ONE                                        \
     "menuentry stagedone --id stagedone {\\nmultiboot " \
     "/boot/fallback rach2.root=disk rach2.menu=stagedone\\nboot\\n}\\n"
-#define MENU_TWO                                        \
-    "menuentry stagedtwo --id stagedtwo {\\nmultiboot " \
-    "/boot/fallback rach2.root=disk rach2.menu=stagedtwo\\nboot\\n}\\n"
+#define MENU_TWO_HEAD "menuentry stagedtwo --id stagedtwo {\\n"
+#define MENU_TWO_REST "multiboot /boot/fallback rach2.root=disk rach2.menu=stagedtwo\\nboot\\n}\\n"
+
+/* What init's `bootctl booted` prints when it puts the menu back. */
+#define PUT_BACK "it is put back from its kept copy, boot.bak"
 
 /* The titles of the menu's top level in the order of their numbers: the
  * stub's two, since the disk's root offers no desktop, then the two
@@ -53,24 +61,20 @@ static const char *const titles[] = {"Rach2 with a command line only, no desktop
 struct menu_case {
     struct net_case u;
     char password[128];
-    char slot[200]; /* boot.cfg's extent as bootctl status gave it first */
+    long menu; /* boot.cfg's first sector in its partition once staged, or -1 */
 };
 
-/** Give the text after `first sector ` on the line of `text` that has
- * `tag`, in `buf` of `size` bytes; an empty text when there is none. */
-static const char *extent(const char *text, const char *tag, char *buf, size_t size)
+/** Give the first sector that `text`, the output of bootctl status, names for
+ * the file `name`, or -1 when it names none. */
+static long first_sector(const char *text, const char *name)
 {
-    const char *line = net_find(text, tag), *at;
-    char copy[400];
+    char pattern[80];
+    const char *line;
 
-    buf[0] = '\0';
-    if (line == NULL)
-        return buf;
-    net_copy_line(line, copy, sizeof(copy));
-    at = strstr(copy, "first sector ");
-    if (at != NULL)
-        snprintf(buf, size, "%s", at + strlen("first sector "));
-    return buf;
+    snprintf(pattern, sizeof(pattern), "bootctl: %s: first sector #", name);
+    line = net_find(text, pattern);
+    return line != NULL ? strtol(strstr(line, "first sector ") + strlen("first sector "), NULL, 10)
+                        : -1;
 }
 
 /**
@@ -188,30 +192,27 @@ static void power_off(struct net_boot *b)
 }
 
 /**
- * Step `stage`: log in, note boot.cfg's extent, stage the two entries,
- * round-trip next_entry through bootctl env and bootctl cancel, and zero
- * the candidate kernel's first sector, so that the next boot must take the
- * fallback.
+ * Step `stage`: log in, stage the two entries, note where boot.cfg and its
+ * copy are, round-trip next_entry through bootctl env and bootctl cancel, and
+ * zero the candidate kernel's first sector, so that the next boot must take
+ * the fallback.
  */
 static void stage(struct menu_case *s)
 {
     struct net_boot b;
-    char *config = NULL, *armed = NULL, *cancelled = NULL, *zeroed = NULL, *status;
+    char *config = NULL, *armed = NULL, *cancelled = NULL, *zeroed = NULL, *status = NULL;
+    long copy;
 
     if (net_step(&s->u, "stage") == ETUDE_OK && net_boot(&b, &s->u, "menu", 1, NULL) == ETUDE_OK &&
         net_login(&b, "root", s->password, "# ") == ETUDE_OK) {
-        status = run(&b,
-                     "bootctl status | busybox grep 'boot.cfg' | busybox sed s/^/SLOTA\"\"=/; "
-                     "echo SLOTA\"\"DONE",
-                     "SLOTADONE");
-        extent(status, "SLOTA=", s->slot, sizeof(s->slot));
-        free(status);
         free(run(&b, "busybox printf '%b' '" MENU_ONE "' > /tmp/m.cfg; echo PART\"\"ONE",
                  "PARTONE"));
         config = run(&b,
-                     "busybox printf '%b' '" MENU_TWO "' >> /tmp/m.cfg; "
+                     "busybox printf '%b#%" STAGED_COMMENT "s\\n%b' '" MENU_TWO_HEAD
+                     "' '' '" MENU_TWO_REST "' >> /tmp/m.cfg; "
                      "bootctl config /tmp/m.cfg && echo STAGED\"\"OK; echo CONFIG\"\"DONE",
                      "CONFIGDONE");
+        status = run(&b, "bootctl status; echo STATUS\"\"DONE", "STATUSDONE");
         armed = run(&b,
                     "bootctl env next_entry candidate > /dev/null; "
                     "bootctl env next_entry | busybox sed s/^/ENVA\"\"=/; echo ENVA\"\"DONE",
@@ -230,6 +231,10 @@ static void stage(struct menu_case *s)
     }
     net_assert(&s->u, "staged", net_find(config, "STAGEDOK") != NULL,
                "bootctl config did not take the menu");
+    s->menu = first_sector(status, "boot.cfg");
+    copy = first_sector(status, "boot.bak");
+    net_assert(&s->u, "copy-kept", s->menu > 0 && copy > 0 && copy != s->menu,
+               "bootctl status names sector %ld for boot.cfg and %ld for boot.bak", s->menu, copy);
     net_assert(&s->u, "env-armed", net_find(armed, "ENVA=*candidate") != NULL,
                "bootctl env did not read back the armed value");
     net_assert(&s->u, "env-cancelled", net_find(cancelled, "ENVB=*absent") != NULL,
@@ -237,6 +242,7 @@ static void stage(struct menu_case *s)
     net_assert(&s->u, "corrupted", net_find(zeroed, "CORRUPTOK") != NULL,
                "the candidate's first sector was not zeroed through /dev/bootpart");
     free(config);
+    free(status);
     free(armed);
     free(cancelled);
     free(zeroed);
@@ -276,68 +282,42 @@ static void fallback(struct menu_case *s)
 }
 
 /**
- * Give the offset of the first `STAGED_HEAD` in the file at `path`, and its
- * size in `size`; -1 when it is not there or the file cannot be read.
- */
-static long find_slot(const char *path, long *size)
-{
-    FILE *f = fopen(path, "rb");
-    static char buf[1 << 20];
-    size_t want = strlen(STAGED_HEAD), keep = 0, n;
-    long base = 0, at = -1;
-    char *p;
-
-    *size = -1;
-    if (f == NULL)
-        return -1;
-    while (at < 0 && (n = fread(buf + keep, 1, sizeof(buf) - keep, f)) > 0) {
-        n += keep;
-        for (p = buf; p + want <= buf + n; p++) {
-            if (memcmp(p, STAGED_HEAD, want) == 0) {
-                at = base + (p - buf);
-                break;
-            }
-        }
-        keep = n < want - 1 ? n : want - 1;
-        memmove(buf, buf + n - keep, keep);
-        base += (long)(n - keep);
-    }
-    if (fseek(f, 0, SEEK_END) == 0)
-        *size = ftell(f);
-    fclose(f);
-    return at;
-}
-
-/**
- * Tear the staged slot in the disk's copy: its last entry keeps its first
- * line and loses its closing brace, and the rest of the slot is `#`, so the
- * file keeps its size and nothing of the FAT changes. Report `slot-found`,
- * and give 1 when the slot was written.
+ * Cut the menu in the disk's copy: boot.cfg keeps its first sector, which ends
+ * in the second entry, and the rest of it is `#`, as an older bootctl, which
+ * wrote the new menu over an empty one, left it at a loss of power. The file
+ * keeps its size and nothing of the FAT changes. Partition 1 begins where the
+ * MBR's first entry says. Report `menu-found`, and give 1 when it was cut.
  */
 static int tear(struct menu_case *s)
 {
     const char *copy = etude_private_copy(s->u.c, "menu-disk");
-    char slot[SLOT_BYTES];
-    long at, size = -1;
-    size_t n;
-    FILE *f;
-    int ok = 0;
+    static const char head[] = STAGED_HEAD " {\n";
+    unsigned char sector[SECTOR_BYTES];
+    char rest[SLOT_BYTES - SECTOR_BYTES];
+    FILE *f = copy != NULL ? fopen(copy, "r+b") : NULL;
+    long at = 0;
+    int found, ok = 0;
 
-    at = copy != NULL ? find_slot(copy, &size) : -1;
-    net_assert(&s->u, "slot-found", at >= 0 && at + SLOT_BYTES <= size,
-               at < 0 ? "the staged menu is not on the disk" : "the menu slot runs past the image");
-    if (!net_ok(&s->u) || at < 0 || at + SLOT_BYTES > size)
-        return 0;
-    memset(slot, '#', sizeof(slot));
-    n = strlen(STAGED_HEAD " {\n");
-    memcpy(slot, STAGED_HEAD " {\n", n);
-    f = fopen(copy, "r+b");
-    if (f != NULL) {
-        ok = fseek(f, at, SEEK_SET) == 0 && fwrite(slot, 1, sizeof(slot), f) == sizeof(slot);
-        ok = fclose(f) == 0 && ok;
+    found = f != NULL && s->menu > 0 && fread(sector, 1, sizeof(sector), f) == sizeof(sector);
+    if (found) {
+        at = (long)(sector[454] | sector[455] << 8 | sector[456] << 16 |
+                    (unsigned long)sector[457] << 24);
+        at = (at + s->menu) * SECTOR_BYTES;
+        found = fseek(f, at, SEEK_SET) == 0 &&
+                fread(sector, 1, sizeof(sector), f) == sizeof(sector) &&
+                memcmp(sector, head, sizeof(head) - 1) == 0 && sector[SECTOR_BYTES - 1] == ' ';
     }
-    if (!ok)
-        net_fail(&s->u, "the slot could not be written in the disk's copy");
+    net_assert(&s->u, "menu-found", found,
+               "the staged menu is not in boot.cfg's sectors on the disk, from byte %ld on", at);
+    if (found) {
+        memset(rest, '#', sizeof(rest));
+        ok = fseek(f, at + SECTOR_BYTES, SEEK_SET) == 0 &&
+             fwrite(rest, 1, sizeof(rest), f) == sizeof(rest);
+    }
+    if (f != NULL)
+        ok = fclose(f) == 0 && ok;
+    if (found && !ok)
+        net_fail(&s->u, "the menu could not be cut in the disk's copy");
     return ok;
 }
 
@@ -356,7 +336,8 @@ static int has_any_case(const char *text, const char *word)
 }
 
 /** Step `torn`: GRUB must report the parse error and the machine must still
- * boot, since the stub defined its own entries before it read the slot. */
+ * boot, since the stub defined its own entries before it read the menu, and
+ * the system that comes up must put the menu back and say so. */
 static void torn(struct menu_case *s)
 {
     struct net_boot b;
@@ -364,41 +345,55 @@ static void torn(struct menu_case *s)
     int booted = 0;
 
     if (net_step(&s->u, "torn") != ETUDE_OK)
-        net_assert(&s->u, "slot-found", 0, "");
+        net_assert(&s->u, "menu-found", 0, "");
     else if (tear(s) && net_boot(&b, &s->u, "menu", 3, NULL) == ETUDE_OK &&
              net_wait(&b, "rach2 login:") == ETUDE_OK) {
         booted = 1;
         quit(&b);
         text = net_file(b.console);
     }
-    net_assert(&s->u, "torn-boots", booted, "the machine did not boot with the slot torn");
+    net_assert(&s->u, "torn-boots", booted, "the machine did not boot with the menu cut");
     net_assert(&s->u, "torn-error", text != NULL && has_any_case(text, "error"),
-               "a torn menu gave no loader error, so GRUB did not read it");
+               "a cut menu gave no loader error, so GRUB did not read it");
     net_assert(&s->u, "torn-not-staged",
                text != NULL && net_find(text, "Falling back to*staged") == NULL,
-               "a torn menu still reached one of its own entries");
+               "a cut menu still reached one of its own entries");
+    net_assert(&s->u, "torn-put-back", text != NULL && net_find(text, "*" PUT_BACK) != NULL,
+               "the system that came up did not say that it puts the menu back");
     free(text);
 }
 
-/** Step `after`: the slot's extent after all of it is the one before, so
- * the chain found when the volume opened is the chain still there. */
+/** Step `after`: GRUB has both staged entries again, bootctl status has
+ * nothing to say of the menu, and the volume, mounted, has boot.cfg and its
+ * copy with the same bytes. */
 static void after(struct menu_case *s)
 {
     struct net_boot b;
-    char *status = NULL, slot[200] = "";
+    char *status = NULL, *mounted = NULL, *text = NULL, seen[400] = "";
+    int ordered = 0;
 
     if (net_step(&s->u, "after") == ETUDE_OK && net_boot(&b, &s->u, "menu", 4, NULL) == ETUDE_OK &&
         net_login(&b, "root", s->password, "# ") == ETUDE_OK) {
-        status = run(&b,
-                     "bootctl status | busybox grep 'boot.cfg' | busybox sed s/^/SLOTB\"\"=/; "
-                     "echo SLOTB\"\"DONE",
-                     "SLOTBDONE");
-        extent(status, "SLOTB=", slot, sizeof(slot));
+        text = net_file(b.console);
+        ordered = menu_in_order(text, seen, sizeof(seen));
+        status = run(&b, "bootctl status; echo STATUS\"\"DONE", "STATUSDONE");
+        mounted = run(&b,
+                      "busybox mkdir /tmp/b; busybox mount -t vfat -o ro /dev/bootpart /tmp/b && "
+                      "busybox cmp /tmp/b/boot/boot.cfg /tmp/b/boot/boot.bak && "
+                      "busybox grep -c '^menuentry staged' /tmp/b/boot/boot.cfg | "
+                      "busybox sed s/^/SAME\"\"=/; busybox umount /tmp/b; echo SAME\"\"DONE",
+                      "SAMEDONE");
         power_off(&b);
     }
-    net_assert(&s->u, "slot-in-place", s->slot[0] != '\0' && strcmp(s->slot, slot) == 0,
-               "the slot's extent changed across a staged write: [%s] then [%s]", s->slot, slot);
+    net_assert(&s->u, "entries-again", ordered, "the menu drawn was %s", seen);
+    net_assert(&s->u, "menu-whole",
+               first_sector(status, "boot.cfg") > 0 && net_find(status, "*damaged") == NULL,
+               "bootctl status still finds the menu damaged, or no menu");
+    net_assert(&s->u, "copy-same", net_find(mounted, "SAME=2") != NULL,
+               "the mounted volume has not the staged menu in both boot.cfg and boot.bak");
     free(status);
+    free(mounted);
+    free(text);
 }
 
 int etude_scenario(struct etude_case *c)
