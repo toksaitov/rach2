@@ -222,10 +222,11 @@ struct vblk_cmd {
 static struct vblk vblks[VBLK_DISKS];
 static int vblk_registered; /* the driver is registered for later devices */
 
-/* Held over a probe, a removal and `vblk_work`, each whole, and for good by the
- * shutdown (`virtio_blk_park`): whose record each of `vblks` is, and the order
- * of the capacities a thread reads. No request takes it. Linux's virtblk_remove
- * waits for its configuration work, and its disk goes at the last put. */
+/* Held over a removal and `vblk_work`, each whole, over a probe but for its
+ * wait for memory (`vblk_probe`), and for good by the shutdown
+ * (`virtio_blk_park`): whose record each of `vblks` is, and the order of the
+ * capacities a thread reads. No request takes it. Linux's virtblk_remove waits
+ * for its configuration work, and its disk goes at the last put. */
 static struct mutex vblk_mutex = MUTEX_INIT_NAMED("virtio_blk");
 
 /* What waits for a thread: a removed disk that something still held, and a
@@ -1625,10 +1626,11 @@ static int vblk_limits(struct vblk *vb, const uint8_t *cfg)
 }
 
 /**
- * Set up `vb`'s `nqueues` queues: each its page of slots and its
- * virtqueue, whose chain may cut the pieces a command carries and whose
- * descriptors describe `size_max` bytes at most each (`max_seg`), so that
- * the core joins no two pieces past it. 0, or -1 with `vblk_why` set.
+ * Set up `vb`'s `nqueues` queues, waiting for their memory
+ * (`virtio_dma_wait`): each its page of slots and its virtqueue, whose chain
+ * may cut the pieces a command carries and whose descriptors describe
+ * `size_max` bytes at most each (`max_seg`), so that the core joins no two
+ * pieces past it. 0, or -1 with `vblk_why` set.
  */
 static int vblk_queues(struct vblk *vb)
 {
@@ -1641,7 +1643,7 @@ static int vblk_queues(struct vblk *vb)
         q->vb = vb;
         q->index = i;
         q->head = q->tail = 0;
-        q->page = (volatile uint8_t *)virtio_dma_alloc(vb->dev, VBLK_PAGE, &q->page_addr);
+        q->page = (volatile uint8_t *)virtio_dma_wait(vb->dev, VBLK_PAGE, &q->page_addr);
         if (!q->page) {
             vblk_why = "no page for its commands";
             return -1;
@@ -1720,17 +1722,18 @@ static void vblk_get_id(struct vblk *vb)
 }
 
 /**
- * Bring `vb`'s device up as Linux's virtblk_probe does
- * (virtio_blk.c:1385-1560): its features, with a queue for each processor
- * up to those it offers (`vblk_queue_count`); its limits and its cache from
- * the configuration (`vblk_limits`); its queues; DRIVER_OK; its disk,
- * polled; and its serial by GET_ID. Returns 0, or -1 with `vblk_why` set
- * and the device reset.
+ * The first half of a bring-up, as Linux's virtblk_probe begins one
+ * (virtio_blk.c:1385-1560): the features of `vb`'s device, with a queue for
+ * each processor up to those it offers (`vblk_queue_count`); its limits and
+ * its cache from the configuration, whose bytes stay in `cfg`
+ * (`vblk_limits`); and its queues, whose memory is waited for as long as there
+ * is none. So it runs without `vblk_mutex`, which `vblk_work` takes on the
+ * worker that other work shares; no interrupt comes before the second half.
+ * Returns 0, or -1 with `vblk_why` set and the device reset.
  */
-static int vblk_bring_up(struct vblk *vb)
+static int vblk_prepare(struct vblk *vb, uint8_t cfg[VBLK_CFG_BYTES])
 {
     struct virtio_dev *d = vb->dev;
-    uint8_t cfg[VBLK_CFG_BYTES];
 
     k_strncpy(vb->name, d->name, sizeof(vb->name) - 1);
     vb->name[sizeof(vb->name) - 1] = '\0';
@@ -1745,10 +1748,24 @@ static int vblk_bring_up(struct vblk *vb)
         return -1;
     }
     vb->config_poll = d->polled && d->config_atomic;
-    virtio_config_read(d, 0, cfg, sizeof(cfg));
+    virtio_config_read(d, 0, cfg, VBLK_CFG_BYTES);
     if (vblk_limits(vb, cfg) != 0 || vblk_queues(vb) != 0) {
-        goto fail;
+        virtio_teardown(d);
+        vblk_free_pages(vb);
+        return -1;
     }
+    return 0;
+}
+
+/**
+ * The second half of a bring-up, after `vblk_prepare`: DRIVER_OK; the disk,
+ * polled, by the configuration's bytes `cfg`; and its serial by GET_ID. Returns
+ * 0, or -1 with `vblk_why` set and the device reset.
+ */
+static int vblk_bring_up(struct vblk *vb, const uint8_t cfg[VBLK_CFG_BYTES])
+{
+    struct virtio_dev *d = vb->dev;
+
     if (virtio_ready(d) != 0) {
         vblk_why = "the device did not take DRIVER_OK";
         goto fail;
@@ -1854,38 +1871,29 @@ static void vblk_start_one(struct vblk *vb)
     klog(KLOG_INFO, "virtio-blk", "%s: interrupts: %d queues", vb->name, (int)vb->nqueues);
 }
 
-/**
- * Take device `d`, which the transport took after the boot's probe
- * (`vblk_probe`). The disk is brought up, registered and its table read,
- * goes to its interrupts at once, since the boot's `virtio_blk_start` has
- * run, and then has its whole-disk window published, `/dev/diskN`, as the
- * boot publishes every disk's after their start. 0, or -errno with `d` given
- * back. Under `vblk_mutex`.
- */
-static int32_t vblk_attach(struct virtio_dev *d)
+/** Let go of the device `d`, which `vb` could not drive, and of the record:
+ * the binding is taken away and the device given back. */
+static void vblk_refuse(struct vblk *vb, struct virtio_dev *d)
 {
-    struct vblk *vb = vblk_record();
-    int rc;
+    virtio_driver_unbind(d);
+    d->priv = 0;
+    d->removed = 0;
+    d->config_changed = 0;
+    vb->used = 0;
+    virtio_put(d);
+}
 
-    if (!vb) {
-        klog(KLOG_WARN, "virtio-blk", "%s: a device past the %d this driver drives", d->name,
-             VBLK_DISKS);
-        virtio_put(d);
-        return -ENOSPC;
-    }
-    vb->dev = d;
-    rc = virtio_driver_bind(d, "virtio_blk");
-    if (rc != 0 || vblk_bring_up(vb) != 0) {
-        if (rc == 0) {
-            virtio_driver_unbind(d);
-            klog(KLOG_ERR, "virtio-blk", "%s: unusable: %s", d->name, vblk_why);
-        }
-        d->priv = 0;
-        d->removed = 0;
-        d->config_changed = 0;
-        vb->used = 0;
-        virtio_put(d);
-        return rc != 0 ? rc : -EIO;
+/**
+ * Bring up the disk of `vb`, whose device is prepared, register it and read its
+ * table. It goes to its interrupts at once, since the boot's
+ * `virtio_blk_start` has run, and then has its whole-disk window published,
+ * `/dev/diskN`, as the boot publishes every disk's after their start. 0, or -1
+ * with `vblk_why` set. Under `vblk_mutex`.
+ */
+static int vblk_attach(struct vblk *vb, const uint8_t cfg[VBLK_CFG_BYTES])
+{
+    if (vblk_bring_up(vb, cfg) != 0) {
+        return -1;
     }
     vb->up = 1;
     vblk_publish(vb);
@@ -1896,25 +1904,59 @@ static int32_t vblk_attach(struct virtio_dev *d)
     if (vb->disk) {
         devfs_disk_publish(vb->disk);
     }
-    virtio_driver_bound(d);
     return 0;
 }
 
-/** The driver's probe of `virtio_driver_register`, which a write to
- * virtio-pci's `bind` calls: `vblk_attach`. It reads the disk's table, and so
- * may sleep. */
+/**
+ * The driver's probe of `virtio_driver_register`, for the device `d` that the
+ * transport took after the boot's: a write to virtio-pci's `bind` or a hot plug
+ * calls it. The record is taken under `vblk_mutex`, the device's memory waited
+ * for without it (`vblk_prepare`), and the disk made under it (`vblk_attach`).
+ * No other probe and no removal comes between, since the caller has
+ * `pci_rescan_lock`. 0, or -errno with `d` given back. May sleep.
+ */
 static int32_t vblk_probe(struct virtio_dev *d)
 {
-    int32_t rc;
+    uint8_t cfg[VBLK_CFG_BYTES];
+    struct vblk *vb;
+    int rc;
 
     mutex_lock(&vblk_mutex);
-    rc = vblk_attach(d);
+    vb = vblk_record();
+    if (vb) {
+        vb->dev = d;
+    }
     mutex_unlock(&vblk_mutex);
+    if (!vb) {
+        klog(KLOG_WARN, "virtio-blk", "%s: a device past the %d this driver drives", d->name,
+             VBLK_DISKS);
+        virtio_put(d);
+        return -ENOSPC;
+    }
+    rc = virtio_driver_bind(d, "virtio_blk");
+    if (rc == 0 && vblk_prepare(vb, cfg) != 0) {
+        rc = -EIO;
+    }
+    mutex_lock(&vblk_mutex);
+    if (rc == 0 && vblk_attach(vb, cfg) != 0) {
+        rc = -EIO;
+    }
+    if (rc != 0) {
+        if (rc == -EIO) {
+            klog(KLOG_ERR, "virtio-blk", "%s: unusable: %s", d->name, vblk_why);
+        }
+        vblk_refuse(vb, d);
+    }
+    mutex_unlock(&vblk_mutex);
+    if (rc == 0) {
+        virtio_driver_bound(d);
+    }
     return rc;
 }
 
 int virtio_blk_init(void)
 {
+    uint8_t cfg[VBLK_CFG_BYTES];
     struct virtio_dev *d;
     int i, n, published = 0;
 
@@ -1934,14 +1976,10 @@ int virtio_blk_init(void)
                 continue;
             }
             vb->dev = d;
-            if (virtio_driver_bind(d, "virtio_blk") != 0 || vblk_bring_up(vb) != 0) {
+            if (virtio_driver_bind(d, "virtio_blk") != 0 || vblk_prepare(vb, cfg) != 0 ||
+                vblk_bring_up(vb, cfg) != 0) {
                 klog(KLOG_ERR, "virtio-blk", "%s: unusable: %s", d->name, vblk_why);
-                virtio_driver_unbind(d);
-                d->priv = 0;
-                d->removed = 0;
-                d->config_changed = 0;
-                vb->used = 0;
-                virtio_put(d);
+                vblk_refuse(vb, d);
                 continue;
             }
             vb->up = 1;

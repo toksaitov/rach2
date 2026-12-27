@@ -8,6 +8,8 @@
  * host-deps: tests/host/compat/host_threads.c
  * host-deps: tests/host/compat/devkick_none.c
  * host-deps: tests/host/compat/work_host.c tests/host/compat/mutex_none.c
+ * host-deps: tests/host/compat/current_none.c
+ * host-deps: tests/host/compat/memory_wait_host.c
  * host-cflags: -DRACH2_HOST_CPU -pthread
  *
  * QEMU's virtio-blk answers every request, offers what its options give and
@@ -17,7 +19,8 @@
  * goes away while its disk is open or is there at the machine's stop, nor
  * fail a write after a part of it reached the cache, nor change its
  * capacity between the two halves of an i686 reader's load or while its
- * whole-disk window is published. The test includes
+ * whole-disk window is published, nor refuse each request for memory of a
+ * device that is added while there is none. The test includes
  * virtio_blk.c and links the real core, virtqueue.c; the model fills the
  * core's table of operations as a transport does, and walks each chain the
  * core published, direct or through an indirect table, reading the request
@@ -44,7 +47,10 @@ extern int sched_yield(void);
 
 #include "../../rach2/sys/block/virtio_blk.c"
 #include "compat/host_threads.h"
+#include "compat/memory_wait_host.h"
 #include "compat/work_host.h"
+
+extern long kheap_host_fail_in, kheap_host_blocks;
 
 unsigned int host_cpu;
 
@@ -536,12 +542,18 @@ static void m_irq_release(struct virtio_dev *d)
     (void)d;
 }
 
+/* The pages the models still give before there are none; -1 for no limit. */
+static int dma_left = -1;
+
 /** A zeroed page of the device's memory, counted while held. */
 static void *m_dma_alloc(struct virtio_dev *d, uint32_t bytes, uint64_t *addr)
 {
     void *p = 0;
 
     (void)d;
+    if (dma_left == 0 || (dma_left > 0 && dma_left-- == 0)) {
+        return 0;
+    }
     if (bytes == 0 || bytes > 4096 || posix_memalign(&p, 4096, 4096) != 0) {
         return 0;
     }
@@ -1652,6 +1664,81 @@ static void late_bind(void)
     check(!disks[0].whole.present, "the boot's disk is left to the boot's own publish");
 }
 
+/* The waits for memory a row has seen, and whether they end in memory. */
+static int waits, waits_end;
+
+/** A wait for memory: the second one of a row ends the shortage. */
+static int wait_a_while(void)
+{
+    waits++;
+    check(vblk_mutex.owner == 0, "a wait for memory is made without the driver's mutex");
+    if (waits_end && waits % 2 == 0) {
+        dma_left = -1;
+        kheap_host_fail_in = 0;
+    }
+    return waits_end;
+}
+
+/**
+ * A device bound after the boot while there is no memory: whichever of its
+ * requests is refused first, it comes up once there is some, and its removal
+ * gives everything back. A wait given up, as a victim's of the OOM killer,
+ * refuses the device and leaves its record free.
+ */
+static void late_bind_waits(void)
+{
+    static process_t thread;
+    static uint8_t buf[512];
+    long blocks;
+    int pages, requests, k, how, rc;
+
+    model_reset(2);
+    ndevs = 1;
+    (void)virtio_blk_init();
+    virtio_blk_start();
+    cpu_table[0].current = &thread; /* a wait is a thread's */
+    memory_wait_host = wait_a_while;
+    models[1].dev.dma_waits = 1;
+    pages = pages_held;
+    blocks = kheap_host_blocks;
+    waits_end = 1;
+    waits = 0;
+    check(probe_fn(&models[1].dev) == 0 && waits == 0, "with memory a bind waits for none");
+    requests = pages_held - pages;
+    models[1].dev.removed(&models[1].dev);
+    work_later();
+    check(requests > 4 && pages_held == pages && kheap_host_blocks == blocks && !vblks[1].used,
+          "and its removal gives its memory back");
+    for (how = 0; how < 2; how++) { /* the shortage ends, or the wait is given up */
+        waits_end = how == 0;
+        for (k = 0; k < requests + 2; k++) {
+            waits = 0;
+            models[1].puts = 0;
+            if (k < requests) {
+                dma_left = k;
+            } else {
+                kheap_host_fail_in = k - requests + 1;
+            }
+            rc = probe_fn(&models[1].dev);
+            dma_left = -1;
+            kheap_host_fail_in = 0;
+            check(waits > 0, "a request refused is waited for");
+            check(how == 1 || (rc == 0 && vblks[1].up && disks[1].present &&
+                               vblks[1].bdev.read(&vblks[1].bdev, 0, 1, buf) == 0),
+                  "a disk added with no memory comes up once there is some, and reads");
+            if (rc == 0) {
+                models[1].dev.removed(&models[1].dev);
+                work_later();
+            }
+            check(pages_held == pages && kheap_host_blocks == blocks && !vblks[1].used,
+                  how == 0 ? "and keeps nothing when it is removed"
+                           : "a wait given up leaves nothing");
+        }
+    }
+    memory_wait_host = 0;
+    cpu_table[0].current = 0;
+}
+
 /**
  * A device whose `size_max` is 512 bytes: every piece of data is cut to
  * it, and the core joins no two of them back into a longer descriptor,
@@ -2140,6 +2227,7 @@ int main(void)
     removal();
     held_removal();
     late_bind();
+    late_bind_waits();
     size_max();
     shutdown();
     shutdown_beside_kill();
