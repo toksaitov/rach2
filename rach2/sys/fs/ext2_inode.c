@@ -518,14 +518,14 @@ void ext2_node_drop(struct ext2_mount *em, struct ext2_node *n)
     wq_wake_all(&em->node_wq);
 }
 
-static void node_put(struct ext2_mount *em, struct ext2_node *n, int failed);
+static void node_put(struct ext2_mount *em, struct ext2_node *n);
 
 /** Drop a hold on `n` as `ext2_put` does, but end no other node that waits on
  * `em->reap`: a load that failed, a new inode's, or a hold an operation on
  * names took. */
 void ext2_node_unhold(struct ext2_mount *em, struct ext2_node *n)
 {
-    node_put(em, n, 0);
+    node_put(em, n);
 }
 
 /** End the N_LOADING of node `n`, held by the caller: N_LIVE for an `rc` of
@@ -1161,19 +1161,19 @@ static int node_store_last(struct ext2_mount *em, struct ext2_node *n)
 
 /**
  * Store the live node `n`, whose last close `node_closed` found, if it still
- * has its mark, count its list of shared blocks lost, and give back the
- * closer's hold, which kept it until now. A store that fails is logged as
- * `node_free` logs one and leaves the mark for the next.
+ * has its mark, and count its list of shared blocks lost. The closer's hold
+ * kept it until now, and `node_end` gives it back. A store that fails is logged
+ * as `node_free` logs one and leaves the mark for the next. Whether it failed.
  *
  * The node is live, so another caller may have its lock and wait for
  * admission. The closer is a writer as that one is, admitted once it has the
  * lock (`ext2_em_enter_node`), and no remount waits for it before; one that ran
  * meanwhile may have stored the node (`ext2_nodes_settle`), so the mark is read
  * then. Another caller may have removed the file meanwhile too, so the hold
- * goes as any other does (`node_put`). The caller holds no file lock and is
+ * goes as any other does (`node_unref`). The caller holds no file lock and is
  * not the gate's owner.
  */
-static void node_closed_store(struct ext2_mount *em, struct ext2_node *n)
+static int node_closed_store(struct ext2_mount *em, struct ext2_node *n)
 {
     int rc = 0;
 
@@ -1187,7 +1187,18 @@ static void node_closed_store(struct ext2_mount *em, struct ext2_node *n)
     if (rc != 0) {
         klog(KLOG_WARN, "ext2", "inode %d: not stored at its last close", (int)n->ino);
     }
-    node_put(em, n, rc != 0);
+    return rc != 0;
+}
+
+/** Take the node `n`, whose last hold has gone, out of memory
+ * (`ext2_node_drop`). The directory that `n`, a removed one, was in, whose hold
+ * is now the caller's to give back, or NULL. */
+static struct ext2_node *node_gone(struct ext2_mount *em, struct ext2_node *n)
+{
+    struct ext2_node *up = n->up;
+
+    ext2_node_drop(em, n);
+    return up;
 }
 
 /**
@@ -1209,9 +1220,10 @@ static void node_closed_store(struct ext2_mount *em, struct ext2_node *n)
  * description's sync report. An unlinked inode's write-back error
  * sequence goes before its bit is freed (`ext2_release_inode`), or here on
  * a mount that writes nothing, where it would otherwise stay until the
- * unmount. The caller holds no file lock. Ends the count `node_last` took.
+ * unmount. The caller holds no file lock, and ends the count `node_leave` took.
+ * What `node_gone` answers.
  */
-static void node_free(struct ext2_mount *em, struct ext2_node *n)
+static struct ext2_node *node_free(struct ext2_mount *em, struct ext2_node *n)
 {
     if (ext2_writes(em)) {
         int rc = 0, freed = n->unlinked;
@@ -1233,17 +1245,17 @@ static void node_free(struct ext2_mount *em, struct ext2_node *n)
     } else if (n->unlinked) {
         vfs_ino_forget(em->mnt, n->ino);
     }
-    ext2_node_drop(em, n);
-    ext2_em_leave(em);
+    return node_gone(em, n);
 }
 
 /* What the caller that dropped the last hold of a node does with it
  * (`node_last`), or the last but those that only keep its name
  * (`node_closed`). */
 enum node_end {
+    END_NONE,  /* nothing: another hold stays */
     END_DROP,  /* drop it at once: its inode is as the cache has it */
     END_FREE,  /* free or store its inode, then drop it (`node_free`) */
-    END_STORE, /* store its inode and give the hold back (`node_closed_store`) */
+    END_STORE, /* store its inode, then give the hold back (`node_closed_store`) */
     END_QUEUED /* nothing: it is on `em->reap`, for `ext2_em_reap` */
 };
 
@@ -1339,24 +1351,23 @@ static enum node_end node_last(struct ext2_mount *em, struct ext2_node *n)
 
 /**
  * Drop a hold on `n`, the word of whose count the caller has seen at `seen`,
- * and end the node with the last: 1, or 0 with nothing done when the count or
- * a mark beside it is another by now. The count reaches 0 and `node_last`
- * decides in one hold of
- * `n->state_lock`, so that a lookup finds the node held, or on its way out, and
- * never between the two, as Linux's `iput` takes `i_lock` for the last count
- * and sets I_FREEING under it (fs/inode.c:1945). The hold of a last close
- * (`node_closed`) with an inode to store stays until that is done; from then
- * on the entries hold the node as any other does. With `failed`, for the hold
- * of a close whose store failed, no other close is acted on.
+ * with what the caller then does with the node in `*end`: 1, or 0 with nothing
+ * done when the count or a mark beside it is another by now. The count reaches
+ * 0 and `node_last` decides in one hold of `n->state_lock`, so that a lookup
+ * finds the node held, or on its way out, and never between the two, as Linux's
+ * `iput` takes `i_lock` for the last count and sets I_FREEING under it
+ * (fs/inode.c:1945). The hold of a last close (`node_closed`) with an inode to
+ * store stays until that is done; from then on the entries hold the node as any
+ * other does. With `failed`, for the hold of a close whose store failed, no
+ * other close is acted on.
  */
 static int node_unref_from(struct ext2_mount *em, struct ext2_node *n, unsigned int seen,
-                           int failed)
+                           int failed, enum node_end *end)
 {
     volatile unsigned int *p = (volatile unsigned int *)&n->refs;
     uint32_t flags = spin_lock_irqsave(&n->state_lock);
     int closed = !failed && node_closed(n, seen);
     unsigned int left = closed ? (seen - 1u) & ~EXT2_REF_MADE : seen - 1u;
-    enum node_end end;
 
     if ((seen & EXT2_REF_HOLDS) == 0) {
         k_panic("ext2: a put of an inode that nobody holds");
@@ -1364,7 +1375,7 @@ static int node_unref_from(struct ext2_mount *em, struct ext2_node *n, unsigned 
     if (closed && *p == seen && ext2_node_behind(n) && !n->fenced && ext2_writes(em)) {
         n->name_made = 0;
         node_mark(n, EXT2_REF_MADE, 0);
-        end = node_leave(em, n);
+        *end = node_leave(em, n);
     } else if (arch_atomic_cmpxchg(p, seen, left) != seen) {
         spin_unlock_irqrestore(&n->state_lock, flags);
         return 0;
@@ -1373,19 +1384,12 @@ static int node_unref_from(struct ext2_mount *em, struct ext2_node *n, unsigned 
             n->name_made = 0;
             node_list_lost(em, n);
         }
-        spin_unlock_irqrestore(&n->state_lock, flags);
-        return 1;
+        *end = END_NONE;
     } else {
-        end = node_last(em, n);
+        *end = node_last(em, n);
     }
     spin_unlock_irqrestore(&n->state_lock, flags);
-    if (end == END_DROP) {
-        ext2_node_drop(em, n);
-    } else if (end == END_FREE) {
-        node_free(em, n);
-    } else if (end == END_STORE) {
-        node_closed_store(em, n);
-    } else if (em->closing) {
+    if (*end == END_QUEUED && em->closing) {
         wq_wake_all(&em->node_wq);
     }
     return 1;
@@ -1393,7 +1397,8 @@ static int node_unref_from(struct ext2_mount *em, struct ext2_node *n, unsigned 
 
 /**
  * Drop a hold on `n` whatever the count is, `failed` as for
- * `node_unref_from`. Every put but the one with no lock ends here.
+ * `node_unref_from`: what the caller then does with the node (`node_end`).
+ * Every put but the one with no lock comes here.
  *
  * The record of a file's shared mappings holds the node twice while it has a
  * writer, and lets it go at the put that leaves only those two
@@ -1412,10 +1417,11 @@ static int node_unref_from(struct ext2_mount *em, struct ext2_node *n, unsigned 
  * put asks again. No other put can set the mark again meanwhile, since the
  * count is three with this put's hold and the writer's two.
  */
-static void node_put(struct ext2_mount *em, struct ext2_node *n, int failed)
+static enum node_end node_unref(struct ext2_mount *em, struct ext2_node *n, int failed)
 {
     volatile unsigned int *p = (volatile unsigned int *)&n->refs;
     unsigned int seen, asked;
+    enum node_end end;
 
     do {
         seen = *p;
@@ -1432,7 +1438,47 @@ static void node_put(struct ext2_mount *em, struct ext2_node *n, int failed)
             }
             seen = *p;
         }
-    } while (!node_unref_from(em, n, seen, failed));
+    } while (!node_unref_from(em, n, seen, failed, &end));
+    return end;
+}
+
+/**
+ * Do with node `n` what `end` says, and then give back the hold that this one
+ * had: a removed directory's on the one it was in (`n->up`), which may be the
+ * last of that one too, and so on up, as Linux's `dput` goes on with the parent
+ * of a dentry it ends (fs/dcache.c); or the closer's on a node whose store
+ * `node_closed_store` made. A program makes such a row of removed directories
+ * as long as it likes, so this is a loop.
+ *
+ * The free of a node ends its count in `em->writers` only once the hold on the
+ * next is given back, which counts that one if it is to be freed too: a remount
+ * that waits for the writers finds the whole row freed, and not a removed
+ * directory that nobody has open. It ends before the next is stored, which
+ * waits at the gate that the remount has closed (`node_closed_store`).
+ */
+static void node_end(struct ext2_mount *em, struct ext2_node *n, enum node_end end)
+{
+    while (end != END_NONE && end != END_QUEUED) {
+        struct ext2_node *next = n;
+        int frees = end == END_FREE, failed = 0;
+
+        if (end == END_STORE) {
+            failed = node_closed_store(em, n);
+        } else {
+            next = frees ? node_free(em, n) : node_gone(em, n);
+        }
+        end = next ? node_unref(em, next, failed) : END_NONE;
+        if (frees) {
+            ext2_em_leave(em);
+        }
+        n = next;
+    }
+}
+
+/** Drop a hold on `n`, and end the node with the last. */
+static void node_put(struct ext2_mount *em, struct ext2_node *n)
+{
+    node_end(em, n, node_unref(em, n, 0));
 }
 
 /**
@@ -1500,11 +1546,7 @@ void ext2_em_reap(struct ext2_mount *em)
         if (em->wb && em->wb->count) {
             (void)ext2_writeback_drain(em);
         }
-        if (n->state == N_LIVE) {
-            node_closed_store(em, n);
-        } else {
-            node_free(em, n);
-        }
+        node_end(em, n, n->state == N_LIVE ? END_STORE : END_FREE);
     }
 }
 
@@ -1528,7 +1570,7 @@ void ext2_put(struct vfs_mount *mnt, void *node)
     if (ext2_put_unless_last(mnt, node)) {
         return;
     }
-    node_put(em, node, 0);
+    node_put(em, node);
     ext2_em_reap(em);
 }
 

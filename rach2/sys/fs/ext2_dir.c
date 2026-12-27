@@ -774,17 +774,20 @@ static int dir_names_at(struct ext2_mount *em, struct ext2_node *d, uint32_t at,
 }
 
 /**
- * The directory that a removed one was in, by the number `ino` of its `..` and
- * the generation `gen` kept at the removal, held in `*node`: 0; -ENOENT once
- * that directory is gone too, whose number may be another file's by now; or
- * -ENOMEM.
+ * The lookup of `name` in the removed directory `d`, whose lock the caller
+ * holds: 0 for `..`, with the directory it was in held in `*node`, removed
+ * since or not (`d->up`), as Linux's walk takes it from the dentry and reads no
+ * entry (fs/namei.c:2064); or -ENOENT for any other name, since nothing is left
+ * there.
  */
-static int removed_parent(struct vfs_mount *mnt, uint32_t ino, uint32_t gen, void **node)
+static int removed_lookup(const struct ext2_node *d, const char *name, void **node)
 {
-    void *dir;
-    int rc = ext2_by_number(mnt, ino, gen, node, &dir, NULL);
-
-    return rc == -ESTALE ? -ENOENT : rc;
+    if (!d->up || !ext2_names_equal(name, "..")) {
+        return -ENOENT;
+    }
+    ext2_node_ref(d->up, 1);
+    *node = d->up;
+    return 0;
 }
 
 /**
@@ -808,8 +811,8 @@ static int removed_parent(struct vfs_mount *mnt, uint32_t ino, uint32_t gen, voi
  * (`ext2_stale`). The node table's locks, which `ext2_node_for` takes, come
  * after a node's lock, and the load takes no node lock. A fenced directory
  * (`d->fenced`) is -EIO, found under its lock, as Linux's bad inode answers a
- * lookup. A removed directory has no entry but its own and `..`, whose number
- * nothing keeps for the directory it was in (`removed_parent`).
+ * lookup. A removed directory has no entry left but `.` and `..`
+ * (`removed_lookup`).
  */
 int ext2_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node)
 {
@@ -830,6 +833,11 @@ int ext2_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node)
     }
     for (held = 0;; held = 1) {
         ext2_node_lock_shared(d);
+        if (d->unlinked && !d->fenced) {
+            rc = removed_lookup(d, name, node);
+            ext2_node_unlock_shared(d);
+            return rc;
+        }
         rc = d->fenced ? -EIO : dir_lookup(em, d, name, &ino, &at);
         version = d->dir_version;
         if (rc > 0 && ino == d->ino) {
@@ -837,12 +845,6 @@ int ext2_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node)
             ext2_node_unlock_shared(d);
             *node = d;
             return 0;
-        }
-        if (rc > 0 && d->unlinked) {
-            uint32_t gen = d->up_generation;
-
-            ext2_node_unlock_shared(d);
-            return removed_parent(mnt, ino, gen, node);
         }
         if (rc <= 0 || !held) {
             ext2_node_unlock_shared(d);

@@ -443,7 +443,6 @@ struct ext2_node {
     struct ext2_time crtime; /* i_crtime, kept where `extra_isize` covers it */
     uint32_t extra_isize;    /* i_extra_isize; 0 for a 128-byte inode */
     uint32_t generation;     /* i_generation, new for each inode made */
-    uint32_t up_generation;  /* once a directory is removed, that of the one it was in */
     ext2_blk_t file_acl;     /* i_file_acl: the extended-attribute block, or 0 */
     /* A fast link, its target in `block`: decided once, when the inode is
      * read or the link made, as Linux sets `i_link` (`readlink_cached`). */
@@ -513,6 +512,11 @@ struct ext2_node {
     /* No name left; the inode and its blocks go at the last put. Set and
      * cleared with its mark in `refs` (`ext2_node_unlinked_set`). */
     int unlinked;
+    /* The directory that a removed one was in, held from the removal until this
+     * node leaves memory, as Linux's dentry holds its parent, or NULL: what its
+     * `..` finds (`dir_nameless`, `ext2_lookup`). Set once, under the locks of
+     * both. */
+    struct ext2_node *up;
     int linkable;           /* nameless from O_TMPFILE, and a link may name it */
     int state;              /* N_LOADING, N_LIVE, N_DYING or N_FAILED */
     int load_error;         /* the -errno of a load that failed */

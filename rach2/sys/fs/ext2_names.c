@@ -675,12 +675,17 @@ static void dir_lose_parent(struct ext2_mount *em, struct ext2_node *d, int lose
 
 /**
  * Say that the directory `c`, whose entry in `d` is gone, has no name, with
- * both locks held: its count 0, and the generation of `d` kept, by which its
- * `..` finds `d` and no inode that gets the number later (`ext2_lookup`).
+ * both locks held: its count 0, and `d` held for its `..` (`c->up`), so that a
+ * `d` removed in its turn keeps its inode until the last put of `c`, which
+ * gives the hold back (`node_end`). A damaged volume may have two names of `c`,
+ * of which the first removed counts.
  */
-static void dir_nameless(struct ext2_node *c, const struct ext2_node *d)
+static void dir_nameless(struct ext2_node *c, struct ext2_node *d)
 {
-    c->up_generation = d->generation;
+    if (!c->up) {
+        ext2_node_ref(d, 1);
+        c->up = d;
+    }
     ext2_node_nlink_set(c, 0);
     ext2_node_unlinked_set(c, 1);
 }
@@ -695,7 +700,7 @@ static void dir_nameless(struct ext2_node *c, const struct ext2_node *d)
  * (`ext2_release_inode`). A note that fails is reported where it arose and
  * leaves a deleted inode for e2fsck.
  */
-static void name_lost(struct ext2_mount *em, const struct ext2_node *d, struct ext2_node *n)
+static void name_lost(struct ext2_mount *em, struct ext2_node *d, struct ext2_node *n)
 {
     if ((n->mode & S_IFMT_) == S_IFDIR_) {
         dir_nameless(n, d);
