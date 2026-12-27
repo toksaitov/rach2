@@ -1,4 +1,4 @@
-.Dd November 1, 2026
+.Dd December 27, 2026
 .Dt CHDIR 2
 .Os
 .Sh NAME
@@ -92,8 +92,13 @@ fails with
 .Er ENOENT ,
 and
 .Ql ..
-leads to the directory it was last in, where a path from the root reaches
-that one.
+leads to the directory it was last in, wherever a rename has put that
+since, from the working directory as from a descriptor.
+Once that directory is removed as well,
+.Ql ..
+fails with
+.Er ENOENT
+on ext2, ext3 and ext4, where Linux still gives it.
 A descriptor on anything but a directory returns
 .Er ENOTDIR .
 Entering takes search permission on the directory, as
@@ -134,9 +139,9 @@ take no reference.
 .Xr rmdir 2
 refuses a directory that is a process's working directory with
 .Er EBUSY
-on KRFFS, FAT32 and exFAT.
-ext2 and tmpfs remove it, as Linux does, and leave the working directory
-on the removed directory, with its path kept.
+on KRFFS.
+The other file systems remove it, as Linux does, and leave the working
+directory on the removed directory.
 Changing the working directory releases the previous reference.
 .Pp
 .Fn getcwd

@@ -14,7 +14,9 @@
  * unlinked that path and " (deleted)", as Linux's `d_path` gives. A directory
  * removed while open is still a directory with no names and no links, takes
  * no new name, opens again by "." relative to its descriptor, and is entered
- * by fchdir, and `..` climbs from it as the working directory. A child's
+ * by fchdir, and `..` climbs from it as the working directory, to the
+ * directory it was in under that one's new name and not to a new directory
+ * that has the old one. A child's
  * working directory and root are reached through /proc/PID/cwd and root, and
  * ".." after cwd climbs from the directory. A child of uid 1000 holds a
  * directory open, dumpable again after its setuid: root and another process
@@ -58,13 +60,14 @@
  * `fd-directory`, `lookup`, `dots`, `create`, `mkdir`, `rename`, `unlink`,
  * `renamed-lookup`, `renamed-mkdir`, `renamed-chdir`, `renamed-file-link`,
  * `moved-file-link`, `deleted-file-link`, `removed-lookup`, `removed-links`,
- * `removed-create`, `removed-cwd`, `removed-dot`, `file-notdir`, `pipe-notdir`,
- * `closed-enoent`, `dev-through`, `cwd-root-other`, `cwd-root-self`,
- * `fd-other-root`, `fd-other-same-uid`, `fd-other-eacces`, `fd-dir-owner`,
- * `fd-dir-eacces`, `fd-dir-ended`, `long-link`, `long-removal`, `thread-self`,
- * `self-inodes`, `self-other-ns`, `bind-above-renamed`, `bind-above-swapped`,
- * `bind-root-shown`, `cwd-above-renamed`, `cwd-mount-moved`, `cwd-unmounted`,
- * `cwd-outside-root` and `cleanup`. The first failure fails its assertion and
+ * `removed-create`, `removed-cwd`, `removed-dot`, `removed-dotdot`,
+ * `file-notdir`, `pipe-notdir`, `closed-enoent`, `dev-through`,
+ * `cwd-root-other`, `cwd-root-self`, `fd-other-root`, `fd-other-same-uid`,
+ * `fd-other-eacces`, `fd-dir-owner`, `fd-dir-eacces`, `fd-dir-ended`,
+ * `long-link`, `long-removal`, `thread-self`, `self-inodes`, `self-other-ns`,
+ * `bind-above-renamed`, `bind-above-swapped`, `bind-root-shown`,
+ * `cwd-above-renamed`, `cwd-mount-moved`, `cwd-unmounted`, `cwd-outside-root`
+ * and `cleanup`. The first failure fails its assertion and
  * leaves the rest not run.
  */
 
@@ -433,6 +436,41 @@ static int removed_dot(void)
     }
     report_held();
     return 0;
+}
+
+/**
+ * Check that `..` of a removed working directory is the directory it was in,
+ * by a path relative to the working directory and to a descriptor of it, once
+ * that directory has another name and a new directory has its old one: both
+ * find the renamed directory, and chdir("..") enters it. Returns 0, or 1 after
+ * printing the failure.
+ */
+static int removed_dotdot(void)
+{
+    struct stat was, st;
+    int fd, ok;
+
+    if (mkdir(TOP "/q", 0755) != 0 || mkdir(TOP "/q/c", 0755) != 0 || chdir(TOP "/q/c") != 0 ||
+        (fd = open(".", O_RDONLY | O_DIRECTORY)) < 0 || rmdir(TOP "/q/c") != 0 ||
+        rename(TOP "/q", TOP "/q2") != 0 || mkdir(TOP "/q", 0755) != 0 ||
+        stat(TOP "/q2", &was) != 0) {
+        return fail("the removed directory below a renamed one");
+    }
+    ok = stat("..", &st) == 0 && st.st_ino == was.st_ino && fstatat(fd, "..", &st, 0) == 0 &&
+         st.st_ino == was.st_ino && chdir("..") == 0 && cwd_is(TOP "/q2");
+    close(fd);
+    if (chdir("/") != 0 || rmdir(TOP "/q") != 0 || rmdir(TOP "/q2") != 0 || !ok) {
+        return fail("\"..\" of a removed working directory");
+    }
+    report_held();
+    return 0;
+}
+
+/** The rows of a removed directory, in the report's order: 0, or 1 at the
+ * first that fails. */
+static int removed_rows(void)
+{
+    return removed() || removed_dot() || removed_dotdot();
 }
 
 /**
@@ -1247,6 +1285,7 @@ static void plan(void)
                                       "removed-create",
                                       "removed-cwd",
                                       "removed-dot",
+                                      "removed-dotdot",
                                       "file-notdir",
                                       "pipe-notdir",
                                       "closed-enoent",
@@ -1311,7 +1350,7 @@ int main(int argc, char **argv)
     if (d < 0) {
         return fail("the directory");
     }
-    bad = through(d) || renamed(d) || removed() || removed_dot() || not_dirs() || cwd_root() ||
+    bad = through(d) || renamed(d) || removed_rows() || not_dirs() || cwd_root() ||
           other_process() || fd_dir_search() || long_paths() || thread_self() || self_inodes() ||
           self_other_ns() || bind_renamed() || cwd_renamed() || cwd_outside();
     close(d);
