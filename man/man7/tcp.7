@@ -126,9 +126,9 @@ Otherwise its acknowledgement waits while no more than a full segment is
 unacknowledged, so that every second full segment is acknowledged at once;
 a held acknowledgement goes with the next segment sent, or alone 40 ms
 after the first segment held.
-Segments of the connection that a card received together, up to 32 KiB of
-them, are taken as one, as Linux's GRO joins them, and so are acknowledged
-once.
+Segments of the connection that a card received together, up to 64 KiB with
+the IP header, are taken as one, as Linux's GRO joins them, and so are
+acknowledged once.
 Linux's delayed acknowledgement timeout adapts and can be longer; 40 ms,
 Linux's
 .Dv TCP_DELACK_MIN ,

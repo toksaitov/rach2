@@ -190,6 +190,9 @@ A packet no longer than
 .Va gso_size
 is received whole, and a segment longer than the interface carries is
 counted as dropped.
+A connection of this machine takes the segments of one packet as one and
+acknowledges them once, as Linux's does
+.Pq Xr tcp 7 .
 This is how wireguard-go writes a batch of TCP segments in one
 .Xr writev 2 .
 A TUN's datagram of no IP version with
