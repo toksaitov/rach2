@@ -485,10 +485,10 @@ struct vfs_ops {
      * of a file's data apart from the file. */
     void (*uncache)(struct vfs_mount *mnt, void *handle, uint64_t offset, uint64_t len);
     /* How many bytes into a 512-byte sector of the medium the first byte of
-     * the regular file `node`, open as `handle`, lies: the phase a loop
-     * device over the file records at attachment, under the file's lock.
-     * NULL for a type that keeps a file's bytes in whole blocks. */
-    uint32_t (*phase)(struct vfs_mount *mnt, void *node, void *handle);
+     * the regular file open as `handle` lies: the phase a loop device over
+     * the file records at attachment, under the file's lock. NULL for a type
+     * that keeps a file's bytes in whole blocks. */
+    uint32_t (*phase)(void *handle);
     /* The first byte at or after `offset` and before `end` of the regular
      * file open as `handle` that a block of the medium holds, or `end` when
      * only holes lie between, for an unaligned O_DIRECT read, which Linux's
@@ -2735,12 +2735,17 @@ int vfs_write_data(struct vfs_mount *mnt, void *handle, uint64_t from, uint64_t 
 /** The type's `data_error`, 0 for a type without one, whose write-backs that
  * failed `vfs_fsync_error` and `vfs_ino_err_check` tell. */
 int vfs_data_error(struct vfs_mount *mnt, void *handle);
+/** For a file that another file system keeps, open as `*handle` on `*mnt`, put
+ * the mount and the handle of the file behind it there and return 1: the file
+ * of a layer for one of an overlay (`overlay_behind`), the backing file for a
+ * passthrough file of FUSE (`fuse_backing_behind`). 0 for any other file, with
+ * both as they were. The caller holds the file open, and the file behind it
+ * stays the same as long. In syscall_fs.c. */
+int vfs_behind(const struct vfs_mount **mnt, void **handle);
 /** Whether a write to the file of `mnt` open as `handle` is to a mount with
- * `sync`, and so ends with the file's fdatasync: `mnt`, or for a file of an
- * overlay the mount of the file behind it (`overlay_behind`), on the upper
- * layer, through which Linux's `ovl_write_iter` writes and which syncs by its
- * own mount, or for a passthrough file of FUSE that of its backing file
- * (`fuse_backing_behind`). In syscall_fs.c. */
+ * `sync`, and so ends with the file's fdatasync: `mnt`, or that of a file
+ * behind it (`vfs_behind`), as Linux's `ovl_write_iter` writes through the file
+ * on the upper layer, which syncs by its own mount. In syscall_fs.c. */
 int vfs_write_syncs(const struct vfs_mount *mnt, void *handle);
 /** The type's getattr, or -EINVAL for a type without one. On a mount whose
  * device has gone, -EIO for any node but the mount's root, which the type

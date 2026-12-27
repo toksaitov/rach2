@@ -1520,8 +1520,7 @@ static void phase_reported(void)
     at = create("file");
     handle = open_handle("file");
     check(vol_of(&mount)->fs->sector_phase == 100, "the volume takes its device's phase");
-    check(krffs_volume_ops.phase(&mount, handle, handle) ==
-              (uint32_t)((100 + at + sizeof(krffs_node_t)) % 512),
+    check(krffs_volume_ops.phase(handle) == (uint32_t)((100 + at + sizeof(krffs_node_t)) % 512),
           "and a file's phase adds the node's offset and its header");
     kv_release(&mount, handle);
     teardown();

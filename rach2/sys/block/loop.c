@@ -182,9 +182,20 @@ static int loop_begin(struct loop_device *loop, uint64_t lba, uint32_t count, st
     return 0;
 }
 
+/** Move `*mnt` and `*handle`, a file's mount and its handle there, to the file
+ * that has its bytes, which for a file of an overlay or a passthrough file of
+ * FUSE is one on another mount (`vfs_behind`). It stays the same while the file
+ * is open. */
+static void loop_file_under(const struct vfs_mount **mnt, void **handle)
+{
+    while (vfs_behind(mnt, handle)) {
+    }
+}
+
 /**
- * The device's phase (block.h): where in a sector of the medium the file's
- * first byte lies. The caller holds the file's lock through publication.
+ * The device's phase (block.h): where in a sector of the medium the first byte
+ * of the file lies that is open as `handle` on `mnt` and has its bytes itself
+ * (`loop_file_under`). The caller holds the file's lock through publication.
  * A file system that keeps files in whole blocks uses its device's phase.
  * The device under the file system is none for the boot root, whose pages
  * begin on sectors, or one whose phase is 0: a disk, a partition of one, or
@@ -195,14 +206,14 @@ static int loop_begin(struct loop_device *loop, uint64_t lba, uint32_t count, st
  * cache blocks begin on sectors of the medium, and the file's phase places
  * every edge a stop can cut its image at.
  */
-static uint32_t loop_phase(const struct vfs_ref *ref, void *handle)
+static uint32_t loop_phase(const struct vfs_mount *mnt, void *handle)
 {
-    struct vfs_mount *mnt = ref->mnt->bind_of ? ref->mnt->bind_of : ref->mnt;
+    const struct vfs_mount *base = mnt->bind_of ? mnt->bind_of : mnt;
 
-    if (mnt->type->ops && mnt->type->ops->phase) {
-        return mnt->type->ops->phase(mnt, ref->node, handle);
+    if (base->type->ops && base->type->ops->phase) {
+        return base->type->ops->phase(handle);
     }
-    return mnt->dev ? mnt->dev->sector_phase : 0;
+    return base->dev ? base->dev->sector_phase : 0;
 }
 
 /** Whether nothing keeps `loop` from being let go: no transfer inside the file
@@ -899,6 +910,7 @@ static int loop_prepare(struct vfs_ref *ref, void *handle, struct vfs_stat *st,
 /* What an attachment gives its slot once every step that sleeps is done. */
 struct loop_new {
     struct vfs_mount *mnt;
+    const struct vfs_mount *under; /* the mount of the file that has the bytes */
     void *node;
     void *handle;
     struct open_file *wres; /* NULL for a read-only device */
@@ -921,9 +933,9 @@ struct loop_new {
 static int loop_publish(struct loop_device *loop, const struct loop_new *f)
 {
     uint32_t flags = spin_lock_irqsave(&loop_lock);
-    int rc = vfs_mount_gone(f->mnt)                            ? -EIO
-             : filemap_memory_shared_writable(f->mnt, f->node) ? -EBUSY
-                                                               : 0;
+    int rc = vfs_mount_gone(f->mnt) || vfs_mount_gone(f->under) ? -EIO
+             : filemap_memory_shared_writable(f->mnt, f->node)  ? -EBUSY
+                                                                : 0;
 
     if (rc == 0) {
         loop->dev.sector_size = BLOCK_SECTOR_SIZE;
@@ -937,7 +949,7 @@ static int loop_publish(struct loop_device *loop, const struct loop_new *f)
         loop->dev.submit = 0;
         loop->dev.flush = loop_flush;
         loop->dev.sector_phase = f->phase;
-        loop->dev.backing = f->mnt->dev;
+        loop->dev.backing = f->under->dev;
         loop->dev.drvdata = loop;
         loop->mnt = f->mnt;
         loop->base = vfs_mount_base(f->mnt);
@@ -960,11 +972,11 @@ static int loop_publish(struct loop_device *loop, const struct loop_new *f)
 }
 
 /**
- * Whether a file of `mnt` is one a loop device's phase cannot place: on a
- * device whose sectors are not the medium's, or on KRFFS, a mounted volume
- * or the root's type, through `mnt` or the mount it binds, on a loop device,
- * where a relocation moves the file off the phase the device below it was
- * given while the volume above keeps the phase and copy it had.
+ * Whether a file whose bytes are on `mnt` is one a loop device's phase cannot
+ * place: on a device whose sectors are not the medium's, or on KRFFS, a mounted
+ * volume or the root's type, through `mnt` or the mount it binds, on a loop
+ * device, where a relocation moves the file off the phase the device below it
+ * was given while the volume above keeps the phase and copy it had.
  */
 static int loop_unplaceable(const struct vfs_mount *mnt)
 {
@@ -979,9 +991,7 @@ static int loop_unplaceable(const struct vfs_mount *mnt)
  * Whether the file `ref` names, resolved and locked by `loop_resolve`, may
  * back a loop device, with its attributes in `*st`: 0, or `-EINVAL` for a
  * file that is not regular or not whole sectors, `-EBUSY` for one attached
- * or mapped shared already, `-ELOOP` for one off the medium's sectors,
- * movable, or deeper than the cache serves (`loop_unplaceable`,
- * `BLOCK_MAX_DEPTH`), or what the attribute read answered.
+ * or mapped shared already, or what the attribute read answered.
  */
 static int loop_takeable(struct vfs_ref *ref, struct vfs_stat *st)
 {
@@ -997,9 +1007,26 @@ static int loop_takeable(struct vfs_ref *ref, struct vfs_stat *st)
         filemap_memory_shared_writable(ref->mnt, ref->node)) {
         return -EBUSY;
     }
-    if (loop_unplaceable(ref->mnt) || block_depth(ref->mnt->dev) + 1 > BLOCK_MAX_DEPTH) {
+    return 0;
+}
+
+/**
+ * Put into `f` the mount that has the bytes of its file (`loop_file_under`),
+ * open as `f->handle` on `mnt`, whose device is the one under the loop device,
+ * and the file's phase there: 0, or `-ELOOP` for a file off the medium's
+ * sectors, movable, or deeper than the cache serves (`loop_unplaceable`,
+ * `BLOCK_MAX_DEPTH`). The caller holds the file's lock.
+ */
+static int loop_place(struct loop_new *f, const struct vfs_mount *mnt)
+{
+    void *handle = f->handle;
+
+    f->under = mnt;
+    loop_file_under(&f->under, &handle);
+    if (loop_unplaceable(f->under) || block_depth(f->under->dev) + 1 > BLOCK_MAX_DEPTH) {
         return -ELOOP;
     }
+    f->phase = loop_phase(f->under, handle);
     return 0;
 }
 
@@ -1106,6 +1133,9 @@ static int loop_attach_from(int index, const char *path, const struct open_file 
         vfs_wb_err_sample(ref.mnt, &f.seen.fs, &seen_fs);
         f.seen.file = vfs_ino_err_sample(ref.mnt, st.ino);
         rc = loop_prepare(&ref, f.handle, &st, &f.seen);
+        if (rc == 0) {
+            rc = loop_place(&f, ref.mnt);
+        }
         if (rc != 0) {
             vfs_release(ref.mnt, f.handle);
         }
@@ -1124,7 +1154,6 @@ static int loop_attach_from(int index, const char *path, const struct open_file 
     f.node = ref.node;
     f.ino = st.ino;
     f.size = st.size;
-    f.phase = loop_phase(&ref, f.handle);
     f.path = path;
     rc = loop_publish(loop, &f);
     vfs_node_unlock(&ref);

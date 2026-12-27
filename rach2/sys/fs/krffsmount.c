@@ -909,13 +909,11 @@ static void kv_unpin(struct vfs_mount *mnt, void *token)
 /** The `phase` of `vfs_ops`: where in a sector of the medium the first
  * data byte of the file `handle` lies, from the volume's own phase and the
  * node's offset now. */
-static uint32_t kv_phase_of(struct vfs_mount *mnt, void *node, void *handle)
+static uint32_t kv_phase_of(void *handle)
 {
     const struct krffs_inode *n = handle;
     uint32_t phase;
 
-    (void)mnt;
-    (void)node;
     sleep_lock_share(&n->vol->ring);
     phase = krffs_file_phase(n->vol->fs, n->offset);
     sleep_lock_unshare(&n->vol->ring);

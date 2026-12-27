@@ -51,11 +51,9 @@ static struct file_record records[3];
 static uint32_t record_count;
 
 /** The phase of a file in the fixture's production boot image. */
-static uint32_t root_phase(struct vfs_mount *mnt, void *node, void *handle)
+static uint32_t root_phase(void *handle)
 {
-    (void)mnt;
-    (void)handle;
-    return krffs_file_phase(krffs_root_region(), ((struct file_record *)node)->at);
+    return krffs_file_phase(krffs_root_region(), ((struct file_record *)handle)->at);
 }
 
 static const struct vfs_ops root_ops = {.phase = root_phase};
@@ -337,6 +335,21 @@ static void run_hook(void (**hook)(void))
     }
 }
 
+/* The mount that has the bytes of the file, when the file's own is an
+   overlay's, or NULL. */
+static struct vfs_mount *behind;
+
+/** The file behind that of an overlay, which has the same handle here. */
+int vfs_behind(const struct vfs_mount **mnt, void **handle)
+{
+    (void)handle;
+    if (!behind || *mnt == behind) {
+        return 0;
+    }
+    *mnt = behind;
+    return 1;
+}
+
 /** Read through the production interface. */
 int32_t vfs_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count, uint64_t offset)
 {
@@ -583,6 +596,7 @@ static void reset(void)
     file_errors = file_reported = 0;
     mount_syncs = data_syncs = 0;
     write_refused = write_waits = 0;
+    behind = NULL;
     waiting = in_read = in_sync = in_farewell = NULL;
     works_pass();
 }
@@ -1089,6 +1103,44 @@ static void run_works(void)
     check(!thread.in_syscall, "late: the thread of the works is in no call after them");
 }
 
+/** A device over a file of an overlay stands on the device under the layer that
+ * has the file, with the phase the file has there, refuses a file there that it
+ * could not place, and goes with that device. */
+static void overlay_row(void)
+{
+    static const struct vfs_type overlay = {"overlay", 0, &block_ops};
+    static struct vfs_mount layer;
+    block_device_t *first;
+
+    reset();
+    mount.type = &overlay;
+    mount.dev = NULL;
+    layer.type = &block_type;
+    layer.dev = &disk;
+    behind = &layer;
+    check(loop_attach(0, "/image", 1) == 0 && loop_attached_at(0) &&
+              loop_attached_at(0)->backing == &disk,
+          "overlay: the device under the layer is the one below");
+    first = loop_attached_at(0);
+    layer.dev = first;
+    layer.type = &vfs_krffs_volume_type;
+    check(loop_attach(1, "/blocker", 1) == -ELOOP && !loops[1].used,
+          "overlay: a file of a KRFFS layer on a loop device is refused");
+    layer.type = &block_type;
+    disk.flags = 0;
+    loop_device_gone(&disk);
+    check(!loop_attached_at(0), "overlay: a medium that goes takes the device with it");
+    run_works();
+    check(!loops[0].used && !depth && !opened && !refs && !active, "overlay: the file is let go");
+    disk.flags = 0;
+    disk.sector_phase = 16;
+    layer.dev = &disk;
+    check(loop_attach(0, "/image", 1) == -ELOOP && !loops[0].used && !opened && !refs,
+          "overlay: a file off the medium's sectors is refused");
+    mount.type = &vfs_krffs_type;
+    mount.dev = &disk;
+}
+
 /** The last mount ends while the cache's farewell to the device, or a transfer
  * inside the file, is still under way, which keeps the device then: the end of
  * that has the kernel's work let the file go, with no control command. So it is
@@ -1141,8 +1193,8 @@ int copy_to_user(void __user *dst, const void *src, size_t n)
 
 /** Run the relocation row, the phase and nested rows, the moved path's
  *  row, the error rows, the flush's, the sync mount's, the failed file's, the
- *  three of a held block, the two of a gone medium under a mount and the open
- *  node's, and return 1 when any check failed. */
+ *  three of a held block, the two of a gone medium under a mount, the overlay's
+ *  and the open node's, and return 1 when any check failed. */
 int main(void)
 {
     relocation_row();
@@ -1159,6 +1211,7 @@ int main(void)
     held_behind_row();
     gone_mount_row();
     gone_late_row();
+    overlay_row();
     open_node_row();
     clear_node_row();
     if (!failures) {

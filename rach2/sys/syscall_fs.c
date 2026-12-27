@@ -1160,20 +1160,28 @@ out:
 static long sync_entry(fd_entry_t *e,
                        int (*sync_op)(struct vfs_mount *mnt, void *handle, uint32_t *seen));
 
-int vfs_write_syncs(const struct vfs_mount *mnt, void *handle)
+int vfs_behind(const struct vfs_mount **mnt, void **handle)
 {
     const struct fd_entry *behind;
 
+    if (fuse_backing_behind(mnt, handle)) {
+        return 1;
+    }
+    behind = overlay_behind(*mnt, *handle);
+    if (!behind) {
+        return 0;
+    }
+    *mnt = behind->ofd->vmnt;
+    *handle = behind->ofd->fhandle;
+    return 1;
+}
+
+int vfs_write_syncs(const struct vfs_mount *mnt, void *handle)
+{
     while (!(vfs_mount_base(mnt)->flags & VFS_MS_SYNCHRONOUS)) {
-        if (fuse_backing_behind(&mnt, &handle)) {
-            continue;
-        }
-        behind = overlay_behind(mnt, handle);
-        if (!behind) {
+        if (!vfs_behind(&mnt, &handle)) {
             return 0;
         }
-        mnt = behind->ofd->vmnt;
-        handle = behind->ofd->fhandle;
     }
     return 1;
 }
