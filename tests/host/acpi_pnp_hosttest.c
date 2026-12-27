@@ -24,7 +24,8 @@
  * with a _SEG that is no integer, show that only segment 0's windows and
  * slots are kept, with a producer's translation, for the root bus of the
  * last Word, DWord or QWord range of bus numbers in its _CRS, whose
- * Minimum counts whenever its length is not 0, whatever its Maximum.
+ * Minimum counts whenever its length is not 0, whatever its Maximum; and
+ * that the functions of one device are one slot.
  */
 
 /* The kernel's headers first, whose NULL ACPICA's leaves alone; then
@@ -105,15 +106,17 @@ struct model_root {
     int nslots;
 };
 
-/* A slot of the model: its bridge and its device number. */
+/* A function of the model with _EJ0: its bridge, its _ADR, and the slot whose
+ * Notify it was given, or NULL. */
 struct model_slot {
     const struct model_root *root;
     UINT64 adr;
+    const struct pcihp_slot *notified;
 };
 
 static struct model_root model_roots[6];
 static int model_nroots;
-static struct model_slot model_slots[8];
+static struct model_slot model_slots[48];
 static int model_nslots;
 
 /* What pci_root_window_add was given, and the slots whose Notify was taken. */
@@ -235,14 +238,13 @@ ACPI_STATUS AcpiGetNextObject(ACPI_OBJECT_TYPE type, ACPI_HANDLE parent, ACPI_HA
     return AE_NOT_FOUND;
 }
 
-/** Every slot's Notify is taken. */
+/** Every function's Notify is taken, and its slot kept. */
 ACPI_STATUS AcpiInstallNotifyHandler(ACPI_HANDLE handle, UINT32 type, ACPI_NOTIFY_HANDLER fn,
                                      void *context)
 {
-    (void)handle;
     (void)type;
     (void)fn;
-    (void)context;
+    ((struct model_slot *)handle)->notified = (const struct pcihp_slot *)context;
     return AE_OK;
 }
 
@@ -537,6 +539,7 @@ static struct model_root *bridge(ACPI_STATUS status, UINT64 seg, int nslots)
     int k;
 
     memset(r, 0, sizeof(*r));
+    memset(&model_slots[model_nslots], 0, (size_t)nslots * sizeof(model_slots[0]));
     r->seg_status = status;
     r->seg = seg;
     r->bbn_status = AE_NOT_FOUND;
@@ -606,12 +609,38 @@ static void segment_rows(void)
           "pcihp: only segment 0's bus 0 gives its slots");
 }
 
+/**
+ * Bus 0 with more functions than it has slots: five devices of eight
+ * functions, then the empty slot 30. The functions of one device share its
+ * slot, so that the empty one is still taken.
+ */
+static void function_rows(void)
+{
+    int k, shared = 1;
+
+    model_nroots = model_nslots = nkept = nslots = root0 = 0;
+    (void)bridge(AE_OK, 0, 41);
+    for (k = 0; k < 40; k++) {
+        model_slots[k].adr = (UINT64)(k / 8 + 4) << 16 | (UINT64)(k % 8);
+    }
+    model_slots[40].adr = (UINT64)30 << 16;
+    acpi_pcihp_start();
+    for (k = 0; k < 41; k++) {
+        shared &= model_slots[k].notified != NULL &&
+                  model_slots[k].notified->device == model_slots[k].adr >> 16;
+    }
+    check(nslots == 6 && slots[1].handle == &model_slots[8],
+          "pcihp: the functions of a device are one slot, which its first ejects");
+    check(shared && slots[5].device == 30, "pcihp: each has its slot's Notify, and slot 30 too");
+}
+
 /** Run the rows. */
 int main(void)
 {
     reserve_rows();
     address_rows();
     segment_rows();
+    function_rows();
     if (fails) {
         printf("acpi_pnp_hosttest: %d failed\n", fails);
         return 1;

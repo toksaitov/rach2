@@ -17,7 +17,8 @@
 /* The slots kept: a bus has 32. */
 #define PCIHP_SLOTS 32
 
-/* A slot: its device in the namespace and its device number on bus 0. */
+/* A slot: its device number on bus 0, and the first of its functions in the
+ * namespace that has _EJ0, which ejects them all. */
 struct pcihp_slot {
     ACPI_HANDLE handle;
     uint8_t device;
@@ -180,8 +181,25 @@ static void pcihp_notify(ACPI_HANDLE handle, UINT32 value, void *context)
     pci_rescan_unlock();
 }
 
-/** Take each child of the host bridge with _ADR and _EJ0 as a slot, as
- * acpiphp's acpiphp_add_context does, and its Notify. */
+/** The slot of `device`, below PCIHP_SLOTS, on bus 0, which the function
+ * `handle` begins when the device has none yet. */
+static struct pcihp_slot *pcihp_slot_of(uint8_t device, ACPI_HANDLE handle)
+{
+    int i;
+
+    for (i = 0; i < nslots; i++) {
+        if (slots[i].device == device) {
+            return &slots[i];
+        }
+    }
+    slots[nslots].handle = handle;
+    slots[nslots].device = device;
+    return &slots[nslots++];
+}
+
+/** Take the Notify of each child of the host bridge with _ADR and _EJ0, a
+ * function of a slot: those of one device share theirs, as in acpiphp's
+ * acpiphp_add_context. */
 static void pcihp_slots(ACPI_HANDLE root)
 {
     static char adr[] = "_ADR", ej0[] = "_EJ0";
@@ -190,8 +208,7 @@ static void pcihp_slots(ACPI_HANDLE root)
     ACPI_OBJECT obj;
     struct pcihp_slot *s;
 
-    while (nslots < PCIHP_SLOTS &&
-           ACPI_SUCCESS(AcpiGetNextObject(ACPI_TYPE_DEVICE, root, child, &child))) {
+    while (ACPI_SUCCESS(AcpiGetNextObject(ACPI_TYPE_DEVICE, root, child, &child))) {
         buf.Length = sizeof(obj);
         buf.Pointer = &obj;
         if (ACPI_FAILURE(AcpiGetHandle(child, ej0, &method)) ||
@@ -199,12 +216,8 @@ static void pcihp_slots(ACPI_HANDLE root)
             (obj.Integer.Value >> 16) > 31) {
             continue;
         }
-        s = &slots[nslots];
-        s->handle = child;
-        s->device = (uint8_t)(obj.Integer.Value >> 16);
-        if (ACPI_SUCCESS(AcpiInstallNotifyHandler(child, ACPI_SYSTEM_NOTIFY, pcihp_notify, s))) {
-            nslots++;
-        }
+        s = pcihp_slot_of((uint8_t)(obj.Integer.Value >> 16), child);
+        (void)AcpiInstallNotifyHandler(child, ACPI_SYSTEM_NOTIFY, pcihp_notify, s);
     }
 }
 
