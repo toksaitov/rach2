@@ -136,6 +136,7 @@ struct fat_mount {
     struct spinlock lock;
     struct fat_node *nodes;          /* the nodes in memory, from the heap */
     uint32_t gone;                   /* the files removed, modulo 2^32 */
+    uint32_t freeing;                /* the removed nodes let go of whose chain is not free yet */
     struct new_name nn;              /* the name a create, mkdir or rename is writing */
     uint8_t kept[BLOCK_SECTOR_SIZE]; /* the entries a rename in place replaces */
     struct fat_change change;        /* the entries a change of names writes */
@@ -493,7 +494,8 @@ static int fat_put_unless_last(struct vfs_mount *mnt, void *node)
 
 /** Drop a reference to `n` and take the node off the list with the last, in one
  * step under `lock`, so that a node there is always held: whether it was the
- * last. */
+ * last. One whose chain is to be freed counts in `freeing` until it is
+ * (`chain_freed`), so that `removed_held` misses none. */
 static int node_leaves(struct fat_mount *fm, struct fat_node *n)
 {
     uint32_t flags = spin_lock_irqsave(&fm->lock);
@@ -501,9 +503,35 @@ static int node_leaves(struct fat_mount *fm, struct fat_node *n)
 
     if (last) {
         node_out(fm, n);
+        fm->freeing += n->unlinked && n->first != 0;
     }
     spin_unlock_irqrestore(&fm->lock, flags);
     return last;
+}
+
+/** The chain of a node that `node_leaves` counted is free. */
+static void chain_freed(struct fat_mount *fm)
+{
+    uint32_t flags = spin_lock_irqsave(&fm->lock);
+
+    fm->freeing--;
+    spin_unlock_irqrestore(&fm->lock, flags);
+}
+
+/** Whether a removed file or directory is still held, whose last put frees its
+ * clusters, or is at that. */
+static int removed_held(struct fat_mount *fm)
+{
+    uint32_t flags = spin_lock_irqsave(&fm->lock);
+    const struct fat_node *n = fm->nodes;
+    int held;
+
+    while (n && !n->unlinked) {
+        n = n->next;
+    }
+    held = n != 0 || fm->freeing != 0;
+    spin_unlock_irqrestore(&fm->lock, flags);
+    return held;
 }
 
 static int free_chain(struct fat_mount *fm, uint32_t first);
@@ -537,6 +565,7 @@ static void fat_put(struct vfs_mount *mnt, void *node)
         if (n->unlinked && n->first != 0) {
             vfs_ns_lock(mnt);
             free_chain(fm, n->first);
+            chain_freed(fm);
             vfs_ns_unlock(mnt);
         }
         call_rcu(&n->rcu, node_free);
@@ -1117,6 +1146,19 @@ static int fat_flag(struct fat_mount *fm, int dirty)
     }
     byte = dirty ? (uint8_t)(byte | 1) : (uint8_t)(byte & ~1);
     return fat_put_bytes(fm, 65, &byte, 1, FAT_THROUGH);
+}
+
+/** Whether the volume is marked dirty in either of the places of `fat_flag`: 1,
+ * 0, or -errno. */
+static int volume_dirty(struct fat_mount *fm)
+{
+    uint8_t raw[4], byte = 0;
+    int rc = fat_read_bytes(fm, fat_offset(fm, fm->active_fat, 1), raw, 4);
+
+    if (rc == 0) {
+        rc = fat_read_bytes(fm, 65, &byte, 1);
+    }
+    return rc != 0 ? rc : !(le32(raw) & 0x08000000u) || (byte & 1);
 }
 
 /** Set the dirty flag before the first metadata change of the mount; once
@@ -3473,14 +3515,13 @@ static int fat_prepare_unmount(struct vfs_mount *mnt)
     if (rc == 0 && fm->dirty_set) {
         rc = fat_flag(fm, 0);
     }
-    if (rc != 0) {
-        if (fm->dirty_set) {
-            fat_flag(fm, 1);
-        }
-        return rc;
+    if (rc != 0 && fm->dirty_set) {
+        fm->dirty_set = 0; /* for the next change, should the flag not go back now */
+        (void)mark_dirty(fm);
+    } else if (rc == 0) {
+        fm->dirty_set = 0;
     }
-    fm->dirty_set = 0;
-    return 0;
+    return rc;
 }
 
 /** The `unmount` operation: every node and the mount freed. */
@@ -3785,8 +3826,8 @@ static int rewrite_mirror(struct fat_mount *fm)
 /**
  * Check a volume that was not unmounted cleanly: the walk of the tree, the
  * repair of the surplus tails it found, the free and lost counts, and the
- * mirror. 0 with the volume consistent or repaired, 1 with it bad or with
- * no memory for the bitmap, each with a record.
+ * mirror. 0 with the volume consistent or repaired, 1 with it bad, or -ENOMEM
+ * with no memory for the bitmap, each with a record.
  *
  * The surplus tails are repaired only after the walk has shown that
  * nothing else reaches them: the size's last cluster is ended first, then
@@ -3807,7 +3848,7 @@ static int fat_check_volume(struct fat_mount *fm)
     if (fat_walk_acquire(fm->cluster_count) != 0) {
         klog(KLOG_WARN, "vfat", "check: no memory for the walk's %d KiB bitmap; read-only",
              (int)(fat_walk_bytes(fm->cluster_count) / 1024));
-        return 1;
+        return -ENOMEM;
     }
     klog(KLOG_INFO, "vfat", "check: the volume was not unmounted cleanly; checking");
     if (walk_chain(&w, fm->root_cluster, -1) < 0) {
@@ -4021,25 +4062,15 @@ static int fat_mount_on(struct fat_mount *fm, struct vfs_mount *mnt, block_devic
         fm->alloc_hint = 2;
     }
     fm->writable = (flags & VFS_MS_RDONLY) == 0;
-    {
-        uint8_t raw[4];
-        uint8_t byte = 0;
-        int dirty;
-
-        rc = fat_read_bytes(fm, fat_offset(fm, fm->active_fat, 1), raw, 4);
-        if (rc == 0) {
-            rc = fat_read_bytes(fm, 65, &byte, 1);
-        }
-        if (rc != 0) {
-            return rc;
-        }
-        dirty = !(le32(raw) & 0x08000000u) || (byte & 1);
-        if (dirty && fm->writable && fat_check_volume(fm) != 0) {
-            fm->writable = 0;
-            mnt->flags |= VFS_MS_RDONLY;
-        } else if (dirty && fm->writable) {
-            fm->dirty_set = 1;
-        }
+    rc = volume_dirty(fm);
+    if (rc < 0) {
+        return rc;
+    }
+    if (rc > 0 && fm->writable && fat_check_volume(fm) != 0) {
+        fm->writable = 0;
+        mnt->flags |= VFS_MS_RDONLY;
+    } else if (rc > 0 && fm->writable) {
+        fm->dirty_set = 1;
     }
 
     root = node_new(fm);
@@ -4052,6 +4083,83 @@ static int fat_mount_on(struct fat_mount *fm, struct vfs_mount *mnt, block_devic
     mnt->priv = fm;
     mnt->root = root;
     return 0;
+}
+
+/**
+ * Make the writable mount read-only, with no writer left and its namespace lock
+ * held: everything written, the volume marked clean as an unmount leaves it,
+ * and the disk flushed. A removed file or directory that is still held
+ * prevents it, since its last put frees its clusters: -EBUSY, as on Linux
+ * (`s_remove_count`, fs/namespace.c). 0, or -errno with the mount as it was.
+ */
+static int become_readonly(struct vfs_mount *mnt, struct fat_mount *fm)
+{
+    int rc = removed_held(fm) ? -EBUSY : fat_prepare_unmount(mnt);
+
+    if (rc == 0) {
+        rc = bcache_flush(fm->dev);
+        if (rc != 0) {
+            (void)mark_dirty(fm);
+        }
+    }
+    if (rc == 0) {
+        fm->writable = 0;
+        refused_end(fm->dev);
+    }
+    return rc;
+}
+
+/**
+ * Make the read-only mount writable, with its namespace lock held, as a mount
+ * to write is made: a volume marked dirty is checked first, and stays read-only
+ * when the check finds it bad, -EROFS, or has no memory, -ENOMEM. The free
+ * clusters are counted anew, since a tool may have repaired the volume
+ * meanwhile. The dirty flag is on the medium before the first change, as Linux
+ * sets it at the remount (`fat_reconfigure`, fs/fat/inode.c). 0, or -errno with
+ * the mount read-only.
+ */
+static int become_writable(struct fat_mount *fm)
+{
+    int rc = volume_dirty(fm);
+
+    fm->free_known = 0;
+    if (rc > 0) {
+        rc = fat_check_volume(fm);
+        rc = rc > 0 ? -EROFS : rc;
+    }
+    if (rc == 0) {
+        rc = fat_flag(fm, 1);
+    }
+    if (rc == 0) {
+        rc = bcache_flush(fm->dev);
+    }
+    if (rc == 0) {
+        fm->dirty_set = 1;
+        fm->writable = 1;
+        refused_begin(fm->dev);
+    }
+    return rc;
+}
+
+/** The `remount` operation: the mount made read-only or writable, by
+ * VFS_MS_RDONLY in `flags`. One that stays writable is synced, as Linux syncs a
+ * file system at each remount. The options are ignored, as Linux's vfat ignores
+ * them at a remount. */
+static int fat_remount(struct vfs_mount *mnt, uint32_t flags, const char *options)
+{
+    struct fat_mount *fm = fm_of(mnt);
+    int rc = 0, writes;
+
+    (void)options;
+    vfs_ns_lock(mnt);
+    writes = fm->writable && !(mnt->flags & VFS_MS_RDONLY);
+    if (!(flags & VFS_MS_RDONLY)) {
+        rc = writes ? fat_sync(mnt) : become_writable(fm);
+    } else if (writes) {
+        rc = become_readonly(mnt, fm);
+    }
+    vfs_ns_unlock(mnt);
+    return rc;
 }
 
 /** Emit the volume's ownership and permission-mask options. */
@@ -4210,7 +4318,7 @@ static const struct vfs_ops vfat_ops = {
     0, /* mknod */
     0, /* pin: a hold keeps a node */
     0, /* unpin */
-    0, /* remount */
+    fat_remount,
     0, /* fallocate */
     0, /* fdatasync */
     0, /* lock_node */

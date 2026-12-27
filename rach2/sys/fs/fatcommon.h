@@ -56,6 +56,15 @@ int fat_units_utf8(const uint16_t *units, uint32_t count, char *out, uint32_t ca
 int fat_parse_options(const char *options, uint32_t *uid, uint32_t *gid, uint32_t *umask);
 
 /**
+ * Judge the options of a remount of a volume mounted with `uid`, `gid` and
+ * `umask`, which stay as they are: 0 when `options`, which may be NULL, names
+ * nothing else, by the names of the mount or by `fmask=` and `dmask=`, under
+ * which /proc/mounts shows the umask and mount(8) gives it back; or -EINVAL, as
+ * Linux's exfat has it.
+ */
+int fat_options_kept(const char *options, uint32_t uid, uint32_t gid, uint32_t umask);
+
+/**
  * Judge a chmod to `mode` on a mount with `umask`, by the rule of Linux's
  * vfat and exfat: the requested bits are first cut by the umask; of those,
  * the read and execute bits must be the mount's, and the write bits all the

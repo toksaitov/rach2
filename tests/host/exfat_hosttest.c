@@ -167,9 +167,18 @@ void vfs_device_failed(block_device_t *dev, uint64_t lba, int rc)
     (void)lba;
     (void)rc;
 }
+/* What runs, once, at the next take of the namespace lock, or NULL. */
+static void (*ns_hook)(void);
+
 /** Take the mount's namespace lock for the current process, recursively. */
 void vfs_ns_lock(struct vfs_mount *mnt)
 {
+    void (*hook)(void) = ns_hook;
+
+    if (hook) {
+        ns_hook = 0;
+        hook();
+    }
     mnt->ns.holder = (int)current_proc->pid;
     mnt->ns.depth++;
 }
@@ -190,6 +199,7 @@ void vfs_ns_unlock(struct vfs_mount *mnt)
 static unsigned char image[IMG_BYTES];
 static unsigned char medium[IMG_BYTES];
 static unsigned char snap[IMG_BYTES];
+static unsigned char image_before[IMG_BYTES];
 static unsigned char snaps[DEVMODEL_KEEP_MOST + 2][IMG_BYTES];
 static struct devmodel model;
 static uint64_t image_sectors;
@@ -2186,6 +2196,68 @@ static void undo_check(const char *what)
 }
 
 #include "fat_undo_rows.h"
+
+/** Whether the volume `img` has VolumeDirty set. */
+static int remount_marked(const unsigned char *img)
+{
+    return (img[106] & 2) != 0;
+}
+
+#define REMOUNT_DIRTY     "--dirty"
+#define REMOUNT_TAIL      "--dirty-surplus"
+#define REMOUNT_TAIL_FILE "/chained.bin"
+#define REMOUNT_BAD       "--dirty-overlap"
+#include "fat_remount_rows.h"
+
+/** A remount may name an option as the mount has it, and no other. */
+static void remount_options_row(void)
+{
+    static const char *const same[] = {"", "ro", "uid=5,gid=0,umask=027",
+                                       "uid=5,fmask=0027,dmask=0027", "umask=27,"};
+    static const char *const other[] = {"uid=0",         "gid=1",         "umask=022", "fmask=0022",
+                                        "uid=5,dmask=0", "uid",           "umask=",    "umask=028",
+                                        "uid=5x",        "nonsense",      "fmask",     "ro=1",
+                                        "uid=5,,x",      "uid=4294967301"};
+    int writes;
+    unsigned i;
+
+    load("");
+    check(mount_image(0, "uid=5,umask=027") == 0, "a volume mounts with an owner and a umask");
+    for (i = 0; i < sizeof(same) / sizeof(same[0]); i++) {
+        check(remount(i % 2 ? VFS_MS_RDONLY : 0, same[i]) == 0, same[i]);
+    }
+    check(remount(0, 0) == 0, "a remount with no options");
+    writes = writes_made;
+    for (i = 0; i < sizeof(other) / sizeof(other[0]); i++) {
+        check(remount(VFS_MS_RDONLY, other[i]) == -EINVAL, other[i]);
+    }
+    check(writes_made == writes && !(mnt.flags & VFS_MS_RDONLY) && remount_make("first") == 0,
+          "and one refused for an option changes nothing");
+    remount_end("a volume remounted with options is clean");
+}
+
+/** The volume built with `opt`, which the driver only reads, stays read-only at
+ * a remount to write, with nothing written. */
+static void remount_readonly_row(const char *opt)
+{
+    int writes = writes_made;
+
+    load(opt);
+    check(mount_image(VFS_MS_RDONLY, "") == 0 && remount(0, "") == -EROFS, opt);
+    check(writes_made == writes, "with nothing written");
+    unmount_image();
+}
+
+/** Every row of a remount. */
+static void remount_all(void)
+{
+    remount_rows();
+    remount_options_row();
+    remount_readonly_row("--bad-backup-checksum");
+    remount_readonly_row("--regions-disagree");
+    remount_readonly_row("--media-failure");
+    remount_readonly_row("--second-bitmap");
+}
 #include "fat_number_rows.h"
 
 /** The cluster of the sector `lba` of the image, by the boot sector's heap and
@@ -3138,8 +3210,6 @@ static void matrix_pass(void)
 
 /* ---- the dirty rows ---- */
 
-static unsigned char image_before[IMG_BYTES];
-
 /** Load the volume built with `opt`, keep its image in `image_before`, and
  *  mount it writable: the driver's check runs, and repairs or fails. The
  *  mount must end read-only when `want_ro` is set and writable otherwise;
@@ -3379,6 +3449,12 @@ int main(int argc, char **argv)
         printf("exfat_hosttest: %s\n", fails == 0 ? "OK" : "failed");
         return fails != 0;
     }
+    if (argc > 1 && strcmp(argv[1], "--remount-only") == 0) {
+        fill_pattern();
+        remount_all();
+        printf("exfat_hosttest: %s\n", fails == 0 ? "OK" : "failed");
+        return fails != 0;
+    }
     if (argc > 1 && strcmp(argv[1], "--move-only") == 0) {
         move_rows();
         move_fail_row();
@@ -3405,6 +3481,7 @@ int main(int argc, char **argv)
     mkdir_fail_row(0);
     mkdir_fail_row(1);
     undo_rows();
+    remount_all();
     number_rows();
     refused_all();
     replace_rows();
