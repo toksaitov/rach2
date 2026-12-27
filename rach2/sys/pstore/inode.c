@@ -562,8 +562,6 @@ static const struct vfs_ops pstore_vops = {
     ps_path,
     0, /* symlink */
     0, /* mknod */
-    0, /* pin */
-    0, /* unpin */
     ps_remount,
     0, /* fallocate */
     0, /* fdatasync */

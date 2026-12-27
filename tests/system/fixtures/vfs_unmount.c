@@ -107,7 +107,6 @@ struct vfs_mount {
     int goes;   /* a copy in another namespace that an unmount takes along */
     uint32_t seq, taken_by;
     struct vfs_mount *bind_of;
-    void *bind_pin;
 };
 struct vfs_ref {
     struct vfs_mount *mnt;
@@ -317,13 +316,6 @@ static int type_in_memory(const struct vfs_type *t)
 {
     (void)t;
     return 0;
-}
-/** No bind keeps its root's directory by a pin. */
-static void vfs_unpin(struct vfs_mount *m, void *token)
-{
-    (void)m;
-    if (token)
-        abort();
 }
 /** No unmount leaves a volume to be written after it. */
 static struct vfs_mount *volume_to_write(uint32_t nr)

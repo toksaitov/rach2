@@ -906,13 +906,10 @@ void fd_ofd_unref(struct open_file *ofd)
                 struct vfs_mount *mnt = ofd->vmnt;
                 void *node = ofd->vnode;
                 void *handle = ofd->fhandle;
-                void *pin = ofd->pin;
 
                 ofd->vmnt = NULL;
                 ofd->vnode = NULL;
                 ofd->fhandle = NULL;
-                ofd->pin = NULL;
-                vfs_unpin(mnt, pin);
                 vfs_desc_close(mnt, node, handle);
             }
             if (ofd->dev_mnt) {

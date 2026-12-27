@@ -1747,19 +1747,10 @@ int vfs_dir_removed(const struct vfs_mount *mnt, const void *dir)
     return dir && mnt->type->ops->dir_removed && mnt->type->ops->dir_removed(dir);
 }
 
-/* A bind's source from its lookup to the bind's publication or failure: on a
- * type that has a `pin`, KRFFS, the pin, which keeps a directory from rmdir(2)
- * as the bind does; nothing on another type, whose walk reference holds the
- * node. */
-struct bind_hold {
-    void *pin; /* or NULL */
-};
-
 /* What a bind knows of its source besides the place: the path the walk
- * recorded (`vfs_resolve_real`) and the hold on it. */
+ * recorded (`vfs_resolve_real`) and the walk's stamp. */
 struct bind_source {
     const char *real;
-    struct bind_hold hold;
     struct vfs_stamp stamp; /* the source walk's, checked under the cover lock */
 };
 
@@ -7148,19 +7139,6 @@ void vfs_umount_begin(struct vfs_mount *mnt)
     }
 }
 
-int vfs_pin(struct vfs_mount *mnt, void *node, void **token)
-{
-    *token = NULL;
-    return mnt->type->ops->pin ? mnt->type->ops->pin(mount_base(mnt), node, token) : 0;
-}
-
-void vfs_unpin(struct vfs_mount *mnt, void *token)
-{
-    if (token) {
-        mnt->type->ops->unpin(mount_base(mnt), token);
-    }
-}
-
 int vfs_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor, struct vfs_dirent *ent)
 {
     if (vfs_mount_gone(mnt)) {
@@ -10019,8 +9997,6 @@ static const struct vfs_ops devfs_vops = {
     0, /* abort_unmount */
     0, /* symlink */
     0, /* mknod */
-    0, /* pin */
-    0, /* unpin */
     synth_remount,
     0, /* fallocate */
     0, /* fdatasync */
@@ -10096,8 +10072,6 @@ static const struct vfs_ops procfs_vops = {
     0, /* abort_unmount */
     0, /* symlink */
     0, /* mknod */
-    0, /* pin */
-    0, /* unpin */
     synth_remount,
     0, /* fallocate */
     0, /* fdatasync */
@@ -10173,8 +10147,6 @@ static const struct vfs_ops sysfs_vops = {
     0, /* abort_unmount */
     0, /* symlink */
     0, /* mknod */
-    0, /* pin */
-    0, /* unpin */
     synth_remount,
     0, /* fallocate */
     0, /* fdatasync */
@@ -11680,7 +11652,7 @@ static int walk_again(uint32_t *making, int *lost)
 }
 
 static int bind_resolve(const struct vfs_place *at, int flags, struct vfs_ref *ref, char *real,
-                        struct fd_kept **kept, struct bind_hold *h);
+                        struct fd_kept **kept);
 
 /** The device of the source of `ask`, claimed for its mount
  * (`mount_source`), or nothing more once it is: 0 or an errno. */
@@ -11729,7 +11701,7 @@ static int mount_new(struct mount_ask *ask, struct fd_kept **kept)
     struct vfs_stamp st;
     int nameless, rc;
 
-    rc = bind_resolve(&at, VFS_WALK_COVER, &tref, ask->real, kept, NULL);
+    rc = bind_resolve(&at, VFS_WALK_COVER, &tref, ask->real, kept);
     if (rc != 0) {
         return rc;
     }
@@ -12175,8 +12147,7 @@ void vfs_place_put(struct vfs_ref *was)
 /**
  * The covered node needs no lock: a mount covers it already, the one copied
  * or the one attached whose place this copy takes on another mount, so no
- * `rmdir` removes it. A bind of a type with a `pin`, KRFFS, has one on its
- * root, and the copy takes its own.
+ * `rmdir` removes it.
  */
 struct vfs_mount *vfs_mount_clone(struct vfs_mount *c, struct vfs_mount *parent, void *covered,
                                   const char *path, uint32_t id)
@@ -12191,9 +12162,7 @@ struct vfs_mount *vfs_mount_clone(struct vfs_mount *c, struct vfs_mount *parent,
     m->covered_path = path;
     m->source = vfs_text_copy(mount_base(c)->source);
     if (!m->source || vfs_mount_view_add(m, id) != 0 ||
-        (c->bind_pin && vfs_pin(c, c->root, &m->bind_pin) != 0) ||
         bind_fill(m, c, c->root, c->bind_of ? c->bind_root : "/") != 0) {
-        vfs_unpin(c, m->bind_pin);
         mount_release(m);
         return NULL;
     }
@@ -12236,26 +12205,6 @@ const struct vfs_mount *vfs_mount_seen_as(const struct vfs_mount *m, int immedia
     return NULL;
 }
 
-/**
- * Take `h` on the bind source `ref` names, the pin of a type that has the
- * operation, so that no removal takes the source before its bind is made. The
- * bind's publication takes it over (`bind_hold_publish`); otherwise
- * `bind_hold_drop` gives it back. 0 or the pin's errno.
- */
-static int bind_hold_take(struct bind_hold *h, const struct vfs_ref *ref)
-{
-    h->pin = NULL;
-    return vfs_pin(ref->mnt, ref->node, &h->pin);
-}
-
-/** Give back a hold `bind_hold_take` took on a source of `mnt` that no bind
- * took over, or nothing for one that a bind did. */
-static void bind_hold_drop(struct bind_hold *h, struct vfs_mount *mnt)
-{
-    vfs_unpin(mnt, h->pin);
-    h->pin = NULL;
-}
-
 void vfs_call_end(void)
 {
     if (!current_proc) {
@@ -12268,26 +12217,6 @@ void vfs_call_end(void)
     if (current_proc->walk_crowd) {
         vfs_seq_lost_end();
     }
-}
-
-/** Release the source reference `sref` of a bind that failed, giving back
- * first the hold `h` on it, NULL being none. */
-static void bind_fail(struct vfs_ref *sref, struct bind_hold *h)
-{
-    if (h) {
-        bind_hold_drop(h, sref->mnt);
-    }
-    vfs_ref_release(sref);
-}
-
-/** Give the bind `m`, placed and filled, the hold `h` on its source
- * (`bind_pin`). `m` is still VFS_MOUNTING, which no operation enters and no
- * unmount takes. */
-static void bind_hold_publish(struct bind_hold *h, struct vfs_mount *m)
-{
-    walk_gate(WALK_GATE_EFFECT);
-    m->bind_pin = h->pin;
-    h->pin = NULL;
 }
 
 /* The paths of a bind, each of VFS_COVERED_PATH_MAX bytes: the source's from
@@ -12423,10 +12352,8 @@ static int bind_in_two(void)
 }
 
 /** Put the bind `ask` in the tree, in one hold of the tree lock: its checks,
- * its record (`bind_place`) and, unless `two` says they come later, its hold
- * on the source (`bind_hold_publish`), which the copies of it take theirs
- * from (`vfs_mount_clone`), and its place in the tree (`bind_join`), as
- * Linux's `do_loopback` makes them under
+ * its record (`bind_place`) and, unless `two` says that it comes later, its
+ * place in the tree (`bind_join`), as Linux's `do_loopback` makes them under
  * `namespace_sem`. `*made` has the record, NULL when none was made. */
 static int bind_change(const struct bind_ask *ask, int gone, int two, struct vfs_mount **made)
 {
@@ -12435,7 +12362,7 @@ static int bind_change(const struct bind_ask *ask, int gone, int two, struct vfs
     vfs_tree_lock();
     rc = bind_place(ask, gone, made);
     if (rc == 0 && !two) {
-        bind_hold_publish(&ask->src->hold, *made);
+        walk_gate(WALK_GATE_EFFECT);
         rc = bind_join(ask, *made);
     }
     vfs_tree_unlock();
@@ -12445,19 +12372,16 @@ static int bind_change(const struct bind_ask *ask, int gone, int two, struct vfs
 /**
  * Place a bind of the place `sref` holds over the one `tref` holds, both
  * walks' references taken over: the mounts below the source too with `rec`
- * (`vfs_tree_bind`), and the whole at the
- * same place wherever the target's mounts are passed on. `src` has the
- * source's real path and the pin on it (`bind_hold_take`), which the
- * bind takes over once placed, and the stamp of the source's walk, checked
- * once the target's cover lock is held (`vfs_stamp_still`). Once the bind is
- * placed, the walks' counts of operations in
- * progress are given back; the hold on the covered node stays with the slot,
+ * (`vfs_tree_bind`), and the whole at the same place wherever the target's
+ * mounts are passed on. `src` has the source's real path and the stamp of the
+ * source's walk, checked once the target's cover lock is held
+ * (`vfs_stamp_still`). Once the bind is placed, the walks' counts of operations
+ * in progress are given back; the hold on the covered node stays with the slot,
  * or is put back for a nameless bind, which covers no node (`target_check`),
  * and the hold on the source's node stays with the bind, as its root. On an
- * error both references are released and the pin is given back (`bind_fail`),
- * unless the bind was placed. 0, 1 when what a path names changed since the
- * walks, with everything given back for the call to walk again, or the
- * errors `vfs_do_bind` lists.
+ * error both references are released, unless the bind was placed. 0, 1 when
+ * what a path names changed since the walks, with everything given back for the
+ * call to walk again, or the errors `vfs_do_bind` lists.
  */
 static int bind_refs(struct vfs_ref *sref, struct vfs_ref *tref, int rec, struct bind_source *src,
                      const char *treal, struct bind_paths *bp)
@@ -12480,7 +12404,7 @@ static int bind_refs(struct vfs_ref *sref, struct vfs_ref *tref, int rec, struct
         vfs_ref_release(tref);
     }
     if (rc != 0) {
-        bind_fail(sref, &src->hold);
+        vfs_ref_release(sref);
         return rc;
     }
     walk_gate(WALK_GATE_HANDOFF);
@@ -12490,11 +12414,11 @@ static int bind_refs(struct vfs_ref *sref, struct vfs_ref *tref, int rec, struct
     vfs_node_unlock(tref);
     if (!m) {
         vfs_ref_release(tref);
-        bind_fail(sref, &src->hold);
+        vfs_ref_release(sref);
         return rc;
     }
     if (two) {
-        bind_hold_publish(&src->hold, m);
+        walk_gate(WALK_GATE_EFFECT);
         vfs_tree_lock();
         rc = bind_join(&ask, m);
         vfs_tree_unlock();
@@ -12572,14 +12496,12 @@ static int table_path(char *path)
 /**
  * Resolve and hold a bind operand, with its path from the mount table.
  * A final proc descriptor link gives the held object (`procfs_fd_ref`), and
- * for the source a final /proc/PID/ns/KIND link the namespace's own file
- * (`nsfs_source`), on which procfs takes no hold that `h` would keep.
- * With `h`, for the source, `h` is taken on it (`bind_hold_take`). 0 with `ref`
- * to release and `h` to give back (`bind_fail`) or to a bind (`bind_refs`), or
- * an error with nothing held.
+ * for the source, which VFS_WALK_SOURCE in `flags` says, a final
+ * /proc/PID/ns/KIND link the namespace's own file (`nsfs_source`). 0 with `ref`
+ * to release or to give to a bind (`bind_refs`), or an error with nothing held.
  */
 static int bind_resolve(const struct vfs_place *at, int flags, struct vfs_ref *ref, char *real,
-                        struct fd_kept **kept, struct bind_hold *h)
+                        struct fd_kept **kept)
 {
     struct walk_record record;
     struct fd_walk fw;
@@ -12595,23 +12517,18 @@ static int bind_resolve(const struct vfs_place *at, int flags, struct vfs_ref *r
     if (link < 0) {
         return link;
     }
-    if (h) {
-        rc = bind_hold_take(h, ref);
-        if (rc != 0) {
-            vfs_ref_release(ref);
-            return rc;
-        }
-        rc = link ? 0 : nsfs_source(ref);
+    if (link) {
+        return 0;
+    }
+    if (flags & VFS_WALK_SOURCE) {
+        rc = nsfs_source(ref);
         if (rc < 0) {
             return rc;
         }
     }
-    if (link) {
-        return 0;
-    }
     rc = table_path(real);
     if (rc != 0) {
-        bind_fail(ref, h);
+        vfs_ref_release(ref);
     }
     return rc;
 }
@@ -12635,7 +12552,7 @@ static int tree_open_held(struct vfs_ref *sref, struct bind_source *src, int rec
     ask.nameless = 1;
     rc = bind_source(sref, bp->full, bp->inner, src->real, &dir);
     if (rc != 0) {
-        bind_fail(sref, &src->hold);
+        vfs_ref_release(sref);
         return rc;
     }
     two = bind_in_two();
@@ -12653,16 +12570,16 @@ static int tree_open_held(struct vfs_ref *sref, struct bind_source *src, int rec
         m = NULL;
     }
     if (rc == 0 && !two) {
-        bind_hold_publish(&src->hold, m);
+        walk_gate(WALK_GATE_EFFECT);
         rc = bind_join(&ask, m);
     }
     vfs_tree_unlock();
     if (!m) {
-        bind_fail(sref, &src->hold);
+        vfs_ref_release(sref);
         return rc;
     }
     if (two) {
-        bind_hold_publish(&src->hold, m);
+        walk_gate(WALK_GATE_EFFECT);
         vfs_tree_lock();
         rc = bind_join(&ask, m);
         vfs_tree_unlock();
@@ -12688,8 +12605,7 @@ int vfs_tree_open(const struct vfs_place *source, int rec, struct mntns *ns,
     src.real = real;
     do {
         kept = NULL;
-        rc = bp && real ? bind_resolve(source, VFS_WALK_SOURCE, &sref, real, &kept, &src.hold)
-                        : -ENOMEM;
+        rc = bp && real ? bind_resolve(source, VFS_WALK_SOURCE, &sref, real, &kept) : -ENOMEM;
         if (rc == 0) {
             vfs_stamp_get(&src.stamp);
             vfs_rename_settle(sref.mnt);
@@ -12721,18 +12637,17 @@ int vfs_do_bind(const char *source, const char *target, int rec)
     }
 again:
     vfs_stamp_init(&src.stamp, 0, 0);
-    rc = bp && sreal && treal
-             ? bind_resolve(&from, VFS_WALK_SOURCE, &sref, sreal, &skept, &src.hold)
-             : -ENOMEM;
+    rc =
+        bp && sreal && treal ? bind_resolve(&from, VFS_WALK_SOURCE, &sref, sreal, &skept) : -ENOMEM;
     if (rc == 0) {
         vfs_stamp_get(&src.stamp);
         vfs_rename_settle(sref.mnt);
         rc = bind_source(&sref, bp->full, bp->inner, sreal, &dir);
         if (rc == 0) {
-            rc = bind_resolve(&to, VFS_WALK_COVER, &tref, treal, &tkept, NULL);
+            rc = bind_resolve(&to, VFS_WALK_COVER, &tref, treal, &tkept);
         }
         if (rc != 0) {
-            bind_fail(&sref, &src.hold);
+            vfs_ref_release(&sref);
         } else {
             rc = bind_refs(&sref, &tref, rec, &src, treal, bp);
         }
@@ -12834,7 +12749,7 @@ int vfs_do_move(const struct vfs_place *source, const struct vfs_place *target)
         rc = vfs_place_resolve(source, VFS_WALK_MOUNT | VFS_WALK_TREE, &sref, &skept);
         if (rc >= 0) {
             vfs_stamp_get(&st);
-            rc = bind_resolve(target, VFS_WALK_COVER, &tref, pages, &tkept, NULL);
+            rc = bind_resolve(target, VFS_WALK_COVER, &tref, pages, &tkept);
             if (rc == 0) {
                 rc = move_refs(&sref, &tref, pages, &st, pages + VFS_PATH_MAX, &making);
             }
@@ -13858,7 +13773,7 @@ static int pivot_walk(struct pivot_work *w, const char *new_root, const char *pu
     if (!VFS_IS_DIR(st.mode)) {
         return -ENOTDIR;
     }
-    rc = bind_resolve(&at, VFS_WALK_COVER, &ref, w->real, &w->kept[1], NULL);
+    rc = bind_resolve(&at, VFS_WALK_COVER, &ref, w->real, &w->kept[1]);
     if (rc == 0) {
         rc = target_check(&ref, w->canon, 1, w->real, &w->nameless);
     }
@@ -14031,8 +13946,6 @@ static void unmount_bind(struct vfs_mount *m)
     uint32_t opens, releases;
 
     node_put(m, m->root);
-    vfs_unpin(m, m->bind_pin);
-    m->bind_pin = NULL;
     opens = lines_sum(m, offsetof(struct vfs_visits, opens));
     releases = lines_sum(m, offsetof(struct vfs_visits, releases));
     if (opens != releases) {

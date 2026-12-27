@@ -3075,8 +3075,6 @@ static const struct vfs_ops tmpfs_ops = {
     tmpfs_path,
     tmpfs_symlink,
     tmpfs_mknod,
-    0, /* pin: a hold keeps a node */
-    0, /* unpin */
     tmpfs_remount,
     tmpfs_fallocate,
     0, /* fdatasync */

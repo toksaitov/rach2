@@ -721,8 +721,6 @@ static const struct vfs_ops ext2_ops = {
     ext2_path,
     admit_symlink,
     admit_mknod,
-    0, /* pin: a hold keeps a node */
-    0, /* unpin */
     ext2_remount,
     admit_fallocate,
     open_fdatasync,

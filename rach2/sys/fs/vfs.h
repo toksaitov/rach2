@@ -336,13 +336,6 @@ struct vfs_ops {
      * answers with EPERM. */
     int (*mknod)(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, uint32_t rdev,
                  void **node);
-    /* Keep `node` for a description that opens nothing, an O_PATH one, for a
-     * bind's root and for a process's directory, on a type whose `rmdir`
-     * refuses a directory something uses, KRFFS: a hold, counted as a use.
-     * `*token` is what `unpin` takes. NULL for a type whose `rmdir` takes a
-     * directory in use, as Linux's do. */
-    int (*pin)(struct vfs_mount *mnt, void *node, void **token);
-    void (*unpin)(struct vfs_mount *mnt, void *token);
     /* Make the mount read-only or writable, by VFS_MS_RDONLY in its new
      * `flags`, for mount(2) with MS_REMOUNT, before the VFS stores them: a
      * mount made read-only is synced and left as an unmount leaves its
@@ -1014,9 +1007,6 @@ struct vfs_mount {
      * private state and lock, and its own root, flags and place. */
     struct vfs_mount *bind_of;
     const char *bind_root; /* a string of the record (vfs_tree.h) */
-    /* On a bind of a type with a `pin`, KRFFS, the token of the pin on the
-     * bind's root, which keeps a directory from rmdir(2); NULL otherwise. */
-    void *bind_pin;
     /* The order the mounts were made in, which /proc/PID/mountinfo lists
      * them by, so that a mount over another's root comes after it. */
     uint32_t seq;
@@ -2675,7 +2665,7 @@ void vfs_desc_close(struct vfs_mount *mnt, void *node, void *handle);
 /*
  * The wrappers: each answers for an operation the type does not have, so
  * that each default is written once, and passes the base of a bind to the
- * type. Every wrapper but `vfs_release`, `vfs_pin` and `vfs_unpin` answers
+ * type. Every wrapper but `vfs_release` answers
  * -EIO once the mount's device has gone, and each that writes answers
  * -EROFS on a read-only mount, or a
  * bind whose base is read-only, before it calls the type. `vfs_setattr`,
@@ -2823,11 +2813,6 @@ int vfs_map_check(struct vfs_mount *mnt, void *handle, int shared, uint32_t prot
 /** The type's `umount_begin` on the base of `mnt`, for a forced unmount;
  * nothing for a type without. */
 void vfs_umount_begin(struct vfs_mount *mnt);
-/** The type's `pin` of `node`, into `*token`, which is NULL on a type
- * without one: 0 or the type's error. */
-int vfs_pin(struct vfs_mount *mnt, void *node, void **token);
-/** The type's `unpin` of a `token` that `vfs_pin` gave; nothing for NULL. */
-void vfs_unpin(struct vfs_mount *mnt, void *token);
 /** The type's readdir into `ent`, zeroed first: 1, 0 at the end, -EINVAL
  * for a type without `readdir`, or the type's error. */
 int vfs_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor, struct vfs_dirent *ent);

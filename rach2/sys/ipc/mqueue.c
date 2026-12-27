@@ -1873,8 +1873,6 @@ static const struct vfs_ops mqfs_ops = {
     mqfs_path,
     0, /* symlink */
     0, /* mknod */
-    0, /* pin: a hold keeps a node */
-    0, /* unpin */
     mqfs_remount,
     0, /* fallocate */
     0, /* fdatasync */

@@ -174,8 +174,6 @@ static const struct vfs_ops nsfs_ops = {
     0, /* path: a namespace's file has no directory */
     0, /* symlink */
     0, /* mknod */
-    0, /* pin: a hold keeps a node */
-    0, /* unpin */
     0, /* remount */
     0, /* fallocate */
     0, /* fdatasync */

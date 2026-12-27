@@ -1892,8 +1892,6 @@ static const struct vfs_ops krffs_volume_ops = {
     kv_path,
     0, /* symlink */
     kv_mknod,
-    0, /* pin: a hold keeps a node */
-    0, /* unpin */
     0, /* remount */
     0, /* fallocate */
     0, /* fdatasync */

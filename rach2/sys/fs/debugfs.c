@@ -836,8 +836,6 @@ const struct vfs_ops debugfs_vops = {
     dfs_path,
     0, /* symlink */
     0, /* mknod */
-    0, /* pin */
-    0, /* unpin */
     dfs_remount,
     0, /* fallocate */
     0, /* fdatasync */

@@ -373,10 +373,9 @@ void fd_release_backing(fd_entry_t *e)
  * A description of the file at `ref` for an address space to keep its program
  * by (`mm_exe_open`): one that opens nothing, as `path_install` makes for
  * O_PATH, with a hold of its own on the node and a reference on the mount, so a
- * volume is not unmounted while a program on it runs, as on Linux, and on a
- * type that has one a pin (`vfs_pin`). Its inode number is the file's, as an
- * open gives it, which /proc/PID/maps prints for the program's segments. NULL
- * when the heap has no room or the pin fails.
+ * volume is not unmounted while a program on it runs, as on Linux. Its inode
+ * number is the file's, as an open gives it, which /proc/PID/maps prints for
+ * the program's segments. NULL when the heap has no room.
  */
 struct open_file *fs_exe_open(const struct vfs_ref *ref)
 {
@@ -384,10 +383,6 @@ struct open_file *fs_exe_open(const struct vfs_ref *ref)
     struct vfs_stat st;
 
     if (!ofd) {
-        return NULL;
-    }
-    if (vfs_pin(ref->mnt, ref->node, &ofd->pin) != 0) {
-        fd_ofd_unref(ofd);
         return NULL;
     }
     vfs_ref_hold(ref);
@@ -7546,8 +7541,7 @@ static int32_t open_cached_file(int fd, char *path, struct unlocked_path *up, in
 /**
  * Publish a naming descriptor in the reserved slot `fd`. The description
  * takes the walk's node hold and name record, and its own mount reference.
- * The caller has checked the node type and taken any pin it needs, and with
- * `name` NULL recorded the path.
+ * The caller has checked the node type, and with `name` NULL recorded the path.
  */
 static int32_t path_publish(struct vfs_ref *ref, struct vfs_name *name_entry, const char *name,
                             int flags, int fd, int is_dir)
@@ -7592,7 +7586,7 @@ static int32_t open_cached_path_table(struct vfs_ref *ref, char *path, struct un
 /**
  * Resolve an O_PATH name by one cached walk. A directory needs no name record.
  * Other files need the entry the walk records. Neither opens the node or takes
- * a file access right; a type that has a pin takes one for the description.
+ * a file access right.
  * Leave a path whose links `ofd_record_path` replaces to the open's second try.
  */
 static int32_t open_cached_path(char *path, struct unlocked_path *up, int flags)
@@ -7633,7 +7627,6 @@ static int32_t open_cached_path(char *path, struct unlocked_path *up, int flags)
 
             fd = rc;
             rc = open_name_unlocked(ofd, ref.mnt, path, up);
-            rc = rc == 0 ? vfs_pin(ref.mnt, ref.node, &ofd->pin) : rc;
             if (rc == 0) {
                 return path_publish(&ref, entry, path ? path_name(path) : NULL, flags, fd, is_dir);
             }
@@ -12118,8 +12111,7 @@ static int32_t chroot_locked(char *path)
  * root; Linux leaves it where it was either way. fork passes the root on
  * and exec keeps it. The root holds its mount against unmount, and its
  * directory: one that rmdir removes meanwhile stays the process's root,
- * empty, and no name can be made in it. On KRFFS rmdir answers EBUSY in place
- * of that.
+ * empty, and no name can be made in it.
  *
  * A /proc/PID/fdinfo becomes the root of the tmpfs of memfd_create, an
  * empty directory no name is ever made in and no path reaches. Linux's root
@@ -13614,11 +13606,9 @@ static int32_t synth_open_path(const struct vpath *vp, int flags)
  * FD_TYPE_FILE, with FD_FLAG_PATH and neither access flag. The description
  * takes the resolution's hold and a reference on the mount, as an open's
  * does, and no handle, since the type's `open` does not run: a device node
- * of ext2 is not refused, and its last close runs no `release`. On a type
- * that has a `pin`, KRFFS, the description takes one, which its last close
- * drops, so that an rmdir finds the directory in use.
+ * of ext2 is not refused, and its last close runs no `release`.
  * O_DIRECTORY on anything but a directory is -ENOTDIR. The reference
- * and `name_entry` are released on every error, a failed pin's among them.
+ * and `name_entry` are released on every error.
  * On success the name record is installed before the descriptor is published.
  */
 static int32_t path_install(struct vfs_ref *ref, struct vfs_name *name_entry, const char *name,
@@ -13635,12 +13625,9 @@ static int32_t path_install(struct vfs_ref *ref, struct vfs_name *name_entry, co
     }
     if (rc == 0) {
         fd = fd_alloc(current_proc->fds);
-        rc = fd < 0 ? fd : vfs_pin(ref->mnt, ref->node, &fd_slot(current_proc->fds, fd)->ofd->pin);
+        rc = fd < 0 ? fd : 0;
     }
     if (rc != 0) {
-        if (fd >= 0) {
-            fd_free(current_proc->fds, fd);
-        }
         vfs_name_put(name_entry);
         vfs_ref_release(ref);
         return rc;
@@ -22975,8 +22962,8 @@ static int32_t rmdir_in(const struct vfs_ref *parent, const char *leaf, const ch
  * `arg` is unused. Returns 0 or -errno
  * (-ENOENT, -ENOTDIR, -EBUSY, -ENOTEMPTY). The root is -EBUSY, a last name
  * of "." -EINVAL and one of ".." -ENOTEMPTY once the walk to them is made, as
- * on Linux, whatever the directory holds. A mount point is -EBUSY, and on
- * KRFFS a directory in use (`kv_rmdir`). A directory in /proc or /sys is
+ * on Linux, whatever the directory holds. A mount point is -EBUSY, and a
+ * directory in use is removed. A directory in /proc or /sys is
  * mostly -EPERM and one of /dev's own -EROFS (`synth_remove_refused`), but one
  * root made under /dev goes (`synth_dev_remove`), and any path is -ENOENT
  * before the root file system is mounted.

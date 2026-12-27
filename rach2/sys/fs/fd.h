@@ -282,10 +282,6 @@ struct open_file {
      * with 3), whose blocks swap writes: it keeps writers out of the file,
      * and a remount read-only out of `access_mnt`, as a writer does. */
     int access_writes;
-    /* The token of the type's `pin` for an O_PATH description on a type
-     * that keeps a node only while it is open, which the last unref gives
-     * to `unpin`; NULL for every other description. */
-    void *pin;
     /* What inotify reports of the description (`io/inotify.h`): the
      * OFD_WATCH_* bits an open sets, and the record of the entry of a
      * directory or of a node of /dev, /proc or /sys, which have no `name`,
