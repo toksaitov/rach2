@@ -1967,6 +1967,8 @@ struct sync_scope {
     uint64_t but;    /* and not this one, or ~0 */
     int balance;     /* it ends once the cache is under the dirty limit */
     int passes;      /* it passes over a block that another process holds */
+    uint64_t files;  /* the last `dirtied` of a file's data that it owes, or 0
+                        for any */
 };
 
 /** Whether `b` is a block its device writes last (`bcache_sync_last`). */
@@ -2412,10 +2414,14 @@ static int write_barred(const struct bbuf *b)
 }
 
 /** Whether a write of `scope` leaves `b` for a later one: the reclaim's
- * barred blocks, and the blocks a sync's first round holds back. */
+ * barred blocks, the blocks a sync's first round holds back, and files' data
+ * younger than the sync of their volume (`bcache_sync_volume`). */
 static int sync_leaves(const struct bbuf *b, const struct sync_scope *scope)
 {
     if (scope->reclaim && write_barred(b)) {
+        return 1;
+    }
+    if (scope->files && b->dirtied > scope->files && (b->owner || b->mixed) && !b->journal) {
         return 1;
     }
     return scope->hold && (block_last(b) || (scope->hold_afters && b->order == BCACHE_ORDER_AFTER));
@@ -7132,7 +7138,7 @@ static int sync_passes(block_device_t *dev, struct sync_scope *scope)
 #define SYNC_BALANCE 2 /* it ends once the cache is under the dirty limit */
 #define SYNC_PASSES  4 /* it passes over what others hold (`sync_scope.passes`) */
 
-static int sync_device(block_device_t *dev, int how, uint64_t since);
+static int sync_device(block_device_t *dev, int how, uint64_t since, uint64_t files);
 
 /*
  * A block that waits for others is written after them, whatever their block
@@ -7159,7 +7165,12 @@ static int sync_device(block_device_t *dev, int how, uint64_t since);
  */
 int bcache_sync(block_device_t *dev)
 {
-    return sync_device(dev, SYNC_DURABLE, 0);
+    return sync_device(dev, SYNC_DURABLE, 0, 0);
+}
+
+int bcache_sync_volume(block_device_t *dev, uint64_t upto)
+{
+    return sync_device(dev, SYNC_DURABLE, 0, dev->journal_wrote ? upto : 0);
 }
 
 int bcache_flush(block_device_t *dev)
@@ -7460,7 +7471,7 @@ void bcache_journal_check(block_device_t *dev, uint64_t lba, uint64_t count)
 
 int bcache_sync_unflushed(block_device_t *dev)
 {
-    return sync_device(dev, 0, 0);
+    return sync_device(dev, 0, 0, 0);
 }
 
 /* A device whose write failed is left to a sync, which tries its blocks
@@ -7473,7 +7484,7 @@ int bcache_writeback(block_device_t *dev, uint64_t since)
     if (since == 0 || (dev->flags & (BLOCK_WRITE_FAILED | BLOCK_WRITES_HALTED))) {
         return 0;
     }
-    return sync_device(dev, dev->own ? SYNC_PASSES : 0, since);
+    return sync_device(dev, dev->own ? SYNC_PASSES : 0, since, 0);
 }
 
 /* Who waits for another's write of a device past the dirty limit
@@ -7518,7 +7529,7 @@ int bcache_balance(block_device_t *dev)
         (void)wq_wait_event_nointr(&balance_wait, balance_over, &arg);
         return 0;
     }
-    rc = sync_device(dev, SYNC_BALANCE | SYNC_PASSES, 0);
+    rc = sync_device(dev, SYNC_BALANCE | SYNC_PASSES, 0, 0);
     flags = cache_lock();
     dev->balancing = 0;
     dev->balances++;
@@ -7531,8 +7542,8 @@ int bcache_balance(block_device_t *dev)
  * flush; without it the disk's cache is left to the caller's next. `since`
  * bounds the blocks written to those that went dirty at or before that count of
  * marks, and 0 or a count not reached yet to those dirty when the call
- * began. */
-static int sync_device(block_device_t *dev, int how, uint64_t since)
+ * began; `files`, unless 0, bounds the files' data so. */
+static int sync_device(block_device_t *dev, int how, uint64_t since, uint64_t files)
 {
     int through = (block_flags(dev) & BLOCK_WRITE_THROUGH) != 0;
     struct sync_scope scope;
@@ -7544,6 +7555,7 @@ static int sync_device(block_device_t *dev, int how, uint64_t since)
     k_memset(&scope, 0, sizeof(scope));
     wb_take();
     scope.since = since && since < marks ? since : marks;
+    scope.files = files;
     scope.flags = unflushed_flags(dev);
     scope.hold = dev->sync_last != 0;
     scope.levels = SYNC_LEVELS;
@@ -9018,7 +9030,7 @@ uint32_t bcache_reserve(block_device_t *dev, uint32_t n)
     uint32_t want = n < limit ? n : limit;
     uint32_t ready = 0;
     int budget = (int)want * 2;
-    const struct sync_scope reclaim = {0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0};
+    const struct sync_scope reclaim = {0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0};
 
     wb_take();
     for (;;) {
