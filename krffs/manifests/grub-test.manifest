@@ -88,8 +88,10 @@ file 0644 /include/rach2/fb.h rach2/include/rach2/fb.h
 
 # The sources of the project's utilities, staged so that the machine can
 # build them, and a student can change a program and run the changed one on
-# the machine.
-tree 0644 /src/utils utils
+# the machine. The trees under /src are staged without their Readmes, 3.5 MB
+# of Markdown that no program on the machine reads and that the RAM image,
+# which the kernel's window bounds (the root Makefile), has no room for.
+tree 0644 /src/utils utils but .md
 
 # The kernel's and the shell's sources, each tree with the guest.mk that pdpmake
 # reads, so that the machine can build its own kernel and shell (`tests/run
@@ -105,14 +107,14 @@ dir 0755 /src/rach2
 dir 0755 /src/rach2/sys
 dir 0755 /src/rach2/vendor
 dir 0755 /src/ish
-tree 0644 /src/rach2 rach2
+tree 0644 /src/rach2 rach2 but .md
 file 0644 /src/rach2/vendor/acpica.tar.bz2 build/vendor/acpica/acpica.tar.bz2
-tree 0644 /src/ish ish
+tree 0644 /src/ish ish but .md
 # term's sources with libtsm's patched ones beside them as an archive and
 # their list, which term/guest.mk unpacks and includes.
 dir 0755 /src/term
 dir 0755 /src/term/vendor
-tree 0644 /src/term term
+tree 0644 /src/term term but .md
 file 0644 /src/term/vendor/libtsm.tar.bz2 build/vendor/libtsm/libtsm.tar.bz2
 file 0644 /src/term/vendor/libtsm.mk vendor/libtsm/sources.mk
 
