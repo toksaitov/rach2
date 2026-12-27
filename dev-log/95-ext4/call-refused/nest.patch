@@ -1,0 +1,98 @@
+diff --git a/rach2/sys/fs/devfs.c b/rach2/sys/fs/devfs.c
+index 6a1711d0e5..f9c70b98f6 100644
+--- a/rach2/sys/fs/devfs.c
++++ b/rach2/sys/fs/devfs.c
+@@ -1314,6 +1314,7 @@ static const struct file_ops loop_ops = {
+  * the test switch of the frame allocator (`paging_framefail_arm`). Returns
+  * the count, cut to 16, -EFAULT, -EINVAL for a write that does not begin
+  * with a digit, or -EPERM unless `rach2.framefail` is on the boot line. */
++void trial_dump(void);
+ static int32_t framefail_write(fd_entry_t *entry, const char __user *buffer, uint32_t count)
+ {
+     char digits[16];
+@@ -1332,6 +1333,10 @@ static int32_t framefail_write(fd_entry_t *entry, const char __user *buffer, uin
+     if (i == 0) {
+         return -EINVAL;
+     }
++    if (n == 4999999u) {
++        trial_dump();
++        return (int32_t)count;
++    }
+     if (paging_framefail_arm(n) != 0) {
+         return -EPERM;
+     }
+diff --git a/rach2/sys/watchdog.c b/rach2/sys/watchdog.c
+index 78d1e853cf..8729523a96 100644
+--- a/rach2/sys/watchdog.c
++++ b/rach2/sys/watchdog.c
+@@ -22,6 +22,7 @@
+ #include "proc/process.h"
+ #include "proc/sched.h"
+ #include "proc/smp.h"
++#include "mm/paging.h"
+ #include "proc/wait_queue.h"
+ #include "syscall.h"
+ #include "timer.h"
+@@ -1088,6 +1089,62 @@ static void hung_task_log(const struct hung_report *rep)
+     touch_nmi_watchdog();
+ }
+ 
++/** Trial: log where every thread that sleeps, but for a program's own sleep, does. */
++void trial_dump(void);
++void trial_dump(void)
++{
++    static struct hung_report rep;
++    static int pids[256];
++    int n = 0, i;
++    uintptr_t fp;
++    process_t *t;
++    uint32_t flags = kirq_save();
++
++    rcu_read_lock();
++    proc_for_each(t)
++    {
++        if (n < 256) {
++            pids[n++] = (int)t->pid;
++        }
++    }
++    rcu_read_unlock();
++    kirq_restore(flags);
++    klog(KLOG_ERR, "dump", "%d threads, %ld free", n, (long)frame_free_count());
++    for (i = 0; i < n; i++) {
++        int found = 0;
++
++        flags = kirq_save();
++        rcu_read_lock();
++        proc_for_each(t)
++        {
++            if ((int)t->pid == pids[i]) {
++                task_name(t, rep.name);
++                rep.pid = (int)t->pid;
++                rep.wchan = t->wchan;
++                rep.tgid = (int)t->state;
++                rep.ppid = (int)t->reclaiming;
++                rep.secs = t->device_io;
++                rep.pc = 0;
++                rep.nframes = 0;
++                if (t->state == PROC_BLOCKED) {
++                    platform_blocked_frame(t, &rep.pc, &fp);
++                    rep.nframes = trace_walk(fp, t->kernel_stack, rep.frames);
++                }
++                found = 1;
++                break;
++            }
++        }
++        rcu_read_unlock();
++        kirq_restore(flags);
++        if (found) {
++            klog(KLOG_ERR, "hung_task", "INFO: task %s:%d state %d reclaiming %d device_io %u wchan %s more than 0 seconds", rep.name, rep.pid,
++                 rep.tgid, rep.ppid, rep.secs, rep.wchan ? rep.wchan : "0");
++            trace_log("hung_task", KLOG_INFO, rep.frames, rep.nframes);
++        }
++        touch_nmi_watchdog();
++    }
++}
++
+ /**
+  * check_hung_uninterruptible_tasks, kernel/hung_task.c:181-229: every
+  * thread blocked in a sleep no signal ends, but one SIGKILL ends

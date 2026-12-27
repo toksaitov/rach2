@@ -396,7 +396,8 @@ void filemap_unmount(struct vfs_mount *mnt);
  * write-back that succeeds, the file system's fsync through `f`'s own
  * description, as Linux's msync syncs the region's file (mm/msync.c:87); 0
  * or the first failure. A failed page write is the answer and is recorded
- * as `filemap_sync_file` records it; with `flush`, `f`'s description's
+ * as `filemap_sync_file` records it, but for -ENOMEM, which leaves the page
+ * dirty and is recorded nowhere; with `flush`, `f`'s description's
  * cursor into the file's error sequence moves past it, and a failure
  * recorded there since that description last looked (`vfs_ino_err_check`)
  * is the answer when nothing else failed. This may sleep. */

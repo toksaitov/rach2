@@ -606,8 +606,8 @@ int fuse_backing_close(struct fuse_conn *fc, int32_t id);
  * every passthrough open of it names one backing file: an open that breaks
  * this, or names no backing file, or one that its own attributes keep from
  * such an open, immutable or append-only, is -EIO, which open(2) returns, as
- * Linux calls it the daemon's mistake. 0, or -EIO with nothing taken. May
- * sleep.
+ * Linux calls it the daemon's mistake. 0; -ENOMEM when the backing file's open
+ * found no memory; or -EIO, each with nothing taken. May sleep.
  */
 int fuse_file_io_open(struct fuse_file *f);
 

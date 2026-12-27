@@ -222,13 +222,18 @@ static int take_file(struct swap_file *sf, struct vfs_ref *ref)
     return 0;
 }
 
-/** Read the first page of the area `sf` holds into `page`: 0 or -EIO. */
+/** Read the first page of the area `sf` holds into `page`: 0; -ENOMEM when the
+ * read found no memory, by which swapon waits and runs again; or -EIO. */
 static int read_header(const struct swap_file *sf, uint8_t *page)
 {
+    int32_t got;
+
     if (sf->partition) {
-        return block_request(sf->view, 0, 0, PAGE_SIZE / BLOCK_SECTOR_SIZE, page) == 0 ? 0 : -EIO;
+        got = block_request(sf->view, 0, 0, PAGE_SIZE / BLOCK_SECTOR_SIZE, page);
+        return got == 0 || got == -ENOMEM ? got : -EIO;
     }
-    return vfs_read(sf->mnt, sf->handle, page, PAGE_SIZE, 0) == (int32_t)PAGE_SIZE ? 0 : -EIO;
+    got = vfs_read(sf->mnt, sf->handle, page, PAGE_SIZE, 0);
+    return got == (int32_t)PAGE_SIZE ? 0 : got == -ENOMEM ? -ENOMEM : -EIO;
 }
 
 /**

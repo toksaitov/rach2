@@ -1,0 +1,94 @@
+diff --git a/rach2/sys/fs/fuse/passthrough.c b/rach2/sys/fs/fuse/passthrough.c
+index 71d83909a5..cc8991c246 100644
+--- a/rach2/sys/fs/fuse/passthrough.c
++++ b/rach2/sys/fs/fuse/passthrough.c
+@@ -15,6 +15,7 @@
+ #include "../../mm/filemap.h"
+ #include "../../mm/kheap.h"
+ #include "../../mm/paging.h"
++#include "../../mm/pressure.h"
+ #include "../../mm/usercopy.h"
+ #include "../../proc/process.h"
+ #include "../../syscall_internal.h"
+@@ -285,7 +286,7 @@ static int backing_open(struct fuse_file *f, const struct open_file *ofd)
+     if (!(f->flags & FUSE_O_ACCMODE)) {
+         return backing_file_open(ofd, f->flags, &f->backing_handle);
+     }
+-    writer = fd_ofd_new();
++    writer = mem_trial(3) ? NULL : fd_ofd_new();
+     if (!writer) {
+         return -ENOMEM;
+     }
+diff --git a/rach2/sys/fs/vfs.c b/rach2/sys/fs/vfs.c
+index e94741ee2c..2a33593c4b 100644
+--- a/rach2/sys/fs/vfs.c
++++ b/rach2/sys/fs/vfs.c
+@@ -12772,7 +12772,7 @@ static int unmount_target(const char *target, char *out)
+  */
+ static int unmount_below_gone(const char *target, struct vfs_mount **out)
+ {
+-    char *want = kmalloc(VFS_COVERED_PATH_MAX);
++    char *want = mem_trial(4) ? NULL : kmalloc(VFS_COVERED_PATH_MAX);
+     struct vfs_mount *found = NULL;
+     struct vfs_mount *m;
+     struct vfs_mount *parent;
+diff --git a/rach2/sys/mm/pressure.c b/rach2/sys/mm/pressure.c
+index 59a6092f34..bc1cc9fa5e 100644
+--- a/rach2/sys/mm/pressure.c
++++ b/rach2/sys/mm/pressure.c
+@@ -12,6 +12,7 @@
+ #include "../fs/debugfs.h"
+ #include "../fs/procfs.h"
+ #include "../fs/synthfs.h"
++#include "../cmdline.h"
+ #include "../klog.h"
+ #include "../lib/kerrno.h"
+ #include "../lib/kstring.h"
+@@ -715,6 +716,21 @@ void mem_no_frame(uint32_t count)
+  * guard. */
+ #define HEAP_WAIT_RUN 9u
+ 
++/* A trial of dev-log/95-ext4/call-refused/eio.sh: whether the request at
++ * `place` is refused, the first there with `eio.once`. */
++int mem_trial(int place)
++{
++    static volatile unsigned int done;
++
++    if (!current_proc || !kcmdline_has("eio.once") || (done & (1u << place))) {
++        return 0;
++    }
++    done |= 1u << place;
++    current_proc->call_refused = CALL_NO_FRAME;
++    klog(KLOG_WARN, "eio", "place %d refused", place);
++    return 1;
++}
++
+ void mem_heap_refused(uint32_t count)
+ {
+     if (current_proc && !in_interrupt() && count <= HEAP_WAIT_RUN) {
+diff --git a/rach2/sys/mm/pressure.h b/rach2/sys/mm/pressure.h
+index eff74b152d..6b3bd4aa70 100644
+--- a/rach2/sys/mm/pressure.h
++++ b/rach2/sys/mm/pressure.h
+@@ -340,6 +340,7 @@ int mem_would_take(int user_page);
+  * for the rule of a sustained stall (`stall_note`), and mark the process's
+  * system call as refused (`mem_call_wait`). Any context. */
+ void mem_frames_ran_out(void);
++int mem_trial(int place);
+ 
+ /**
+  * Mark the current thread's system call as one that found no frame for the
+diff --git a/rach2/sys/mm/swapfile.c b/rach2/sys/mm/swapfile.c
+index 9b316e4385..ceeebb2bdc 100644
+--- a/rach2/sys/mm/swapfile.c
++++ b/rach2/sys/mm/swapfile.c
+@@ -25,6 +25,9 @@
+ #include "../proc/mutex.h"
+ #include "../proc/process.h"
+ #include "../rtc.h"
++#include "pressure.h"
++#define block_request(d, w, l, n, b) (mem_trial(1) ? -ENOMEM : block_request(d, w, l, n, b))
++#define vfs_read(m, h, b, n, o)      (mem_trial(2) ? -ENOMEM : vfs_read(m, h, b, n, o))
+ 
+ /* Linux's swap header (include/linux/swap.h, union swap_header): the
+  * signature in the last ten bytes of the first page, and from byte 1024 the
