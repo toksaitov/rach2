@@ -10814,14 +10814,18 @@ long sys_map_shadow_stack(isr_params_t *params)
  * The writes sleep and may wait for a file's lock, which comes before the
  * regions' lock, so each region is found again by address under the
  * regions' lock held to read and its file held across its write, with the
- * lock let go. 0, or -EIO when a write failed.
+ * lock let go. 0; -EIO when a write failed; or -ENOMEM with `flush` when one
+ * found no memory and none failed, on which the walk ends: its pages are dirty
+ * still and no error is recorded, so the call waits and runs again
+ * (`syscall_refused_again`), as Linux's do_writepages goes on for WB_SYNC_ALL
+ * (mm/page-writeback.c). Without `flush` such pages are left to the flusher.
  */
 static int32_t msync_range(uintptr_t addr, uintptr_t end, int flush)
 {
     struct mm *mm = current_proc->mm;
-    int32_t rc = 0;
+    int32_t rc = 0, err;
 
-    while (addr < end) {
+    while (addr < end && rc != -ENOMEM) {
         const vma_t *r;
         struct vm_file *f;
 
@@ -10839,7 +10843,10 @@ static int32_t msync_range(uintptr_t addr, uintptr_t end, int flush)
             break;
         }
         if (f) {
-            if (filemap_msync(f, flush) != 0) {
+            err = filemap_msync(f, flush);
+            if (err == -ENOMEM) {
+                rc = flush && rc == 0 ? err : rc;
+            } else if (err != 0) {
                 rc = -EIO;
             }
             vm_file_put(f);
@@ -10855,10 +10862,10 @@ static int32_t msync_range(uintptr_t addr, uintptr_t end, int flush)
  * (`msync_range`), at once with MS_ASYNC too, and with MS_SYNC the file
  * system's fsync after; a shared mapping of a file in memory maps the file's
  * pages themselves, and a private one has nothing to write. Returns 0, EIO for
- * a failed write, ENOMEM for a range with a page in no region, or EINVAL for
- * an unaligned address, an unknown flag, MS_ASYNC with MS_SYNC, or a range
- * that runs past user space, judged by the length as given, as `sys_madvise`
- * judges it.
+ * a failed write, ENOMEM for a range with a page in no region or for an MS_SYNC
+ * that waited for memory in vain, or EINVAL for an unaligned address, an
+ * unknown flag, MS_ASYNC with MS_SYNC, or a range that runs past user space,
+ * judged by the length as given, as `sys_madvise` judges it.
  */
 long sys_msync(isr_params_t *params)
 {
