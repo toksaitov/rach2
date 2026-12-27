@@ -138,7 +138,8 @@
 /* Completions waiting to be reported. A transfer's end is found by the drain
  * of the event ring, so what it ended as is kept until `xhci_poll` takes it.
  * One event, or a stop, may end every isochronous transfer of an endpoint at
- * once; what does not fit waits on a list (`completion_post`). */
+ * once; what does not fit waits in the records of its transfers
+ * (`completion_post`). */
 #define XHCI_COMPLETIONS   32
 /* The pages of an isochronous endpoint's ring, linked in a loop: room for
  * every block its USB_ISO_IN_FLIGHT records hold, 8 of XHCI_TD_TRBS, so a
@@ -209,6 +210,14 @@ struct xhci_td {
     uint8_t pkt[XHCI_TD_TRBS];
     uint32_t done;
     uint32_t order;
+    /* A completion that found the queue full waits as its record, on the list
+     * from the controller's `late_head`, until `xhci_poll` takes it: `late` is
+     * set meanwhile, and the record is given no other transfer. `device` and
+     * `dci` say whose it is. */
+    struct xhci_td *late_next;
+    int late;
+    int device;
+    uint32_t dci;
 };
 
 /* The pages of an isochronous endpoint's ring after its first, which is the
@@ -236,13 +245,6 @@ struct xhci_ep_kind {
     uint8_t iso;
     uint8_t interval; /* the context's Interval: 2^n units of 125 us */
     uint8_t burst;    /* the context's Max Burst Size */
-};
-
-/* A completion that found the queue full, kept in order until `xhci_poll`
- * reaches it. */
-struct xhci_late {
-    struct xhci_late *next;
-    struct usb_completion c;
 };
 
 struct xhci_slot {
@@ -431,9 +433,8 @@ struct xhci_ctrl {
     uint32_t completion_tail;
     /* The completions that found the queue full, oldest first, all newer
      * than any in the queue; and those lost for want of memory. */
-    struct xhci_late *late_head;
-    struct xhci_late *late_tail;
-    uint32_t completions_lost;
+    struct xhci_td *late_head;
+    struct xhci_td *late_tail;
 
     /* Whether the controller takes a Frame ID for an isochronous TD
      * (HCCPARAMS1.CFC); one that does not starts each as soon as it can. */
@@ -549,8 +550,9 @@ static struct xhci_td *td_of_event(struct xhci_slot *s, uint32_t dci, const uint
 static void tail_begin(struct xhci_slot *s, uint32_t dci, const struct xhci_td *t, uint32_t k);
 static int tail_ends(struct xhci_slot *s, uint32_t dci, const uint32_t *trb);
 static void iso_event(struct xhci_ctrl *hc, int device, uint32_t dci, const uint32_t *trb);
-static void completion_post(struct xhci_ctrl *hc, const struct usb_completion *c);
-static void late_free(struct xhci_ctrl *hc);
+static void completion_post(struct xhci_ctrl *hc, int device, uint32_t dci, struct xhci_td *t);
+static void late_drop(struct xhci_ctrl *hc, struct xhci_td *r, uint32_t count);
+static void late_empty(struct xhci_ctrl *hc);
 static void reconf_end(struct xhci_ctrl *hc, int success);
 static void iso_retire(struct xhci_ctrl *hc, int device, uint32_t dci);
 
@@ -1088,7 +1090,7 @@ static void ctrl_free_tables(struct xhci_ctrl *hc)
 {
     uint32_t i;
 
-    late_free(hc);
+    late_empty(hc);
     if (hc->reconf.active && hc->slots) {
         reconf_end(hc, 0);
     }
@@ -1928,21 +1930,7 @@ static void event_dispatch(struct xhci_ctrl *hc, const uint32_t *trb)
             return;
         }
         td_unbounce(t);
-        {
-            struct usb_completion c;
-
-            c.hc = hc;
-            c.device = device;
-            c.endpoint = (int)dci;
-            c.status = t->outcome;
-            c.code = t->code;
-            c.length = t->total;
-            c.residual = t->total > t->moved ? t->total - t->moved : 0;
-            c.generation = t->generation;
-            c.iso = 0;
-            t->delivered = 1;
-            completion_post(hc, &c);
-        }
+        completion_post(hc, device, dci, t);
         return;
     }
 }
@@ -2316,7 +2304,7 @@ int xhci_start(struct xhci_ctrl *hc)
     hc->completion_head = 0;
     hc->completion_tail = 0;
     hc->drain_wanted = 0;
-    late_free(hc);
+    late_empty(hc);
     if (hc->reconf.active) {
         reconf_end(hc, 0); /* gives back what the command was to install */
     }
@@ -2683,6 +2671,7 @@ static void res_free(struct xhci_ctrl *hc, struct xhci_ep_res *r)
         kfree(r->more);
     }
     if (r->td) {
+        late_drop(hc, r->td, r->tds);
         td_bounce_free(r->td, (int)r->tds);
         kfree(r->td);
     }
@@ -2809,6 +2798,7 @@ static void slot_pages_free(struct xhci_ctrl *hc, struct xhci_slot *s)
     }
     for (i = 0; i < XHCI_TD_DCI; i++) {
         if (s->td[i]) {
+            late_drop(hc, s->td[i], (uint32_t)td_count(s, i));
             td_bounce_free(s->td[i], td_count(s, i));
             kfree(s->td[i]);
             s->td[i] = 0;
@@ -3333,7 +3323,8 @@ static void td_unbounce(struct xhci_td *t)
     }
 }
 
-/** A free record of `dci`: unused, or retired and not held by its caller. */
+/** A free record of `dci`: unused, or retired and not held by its caller, and
+ * not one whose completion waits in it (`completion_post`). */
 static struct xhci_td *td_take(struct xhci_slot *s, uint32_t dci)
 {
     struct xhci_td *r = td_records(s, dci);
@@ -3343,7 +3334,8 @@ static struct xhci_td *td_take(struct xhci_slot *s, uint32_t dci)
         return 0;
     }
     for (i = 0; i < td_count(s, dci); i++) {
-        if (!r[i].used || (r[i].retired && !r[i].held && (!r[i].iso || r[i].delivered))) {
+        if (!r[i].late &&
+            (!r[i].used || (r[i].retired && !r[i].held && (!r[i].iso || r[i].delivered)))) {
             return &r[i];
         }
     }
@@ -3667,47 +3659,81 @@ static int submit(struct xhci_ctrl *hc, int device, int endpoint,
     return 0;
 }
 
-/**
- * Queue a completion for `xhci_poll`: in the queue, or, when it is full or
- * older completions already wait beyond it, at the end of the late list, so
- * that completions are taken in the order they were posted. A completion
- * that finds no memory for the list is lost, logged and counted.
- */
-static void completion_post(struct xhci_ctrl *hc, const struct usb_completion *c)
+/** Fill `c` with the completion of the transfer of record `t`, of `dci` of
+ * `device`, as its events left it. */
+static void completion_fill(struct xhci_ctrl *hc, int device, uint32_t dci, const struct xhci_td *t,
+                            struct usb_completion *c)
 {
-    struct xhci_late *l;
+    c->hc = hc;
+    c->device = device;
+    c->endpoint = (int)dci;
+    c->status = t->outcome;
+    c->code = t->code;
+    c->length = t->total;
+    c->residual = t->total > t->moved ? t->total - t->moved : 0;
+    c->generation = t->generation;
+    c->iso = t->iso;
+}
 
+/**
+ * Report the transfer of record `t`, of `dci` of `device`, once: queue its
+ * completion for `xhci_poll`, or, when the queue is full or older completions
+ * wait behind it already, put the record itself at the end of the late list,
+ * so that completions are taken in the order they were posted. It needs no
+ * memory, as Linux puts the request itself on its list
+ * (`usb_hcd_giveback_urb`, drivers/usb/core/hcd.c), so none is lost.
+ */
+static void completion_post(struct xhci_ctrl *hc, int device, uint32_t dci, struct xhci_td *t)
+{
+    t->delivered = 1;
     if (!hc->late_head && hc->completion_head - hc->completion_tail < XHCI_COMPLETIONS) {
-        hc->completions[hc->completion_head % XHCI_COMPLETIONS] = *c;
+        completion_fill(hc, device, dci, t,
+                        &hc->completions[hc->completion_head % XHCI_COMPLETIONS]);
         hc->completion_head++;
         return;
     }
-    l = (struct xhci_late *)kmalloc(sizeof(*l));
-    if (!l) {
-        hc->completions_lost++;
-        klog(KLOG_ERR, "usb", "completion: lost: no memory, slot %d endpoint %d", c->device,
-             c->endpoint);
-        return;
-    }
-    l->next = 0;
-    l->c = *c;
+    t->late = 1;
+    t->late_next = 0;
+    t->device = device;
+    t->dci = dci;
     if (hc->late_tail) {
-        hc->late_tail->next = l;
+        hc->late_tail->late_next = t;
     } else {
-        hc->late_head = l;
+        hc->late_head = t;
     }
-    hc->late_tail = l;
+    hc->late_tail = t;
 }
 
-/** Drop every completion on the late list, as a restart drops the queue. */
-static void late_free(struct xhci_ctrl *hc)
+/** Take the records `r`, `count` of them, off the late list before they are
+ * freed. The endpoint is closed, and whoever closed it answers for a transfer
+ * that was not reported. */
+static void late_drop(struct xhci_ctrl *hc, struct xhci_td *r, uint32_t count)
 {
-    while (hc->late_head) {
-        struct xhci_late *l = hc->late_head;
+    struct xhci_td **at = &hc->late_head;
 
-        hc->late_head = l->next;
-        kfree(l);
+    hc->late_tail = 0;
+    while (*at) {
+        struct xhci_td *t = *at;
+
+        if (t >= r && t < r + count) {
+            t->late = 0;
+            *at = t->late_next;
+        } else {
+            hc->late_tail = t;
+            at = &t->late_next;
+        }
     }
+}
+
+/** Empty the late list, as a restart empties the queue. */
+static void late_empty(struct xhci_ctrl *hc)
+{
+    struct xhci_td *t;
+
+    for (t = hc->late_head; t; t = t->late_next) {
+        t->late = 0;
+    }
+    hc->late_head = 0;
     hc->late_tail = 0;
 }
 
@@ -3759,7 +3785,6 @@ static void iso_miss(struct xhci_td *t, uint32_t mask)
  * the DMA pool, its length and residual summed from its packets. */
 static void iso_deliver(struct xhci_ctrl *hc, int device, uint32_t dci, struct xhci_td *t)
 {
-    struct usb_completion c;
     uint32_t moved = 0;
     int k;
 
@@ -3771,17 +3796,7 @@ static void iso_deliver(struct xhci_ctrl *hc, int device, uint32_t dci, struct x
     }
     t->moved = moved;
     td_unbounce(t);
-    c.hc = hc;
-    c.device = device;
-    c.endpoint = (int)dci;
-    c.status = t->outcome;
-    c.code = t->code;
-    c.length = t->total;
-    c.residual = t->total > moved ? t->total - moved : 0;
-    c.generation = t->generation;
-    c.iso = t->iso;
-    t->delivered = 1;
-    completion_post(hc, &c);
+    completion_post(hc, device, dci, t);
 }
 
 /**
@@ -4367,14 +4382,14 @@ static int completion_take(struct xhci_ctrl *hc, struct usb_completion *out)
         return 1;
     }
     if (hc->late_head) {
-        struct xhci_late *l = hc->late_head;
+        struct xhci_td *t = hc->late_head;
 
-        *out = l->c;
-        hc->late_head = l->next;
+        completion_fill(hc, t->device, t->dci, t, out);
+        hc->late_head = t->late_next;
         if (!hc->late_head) {
             hc->late_tail = 0;
         }
-        kfree(l);
+        t->late = 0;
         return 1;
     }
     return 0;

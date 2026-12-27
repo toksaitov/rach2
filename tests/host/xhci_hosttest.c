@@ -726,6 +726,9 @@ void kfree_pages(void *p, uint32_t count)
     }
 }
 
+/* Set to have the bump refuse memory. */
+static int bump_refuses;
+
 /** Take `size` zeroed bytes from the bump, in units of 16, or return 0. */
 void *kzalloc(size_t size)
 {
@@ -733,7 +736,7 @@ void *kzalloc(size_t size)
     size_t i;
 
     size = (size + 15u) & ~(size_t)15u;
-    if (bump_used + size > sizeof(bump)) {
+    if (bump_refuses || bump_used + size > sizeof(bump)) {
         return 0;
     }
     p = &bump[bump_used];
@@ -3297,16 +3300,72 @@ static void iso_refused_row(void)
                                                    iso_landed(x, 17));
 }
 
+/** Give the endpoint eight transfers and end them all at once with the
+ * completion queue full, filled by hand, and no memory to be had. */
+static void iso_late_fill(void)
+{
+    int n;
+
+    CHECK("iso late: the device comes up", iso_up(0));
+    for (n = 0; n < USB_ISO_IN_FLIGHT; n++) {
+        CHECK("iso late: a transfer is queued",
+              xhci_iso_submit(hc, 1, 3, iso_make(n, 1, ISO_PACKET, 1, 0)) == 0);
+    }
+    k_memset(hc->completions, 0, sizeof(hc->completions));
+    hc->completion_head = hc->completion_tail + XHCI_COMPLETIONS;
+    bump_refuses = 1;
+    xhci_endpoint_retire_all(hc, 1, 3);
+    bump_refuses = 0;
+}
+
+/** Completions that find the queue full and no memory: each is reported, in
+ * order, after those in the queue, and its record takes a transfer again only
+ * then; a slot closed takes those of its own off the list. */
+static void iso_late_row(void)
+{
+    struct usb_completion c;
+    int n, got = 0;
+
+    iso_late_fill();
+    CHECK("iso late: a record that waits takes no transfer",
+          xhci_iso_submit(hc, 1, 3, iso_make(8, 1, ISO_PACKET, 1, 0)) == -EBUSY);
+    for (n = 0; n < XHCI_COMPLETIONS; n++) {
+        got += xhci_poll(hc, &c) == 1 && !c.iso;
+    }
+    CHECK("iso late: the queue is taken first", got == XHCI_COMPLETIONS);
+    for (n = 0, got = 0; n < USB_ISO_IN_FLIGHT; n++) {
+        got += iso_reported(&iso_x[n], &c) && c.status == USB_XFER_FAILED && c.device == 1 &&
+               c.endpoint == 3 && c.length == ISO_PACKET && c.residual == ISO_PACKET;
+    }
+    CHECK("iso late: then every transfer in its order", got == USB_ISO_IN_FLIGHT);
+    CHECK("iso late: and no more", xhci_poll(hc, &c) == 0 && !hc->late_head && !hc->late_tail);
+    CHECK("iso late: the records take transfers again",
+          xhci_iso_submit(hc, 1, 3, iso_make(8, 1, ISO_PACKET, 1, 0)) == 0);
+
+    iso_late_fill();
+    CHECK("iso late: the slot is closed", xhci_device_close(hc, 1) == 0);
+    xhci_device_closed(hc, 1);
+    for (n = 0; n < XHCI_COMPLETIONS; n++) {
+        xhci_poll(hc, &c);
+    }
+    CHECK("iso late: and its records are off the list", xhci_poll(hc, &c) == 0 && !hc->late_tail);
+}
+
 /* The isochronous rows, each run alone by its name after `--iso=`, or all
  * with `--iso-only`. */
 static const struct {
     const char *name;
     void (*run)(void);
 } iso_rows[] = {
-    {"packets32", iso_packets32_row},     {"short", iso_short_row},
-    {"short-last", iso_short_last_row},   {"missed", iso_missed_row},
-    {"underrun", iso_underrun_row},       {"stop", iso_stop_row},
-    {"reconfigure", iso_reconfigure_row}, {"refused", iso_refused_row},
+    {"packets32", iso_packets32_row},
+    {"short", iso_short_row},
+    {"short-last", iso_short_last_row},
+    {"missed", iso_missed_row},
+    {"underrun", iso_underrun_row},
+    {"stop", iso_stop_row},
+    {"reconfigure", iso_reconfigure_row},
+    {"refused", iso_refused_row},
+    {"late", iso_late_row},
 };
 
 /** Run the isochronous row named `name`, or every one for NULL. Returns -1
