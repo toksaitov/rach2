@@ -25,14 +25,16 @@ struct ext2_run;
 /* The run of a regular file found last in its extent tree, which answers the
  * next look inside it without the tree (ext4_extents.c). `count` 0 is none, and
  * so is a run found in another `epoch` than the mount's (`dir_check_epoch`),
- * since a remount has read the volume again meanwhile. Under the node lock,
- * which a look at a regular file holds alone. */
+ * since a remount has read the volume again meanwhile. A change of the file
+ * sets it with the node lock held alone; those that share the lock read and set
+ * it by `turns`, which is odd while one of them sets the rest. */
 struct ext4_extent_cache {
     uint64_t phys;  /* its first block on the volume, or 0 for a hole */
     uint32_t index; /* its first block in the file */
     uint32_t count;
     int state; /* EXT2_RUN_HOLE, EXT2_RUN_UNWRITTEN or 0 */
     uint32_t epoch;
+    volatile unsigned int turns;
 };
 
 /** Whether the blocks of `n` are mapped by an extent tree. The flag alone does

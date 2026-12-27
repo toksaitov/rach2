@@ -767,9 +767,9 @@ static int dir_names_at(struct ext2_mount *em, struct ext2_node *d, uint32_t at,
     uint32_t cursor = at;
     int got;
 
-    ext2_dir_share(d);
+    ext2_node_lock_shared(d);
     got = d->dir_version == version ? ext2_dir_scan(em, d, &cursor, &sc) : 0;
-    ext2_dir_unshare(d);
+    ext2_node_unlock_shared(d);
     return got <= 0 ? got : sc.ino == ino && ext2_names_equal(sc.name, name);
 }
 
@@ -829,23 +829,23 @@ int ext2_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node)
         return 0;
     }
     for (held = 0;; held = 1) {
-        ext2_dir_share(d);
+        ext2_node_lock_shared(d);
         rc = d->fenced ? -EIO : dir_lookup(em, d, name, &ino, &at);
         version = d->dir_version;
         if (rc > 0 && ino == d->ino) {
             ext2_node_ref(d, 1);
-            ext2_dir_unshare(d);
+            ext2_node_unlock_shared(d);
             *node = d;
             return 0;
         }
         if (rc > 0 && d->unlinked) {
             uint32_t gen = d->up_generation;
 
-            ext2_dir_unshare(d);
+            ext2_node_unlock_shared(d);
             return removed_parent(mnt, ino, gen, node);
         }
         if (rc <= 0 || !held) {
-            ext2_dir_unshare(d);
+            ext2_node_unlock_shared(d);
         }
         if (rc <= 0) {
             return rc < 0 ? rc : -ENOENT;
@@ -853,7 +853,7 @@ int ext2_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node)
         kept = held || sleep_lock_held(&d->lock);
         n = ext2_node_for(em, ino, &rc);
         if (held) {
-            ext2_dir_unshare(d);
+            ext2_node_unlock_shared(d);
         }
         if (!n && rc == -ESTALE && !kept) {
             continue;
@@ -980,7 +980,7 @@ static int list_begin(struct ext2_mount *em, struct ext2_dir_handle *h, uint32_t
     int rc;
 
     *unread = 0;
-    ext2_dir_share(d);
+    ext2_node_lock_shared(d);
     if (d->fenced || d->unlinked) {
         return d->fenced ? -EIO : -ENOENT;
     }
@@ -1037,7 +1037,7 @@ static void list_end(struct ext2_mount *em, struct ext2_dir_handle *h, uint32_t 
         h->dir_version = d->dir_version;
         h->cursor = cursor;
     }
-    ext2_dir_unshare(d);
+    ext2_node_unlock_shared(d);
 }
 
 /**

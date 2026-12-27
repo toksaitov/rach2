@@ -833,9 +833,9 @@ static void look(uint32_t f, uint32_t i)
     uint32_t at = 0, prev = 0;
     int rc;
 
-    ext2_dir_share(d);
+    ext2_node_lock_shared(d);
     rc = ext2_dir_find(em, d, name_of(i), &at, &prev, &sc);
-    ext2_dir_unshare(d);
+    ext2_node_unlock_shared(d);
     if (rc != 0 && rc != 1 && rc != -EIO) {
         broken("a search fails, for no damage");
     }

@@ -115,18 +115,21 @@ void ext2_node_unlock(struct ext2_node *n)
     sleep_lock_give(&n->lock);
 }
 
-/** Take the lock of directory `n` to read its entries, together with any others
- * that do (`sleep_lock_share`), as Linux takes a directory's `i_rwsem` for a
- * lookup and a listing. The caller changes nothing the lock covers but the
- * summaries of the blocks (`dir_hint_fill`) and takes the lock in no other way
- * before `ext2_dir_unshare`; the holder of the lock may call it too. */
-void ext2_dir_share(struct ext2_node *n)
+/** Take the lock of node `n` together with any others that do
+ * (`sleep_lock_share`): for a lookup and a listing of a directory, as Linux
+ * takes its `i_rwsem`, and for a read of a file's blocks into frames
+ * (`ext2_read_frames`), as Linux takes the mapping's `invalidate_lock`. The
+ * caller changes nothing the lock covers but the summaries of a directory's
+ * blocks (`dir_hint_fill`) and the run kept of a file (`ext4_extent_find`), and
+ * takes the lock in no other way before `ext2_node_unlock_shared`; the holder
+ * of the lock may call it too. */
+void ext2_node_lock_shared(struct ext2_node *n)
 {
     sleep_lock_share(&n->lock);
 }
 
-/** Give back one `ext2_dir_share` of `n`. */
-void ext2_dir_unshare(struct ext2_node *n)
+/** Give back one `ext2_node_lock_shared` of `n`. */
+void ext2_node_unlock_shared(struct ext2_node *n)
 {
     sleep_lock_unshare(&n->lock);
 }

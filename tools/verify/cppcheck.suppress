@@ -92,6 +92,11 @@ intToPointerCast:*sys/proc/sched.c
 # another processor may change meanwhile; cppcheck takes the two for one.
 knownConditionTrueFalse:*sys/fs/tmpfs.c
 
+# The count of the turns of the run kept of a file's extent tree is read again
+# after the run, which another reader may set meanwhile; cppcheck takes the two
+# for one.
+knownConditionTrueFalse:*sys/fs/ext4_extents.c
+
 # A disk's number past the table's end is a loop device's, and cppcheck takes
 # the number in each caller for one inside the table.
 knownConditionTrueFalse:*sys/fs/devfs.c
