@@ -357,8 +357,7 @@ static int refused(int *left)
 }
 
 /* Whether the device's flusher finds no memory for a thread; its starts; and
- * the
-   holds of the file's lock that put a writer's write-back off. */
+ * the holds of the file's lock that put a writer's write-back off. */
 static int own_refused, own_starts, put_off;
 
 /** Start the flusher of a device, or answer -ENOMEM as `own_refused` says. */
