@@ -223,23 +223,23 @@ static struct svc_timer r8168_timer = NET_TIMER_INIT(r8168_look);
  * would be a wait that never ends. The kernel builds this file without
  * optimization, where that cannot happen, but the host model builds the same
  * file at -O1, so the type states the sharing whatever the flags. A buffer
- * is read only after its descriptor changed hands, so making a megabyte of
- * buffer volatile would slow every copy to no purpose.
+ * is read only after its descriptor changed hands, so making the buffers
+ * volatile would slow every copy to no purpose.
  *
  * The buffers, and their physical addresses, are made once a card of the
  * GU family is found (`r8168_bufs_make`), as Linux's rtl_open allocates its
  * receive buffers, so that a machine without the card keeps none of the
- * megabyte: each receive buffer is four consecutive frames of its own, as
+ * four megabytes: each receive buffer is four consecutive frames of its own, as
  * Linux takes one of order 2, and the transmit buffers lie
  * R8168_TX_PER_PAGE to a page of their own, so that no run of frames is
  * needed for them. A bring-up that fails gives them back once the card's
  * DMA has ended (`rtl8168_stop`).
  */
-static volatile struct r8168_desc r8168_tx_ring[R8168_RING_SIZE] __attribute__((aligned(256)));
-static volatile struct r8168_desc r8168_rx_ring[R8168_RING_SIZE] __attribute__((aligned(256)));
-static uint8_t *r8168_rx_buf[R8168_RING_SIZE];
-static uint8_t *r8168_tx_buf[R8168_RING_SIZE];
-static uintptr_t r8168_rx_phys[R8168_RING_SIZE], r8168_tx_phys[R8168_RING_SIZE];
+static volatile struct r8168_desc r8168_tx_ring[R8168_TX_RING] __attribute__((aligned(256)));
+static volatile struct r8168_desc r8168_rx_ring[R8168_RX_RING] __attribute__((aligned(256)));
+static uint8_t *r8168_rx_buf[R8168_RX_RING];
+static uint8_t *r8168_tx_buf[R8168_TX_RING];
+static uintptr_t r8168_rx_phys[R8168_RX_RING], r8168_tx_phys[R8168_TX_RING];
 
 #define R8168_RX_PAGES    ((R8168_RX_BUF_SIZE + 1 + PAGE_SIZE - 1) / PAGE_SIZE)
 #define R8168_TX_STRIDE   ((R8168_FRAME_MAX + 7) & ~7)
@@ -250,7 +250,7 @@ static int r8168_counters_command(uint32_t command);
 
 /* The counts of transmit descriptors filled and reclaimed, and of receive
  * descriptors taken, since the rings were last set up; a descriptor's index
- * is its count modulo R8168_RING_SIZE. */
+ * is its count modulo the ring's size. */
 static uint32_t r8168_tx_head;
 static uint32_t r8168_tx_tail;
 static uint32_t r8168_rx_cur;
@@ -880,18 +880,34 @@ static void r8168_bufs_free(void)
 {
     uint32_t i;
 
-    for (i = 0; i < R8168_RING_SIZE; i++) {
+    for (i = 0; i < R8168_RX_RING; i++) {
         if (r8168_rx_buf[i]) {
             kfree_pages(r8168_rx_buf[i], R8168_RX_PAGES);
         }
+        r8168_rx_buf[i] = NULL;
+        r8168_rx_phys[i] = 0;
+    }
+    for (i = 0; i < R8168_TX_RING; i++) {
         if (r8168_tx_buf[i] && i % R8168_TX_PER_PAGE == 0) {
             kfree_pages(r8168_tx_buf[i], 1);
         }
-        r8168_rx_buf[i] = NULL;
         r8168_tx_buf[i] = NULL;
-        r8168_rx_phys[i] = 0;
         r8168_tx_phys[i] = 0;
     }
+}
+
+/** Make transmit buffer `i`, the ones before it made: at the start of a page
+ * of its own, or behind the one before it in that one's page. 1, or 0 when the
+ * heap has no page. */
+static int r8168_tx_buf_make(uint32_t i)
+{
+    if (i % R8168_TX_PER_PAGE == 0) {
+        r8168_tx_buf[i] = (uint8_t *)kalloc_pages(1, &r8168_tx_phys[i]);
+        return r8168_tx_buf[i] != NULL;
+    }
+    r8168_tx_buf[i] = r8168_tx_buf[i - 1] + R8168_TX_STRIDE;
+    r8168_tx_phys[i] = r8168_tx_phys[i - 1] + R8168_TX_STRIDE;
+    return 1;
 }
 
 /**
@@ -901,28 +917,17 @@ static void r8168_bufs_free(void)
  */
 static int r8168_bufs_make(void)
 {
-    uint8_t *page = NULL;
-    uintptr_t phys = 0;
-    uint32_t i, k;
+    uint32_t i;
 
     if (r8168_rx_buf[0]) {
         return 1;
     }
-    for (i = 0; i < R8168_RING_SIZE; i++) {
+    for (i = 0; i < R8168_RX_RING; i++) {
         r8168_rx_buf[i] = (uint8_t *)kalloc_contig(R8168_RX_PAGES, &r8168_rx_phys[i]);
-        k = i % R8168_TX_PER_PAGE;
-        if (k == 0) {
-            page = (uint8_t *)kalloc_pages(1, &phys);
-        }
-        if (!r8168_rx_buf[i] || !page) {
-            if (page && k == 0) {
-                kfree_pages(page, 1);
-            }
+        if (!r8168_rx_buf[i] || (i < R8168_TX_RING && !r8168_tx_buf_make(i))) {
             r8168_bufs_free();
             return 0;
         }
-        r8168_tx_buf[i] = page + k * R8168_TX_STRIDE;
-        r8168_tx_phys[i] = phys + k * R8168_TX_STRIDE;
     }
     return 1;
 }
@@ -933,8 +938,8 @@ static void r8168_rx_fill(void)
 {
     uint32_t i;
 
-    for (i = 0; i < R8168_RING_SIZE; i++) {
-        uint32_t eor = (i == R8168_RING_SIZE - 1) ? R8168_DESC_EOR : 0;
+    for (i = 0; i < R8168_RX_RING; i++) {
+        uint32_t eor = (i == R8168_RX_RING - 1) ? R8168_DESC_EOR : 0;
 
         r8168_rx_ring[i].addr_lo = (uint32_t)r8168_rx_phys[i];
         r8168_rx_ring[i].addr_hi = (uint32_t)((uint64_t)r8168_rx_phys[i] >> 32);
@@ -951,7 +956,7 @@ static void r8168_tx_clear(void)
 {
     uint32_t i;
 
-    for (i = 0; i < R8168_RING_SIZE; i++) {
+    for (i = 0; i < R8168_TX_RING; i++) {
         r8168_tx_ring[i].opts1 = 0;
         r8168_tx_ring[i].opts2 = 0;
         r8168_tx_ring[i].addr_lo = 0;
@@ -1273,7 +1278,7 @@ static uint32_t r8168_tx_reclaim(void)
     uint32_t reclaimed = 0;
 
     while (r8168_tx_tail != r8168_tx_head) {
-        uint32_t idx = r8168_tx_tail % R8168_RING_SIZE;
+        uint32_t idx = r8168_tx_tail % R8168_TX_RING;
 
         if (r8168_tx_ring[idx].opts1 & R8168_DESC_OWN) {
             break;
@@ -1343,11 +1348,11 @@ static int rtl8168_tx(void *dev, const uint8_t *data, uint16_t len)
         return NETDEV_TX_DROPPED;
     }
     /* Completion normally belongs to the poll; make room on a full ring. */
-    if (r8168_tx_head - r8168_tx_tail == R8168_RING_SIZE) {
+    if (r8168_tx_head - r8168_tx_tail == R8168_TX_RING) {
         r8168_tx_reclaim();
     }
 
-    idx = r8168_tx_head % R8168_RING_SIZE;
+    idx = r8168_tx_head % R8168_TX_RING;
     if (r8168_tx_ring[idx].opts1 & R8168_DESC_OWN) {
         for (i = 0; i < R8168_TX_WAIT_STEPS; i++) {
             io->w8(R8168_TXPOLL, R8168_TXPOLL_NPQ);
@@ -1371,7 +1376,7 @@ static int rtl8168_tx(void *dev, const uint8_t *data, uint16_t len)
         }
     }
 
-    if (r8168_tx_head - r8168_tx_tail == R8168_RING_SIZE) {
+    if (r8168_tx_head - r8168_tx_tail == R8168_TX_RING) {
         r8168_tx_reclaim();
     }
     k_memcpy(r8168_tx_buf[idx], data, len);
@@ -1380,7 +1385,7 @@ static int rtl8168_tx(void *dev, const uint8_t *data, uint16_t len)
         total = 60;
     }
 
-    eor = (idx == R8168_RING_SIZE - 1) ? R8168_DESC_EOR : 0;
+    eor = (idx == R8168_TX_RING - 1) ? R8168_DESC_EOR : 0;
     r8168_tx_ring[idx].addr_lo = (uint32_t)r8168_tx_phys[idx];
     r8168_tx_ring[idx].addr_hi = (uint32_t)((uint64_t)r8168_tx_phys[idx] >> 32);
     r8168_tx_ring[idx].opts2 = 0;
@@ -1446,7 +1451,7 @@ static int r8168_collect(struct r8168_batch *batch)
     }
     (void)r8168_tx_reclaim();
     while (batch->count < R8168_POLL_BUDGET) {
-        uint32_t idx = (batch->first + batch->count) % R8168_RING_SIZE;
+        uint32_t idx = (batch->first + batch->count) % R8168_RX_RING;
         uint32_t opts = r8168_rx_ring[idx].opts1;
 
         if (opts & R8168_DESC_OWN) {
@@ -1497,7 +1502,7 @@ static void r8168_deliver(const struct r8168_batch *batch)
         r8168_look_next();
     }
     for (i = 0; i < batch->count; i++) {
-        uint32_t idx = (batch->first + i) % R8168_RING_SIZE;
+        uint32_t idx = (batch->first + i) % R8168_RX_RING;
         uint32_t opts = batch->opts[i];
         uint32_t len = opts & R8168_DESC_LEN_MASK;
 
@@ -1527,8 +1532,8 @@ static void r8168_complete(const struct r8168_batch *batch)
 
     if (r8168_up && batch->generation == r8168_generation) {
         for (i = 0; i < batch->count; i++) {
-            uint32_t idx = (batch->first + i) % R8168_RING_SIZE;
-            uint32_t eor = (idx == R8168_RING_SIZE - 1) ? R8168_DESC_EOR : 0;
+            uint32_t idx = (batch->first + i) % R8168_RX_RING;
+            uint32_t eor = (idx == R8168_RX_RING - 1) ? R8168_DESC_EOR : 0;
 
             r8168_rx_ring[idx].opts2 = 0;
             k_barrier();
@@ -1643,7 +1648,7 @@ static void r8168_look(void)
 
     if (r8168_up && !r8168_pending) {
         int found = (io->r16(R8168_INTRSTATUS) & R8168_INTR_ENABLED) ||
-                    !(r8168_rx_ring[r8168_rx_cur % R8168_RING_SIZE].opts1 & R8168_DESC_OWN);
+                    !(r8168_rx_ring[r8168_rx_cur % R8168_RX_RING].opts1 & R8168_DESC_OWN);
 
         if (found || r8168_tx_tail != r8168_tx_head) {
             io->w16(R8168_INTRMASK, 0);

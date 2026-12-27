@@ -155,12 +155,13 @@ struct r8168_counters {
 #define R8168_CSIAR_FLAG        0x80000000u
 #define R8168_CSIAR_BYTE_ENABLE 0x0000f000u
 
-/* The descriptor rings. 64 entries each, where the reference has 256: the
- * kernel's directly mapped window is 64 MiB (HARD_MEMORY_LIMIT), and 64
- * receive buffers of the reference's size are already a megabyte. It is the
- * one number of the driver not taken from the reference, and the host
- * model sends bursts against it. */
-#define R8168_RING_SIZE   64
+/* The descriptor rings. The receive ring has the reference's 256 entries,
+ * which hold what a line of 1 Gbit/s brings in 3 ms, full frames; its buffers
+ * take 4 MiB. The transmit ring has 64, where the reference has 256: a frame
+ * past a full ring is counted as a stall. It is the one number of the driver
+ * not taken from the reference. */
+#define R8168_RX_RING     256
+#define R8168_TX_RING     64
 #define R8168_RX_BUF_SIZE 16383 /* the reference's SZ_16K - 1 */
 #define R8168_RX_MAX_SIZE 16384
 
