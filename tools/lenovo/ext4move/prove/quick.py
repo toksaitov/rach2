@@ -2,7 +2,8 @@
 """quick.py ARGUMENT ...: volmove itself with pieces of 4 MiB and short waits,
 for cuts.py, or for rehearse.py, with SPARSE=1, as it is but for this: zeros
 that it writes to a file are left out as holes, so that a volume of the real
-size, most of it zeros, fits into memory, and the room is not asked for.
+size, most of it zeros, fits into memory, and the room is not asked for. With
+PROGRAM=volmake it is volmake that runs so.
 
 LOSE_DISK=PATH:N takes the external disk away: from the N-th read or write of
 the file PATH on, each fails as those of an unplugged disk do.
@@ -112,5 +113,5 @@ if "HOLD" in os.environ:
 if "LOSE_DISK" in os.environ:
     name, _, count = os.environ["LOSE_DISK"].rpartition(":")
     unplug(os.path.realpath(name), int(count))
-sys.argv[0] = os.path.join(os.path.dirname(HERE), "volmove")
+sys.argv[0] = os.path.join(os.path.dirname(HERE), os.environ.get("PROGRAM", "volmove"))
 runpy.run_path(sys.argv[0], run_name="__main__")
