@@ -1070,7 +1070,9 @@ static void tap_tcp_sum(uint8_t *f, uint32_t ip, uint32_t tcp, uint32_t len, int
  * identification and header checksum or IPv6 payload length, its sequence
  * number, FIN and PSH on the last alone, CWR on the first alone, and its
  * TCP checksum. A TUN's segments are put behind the Ethernet header
- * `ethernet_rx` reads, of protocol `proto`. The caller holds net_lock.
+ * `ethernet_rx` reads, of protocol `proto`. The segments are one pass
+ * (`ethernet_rx_begin`), so that TCP takes the packet as one, as on Linux,
+ * which cuts it only for who cannot take it whole. The caller holds net_lock.
  */
 static void tap_segment(struct tap *t, const uint8_t *pkt, uint32_t n, uint16_t proto,
                         const struct tap_gso *g)
@@ -1081,6 +1083,7 @@ static void tap_segment(struct tap *t, const uint8_t *pkt, uint32_t n, uint16_t 
     seq = (uint32_t)pkt[g->tcp + 4] << 24 | (uint32_t)pkt[g->tcp + 5] << 16 |
           (uint32_t)pkt[g->tcp + 6] << 8 | pkt[g->tcp + 7];
     id = (uint32_t)(pkt[g->ip + 4] << 8 | pkt[g->ip + 5]);
+    ethernet_rx_begin();
     for (at = g->data; at < n; at += chunk, i++) {
         chunk = n - at < g->size ? n - at : g->size;
         if (data + chunk > TAP_FRAME) {
@@ -1114,6 +1117,7 @@ static void tap_segment(struct tap *t, const uint8_t *pkt, uint32_t n, uint16_t 
         tap_tcp_sum(tap_rx, ip, tcp, len, g->v6);
         tap_deliver(t, tap_rx, data + chunk);
     }
+    ethernet_rx_end();
 }
 
 /**
