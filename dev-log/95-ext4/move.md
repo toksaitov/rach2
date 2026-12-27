@@ -1,17 +1,17 @@
 # The move of the LENOVO's volumes to ext4, step by step
 
-What is done on the day, in its order: for each step what it does, what stops it, the way back from it, and its time and size. [The plan](plan.md#step-by-step) has the reasons, and [the tools' Readme](../../tools/lenovo/ext4move/Readme.md) the commands' arguments and their design. Nothing here has touched a real volume. Written on 26 December 2026 from the code and the records at 5f63925424; its owner names the time of the move once the machine and the rehearsal are ready. [What is still missing](#what-is-still-missing) is at the end.
+What is done on the day, in its order: for each step what it does, what stops it, the way back from it, and its time and size. [The plan](plan.md#step-by-step) has the reasons, and [the tools' Readme](../../tools/lenovo/ext4move/Readme.md) the commands' arguments and their design. Nothing here has touched a real volume. Written on 26 December 2026 and brought up to the release, e5f180439a, on 27 December, after a rehearsal with its kernel, recovery and programs. The owner names the time of the move once the machine and the rehearsal are ready. [What is still missing](#what-is-still-missing) is at the end.
 
 ## The three volumes
 
-| Volume | Its length | Its type after this release | How it becomes ext4 |
+| Volume | Its length | Its type now | How it becomes ext4 |
 |---|---:|---|---|
 | `/data`, partition 6 | 137 GiB | ext2 | the steps below |
 | The root image of the installed system, a file on `/data` | 4 GiB | ext2 | made anew in step 4 and moved inside `/data` |
 | The GNU root, partition 3, the fallback | 48 GiB | ext2 | [not by these tools as they stand](#partition-3) |
 
 * **The image keeps its name, `/nixos/root.ext2`.** The menu, `release.sh` and `nixstage.sh` ask for it, and the kernel goes by the superblock.
-* **Both root images are still built as ext2,** by `GNU_ROOT_TYPE` in `mk/gnu-image.mk` and `NIX_ROOT_TYPE` in `nix/boot/mkroot.sh`. The next release after the move must build both as ext4. `rach2-install --update` writes partition 3 whole, so with `GNU_ROOT_TYPE` as it is that release would turn partition 3 back into ext2. The installed system's image is written once and stays, but a release that has to make a new one would make it ext2.
+* **The release builds both root images as ext2,** by `GNU_ROOT_TYPE` in `mk/gnu-image.mk` and `NIX_ROOT_TYPE` in `nix/boot/mkroot.sh`. The next release after the move must build both as ext4. `rach2-install --update` writes partition 3 whole, so with `GNU_ROOT_TYPE` as it is that release would turn partition 3 back into ext2. The installed system's image is written once and stays, but a release that has to make a new one would make it ext2.
 
 ## Where the figures come from
 
@@ -27,8 +27,8 @@ The bytes in use on the LENOVO are several times R's, so every step that goes by
 | | What must hold | How it is seen | If it does not |
 |---|---|---|---|
 | a | The release's kernel is in both slots, the fallback and recovery. An older one refuses ext4 | `bootctl status`; `volmove boot` and `in` ask recovery's kernel alone, and nothing asks the other three | no step is begun |
-| b | [One of the two answers about `e2fsck`](#e2fsck-started-by-hand) is installed | the record of the install that has it | no step is begun |
-| c | The rehearsal has passed with the kernel and the programs of the move | [point 3](#what-is-still-missing) | no step is begun |
+| b | [The two answers about `e2fsck`](#e2fsck-started-by-hand) are installed. The release has both | the installed commit is e5f180439a or a later one | no step is begun |
+| c | The rehearsal has passed with the kernel and the programs of the move. It has with e5f180439a | [Results](../../tools/lenovo/ext4move/Readme.md#results) in the tools' Readme | no step is begun |
 | d | `volpeer` and both guests are built from the installed commit and arrived with their sums; NOTES is new and empty but for them and `target` | `volmove look` shows the disk and the partition, which `target` must name | they are made again |
 | e | Nobody is signed in, and no loop holds the LENOVO's lock. The lock is taken before step 1 and held to the end | the lock's own command. It lies on `/data`: recovery cannot read it, and other loops take that for held. The copy has it too, so its holder frees it after step 9 | the step waits |
 | f | The installed system has been restarted once and has passed its checks. After a loss of power this is what mends its root image | the checks of the boot; `out` refuses an image that is not clean | the restart is done again |
@@ -133,12 +133,12 @@ The first changes the approved plan's order, so it is for the manager to take to
 
 ## `e2fsck` started by hand
 
-On ext4 a cut can leave a whole leaf of a large file's tree behind the file's size. The volume is sound. Our `e2fsck` takes it; nixpkgs' 1.47.4, which the installed system has, calls it a fault, and with `-y` takes blocks from the file ([upstream.md](upstream.md#e2fsck-clears-a-leaf-of-an-extent-tree-that-lies-behind-the-size)). Recovery has ours already. Two things end it, and one must be installed before the first volume moves:
+A cut could leave a whole leaf of a large file's tree behind the file's size. Such a volume is sound, but the `e2fsck` of another Linux calls it a fault and with `-y` takes blocks from the file ([upstream.md](upstream.md#e2fsck-clears-a-leaf-of-an-extent-tree-that-lies-behind-the-size)). The release ended this in two ways, and both are installed:
 
-* **Our patch in the installed system is the smaller to write:** one package by itself in `nix/system/rach2.nix`, nixpkgs' `e2fsprogs` with `vendor/e2fsprogs/patches/leaf-behind-size.patch` and a higher priority, that patch in the files that `nix/system/default.nix` takes along, and a sentence each in `nix/Readme.md` and `vendor/e2fsprogs/Readme.md`. It needs a new generation of the system. It helps only there: a Linux on a stick still stops at such a volume.
-* **`later/size-with-mapping` has nothing left to write,** but is the larger change: `ext2_file.c`, `ext2_fresh.c`, `ext2_map.c`, `ext4_extents.c` and `ext4_extents.h` in `rach2/sys/fs`, their rows and documents. It must run first, and then goes into both slots, the fallback and recovery. It makes the volumes right for every `e2fsck`.
+* **The driver leaves no such leaf** (#7177, 170e249006 to 668a172096). A new leaf goes to the disk only together with the file's size, so every `e2fsck` takes the volumes, but where a program reserved space behind a file's end by `FALLOC_FL_KEEP_SIZE`, as on Linux. Of 400 cuts of the load that shows the fault, at least 6 were bad before on x86-64 and none after.
+* **The installed system's own `e2fsck` takes one all the same** (#7185), as recovery's did before.
 
-**The branch is the one to take,** since the patch covers the case that does no harm. On the installed system the ordinary kernel refuses every write to a disk's node ([disk(4)](../../man/man4/disk.4)), so `e2fsck -y` there can say something false and change nothing. The harm comes from another Linux, and only the branch helps against that. The patch is what remains if the branch's runs find something. Either way one more install lies between this release and the move.
+No install lies between now and the move for it.
 
 ## What runs after the normal start
 
@@ -155,16 +155,13 @@ The other native cases have nothing to do with the volumes. Whether they run is 
 
 ## What is still missing
 
-1. **The runs of `later/size-with-mapping`,** 056d6774aa. The cases are written, the kernel links on both architectures, and the host tests and the fuzzers that take its files link; nothing has run. Owed are `ext2_write_hosttest`, `ext4_extents_hosttest`, `ext4cut` with its half rows and `writing`, `growing`, `naming` and `runs`, then `ext4cut` whole, and the timing with `writecost.c`. *Who:* a team loop. *Waits for:* the end of this release, and a quiet hour of the testing host for the timing.
-2. **An install that has it,** in both slots, the fallback and recovery. *Who:* the manager. *Waits for:* point 1, and the plan of the next release or fix-up.
-3. **One more rehearsal with the programs and the kernel of the move.** The full one ran on d360c7a642. Since then the tools have the repairs of #7046 and two later ones, whose cases have passed (`cuts.py` with 1,090 and `makes.py` with 19, #7054), and the driver has many. The small one at least; the full one takes two and a half hours, up to 27 GiB of memory and 13 for the second copy. *Who:* a team loop. *Waits for:* point 2's commit.
-4. **The way of partition 3,** [one of two](#partition-3). *Who:* the manager proposes, the owner decides, since it changes the approved plan. *Waits for:* nothing.
-5. **`GNU_ROOT_TYPE` and `NIX_ROOT_TYPE` as ext4** in the first release after the move, or in the one that writes partition 3. *Who:* a worker. *Waits for:* point 4.
-6. **A release over volumes of ext4.** The rehearsal's upgrade was a switch of generations and not `release.sh`. By reading, `nixstage.sh` and `rach2-install` take all three types; master's `nixstage.sh` still mounts ext2 alone, until this release moves master. *Who:* a team loop, with `nix/boot/release_check.py` on a disk whose volumes are ext4. *Waits for:* point 5.
-7. **The speed of an upload into the LENOVO's recovery.** Over a line with delay it was 0.46 MiB/s until Dropbear's window grew (5db0327a63), and 9 to 11 after it. On the LENOVO nobody has measured it, and `in` goes by it. *Who:* whoever has the LENOVO's lock with recovery running, in a minute, into memory. *Waits for:* a recovery with that commit, and a restart into it that is made anyway.
-8. **The hours to give the owner.** `seal`, `copy`, `list`, `new` and `in` have no figure at the LENOVO's bytes in use. *Who:* the manager reckons them anew. *Waits for:* points 3 and 7.
-9. **Steps 8 and 9 in the tools' Readme.** Its Use ends with `in` and the first check; the two starts are in `prove/rehearse.py` alone, and the second whole check is nowhere but here. *Who:* a worker, with point 3, whose rehearsal then takes the second check too. *Waits for:* nothing.
-10. **NOTES for the day:** `volpeer` and both guests from the installed commit with their sums, and a new `target`. *Who:* the manager. *Waits for:* point 2.
-11. **The Crysis save.** *Who:* a loop that reaches the LENOVO, under its lock. *Waits for:* a GNU root on the LENOVO that is started for the move, by the manager's word of 25 December. That start comes only if partition 3's way has one; otherwise the save needs its two boots by itself.
-12. **Steam's start on ext4 and what it writes,** the open point of [proof.md](proof.md). *Who:* whoever looks at step 8 or at the system after step 9. *Waits for:* the move.
-13. **The time of the move.** *Who:* the owner. *Waits for:* points 1 to 4, 7 and 8. Nobody asks for it sooner.
+Done since the first writing: the runs of the change that keeps leaves inside the size, and its install (#7177, e5f180439a); the rehearsal with the released kernel and programs at the LENOVO's bytes in use, with the second whole check in its place, and the hours (#7272); steps 8 and 9 in the tools' Readme.
+
+1. **The way of partition 3,** [one of two](#partition-3). *Who:* the manager proposes, the owner decides, since it changes the approved plan. *Waits for:* nothing.
+2. **`GNU_ROOT_TYPE` and `NIX_ROOT_TYPE` as ext4** in the first release after the move, or in the one that writes partition 3. *Who:* a worker. *Waits for:* point 1.
+3. **A release over volumes of ext4.** The rehearsal's upgrade was a switch of generations and not `release.sh`. By reading, `nixstage.sh` and `rach2-install` take all three types. *Who:* a team loop, with `nix/boot/release_check.py` on a disk whose volumes are ext4. *Waits for:* point 2.
+4. **The speed of an upload into the LENOVO's recovery.** Over a line with delay it was 0.46 MiB/s until Dropbear's window grew (5db0327a63), and 9 to 11 after it. The installed recovery has that commit. On the LENOVO nobody has measured it, and step 7 goes by it. *Who:* whoever has the LENOVO's lock with recovery running, in a minute, into memory. *Waits for:* a restart into recovery that is made anyway.
+5. **NOTES for the day:** `volpeer` and both guests from the installed commit with their sums, and a new `target`. *Who:* the manager. *Waits for:* nothing; a later install before the move has them made again.
+6. **The Crysis save.** *Who:* a loop that reaches the LENOVO, under its lock. *Waits for:* a GNU root on the LENOVO that is started for the move, by the manager's word of 25 December. That start comes only if partition 3's way has one; otherwise the save needs its two boots by itself.
+7. **Steam's start on ext4 and what it writes,** the open point of [proof.md](proof.md). *Who:* whoever looks at step 8 or at the system after step 9. *Waits for:* the move.
+8. **The time of the move.** *Who:* the owner. *Waits for:* points 1 and 4. Nobody asks for it sooner.

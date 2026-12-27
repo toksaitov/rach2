@@ -383,12 +383,17 @@ class Bench:
         m = self.booted()
         try:
             self.step("in", self.new)
-            self.timed("e2fsck -fn in recovery", lambda: m.run(CHECK))
+            self.clean(m, "e2fsck -fn in recovery", CHECK)
         finally:
             m.cut()
         self.timed("Linux judges the partition", lambda: self.linux_list("new.list"))
         if self.args.ext4:
             self.starts("ext4")
+
+    def clean(self, m, what, command):
+        """One of the whole checks in recovery, which must find nothing."""
+        said = self.timed(what, lambda: m.run(command))
+        print(f"rehearse: {said.strip().splitlines()[-1]}", flush=True)
 
     def starts(self, kind):
         """Steps 8 and 9 with volumes of this type, and that Linux finds the
@@ -413,8 +418,8 @@ class Bench:
         self.timed("8: a trial start of the system, and recovery again", lambda: self.trial(kind))
         m = self.booted()
         try:
-            self.timed("9: e2fsck -fn in recovery again", lambda: m.run(CHECK))
-            self.timed("9: e2fsck -fn of the root image", lambda: m.run(CHECK_ROOT))
+            self.clean(m, "9: e2fsck -fn in recovery again", CHECK)
+            self.clean(m, "9: e2fsck -fn of the root image", CHECK_ROOT)
             self.normal(m)
         finally:
             m.cut()
