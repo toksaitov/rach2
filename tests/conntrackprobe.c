@@ -1,4 +1,6 @@
-/* Exercise connection dumps, reply state, deletion and namespace isolation. */
+/* Exercise connection dumps, reply state, deletion and namespace isolation,
+ * and when a namespace's connections are tracked at all: from its first rule
+ * that asks about them, which finds a connection opened before it. */
 
 #include "probe.h"
 #include "probe_report.h"
@@ -21,6 +23,20 @@
 #define CLONE_NEWNET      0x40000000L
 #define CLIENT_PORT       40721
 #define SERVER_PORT       40722
+/* The ports of the connection that is opened before the tracking begins. */
+#define EARLY_CLIENT      40723
+#define EARLY_SERVER      40724
+/* nf_tables: the batch's ends, a table and a chain made and a table removed,
+ * the `inet` family, and the hook after routing with the priority of a
+ * source translation. */
+#define NFNL_BEGIN        0x10
+#define NFNL_END          0x11
+#define NFT_NEW_TABLE     0xa00
+#define NFT_DEL_TABLE     0xa02
+#define NFT_NEW_CHAIN     0xa03
+#define NFT_INET          1
+#define NFT_POST_ROUTING  4
+#define NFT_PRI_SRCNAT    100
 
 struct nl_message {
     unsigned len;
@@ -135,6 +151,9 @@ static int recv_message(int fd, struct nl_message *m, unsigned seq)
     return n >= 20 && n == m->len && m->seq == seq;
 }
 
+/* The ports of the rows `dump` counts. */
+static unsigned client_port = CLIENT_PORT, server_port = SERVER_PORT;
+
 /** Dump one family and count its rows for the test port. Save the matching
  * row so that deletion uses the kernel's original tuple and ID. */
 static int dump(int fd, int family, struct nl_message *match)
@@ -164,12 +183,12 @@ static int dump(int fd, int family, struct nl_message *match)
         if (m.type != CT_NEW || m.body[0] != family) {
             return -1;
         }
-        if (source_port(&m, 1, CLIENT_PORT)) {
+        if (source_port(&m, 1, client_port)) {
             unsigned len = m.len - 20;
             const unsigned char *status = attribute(m.body + 4, &len, 3);
             unsigned i;
 
-            if (!status || len != 4 || (status[3] & 10) != 10 || !source_port(&m, 2, SERVER_PORT)) {
+            if (!status || len != 4 || (status[3] & 10) != 10 || !source_port(&m, 2, server_port)) {
                 return -1;
             }
             for (i = 0; i < m.len; i++) {
@@ -218,6 +237,106 @@ static void set_flow_id(struct nl_message *m, unsigned type, unsigned id)
     for (i = 0; i < 4; i++) {
         m->body[at + i] = (unsigned char)(id >> (8 * i));
     }
+}
+
+/** Append to the nf_tables batch at `b`, which has `at` bytes, a message of
+ * `type` and `flags` for the `inet` family, with sequence `seq`. Returns the
+ * batch's bytes; `put_attr` then adds to the message. */
+static unsigned put_message(unsigned char *b, unsigned at, unsigned type, unsigned flags,
+                            unsigned seq)
+{
+    unsigned i;
+
+    for (i = 0; i < 20; i++) {
+        b[at + i] = 0;
+    }
+    b[at] = 20;
+    b[at + 4] = (unsigned char)type;
+    b[at + 5] = (unsigned char)(type >> 8);
+    b[at + 6] = (unsigned char)flags;
+    b[at + 7] = (unsigned char)(flags >> 8);
+    b[at + 8] = (unsigned char)seq;
+    b[at + 16] = type == NFNL_BEGIN || type == NFNL_END ? 0 : NFT_INET;
+    b[at + 19] = type == NFNL_BEGIN ? 10 : 0; /* the subsystem, nf_tables */
+    return at + 20;
+}
+
+/** Append an attribute of `type` with the `len` bytes at `data`, padded, to
+ * the message that begins at `msg` of the batch `b` of `at` bytes. Returns the
+ * batch's bytes. */
+static unsigned put_attr(unsigned char *b, unsigned msg, unsigned at, unsigned type,
+                         const void *data, unsigned len)
+{
+    unsigned step = (len + 7u) & ~3u, i;
+
+    for (i = 0; i < step; i++) {
+        b[at + i] = i >= 4 && i < len + 4 ? ((const unsigned char *)data)[i - 4] : 0;
+    }
+    b[at] = (unsigned char)(len + 4);
+    b[at + 2] = (unsigned char)type;
+    b[at + 3] = (unsigned char)(type >> 8);
+    b[msg] = (unsigned char)(b[msg] + step);
+    return at + step;
+}
+
+/** Send the batch `b` of `len` bytes and read the acknowledgements of its
+ * `acks` messages, which begin with sequence `seq`: 1 when each is 0. */
+static int batch(int fd, unsigned char *b, unsigned len, unsigned seq, unsigned acks)
+{
+    unsigned whole = put_message(b, len, NFNL_END, 1, 0), i;
+    const unsigned long args[] = {fd, (unsigned long)b, whole, 0};
+    struct nl_message ack = {0};
+
+    if (sock_call(SC_SEND, args) != (long)whole) {
+        return 0;
+    }
+    for (i = 0; i < acks; i++) {
+        if (!recv_message(fd, &ack, seq + i) || ack.type != NLMSG_ERROR || word(ack.body) != 0 ||
+            word(ack.body + 2) != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static const char track_table[] = "ct-probe";
+
+/** Begin the tracking of this namespace's connections of both families, as a
+ * user must on Linux, by its first user: an `inet` table with a translating
+ * base chain, which has no rule and changes no packet. */
+static int track(int fd)
+{
+    static const char chain[] = "post", kind[] = "nat";
+    static const unsigned char point[4] = {0, 0, 0, NFT_POST_ROUTING};
+    static const unsigned char priority[4] = {0, 0, 0, NFT_PRI_SRCNAT};
+    unsigned char b[200];
+    unsigned at = put_message(b, 0, NFNL_BEGIN, 1, 0), msg = at, hook;
+
+    at = put_message(b, at, NFT_NEW_TABLE, 0x405, 201);
+    at = put_attr(b, msg, at, 1, track_table, sizeof(track_table));
+    msg = at;
+    at = put_message(b, at, NFT_NEW_CHAIN, 0x405, 202);
+    at = put_attr(b, msg, at, 1, track_table, sizeof(track_table));
+    at = put_attr(b, msg, at, 3, chain, sizeof(chain));
+    hook = at;
+    at = put_attr(b, msg, at, 0x8004, point, 0);
+    at = put_attr(b, msg, at, 1, point, 4);
+    at = put_attr(b, msg, at, 2, priority, 4);
+    b[hook] = (unsigned char)(at - hook);
+    at = put_attr(b, msg, at, 7, kind, sizeof(kind));
+    return batch(fd, b, at, 201, 2);
+}
+
+/** Remove the table of `track`, and with it this namespace's only user of
+ * the tracking. */
+static int untrack(int fd)
+{
+    unsigned char b[100];
+    unsigned at = put_message(b, 0, NFNL_BEGIN, 1, 0), msg = at;
+
+    at = put_message(b, at, NFT_DEL_TABLE, 5, 203);
+    at = put_attr(b, msg, at, 1, track_table, sizeof(track_table));
+    return batch(fd, b, at, 203, 1);
 }
 
 /** Delete the live flow of a dumped row only by its own identifier: another
@@ -322,6 +441,75 @@ static int check_tcp(int nl)
     return ok && delete_flow(nl, &rows[0], -2) && delete_flow(nl, &rows[1], 0);
 }
 
+/** While no rule asks about a connection, exchange UDP datagrams both ways and
+ * open a TCP connection on the early ports, `early[0]` its client's end and
+ * `early[1]` its server's, and find no row of either. */
+static int check_untracked(int nl, int *early)
+{
+    unsigned char address[28];
+    int client = open_socket(AF_INET, SOCK_DGRAM, 0);
+    int server = open_socket(AF_INET, SOCK_DGRAM, 0);
+    int listener = open_socket(AF_INET, SOCK_STREAM, 0);
+    int len = loop_address(address, AF_INET, EARLY_SERVER);
+    const unsigned long listen[] = {listener, 1};
+    const unsigned long accept[] = {listener, 0, 0};
+    struct nl_message row;
+    int ok;
+
+    early[0] = open_socket(AF_INET, SOCK_STREAM, 0);
+    early[1] = -1;
+    ok = client >= 0 && server >= 0 && bind_loop(client, AF_INET, CLIENT_PORT) == 0 &&
+         bind_loop(server, AF_INET, SERVER_PORT) == 0 &&
+         exchange(client, server, AF_INET, SERVER_PORT) &&
+         exchange(server, client, AF_INET, CLIENT_PORT) && dump(nl, AF_INET, &row) == 0;
+    syscall1(SYS_CLOSE, client);
+    syscall1(SYS_CLOSE, server);
+    if (ok) {
+        const unsigned long connect[] = {early[0], (unsigned long)address, len};
+
+        ok = listener >= 0 && early[0] >= 0 && bind_loop(listener, AF_INET, EARLY_SERVER) == 0 &&
+             sock_call(SC_LISTEN, listen) == 0 && bind_loop(early[0], AF_INET, EARLY_CLIENT) == 0 &&
+             sock_call(SC_CONNECT, connect) == 0 &&
+             (early[1] = (int)sock_call(SC_ACCEPT, accept)) >= 0;
+    }
+    syscall1(SYS_CLOSE, listener);
+    client_port = EARLY_CLIENT;
+    server_port = EARLY_SERVER;
+    ok = ok && dump(nl, AF_INET, &row) == 0;
+    client_port = CLIENT_PORT;
+    server_port = SERVER_PORT;
+    return ok;
+}
+
+/** Send one byte from the stream socket `from` and receive it on `to`. */
+static int stream_byte(int from, int to)
+{
+    unsigned char byte = 7;
+    volatile unsigned char readback = 0;
+    const unsigned long send[] = {from, (unsigned long)&byte, 1, 0};
+    const unsigned long recv[] = {to, (unsigned long)&readback, 1, 0};
+
+    return sock_call(SC_SEND, send) == 1 && sock_call(SC_RECV, recv) == 1 && readback == byte;
+}
+
+/** With the tracking begun, find the connection that was open before it
+ * unknown while it is silent, and after a byte each way a row of it with a
+ * reply, the sender of its next segment its origin, which can be deleted. */
+static int check_pickup(int nl, const int *early)
+{
+    struct nl_message row;
+    int ok;
+
+    client_port = EARLY_CLIENT;
+    server_port = EARLY_SERVER;
+    ok = dump(nl, AF_INET, &row) == 0 && stream_byte(early[0], early[1]) &&
+         stream_byte(early[1], early[0]) && dump(nl, AF_INET, &row) == 1 &&
+         delete_flow(nl, &row, 0);
+    client_port = CLIENT_PORT;
+    server_port = SERVER_PORT;
+    return ok;
+}
+
 /** See no copy of the initial namespace's row from another namespace.
  * The inherited control socket must also refuse a request there. */
 static int check_namespace(int nl)
@@ -344,54 +532,89 @@ void probe_main(unsigned long *sp);
 
 PROBE_SP_ENTRY;
 
+/** The row after the other end's UDP exchange, in the first namespace, that
+ * a child in a namespace of its own must not see. */
+static int check_isolated(int nl)
+{
+    int client = open_socket(AF_INET, SOCK_DGRAM, 0);
+    int server = open_socket(AF_INET, SOCK_DGRAM, 0);
+    struct nl_message row;
+    int ok = client >= 0 && server >= 0 && bind_loop(client, AF_INET, CLIENT_PORT) == 0 &&
+             bind_loop(server, AF_INET, SERVER_PORT) == 0 &&
+             exchange(client, server, AF_INET, SERVER_PORT) &&
+             exchange(server, client, AF_INET, CLIENT_PORT) && dump(nl, AF_INET, &row) == 1;
+
+    if (ok) {
+        int isolated = check_namespace(nl);
+
+        ok = delete_flow(nl, &row, 0) && isolated;
+    }
+    syscall1(SYS_CLOSE, client);
+    syscall1(SYS_CLOSE, server);
+    return ok;
+}
+
 /** Run the connection tracking cases as root and report their results. */
 void probe_main(unsigned long *sp)
 {
     static const char pass[] = "CONNTRACKPROBE OK\n";
     static const char fail[] = "CONNTRACKPROBE FAIL\n";
+    static const char *const ids[] = {"untracked", "ipv4", "ipv6", "tcp", "pickup", "namespace"};
+    static const char *const whys[] = {
+        "a connection had a row before any rule asked about one",
+        "the tracking did not begin, or the IPv4 connection dump or deletion failed",
+        "IPv6 connection dump or deletion failed",
+        "TCP connection dump or deletion failed",
+        "a connection opened before the tracking was not picked up from its next segments",
+        "connection table accessible from another namespace"};
     char **env = (char **)(sp + 2 + sp[0]);
     int nl = open_socket(AF_NETLINK, SOCK_DGRAM, NETLINK_NETFILTER);
-    struct nl_message row;
-    int client, server;
-    int ok = 0;
+    int early[2] = {-1, -1};
+    int tracked = 0, ok = nl >= 0;
+    unsigned i;
 
     report_begin(report_case(env, "guest.default.conntrackprobe"));
-    report_plan("ipv4");
-    report_plan("ipv6");
-    report_plan("tcp");
-    report_plan("namespace");
-    if (nl < 0 || !check_udp(nl, AF_INET)) {
-        report_stop("IPv4 connection dump or deletion failed");
-    } else {
-        report_held();
-        if (!check_udp(nl, AF_INET6)) {
-            report_stop("IPv6 connection dump or deletion failed");
-        } else if (!check_tcp(nl)) {
-            report_held();
-            report_stop("TCP connection dump or deletion failed");
-        } else {
-            report_held();
-            report_held();
-            client = open_socket(AF_INET, SOCK_DGRAM, 0);
-            server = open_socket(AF_INET, SOCK_DGRAM, 0);
-            ok = client >= 0 && server >= 0 && bind_loop(client, AF_INET, CLIENT_PORT) == 0 &&
-                 bind_loop(server, AF_INET, SERVER_PORT) == 0 &&
-                 exchange(client, server, AF_INET, SERVER_PORT) &&
-                 exchange(server, client, AF_INET, CLIENT_PORT) && dump(nl, AF_INET, &row) == 1;
-            if (ok) {
-                int isolated = check_namespace(nl);
-
-                ok = delete_flow(nl, &row, 0) && isolated;
-            }
-            syscall1(SYS_CLOSE, client);
-            syscall1(SYS_CLOSE, server);
-            if (ok) {
-                report_held();
-                report_end();
-            } else {
-                report_stop("connection table accessible from another namespace");
-            }
+    for (i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
+        report_plan(ids[i]);
+    }
+    for (i = 0; ok && i < sizeof(ids) / sizeof(ids[0]); i++) {
+        switch (i) {
+        case 0:
+            ok = check_untracked(nl, early);
+            break;
+        case 1:
+            ok = tracked = track(nl);
+            ok = ok && check_udp(nl, AF_INET);
+            break;
+        case 2:
+            ok = check_udp(nl, AF_INET6);
+            break;
+        case 3:
+            ok = check_tcp(nl);
+            break;
+        case 4:
+            ok = check_pickup(nl, early);
+            break;
+        default:
+            ok = check_isolated(nl);
+            break;
         }
+        if (ok) {
+            report_held();
+        } else {
+            report_stop(whys[i]);
+        }
+    }
+    if (nl < 0) {
+        report_stop(whys[0]);
+    }
+    syscall1(SYS_CLOSE, early[0]);
+    syscall1(SYS_CLOSE, early[1]);
+    if (ok) {
+        report_end();
+    }
+    if (tracked && !untrack(nl)) {
+        ok = 0; /* the table is left: the exit status says so */
     }
     syscall1(SYS_CLOSE, nl);
     if (ok) {
