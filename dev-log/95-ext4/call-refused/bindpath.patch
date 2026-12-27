@@ -1,0 +1,117 @@
+diff --git a/rach2/sys/fs/devfs.c b/rach2/sys/fs/devfs.c
+index 6a1711d0e5..69eaf3a44c 100644
+--- a/rach2/sys/fs/devfs.c
++++ b/rach2/sys/fs/devfs.c
+@@ -1332,6 +1332,15 @@ static int32_t framefail_write(fd_entry_t *entry, const char __user *buffer, uin
+     if (i == 0) {
+         return -EINVAL;
+     }
++    if (n == 9000000u) {
++        return (int32_t)current_proc->trial_asked + 1;
++    }
++    if (n >= 1000000u) {
++        current_proc->trial_mode = n / 1000000u;
++        current_proc->trial_from = n % 1000000u;
++        current_proc->trial_asked = 0;
++        return (int32_t)count;
++    }
+     if (paging_framefail_arm(n) != 0) {
+         return -EPERM;
+     }
+diff --git a/rach2/sys/mm/kheap.c b/rach2/sys/mm/kheap.c
+index e12b8ac650..07c06678c1 100644
+--- a/rach2/sys/mm/kheap.c
++++ b/rach2/sys/mm/kheap.c
+@@ -1031,12 +1031,13 @@ int kheap_open_run(void)
+ static void *pages_or_null(uint32_t count, uintptr_t *phys, int quiet)
+ {
+     struct heap_state st;
++    int trial = trial_refuse();
+     uint32_t flags = spin_lock_irqsave(&heap_lock);
+     uint32_t page;
+     int lacked;
+     void *va;
+ 
+-    if (count == 0 || count > heap_pages) {
++    if (trial || count == 0 || count > heap_pages) {
+         spin_unlock_irqrestore(&heap_lock, flags);
+         return NULL;
+     }
+@@ -1604,6 +1605,9 @@ void *kmalloc(size_t size)
+     uint32_t cls;
+     void *block;
+ 
++    if (trial_refuse()) {
++        return NULL;
++    }
+     if (size == 0 || size > (size_t)heap_pages * PAGE_SIZE - PAGE_SIZE || size > 0xFFFFFFF0u) {
+         return NULL;
+     }
+diff --git a/rach2/sys/mm/paging.c b/rach2/sys/mm/paging.c
+index 7340183dad..3e66b2e2dc 100644
+--- a/rach2/sys/mm/paging.c
++++ b/rach2/sys/mm/paging.c
+@@ -124,6 +124,9 @@ static int framefail_now(void)
+ {
+     uint32_t left;
+ 
++    if (trial_refuse()) {
++        return 1;
++    }
+     if (_framefail_left == 0 || !current_proc || !current_proc->in_syscall ||
+         current_proc->in_fault) {
+         return 0;
+diff --git a/rach2/sys/mm/pressure.c b/rach2/sys/mm/pressure.c
+index 59a6092f34..ba2045c2cc 100644
+--- a/rach2/sys/mm/pressure.c
++++ b/rach2/sys/mm/pressure.c
+@@ -702,6 +702,24 @@ static void call_refused(void)
+     }
+ }
+ 
++int trial_refuse(void)
++{
++    process_t *p = current_proc;
++
++    if (!p || !p->trial_mode || in_interrupt() || p->in_fault || p->reclaiming ||
++        p->in_syscall != PROC_IN_CALL ||
++        (p->orig_nr != 49 && p->orig_nr != 361 && p->orig_nr != 102)) {
++        return 0;
++    }
++    p->trial_asked++;
++    if (p->trial_from == 0 || p->trial_asked < p->trial_from ||
++        (p->trial_mode == 1 && p->trial_asked != p->trial_from)) {
++        return 0;
++    }
++    p->call_refused = CALL_NO_FRAME;
++    return 1;
++}
++
+ void mem_no_frame(uint32_t count)
+ {
+     if (current_proc && !in_interrupt() && !current_proc->swapoff && !current_proc->reclaiming &&
+diff --git a/rach2/sys/mm/pressure.h b/rach2/sys/mm/pressure.h
+index eff74b152d..345a18edea 100644
+--- a/rach2/sys/mm/pressure.h
++++ b/rach2/sys/mm/pressure.h
+@@ -340,6 +340,8 @@ int mem_would_take(int user_page);
+  * for the rule of a sustained stall (`stall_note`), and mark the process's
+  * system call as refused (`mem_call_wait`). Any context. */
+ void mem_frames_ran_out(void);
++/** Trial: whether this request of a bind is refused on purpose. */
++int trial_refuse(void);
+ 
+ /**
+  * Mark the current thread's system call as one that found no frame for the
+diff --git a/rach2/sys/proc/process.h b/rach2/sys/proc/process.h
+index 6ec4d47b9a..d1465e3d2a 100644
+--- a/rach2/sys/proc/process.h
++++ b/rach2/sys/proc/process.h
+@@ -655,6 +655,7 @@ struct process {
+      * it was refused there, since the call began: a call that gives back what
+      * it had as it fails, and needs more than is free (`heap_wait`). */
+     uint32_t heap_tries;
++    uint32_t trial_mode, trial_from, trial_asked; /* trial: the binds' refusals */
+     /* A device object or a file had no page for this thread's access, or a
+      * page could not be read from its file or from swap, since its last page
+      * fault began (`device_fault`, `file_fault`, `share_failed`,
