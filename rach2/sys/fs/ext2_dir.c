@@ -774,6 +774,20 @@ static int dir_names_at(struct ext2_mount *em, struct ext2_node *d, uint32_t at,
 }
 
 /**
+ * The directory that a removed one was in, by the number `ino` of its `..` and
+ * the generation `gen` kept at the removal, held in `*node`: 0; -ENOENT once
+ * that directory is gone too, whose number may be another file's by now; or
+ * -ENOMEM.
+ */
+static int removed_parent(struct vfs_mount *mnt, uint32_t ino, uint32_t gen, void **node)
+{
+    void *dir;
+    int rc = ext2_by_number(mnt, ino, gen, node, &dir, NULL);
+
+    return rc == -ESTALE ? -ENOENT : rc;
+}
+
+/**
  * The `lookup` of `vfs_ops`: `name` in directory `dir`, the mount's root when
  * it is NULL. 0 with the node held, not locked; -ENOTDIR, -ENOENT, -ENOMEM,
  * or -EIO.
@@ -794,7 +808,8 @@ static int dir_names_at(struct ext2_mount *em, struct ext2_node *d, uint32_t at,
  * (`ext2_stale`). The node table's locks, which `ext2_node_for` takes, come
  * after a node's lock, and the load takes no node lock. A fenced directory
  * (`d->fenced`) is -EIO, found under its lock, as Linux's bad inode answers a
- * lookup.
+ * lookup. A removed directory has no entry but its own and `..`, whose number
+ * nothing keeps for the directory it was in (`removed_parent`).
  */
 int ext2_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node)
 {
@@ -822,6 +837,12 @@ int ext2_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node)
             ext2_dir_unshare(d);
             *node = d;
             return 0;
+        }
+        if (rc > 0 && d->unlinked) {
+            uint32_t gen = d->up_generation;
+
+            ext2_dir_unshare(d);
+            return removed_parent(mnt, ino, gen, node);
         }
         if (rc <= 0 || !held) {
             ext2_dir_unshare(d);

@@ -5043,6 +5043,19 @@ static uint64_t node_table_lba(void *node, uint32_t *slot)
 }
 #include "ext2_write_rows.h"
 #include "ext2_names_rows.h"
+#include "ext2_parent_rows.h"
+
+/** The `..` of a removed directory on a volume without a journal
+ * (`parent_rows`). */
+static void removed_parent_row(void)
+{
+    wbytes = build_image(wimg, 4096, 128, PROFILE, 16, "tree");
+    use_image(wimg, wbytes);
+    check(mount_rw() == 0, "the removed directory's volume mounts writable");
+    parent_rows(0);
+    parent_rows(1);
+    check(unmount_rw() == 0 && e2fsck_clean(wimg), "and the volume is clean after it");
+}
 
 /* The host heap's limit on one allocation, 0 for none, and the page
  * allocations it grants before it fails, -1 for no limit
@@ -5282,6 +5295,7 @@ static void batch_rows(void)
     default_mount_row();
     strict_state_row();
     held_rmdir_row();
+    removed_parent_row();
     dir_index_row();
     dir_index_failed_store_row();
     remount_row();
@@ -12075,6 +12089,7 @@ static const struct {
     {"--groups-only", group_rows},
     {"--writes-only", write_lock_rows},
     {"--names-only", names_rows},
+    {"--parent-only", removed_parent_row},
     {"--dir-hints-only", dir_hint_rows},
     {"--dir-scale-only", dir_hint_scale_row},
     {"--dir-room-only", dir_room_rows},
