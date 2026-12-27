@@ -1336,6 +1336,10 @@ void tcb_free(struct tcb *tcb)
         kfree(tcb->sent_more);
         tcb->sent_more = NULL;
     }
+    if (tcb->sack_more) {
+        kfree(tcb->sack_more);
+        tcb->sack_more = NULL;
+    }
     tcb_forget_listener(tcb);
     tcb_put(tcb);
 }
@@ -1941,71 +1945,180 @@ static void tcp_blackhole(struct tcb *tcb)
     }
 }
 
-/**
- * Forget the SACK ranges of `tcb` below `snd_una`, and cut one that
- * straddles it, as each acknowledgement of new data does.
- */
-static void tcp_sack_trim(struct tcb *tcb)
+/** The SACK ranges of `tcb`, in `sack_more` when it has one. */
+static struct tcp_range *tcp_sack(struct tcb *tcb)
 {
-    uint8_t i, n = 0;
+    return tcb->sack_more ? tcb->sack_more : tcb->sack_first;
+}
 
-    for (i = 0; i < tcb->sack_count; i++) {
-        if ((int32_t)(tcb->sack_end[i] - tcb->snd_una) <= 0) {
-            continue;
-        }
-        tcb->sack_start[n] =
-            (int32_t)(tcb->sack_start[i] - tcb->snd_una) < 0 ? tcb->snd_una : tcb->sack_start[i];
-        tcb->sack_end[n] = tcb->sack_end[i];
-        n++;
-    }
-    tcb->sack_count = n;
+/** The SACK ranges of `tcb` for a reader (`tcp_sack`). */
+static const struct tcp_range *tcp_sack_of(const struct tcb *tcb)
+{
+    return tcb->sack_more ? tcb->sack_more : tcb->sack_first;
 }
 
 /**
- * Add the range [start, end) the peer reported holding to the ranges of
- * `tcb`, joining those it touches. Past TCP_SACK_SCORE ranges the highest
- * is forgotten, which can only make the sender send again what the peer
- * has. Returns 1 when the range was news, else 0.
+ * The index of the first SACK range of `tcb` that ends past `seq`, or
+ * `sack_count` when none does: the range that holds `seq`, or the one past
+ * the hole `seq` is in. The ranges are in order, so it is found by halves.
  */
-static int tcp_sack_add(struct tcb *tcb, uint32_t start, uint32_t end)
+static uint32_t tcp_sack_find(const struct tcb *tcb, uint32_t seq)
 {
-    uint32_t from[TCP_SACK_SCORE + 1], to[TCP_SACK_SCORE + 1];
-    uint8_t i, n = 0, placed = 0;
+    const struct tcp_range *r = tcp_sack_of(tcb);
+    uint32_t lo = 0, hi = tcb->sack_count;
 
-    for (i = 0; i < tcb->sack_count; i++) {
-        if ((int32_t)(start - tcb->sack_start[i]) >= 0 && (int32_t)(end - tcb->sack_end[i]) <= 0) {
-            return 0;
-        }
-    }
-    for (i = 0; i < tcb->sack_count; i++) {
-        if (!placed && (int32_t)(start - tcb->sack_start[i]) < 0) {
-            from[n] = start;
-            to[n++] = end;
-            placed = 1;
-        }
-        from[n] = tcb->sack_start[i];
-        to[n++] = tcb->sack_end[i];
-    }
-    if (!placed) {
-        from[n] = start;
-        to[n++] = end;
-    }
-    tcb->sack_count = 0;
-    for (i = 0; i < n; i++) {
-        uint8_t last = (uint8_t)(tcb->sack_count - 1);
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2u;
 
-        if (tcb->sack_count > 0 && (int32_t)(from[i] - tcb->sack_end[last]) <= 0) {
-            if ((int32_t)(to[i] - tcb->sack_end[last]) > 0) {
-                tcb->sack_end[last] = to[i];
-            }
-        } else if (tcb->sack_count < TCP_SACK_SCORE) {
-            tcb->sack_start[tcb->sack_count] = from[i];
-            tcb->sack_end[tcb->sack_count++] = to[i];
+        if ((int32_t)(r[mid].end - seq) > 0) {
+            hi = mid;
         } else {
-            tcb->sack_stale = 1;
-            tcb->sack_stale_end = tcb->snd_nxt;
+            lo = mid + 1u;
         }
     }
+    return lo;
+}
+
+/** Whether a SACK range of `tcb` holds all of [a, b), which is not empty. */
+static int tcp_sack_holds(const struct tcb *tcb, uint32_t a, uint32_t b)
+{
+    const struct tcp_range *r = tcp_sack_of(tcb);
+    uint32_t i = tcp_sack_find(tcb, a);
+
+    return i < tcb->sack_count && (int32_t)(a - r[i].start) >= 0 && (int32_t)(b - r[i].end) <= 0;
+}
+
+/** Forget every SACK range of `tcb` and free `sack_more`. */
+static void tcp_sack_forget(struct tcb *tcb)
+{
+    tcb->sack_count = 0;
+    if (tcb->sack_more) {
+        kfree(tcb->sack_more);
+        tcb->sack_more = NULL;
+        tcb->sack_cap = 0;
+    }
+}
+
+/**
+ * Move the SACK ranges of `tcb`, which are full, to a heap array four
+ * times as large: 1 when they were moved, 0 when that would pass
+ * TCP_SACK_SCORE_MAX or the heap refused, which leaves them as they were.
+ */
+static int tcp_sack_grow(struct tcb *tcb)
+{
+    uint32_t cap = (tcb->sack_more ? tcb->sack_cap : TCP_SACK_SCORE) * 4u;
+    struct tcp_range *more;
+
+    if (cap > TCP_SACK_SCORE_MAX) {
+        return 0;
+    }
+    more = kmalloc(cap * sizeof(*more));
+    if (!more) {
+        return 0;
+    }
+    k_memcpy(more, tcp_sack(tcb), tcb->sack_count * sizeof(*more));
+    if (tcb->sack_more) {
+        kfree(tcb->sack_more);
+    }
+    tcb->sack_more = more;
+    tcb->sack_cap = cap;
+    return 1;
+}
+
+/**
+ * Forget the SACK ranges of `tcb` below `snd_una`, and cut one that
+ * straddles it, as each acknowledgement of new data does. The heap array
+ * is freed with the last range.
+ */
+static void tcp_sack_trim(struct tcb *tcb)
+{
+    struct tcp_range *r = tcp_sack(tcb);
+    uint32_t gone = tcp_sack_find(tcb, tcb->snd_una);
+
+    if (gone != 0) {
+        tcb->sack_count -= gone;
+        k_memmove(r, r + gone, tcb->sack_count * sizeof(*r));
+    }
+    if (tcb->sack_count == 0) {
+        tcp_sack_forget(tcb);
+    } else if ((int32_t)(r[0].start - tcb->snd_una) < 0) {
+        r[0].start = tcb->snd_una;
+    }
+}
+
+/** What the parts an acknowledgement delivered say of the order they came
+ * in (`tcp_rack_part`): `fack`, the start of the highest segment the peer
+ * held before it, and whether a part below that was delivered (`late`),
+ * the lowest from `low`. */
+struct tcp_late {
+    uint32_t fack;
+    uint32_t low;
+    int late;
+};
+
+/** One acknowledgement while what it delivered is told (`tcp_deliv_begin`):
+ * `una` is `snd_una` before it, `now` the microsecond clock once `timed`,
+ * which the first part reads, `order` what the parts say of their order,
+ * and `on` whether the connection judges parts at all. */
+struct tcp_deliv {
+    struct tcp_late order;
+    uint32_t una;
+    uint32_t now;
+    uint8_t timed;
+    uint8_t on;
+};
+
+static void tcp_deliv_part(struct tcb *tcb, struct tcp_deliv *d, uint32_t a, uint32_t b);
+
+/**
+ * Add the range [start, end) the peer reported holding to the ranges of
+ * `tcb`, joining those it touches, and tell `d` each part of it that no
+ * range held before as delivered now (`tcp_deliv_part`). The ranges grow
+ * on the heap as a loss needs them (`tcp_sack_grow`); when they cannot,
+ * the highest is forgotten, which can only make the sender send again what
+ * the peer has (`sack_stale`). Returns 1 when the range was news, else 0.
+ */
+static int tcp_sack_add(struct tcb *tcb, uint32_t start, uint32_t end, struct tcp_deliv *d)
+{
+    struct tcp_range *r = tcp_sack(tcb);
+    uint32_t n = tcb->sack_count, i = tcp_sack_find(tcb, start - 1u), j, at = start;
+
+    if (i < n && (int32_t)(start - r[i].start) >= 0 && (int32_t)(end - r[i].end) <= 0) {
+        return 0;
+    }
+    for (j = i; j < n && (int32_t)(r[j].start - end) <= 0; j++) {
+        if ((int32_t)(r[j].start - at) > 0) {
+            tcp_deliv_part(tcb, d, at, r[j].start);
+        }
+        if ((int32_t)(r[j].end - at) > 0) {
+            at = r[j].end;
+        }
+    }
+    if ((int32_t)(end - at) > 0) {
+        tcp_deliv_part(tcb, d, at, end);
+    }
+    if (j != i) {
+        if ((int32_t)(start - r[i].start) < 0) {
+            r[i].start = start;
+        }
+        r[i].end = (int32_t)(end - r[j - 1].end) > 0 ? end : r[j - 1].end;
+        k_memmove(r + i + 1, r + j, (n - j) * sizeof(*r));
+        tcb->sack_count = n - (j - i - 1u);
+        return 1;
+    }
+    if (n == (tcb->sack_more ? tcb->sack_cap : TCP_SACK_SCORE) && !tcp_sack_grow(tcb)) {
+        tcb->sack_stale = 1;
+        tcb->sack_stale_end = tcb->snd_nxt;
+        if (i == n) {
+            return 1;
+        }
+        n--;
+    }
+    r = tcp_sack(tcb);
+    k_memmove(r + i + 1, r + i, (n - i) * sizeof(*r));
+    r[i].start = start;
+    r[i].end = end;
+    tcb->sack_count = n + 1u;
     return 1;
 }
 
@@ -2015,9 +2128,11 @@ static int tcp_sack_add(struct tcb *tcb, uint32_t start, uint32_t end)
  * counts only inside (`floor`, snd_nxt], `floor` being what the segment
  * acknowledges or `snd_una`, as Linux's tcp_is_sackblock_valid judges, so
  * that a D-SACK of data acknowledged already and a block a peer gets wrong
- * are passed over. Returns 1 when a block was news.
+ * are passed over, and `d` is told what each block delivered
+ * (`tcp_sack_add`). Returns 1 when a block was news.
  */
-static int tcp_sack_take(struct tcb *tcb, const uint8_t *data, uint16_t hdr_len, uint32_t floor)
+static int tcp_sack_take(struct tcb *tcb, const uint8_t *data, uint16_t hdr_len, uint32_t floor,
+                         struct tcp_deliv *d)
 {
     uint16_t i = TCP_HDR_SIZE;
     int news = 0;
@@ -2042,7 +2157,7 @@ static int tcp_sack_take(struct tcb *tcb, const uint8_t *data, uint16_t hdr_len,
 
                 if ((int32_t)(end - start) > 0 && (int32_t)(start - floor) >= 0 &&
                     (int32_t)(end - tcb->snd_nxt) <= 0) {
-                    news |= tcp_sack_add(tcb, start, end);
+                    news |= tcp_sack_add(tcb, start, end, d);
                 }
             }
         }
@@ -2054,12 +2169,11 @@ static int tcp_sack_take(struct tcb *tcb, const uint8_t *data, uint16_t hdr_len,
 /** The bytes of the SACK ranges of `tcb` below `upto`. */
 static uint32_t tcp_sacked_below(const struct tcb *tcb, uint32_t upto)
 {
-    uint32_t n = 0;
-    uint8_t i;
+    const struct tcp_range *r = tcp_sack_of(tcb);
+    uint32_t n = 0, i;
 
-    for (i = 0; i < tcb->sack_count && (int32_t)(tcb->sack_start[i] - upto) < 0; i++) {
-        n +=
-            ((int32_t)(tcb->sack_end[i] - upto) < 0 ? tcb->sack_end[i] : upto) - tcb->sack_start[i];
+    for (i = 0; i < tcb->sack_count && (int32_t)(r[i].start - upto) < 0; i++) {
+        n += ((int32_t)(r[i].end - upto) < 0 ? r[i].end : upto) - r[i].start;
     }
     return n;
 }
@@ -2071,7 +2185,7 @@ static uint32_t tcp_sacked_below(const struct tcb *tcb, uint32_t upto)
  */
 static uint32_t tcp_lost_end(const struct tcb *tcb)
 {
-    uint32_t high = tcb->sack_end[tcb->sack_count - 1], lost = tcb->lost_high;
+    uint32_t high = tcp_sack_of(tcb)[tcb->sack_count - 1].end, lost = tcb->lost_high;
 
     if ((int32_t)(lost - tcb->snd_una) < 0) {
         lost = tcb->snd_una;
@@ -2680,24 +2794,21 @@ static int tcp_recover_send(struct tcb *tcb)
 static int tcp_sack_send(struct tcb *tcb)
 {
     while (tcb->recovering == TCP_RECOVER_FAST && tcb->sack_recovery && tcb->sack_count != 0) {
+        const struct tcp_range *r = tcp_sack_of(tcb);
         uint32_t high = tcp_lost_end(tcb);
-        uint32_t seq = tcb->retx_nxt, hole_end = high, pipe = tcp_pipe(tcb);
-        uint8_t i;
+        uint32_t seq = tcb->retx_nxt, hole_end = high, pipe = tcp_pipe(tcb), i;
         int n;
 
         if ((int32_t)(seq - tcb->snd_una) < 0) {
             seq = tcb->snd_una;
         }
-        for (i = 0; i < tcb->sack_count; i++) {
-            if ((int32_t)(seq - tcb->sack_start[i]) < 0) {
-                if ((int32_t)(tcb->sack_start[i] - high) < 0) {
-                    hole_end = tcb->sack_start[i];
-                }
-                break;
-            }
-            if ((int32_t)(seq - tcb->sack_end[i]) < 0) {
-                seq = tcb->sack_end[i];
-            }
+        i = tcp_sack_find(tcb, seq);
+        if (i < tcb->sack_count && (int32_t)(seq - r[i].start) >= 0) {
+            seq = r[i].end;
+            i++;
+        }
+        if (i < tcb->sack_count && (int32_t)(r[i].start - high) < 0) {
+            hole_end = r[i].start;
         }
         if ((int32_t)(seq - high) >= 0 || (!tcb->fast_pending && pipe + tcb->snd_mss > tcb->cwnd)) {
             return 0;
@@ -2740,7 +2851,7 @@ static void tcp_enter_rto_recovery(struct tcb *tcb)
     }
     tcb->ssthresh = new_ss;
     tcb->cwnd = tcb->snd_mss;
-    tcb->sack_count = 0;
+    tcp_sack_forget(tcb);
     tcb->sack_recovery = 0;
     tcb->sack_stale = 1;
     tcb->sack_stale_end = sent_end;
@@ -2808,28 +2919,6 @@ static void tcp_enter_fast_recovery(struct tcb *tcb)
     tcb->cwnd = new_ss + TCP_DUP_ACKS * tcb->snd_mss;
 }
 
-/** The SACK ranges and `snd_una` of a connection before an acknowledgement
- * is taken, by which `tcp_rack_delivered` tells what it delivered. */
-struct tcp_sack_was {
-    uint32_t una;
-    uint8_t count;
-    uint32_t start[TCP_SACK_SCORE];
-    uint32_t end[TCP_SACK_SCORE];
-};
-
-/** Note in `was` the ranges and `snd_una` of `tcb` as they are. */
-static void tcp_sack_was(const struct tcb *tcb, struct tcp_sack_was *was)
-{
-    uint8_t i;
-
-    was->una = tcb->snd_una;
-    was->count = tcb->sack_ok ? tcb->sack_count : 0;
-    for (i = 0; i < was->count; i++) {
-        was->start[i] = tcb->sack_start[i];
-        was->end[i] = tcb->sack_end[i];
-    }
-}
-
 /** The run of the send history of `tcb` that holds the byte before `end`,
  * or NULL when it has none. */
 static const struct tcp_sent_run *tcp_sent_of(struct tcb *tcb, uint32_t end)
@@ -2876,12 +2965,14 @@ static void tcp_reordering(struct tcb *tcb, uint32_t low, uint32_t una, int ts)
 {
     uint32_t mss = tcb->snd_mss, fack = una, metric;
 
-    if (tcb->sack_count != 0 && (int32_t)(tcb->sack_end[tcb->sack_count - 1] - una) > 0) {
-        uint8_t last = (uint8_t)(tcb->sack_count - 1);
+    if (tcb->sack_count != 0) {
+        const struct tcp_range *last = &tcp_sack_of(tcb)[tcb->sack_count - 1];
 
-        fack = tcb->sack_end[last] - mss;
-        if ((int32_t)(fack - tcb->sack_start[last]) < 0) {
-            fack = tcb->sack_start[last];
+        if ((int32_t)(last->end - una) > 0) {
+            fack = last->end - mss;
+            if ((int32_t)(fack - last->start) < 0) {
+                fack = last->start;
+            }
         }
     }
     if ((int32_t)(low - fack) >= 0 || mss == 0) {
@@ -2914,19 +3005,9 @@ static int tcp_ack_of_original(const struct tcb *tcb, const struct tcp_seg *seg)
            (int32_t)(seg->ts_ecr - tcb->retx_ts) < 0;
 }
 
-/** What `tcp_rack_delivered` learns of the order an acknowledgement's data
- * came in: `fack`, the start of the highest segment the peer held before
- * it, and whether a part below that was delivered (`late`), the lowest
- * from `low`. */
-struct tcp_late {
-    uint32_t fack;
-    uint32_t low;
-    int late;
-};
-
 /**
  * Take the bytes of `tcb` from `a` up to `b` as delivered now, at `now` on
- * the microsecond clock, and for the first time (`tcp_rack_delivered`).
+ * the microsecond clock, and for the first time (`tcp_deliv_part`).
  * What was sent again is left out: in a recovery, the bytes below
  * `retx_nxt`.
  */
@@ -2962,86 +3043,96 @@ static void tcp_rack_part(struct tcb *tcb, uint32_t a, uint32_t b, uint32_t now,
 }
 
 /**
- * Take the bytes of `tcb` from `at` up to `to` that the ranges of `was` do
- * not hold as delivered now (`tcp_rack_part`).
+ * Begin to tell what an acknowledgement delivers on `tcb`, before its
+ * ranges and its number are taken: `d` notes `snd_una` and the start of
+ * the highest segment the peer holds so far, by which a part is late. A
+ * connection without SACK, and one in a recovery without ranges or after
+ * a timeout, where all in flight may have been sent again, judges none.
  */
-static void tcp_rack_span(struct tcb *tcb, const struct tcp_sack_was *was, uint32_t at, uint32_t to,
-                          uint32_t now, struct tcp_late *order)
+static void tcp_deliv_begin(const struct tcb *tcb, struct tcp_deliv *d)
 {
-    uint8_t k;
+    d->una = tcb->snd_una;
+    d->now = 0;
+    d->timed = 0;
+    d->on = tcb->sack_ok && !(tcb->recovering && !tcb->sack_recovery);
+    d->order.late = 0;
+    d->order.low = 0;
+    d->order.fack = tcb->snd_una;
+    if (tcb->sack_ok && tcb->sack_count != 0) {
+        const struct tcp_range *last = &tcp_sack_of(tcb)[tcb->sack_count - 1];
 
-    for (k = 0; k <= was->count && (int32_t)(at - to) < 0; k++) {
-        uint32_t stop = to;
-
-        if (k < was->count && (int32_t)(was->start[k] - to) < 0) {
-            stop = was->start[k];
-        }
-        tcp_rack_part(tcb, at, stop, now, order);
-        if (k < was->count && (int32_t)(was->end[k] - at) > 0) {
-            at = was->end[k];
+        d->order.fack = last->end - tcb->snd_mss;
+        if ((int32_t)(d->order.fack - last->start) < 0) {
+            d->order.fack = last->start;
         }
     }
 }
 
 /**
- * Take what the acknowledgement `seg` delivered on `tcb`, a connection
- * with SACK: the bytes from `was->una` to `una`, which it acknowledges,
- * and the ranges it reported, less the ranges of `was`. The caller has
- * taken the ranges and not yet the acknowledgement, so the send history
- * still has every byte. Of what was never sent again, the part sent last
- * becomes the mark the losses are judged by (`rack_us`, `rack_end`), its
- * round trip the one they wait (`rack_rtt_us`), as Linux's
- * tcp_rack_advance keeps them; and a part below the highest segment the
- * peer held before says that it came late (`tcp_reordering`), as in
- * Linux's tcp_sacktag_one and tcp_clean_rtx_queue. So does, in a SACK
- * recovery, an acknowledgement short of its end that answers a first send
- * (`tcp_ack_of_original`), as in tcp_try_undo_partial. Data sent again
- * tells neither, since which send was delivered is not known: all of it
- * in a recovery without ranges or after a timeout, and the holes below
- * `retx_nxt` in one with them. Ranges that are not all the peer reported
- * (`sack_stale`) tell no order. The microsecond clock is read here once
+ * Take the bytes of `tcb` from `a` up to `b`, which no range held and no
+ * acknowledgement covered before, as delivered by the acknowledgement of
+ * `d` (`tcp_rack_part`). The first part reads the microsecond clock, once
  * for the acknowledgement (`ack_us`), and `tcp_rack_detect` judges by the
  * same reading.
  */
-static void tcp_rack_delivered(struct tcb *tcb, const struct tcp_sack_was *was, uint32_t una,
-                               const struct tcp_seg *seg)
+static void tcp_deliv_part(struct tcb *tcb, struct tcp_deliv *d, uint32_t a, uint32_t b)
 {
-    struct tcp_late order;
-    uint32_t now;
-    uint8_t i;
+    if (!d->on) {
+        return;
+    }
+    if (!d->timed) {
+        d->timed = 1;
+        d->now = tcb->ack_us = timer_now_us();
+    }
+    tcp_rack_part(tcb, a, b, d->now, &d->order);
+}
 
-    if (!tcb->sack_ok) {
+/**
+ * End the telling of what the acknowledgement `seg` delivered on `tcb`, a
+ * connection with SACK: the ranges it reported were told as they were
+ * taken (`tcp_sack_add`), and here the bytes from `d->una` to `una`,
+ * which it acknowledges, less those a range held. The caller has taken
+ * the ranges and not yet the acknowledgement, so the send history and the
+ * ranges below `una` still have every byte. Of what was never sent again,
+ * the part sent last becomes the mark the losses are judged by (`rack_us`,
+ * `rack_end`), its round trip the one they wait (`rack_rtt_us`), as
+ * Linux's tcp_rack_advance keeps them; and a part below the highest
+ * segment the peer held before says that it came late (`tcp_reordering`),
+ * as in Linux's tcp_sacktag_one and tcp_clean_rtx_queue. So does, in a
+ * SACK recovery, an acknowledgement short of its end that answers a first
+ * send (`tcp_ack_of_original`), as in tcp_try_undo_partial. Data sent
+ * again tells neither, since which send was delivered is not known: all
+ * of it in a recovery without ranges or after a timeout, and the holes
+ * below `retx_nxt` in one with them. Ranges that are not all the peer
+ * reported (`sack_stale`) tell no order.
+ */
+static void tcp_deliv_end(struct tcb *tcb, struct tcp_deliv *d, uint32_t una,
+                          const struct tcp_seg *seg)
+{
+    const struct tcp_range *r = tcp_sack_of(tcb);
+    uint32_t at = d->una, i;
+
+    if (!d->on) {
         return;
     }
-    now = tcb->ack_us = timer_now_us();
-    if (tcb->recovering && !tcb->sack_recovery) {
-        return;
-    }
-    order.late = 0;
-    order.low = 0;
-    order.fack = was->una;
-    if (was->count != 0) {
-        order.fack = was->end[was->count - 1] - tcb->snd_mss;
-        if ((int32_t)(order.fack - was->start[was->count - 1]) < 0) {
-            order.fack = was->start[was->count - 1];
+    for (i = 0; (int32_t)(at - una) < 0; i++) {
+        if (i >= tcb->sack_count || (int32_t)(r[i].start - una) >= 0) {
+            tcp_deliv_part(tcb, d, at, una);
+            break;
         }
-    }
-    tcp_rack_span(tcb, was, was->una, una, now, &order);
-    for (i = 0; i < tcb->sack_count; i++) {
-        if ((int32_t)(tcb->sack_end[i] - una) > 0) {
-            tcp_rack_span(tcb, was,
-                          (int32_t)(tcb->sack_start[i] - una) < 0 ? una : tcb->sack_start[i],
-                          tcb->sack_end[i], now, &order);
+        tcp_deliv_part(tcb, d, at, r[i].start);
+        if ((int32_t)(r[i].end - at) > 0) {
+            at = r[i].end;
         }
     }
     if (tcb->sack_stale) {
         return;
     }
-    if (order.late) {
-        tcp_reordering(tcb, order.low, una, 0);
-    } else if (tcb->sack_recovery && una != was->una && (int32_t)(una - tcb->recover) < 0 &&
+    if (d->order.late) {
+        tcp_reordering(tcb, d->order.low, una, 0);
+    } else if (tcb->sack_recovery && una != d->una && (int32_t)(una - tcb->recover) < 0 &&
                tcb->retx_ts_on && tcp_ack_of_original(tcb, seg)) {
-        tcp_reordering(tcb, was->una, una, 1);
+        tcp_reordering(tcb, d->una, una, 1);
     }
 }
 
@@ -3102,7 +3193,7 @@ static int tcp_rack_detect(struct tcb *tcb, int timer)
     }
     now = timer ? timer_now_us() : tcb->ack_us;
     reo_wnd = tcp_reo_wnd(tcb);
-    high = tcb->sack_end[tcb->sack_count - 1];
+    high = tcp_sack_of(tcb)[tcb->sack_count - 1].end;
     from = tcb->sack_recovery ? tcp_lost_end(tcb) : tcb->snd_una;
     lost = from;
     prev = tcb->snd_una;
@@ -3121,8 +3212,7 @@ static int tcp_rack_detect(struct tcb *tcb, int timer)
         if ((int32_t)(start - from) < 0) {
             start = from;
         }
-        if ((int32_t)(end - start) <= 0 ||
-            tcp_sacked_below(tcb, end) - tcp_sacked_below(tcb, start) == end - start) {
+        if ((int32_t)(end - start) <= 0 || tcp_sack_holds(tcb, start, end)) {
             continue;
         }
         if (age >= tcb->rack_rtt_us + reo_wnd) {
@@ -7076,7 +7166,7 @@ static void tcp_dup_ack(struct tcb *tcb)
  * Take the acknowledgement of the segment `seg`, which has `payload_len`
  * bytes of data and offers `window`, on the connection `tcb` in
  * ESTABLISHED: its SACK ranges and what they and it delivered
- * (`tcp_rack_delivered`), then new data acknowledged (`tcp_take_ack`), a
+ * (`tcp_deliv_end`), then new data acknowledged (`tcp_take_ack`), a
  * duplicate (`tcp_dup_ack`) or a window alone. Data found lost by its time
  * begins a recovery, which sends what it can (`tcp_rack_detect`). SACK
  * ranges that are news in a recovery let the pump send, whatever the
@@ -7090,14 +7180,14 @@ static void tcp_rx_ack(struct tcb *tcb, const struct tcp_seg *seg, uint16_t payl
     uint8_t flags = data[13];
     uint32_t ack_num = read32be(data + 8);
     int advances = (int32_t)(ack_num - tcb->snd_una) > 0 && (int32_t)(ack_num - tcb->snd_nxt) <= 0;
-    struct tcp_sack_was was;
+    struct tcp_deliv deliv;
     int news, twice;
 
-    tcp_sack_was(tcb, &was);
     twice = tcp_dsack_take(tcb, data, seg->hdr_len, ack_num);
-    news = tcp_sack_take(tcb, data, seg->hdr_len, advances ? ack_num : tcb->snd_una);
+    tcp_deliv_begin(tcb, &deliv);
+    news = tcp_sack_take(tcb, data, seg->hdr_len, advances ? ack_num : tcb->snd_una, &deliv);
     if (advances || news || twice) {
-        tcp_rack_delivered(tcb, &was, advances ? ack_num : tcb->snd_una, seg);
+        tcp_deliv_end(tcb, &deliv, advances ? ack_num : tcb->snd_una, seg);
     }
     if (advances) {
         tcb->ack_original = tcb->recovering && tcp_ack_of_original(tcb, seg);

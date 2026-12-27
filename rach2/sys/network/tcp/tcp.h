@@ -97,10 +97,15 @@
 /* The bytes the timestamps take in the header of each segment of a connection
  * that has them: two NOPs and the option (RFC 7323, appendix A). */
 #define TCP_TS_SPACE            12u
-/* The ranges a sender keeps of those the peer's SACK options reported
- * (`struct tcb`'s `sack_start`): twice what an option holds, since each
- * acknowledgement names only the newest ranges. */
+/* The ranges a sender keeps of those the peer's SACK options reported:
+ * TCP_SACK_SCORE in the control block, twice what an option holds, which
+ * serve a loss of a few segments, and beyond them a heap array four times
+ * as large at each step up to TCP_SACK_SCORE_MAX (`struct tcb`'s
+ * `sack_more`), since a queue that overflows in a slow start leaves a hole
+ * between each two segments of hundreds, and the peer names a range only
+ * when it changes. Linux marks each segment of its queue. */
 #define TCP_SACK_SCORE          8
+#define TCP_SACK_SCORE_MAX      2048u
 /* The ends of receive buffers a block keeps in itself; more go to a table
  * on the heap (`recv_seg_heap`). */
 #define TCP_RECV_SEGS           32
@@ -272,6 +277,13 @@ struct socket; /* defined in socket/socket.h */
 
 struct netns;
 
+/** A stretch of sequence numbers, [start, end), that the peer reported
+ * holding in a SACK option. */
+struct tcp_range {
+    uint32_t start;
+    uint32_t end;
+};
+
 /* A run of the send history (`struct tcb`'s `sent_first`): the bytes before
  * `end` that the run before it does not hold, sent at the tick before
  * `tick`, ticks+1 as `retx_stamp` keeps it, never 0. */
@@ -409,13 +421,16 @@ struct tcb {
     /* Selective acknowledgement on the sending side (RFC 2018, RFC 6675):
      * the `sack_count` ranges above `snd_una` the peer's SACK options said
      * it holds, in order, apart and inside [snd_una, snd_nxt], which a loss
-     * recovery sends around (`tcp_sack_send`); `sack_recovery` is 1 while
+     * recovery sends around (`tcp_sack_send`), in `sack_first` or, past
+     * TCP_SACK_SCORE of them, in the heap array `sack_more`, which is freed
+     * with the last range (`tcp_sack`); `sack_recovery` is 1 while
      * the recovery under way is one of them. A timeout forgets the ranges,
      * since the peer may drop what it reported (RFC 2018, section 8). */
-    uint8_t sack_count;
+    uint32_t sack_count;
+    uint32_t sack_cap; /* the ranges `sack_more` has room for */
     uint8_t sack_recovery;
-    uint32_t sack_start[TCP_SACK_SCORE];
-    uint32_t sack_end[TCP_SACK_SCORE];
+    struct tcp_range sack_first[TCP_SACK_SCORE];
+    struct tcp_range *sack_more;
 
     /* Receive sequence space. */
     uint32_t irs;
