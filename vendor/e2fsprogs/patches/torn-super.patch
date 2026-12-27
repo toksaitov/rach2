@@ -10,11 +10,17 @@ and the backups lack the marks of the last mount, needs_recovery among them.
 reopen_torn_super opens the volume in spite of the checksum and holds the
 superblock against the descriptors of all groups and the root's inode, which
 have checksums of their own, and against the first sound backup, or for a
-volume of one group its device's size. When they agree, the superblock gets
-its checksum again, and the volume its replay and a full check. Otherwise all
-goes on as before.
+volume of one group its device's size, which it may not pass. When they agree,
+the superblock gets its checksum again, and the volume its replay and a full
+check. Otherwise all goes on as before. With -n nothing is written: the check
+goes on with the superblock as it is and ends with status 4, so that growroot
+learns whether anything but a grow that was cut is wrong.
 
-The volume of upstream's test f_super_bad_csum is such a one.
+A volume of one group smaller than its device is what resize2fs leaves when it
+is stopped as it writes the only superblock.
+
+The volume of upstream's test f_super_bad_csum is such a one, and the new test
+f_super_torn_short has one on a larger device.
 
 --- a/e2fsck/problem.c
 +++ b/e2fsck/problem.c
@@ -44,15 +50,18 @@ The volume of upstream's test f_super_bad_csum is such a one.
   */
 --- a/e2fsck/unix.c
 +++ b/e2fsck/unix.c
-@@ -1217,6 +1217,128 @@
+@@ -1217,6 +1217,137 @@
  	return retval;
  }
  
 +/*
 + * Whether what nothing but mke2fs, tune2fs or a resize changes of the
 + * superblock of `fs` is the same in the first backup that can be read and has
-+ * a right checksum.  A file system of one group has no backup: it must fill
-+ * its device.
++ * a right checksum.  A file system of one group has no backup: it must fit
++ * its device.  It may be smaller, as one is whose grow was cut.  A size that
++ * is wrong all the same loses nothing: where it is too large, the blocks past
++ * the true end are the device's and nobody's, and where it is too small, the
++ * full check that follows stops at the first file with a block past it.
 + */
 +static int super_like_backup(e2fsck_t ctx, ext2_filsys fs)
 +{
@@ -107,7 +116,7 @@ The volume of upstream's test f_super_bad_csum is such a one.
 +	return backups == 0 &&
 +		ext2fs_get_device_size2(ctx->filesystem_name, fs->blocksize,
 +					&blocks) == 0 &&
-+		blocks == ext2fs_blocks_count(sb);
++		blocks >= ext2fs_blocks_count(sb);
 +}
 +
 +/*
@@ -141,7 +150,8 @@ The volume of upstream's test f_super_bad_csum is such a one.
 + * so a power cut between the two leaves every byte right but the checksum.
 + * Such a superblock gets its checksum again, and the file system a full check.
 + * The backups have none of the marks of the last mount, needs_recovery among
-+ * them, and -p does not try them.
++ * them, and -p does not try them.  With -n nothing is written, and the check
++ * goes on with the superblock as it is, so that it tells what else is wrong.
 + */
 +static errcode_t reopen_torn_super(e2fsck_t ctx, int flags, io_manager io_ptr,
 +				   ext2_filsys *ret_fs)
@@ -155,13 +165,18 @@ The volume of upstream's test f_super_bad_csum is such a one.
 +		(*ret_fs)->flags &= ~EXT2_FLAG_IGNORE_CSUM_ERRORS;
 +		clear_problem_context(&pctx);
 +		ctx->fs = *ret_fs;
-+		if (super_is_sound(ctx, *ret_fs) &&
-+		    fix_problem(ctx, PR_0_SB_TORN, &pctx)) {
-+			(*ret_fs)->flags |= EXT2_FLAG_MASTER_SB_ONLY |
-+				EXT2_FLAG_SUPER_ONLY;
-+			ext2fs_mark_super_dirty(*ret_fs);
-+			(void) ext2fs_flush(*ret_fs);
-+			ctx->options |= E2F_OPT_FORCE;
++		if (super_is_sound(ctx, *ret_fs)) {
++			if (fix_problem(ctx, PR_0_SB_TORN, &pctx)) {
++				(*ret_fs)->flags |= EXT2_FLAG_MASTER_SB_ONLY |
++					EXT2_FLAG_SUPER_ONLY;
++				ext2fs_mark_super_dirty(*ret_fs);
++				(void) ext2fs_flush(*ret_fs);
++				ctx->options |= E2F_OPT_FORCE;
++			} else if (ctx->options & E2F_OPT_READONLY) {
++				ctx->options |= E2F_OPT_FORCE;
++				ctx->fs = NULL;
++				return 0;
++			}
 +		}
 +		ctx->fs = NULL;
 +	}
@@ -173,7 +188,7 @@ The volume of upstream's test f_super_bad_csum is such a one.
  static const char *my_ver_string = E2FSPROGS_VERSION;
  static const char *my_ver_date = E2FSPROGS_DATE;
  
-@@ -1529,6 +1651,12 @@
+@@ -1529,6 +1660,13 @@
  
  	ctx->openfs_flags = flags;
  	retval = try_open_fs(ctx, flags, io_ptr, &fs);
@@ -181,11 +196,21 @@ The volume of upstream's test f_super_bad_csum is such a one.
 +	    !(ctx->flags & E2F_FLAG_SB_SPECIFIED)) {
 +		retval = reopen_torn_super(ctx, flags, io_ptr, &fs);
 +		if (!retval)
-+			exit_value |= FSCK_NONDESTRUCT;
++			exit_value |= (ctx->options & E2F_OPT_READONLY) ?
++				FSCK_UNCORRECTED : FSCK_NONDESTRUCT;
 +	}
  
  	if (!ctx->superblock && !(ctx->options & E2F_OPT_PREEN) &&
  	    !(ctx->flags & E2F_FLAG_SB_SPECIFIED) &&
+@@ -2142,7 +2280,7 @@
+ 	}
+ 
+ skip_write:
+-	if (!ext2fs_test_valid(fs) ||
++	if (!ext2fs_test_valid(fs) || (exit_value & FSCK_UNCORRECTED) ||
+ 	    ((exit_value & FSCK_CANCELED) &&
+ 	     (sb->s_state & EXT2_ERROR_FS))) {
+ 		log_out(ctx, _("\n%s: ********** WARNING: Filesystem still has "
 --- a/tests/f_super_bad_csum/expect.1
 +++ b/tests/f_super_bad_csum/expect.1
 @@ -1,13 +1,9 @@
@@ -204,3 +229,123 @@ The volume of upstream's test f_super_bad_csum is such a one.
 -test_filesys: ***** FILE SYSTEM WAS MODIFIED *****
  test_filesys: 11/1024 files (0.0% non-contiguous), 1557/16384 blocks
  Exit status is 0
+--- a/tests/f_super_torn_short/expect
++++ b/tests/f_super_torn_short/expect
+@@ -0,0 +1,73 @@
++e2fsck -fn
++Superblock checksum is wrong, as after a write of it that was cut short.  Fix? no
++
++Pass 1: Checking inodes, blocks, and sizes
++Pass 2: Checking directory structure
++Pass 3: Checking directory connectivity
++Pass 4: Checking reference counts
++Pass 5: Checking group summary information
++
++test_filesys: ********** WARNING: Filesystem still has errors **********
++
++test_filesys: 12/256 files (8.3% non-contiguous), 1131/6144 blocks
++Exit status is 4
++e2fsck -p
++test_filesys: Superblock checksum is wrong, as after a write of it that was cut short.  FIXED.
++test_filesys: 12/256 files (8.3% non-contiguous), 1131/6144 blocks
++Exit status is 1
++e2fsck -fn
++Pass 1: Checking inodes, blocks, and sizes
++Pass 2: Checking directory structure
++Pass 3: Checking directory connectivity
++Pass 4: Checking reference counts
++Pass 5: Checking group summary information
++test_filesys: 12/256 files (8.3% non-contiguous), 1131/6144 blocks
++Exit status is 0
++e2fsck -fn, a lost name
++Superblock checksum is wrong, as after a write of it that was cut short.  Fix? no
++
++Pass 1: Checking inodes, blocks, and sizes
++Pass 2: Checking directory structure
++Pass 3: Checking directory connectivity
++Unconnected directory inode 12 (was in /)
++Connect to /lost+found? no
++
++'..' in ... (12) is / (2), should be <The NULL inode> (0).
++Fix? no
++
++Pass 4: Checking reference counts
++Inode 12 ref count is 2, should be 1.  Fix? no
++
++Pass 5: Checking group summary information
++
++test_filesys: ********** WARNING: Filesystem still has errors **********
++
++test_filesys: 12/256 files (8.3% non-contiguous), 1131/6144 blocks
++Exit status is 4
++e2fsck -p, a lost name
++test_filesys: Superblock checksum is wrong, as after a write of it that was cut short.  FIXED.
++test_filesys: Unconnected directory inode 12 (was in /)
++
++
++test_filesys: UNEXPECTED INCONSISTENCY; RUN fsck MANUALLY.
++	(i.e., without -a or -p options)
++Exit status is 4
++e2fsck -fn, a lost name
++Pass 1: Checking inodes, blocks, and sizes
++Pass 2: Checking directory structure
++Pass 3: Checking directory connectivity
++Unconnected directory inode 12 (was in /)
++Connect to /lost+found? no
++
++'..' in ... (12) is / (2), should be <The NULL inode> (0).
++Fix? no
++
++Pass 4: Checking reference counts
++Inode 12 ref count is 2, should be 1.  Fix? no
++
++Pass 5: Checking group summary information
++
++test_filesys: ********** WARNING: Filesystem still has errors **********
++
++test_filesys: 12/256 files (8.3% non-contiguous), 1131/6144 blocks
++Exit status is 4
+--- a/tests/f_super_torn_short/name
++++ b/tests/f_super_torn_short/name
+@@ -0,0 +1 @@
++torn superblock of one group on a larger device
+--- a/tests/f_super_torn_short/script
++++ b/tests/f_super_torn_short/script
+@@ -0,0 +1,37 @@
++if ! test -x $DEBUGFS_EXE; then
++	echo "$test_name: $test_description: skipped (no debugfs)"
++	return 0
++fi
++
++OUT=$test_name.log
++EXP=$test_dir/expect
++
++# A file system of one group, which has no backup superblock, on a device that
++# has more room, as a resize2fs that was stopped leaves it: the superblock's
++# checksum is wrong, and in the second a directory entry is lost too.
++for lost in "" a; do
++	rm -f $TMPFILE
++	dd if=/dev/zero of=$TMPFILE bs=1k count=0 seek=8192 > /dev/null 2>&1
++	$MKE2FS -Fq -t ext4 -O metadata_csum,^uninit_bg -b 1024 -N 256 $TMPFILE 6144 > /dev/null 2>&1
++	$DEBUGFS -w -R "mkdir a" $TMPFILE > /dev/null 2>&1
++	test -z "$lost" || $DEBUGFS -w -R "unlink $lost" $TMPFILE > /dev/null 2>&1
++	printf '\0\0\0\0' | dd of=$TMPFILE bs=1 seek=2044 conv=notrunc > /dev/null 2>&1
++	for opt in -fn -p -fn; do
++		before=`cksum < $TMPFILE`
++		echo "e2fsck $opt${lost:+, a lost name}"
++		$FSCK $opt -N test_filesys $TMPFILE 2>&1
++		echo "Exit status is $?"
++		test $opt != -fn || test "$before" = "`cksum < $TMPFILE`" || echo "written"
++	done
++done > $OUT.new
++
++sed -f $cmd_dir/filter.sed $OUT.new > $OUT
++rm -f $TMPFILE $OUT.new
++if cmp -s $OUT $EXP; then
++	echo "$test_name: $test_description: ok"
++	touch $test_name.ok
++else
++	echo "$test_name: $test_description: failed"
++	diff $DIFF_OPTS $EXP $OUT > $test_name.failed
++fi
++unset OUT EXP opt lost before

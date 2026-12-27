@@ -64,7 +64,7 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Found: 2026-12-25 on the testing PC, milestone 95, task #7023: tried by hand, since no power cut of the tests had fallen inside a block.
 * Reproduction: make an ext4 volume of 64 MiB and one of 300 with `mke2fs -t ext4`, change byte 1072 of each, in the time of its last write, and run `e2fsck -p` and `e2fsck -fy`; mount them on Linux.
 * Evidence: status 8 from `-p` on both, with a journal to replay and without, and from `-fy` on the smaller; Linux 6.18.67 refuses both. With the patch `-p` ends with status 1, the journal is replayed, and `e2fsck -fn` finds nothing. A superblock with one bit changed in the count of blocks, the sizes of a group, the journal's inode or the size of an inode or a descriptor is left alone, with status 8, as before.
-* Rach2: `torn-super.patch` of `vendor/e2fsprogs` mends the checksum when the superblock agrees with the checksummed descriptors of all groups, the root's inode and the first sound backup, or for a volume of one group the size of its device. The kernel refuses such a volume as Linux does, and init and bootctl send it to that e2fsck.
+* Rach2: `torn-super.patch` of `vendor/e2fsprogs` mends the checksum when the superblock agrees with the checksummed descriptors of all groups, the root's inode and the first sound backup, or for a volume of one group, when it fits its device. The kernel refuses such a volume as Linux does, and init and bootctl send it to that e2fsck.
 * Status: unreported.
 * Next: look at `unix.c` on the branch master and through the list's archive, then report it to linux-ext4 with the steps.
 

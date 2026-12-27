@@ -117,8 +117,9 @@ one that a first run finds wrong, since a repair can write outside the
 ranges that
 .Xr growset 8
 gives.
-A volume of a single block group, 128 MiB with blocks of 4096 bytes, has no
-second superblock; when the only one was written in part, it is refused.
+A volume of a single block group, at most 128 MiB with blocks of 4096 bytes,
+has no second superblock; when the only one was written in part, e2fsck judges
+it by the rest of the volume.
 .Pp
 Before reading the disks,
 .Nm

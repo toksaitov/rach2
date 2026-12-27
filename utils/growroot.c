@@ -222,7 +222,9 @@ static unsigned long memory_kib(void)
  * pass 5 judges. The superblock itself can be half written. So the problems
  * of a cut are those of pass 1 at inode 7, all of pass 5, and of pass 0 a
  * resize inode that is not valid (0x30) and a superblock that does not open
- * (0x44) or has a wrong checksum (0x56). A mount or a write in the future
+ * (0x44) or has a wrong checksum (0x56). A volume of one group has no second
+ * superblock, and e2fsck goes on with such a one when the rest of the volume
+ * agrees with it. A mount or a write in the future
  * (0x31, 0x32 and, within a day, 0x3c, 0x3d) is the clock's.
  */
 static int problem_kind(unsigned long code, unsigned long ino)

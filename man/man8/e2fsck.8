@@ -83,11 +83,15 @@ checksum on a superblock that is right.
 .Nm
 takes such a superblock when the group descriptors, the root's inode and the
 first backup agree with it, or on a volume of one group, which has no backup,
-the size of the device, gives it its checksum again and checks the whole
+when it fits the device, gives it its checksum again and checks the whole
 volume, with
 .Fl p
 too:
 .Dl Superblock checksum is wrong, as after a write of it that was cut short.
+With
+.Fl n
+it writes nothing, checks the volume with the superblock as it is, and ends
+with status 4.
 Without this port's patch
 .Fl p
 ends with status 8 there, and the other modes go on from a backup.
