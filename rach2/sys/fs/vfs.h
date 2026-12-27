@@ -3055,6 +3055,12 @@ struct synth_owner;
 /** Borrow the retained task identity of a resolved proc directory. */
 const struct synth_owner *vfs_proc_dir_owner(const struct vfs_ref *ref);
 
+/** The kept owner of the directory of a process in which a lookup found `ref`,
+ * a file there or of its fdinfo, which says whose the file is after that
+ * process has ended too; NULL for any other node, and for a file that no lookup
+ * by name found. It lives as long as the caller's hold on `ref`. */
+const struct synth_owner *vfs_proc_file_owner(const struct vfs_ref *ref);
+
 /* The types defined in vfs.c: the three synthetic types and debugfs, whose
  * operations are debugfs.c's. */
 extern const struct vfs_type vfs_devfs_type;

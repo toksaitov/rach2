@@ -8154,7 +8154,7 @@ struct synth_node {
     struct vpath vp;
     struct pidns *pidns;       /* held by a proc mount root */
     int pts;                   /* the instance a devpts mount root holds, or 0 */
-    struct synth_node *parent; /* held by a process directory reached by name */
+    struct synth_node *parent; /* of a node in /proc/PID: its directory, held */
     char *target;              /* a registered link's text, or NULL (`synth_target`) */
     int once;                  /* its name, or a directory's names, may not be kept */
     unsigned int refs;         /* the holds, which change without a lock; the last put
@@ -8493,6 +8493,22 @@ static int synth_search(struct vfs_mount *mnt, char *full, uint32_t len, int use
     return procfs_fd_dir_access(vp.kind, procfs_resolve_id(&vp), 1, use_real);
 }
 
+/** Have the node `n`, which a lookup of its name found in the directory `dir`
+ * of `mnt`, hold that directory if it is a process's and `n` a file. The
+ * directory knows its process, and the number in the class of `n` passes to the
+ * next process once that has ended, so inotify finds by the directory whose
+ * file it is (`vfs_proc_file_owner`, `table_entry`), as Linux does by the
+ * parent that the file's dentry holds. A directory of a process holds the one
+ * above it from `proc_child`. */
+static void synth_found_in(struct vfs_mount *mnt, struct synth_node *n, struct synth_node *dir)
+{
+    if (mnt->type == &vfs_procfs_type && synth_dir_of_proc(dir->vp.kind) &&
+        (n->vp.kind == VNODE_PROC_FILE || n->vp.kind == VNODE_PROC_FDINFO)) {
+        synth_hold(mnt, dir);
+        n->parent = dir;
+    }
+}
+
 /* The pathname suffix passed to a synthetic lookup and its credentials. */
 struct synth_tail {
     const char *start;
@@ -8707,6 +8723,9 @@ static int synth_rest(struct vfs_mount *mnt, const char *prefix, const struct sy
     }
     full[out] = '\0';
     kind = synth_final(full, view, node);
+    if (kind == 0 && text_parent(full, out) == (uint32_t)k_strlen(prefix)) {
+        synth_found_in(mnt, *node, tail->dir);
+    }
 done:
     path_buf_put(full);
     return kind;
@@ -8933,13 +8952,15 @@ static void synth_held_text(const struct vfs_ref *cur, const struct vpath *vp, c
 }
 
 /**
- * `dir_entry` for a node of /dev, /proc or /sys, whose directory is had from
- * its path by the tables, with no walk and so no check of the caller, as Linux
- * reads a dentry's `d_parent`. -1 for a node that is gone, or -ENOMEM.
+ * `dir_entry` for a node of /dev, /proc or /sys, whose directory is the one it
+ * holds (`synth_found_in`), its process ended or not, or else had from its path
+ * by the tables, with no walk and so no check of the caller, as Linux reads a
+ * dentry's `d_parent`. -1 for a node that is gone, or -ENOMEM.
  */
 static int table_entry(struct vfs_mount *base, void *node, struct vfs_ref *dir, char *leaf)
 {
     const struct vpath *vp = vfs_synth_vpath(base, node);
+    struct synth_node *above_it = ((struct synth_node *)node)->parent;
     const char *top = synth_base(base);
     struct vfs_ref at;
     struct vpath above;
@@ -8956,7 +8977,7 @@ static int table_entry(struct vfs_mount *base, void *node, struct vfs_ref *dir, 
     if (!path) {
         return -ENOMEM;
     }
-    if (synth_held_gone(&at, vp)) {
+    if (!above_it && synth_held_gone(&at, vp)) {
         path_buf_put(path);
         return -1;
     }
@@ -8978,7 +8999,10 @@ static int table_entry(struct vfs_mount *base, void *node, struct vfs_ref *dir, 
     }
     k_memcpy(leaf, path + end + 1, i - end);
     path[end] = '\0';
-    if (streq(path, top)) {
+    if (above_it) {
+        dir->node = above_it;
+        synth_hold(base, dir->node);
+    } else if (streq(path, top)) {
         dir->node = base->root;
         synth_hold(base, dir->node);
     } else {
@@ -9363,7 +9387,12 @@ static int synth_name_at(struct vfs_mount *mnt, void *dir, const char *name, voi
             full[len] = '/';
             k_memcpy(full + len + 1, name, n + 1);
             rc = proc_child(mnt, dir, full, 0, node);
-            rc = rc != 0 ? rc : synth_final(full, vfs_synth_view(mnt), node);
+            if (rc == 0) {
+                rc = synth_final(full, vfs_synth_view(mnt), node);
+                if (rc == 0) {
+                    synth_found_in(mnt, *node, dir);
+                }
+            }
         }
         gone = synth_held_gone(&cur, at);
         moved = gone ? 0 : synth_text_moved(&cur, at, full, len);
@@ -10170,6 +10199,19 @@ const struct synth_owner *vfs_proc_dir_owner(const struct vfs_ref *ref)
             return own;
     }
     return NULL;
+}
+
+const struct synth_owner *vfs_proc_file_owner(const struct vfs_ref *ref)
+{
+    const struct vpath *vp = vfs_synth_vpath(ref->mnt, ref->node);
+    struct vfs_ref dir;
+
+    if (!vp || synth_dir_of_proc(vp->kind) || !((struct synth_node *)ref->node)->parent) {
+        return NULL;
+    }
+    dir.mnt = ref->mnt;
+    dir.node = ((struct synth_node *)ref->node)->parent;
+    return vfs_proc_dir_owner(&dir);
 }
 
 /* The permanent entries. */

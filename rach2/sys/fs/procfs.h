@@ -44,12 +44,12 @@ int proc_held_dir_permission(const struct vpath *vp, const struct synth_owner *o
 
 /** Put into the high word of `*ino`, the number that stat reports of the /proc
  * node `vp`, the lifetime of the process or thread the node is of (`serial`,
- * proc/process.h), taken from `own`, the kept owner of a held directory, when
- * it is not NULL: 0, or -ENOENT when there is no such process. The numbers of
- * /proc have 32 bits and pass to the next process with the pid, so inotify
- * keeps a watch by this one, which does not, as Linux keeps it by an inode that
- * is the process's own. A node of no process, and those of /proc/PID/net, which
- * all processes share, keep the number they have. */
+ * proc/process.h), taken from `own`, the kept owner of a held directory or of
+ * the one that a held file was found in (`vfs_proc_file_owner`), when it is not
+ * NULL: 0, or -ENOENT when there is no such process. The numbers of /proc have
+ * 32 bits and pass to the next process with the pid, so inotify keeps a watch
+ * by this one, which does not, as Linux keeps it by an inode that is the
+ * process's own. A node of no process keeps the number it has. */
 int procfs_watch_ino(const struct vpath *vp, const struct synth_owner *own, uint64_t *ino);
 
 /** The number by which inotify knows the node of /proc or /sys in `ref`, which

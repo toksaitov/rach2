@@ -36,14 +36,14 @@
  * and not to its directory's, and a pseudo-terminal's master tells nothing.
  * Those of a file of /proc or /sys, and the reads of a directory there, are
  * told to both, as on a disk. The watches in /proc of a process that ended hear
- * of the descriptors that were open there and nothing of the next process with
- * its number, whose directory is watched anew. A truncation by path and a
- * change of attributes, by the file's own path, a symbolic link or the link of
- * /proc/self/fd, are told to the directory the file is in under its name there,
- * and then to the file. execve tells of the open and the reads of a script and
- * of its program, of the script's close and, once the process that runs it
- * ends, of the program's. A program that is open for writing is opened and
- * closed by the execve that refuses it.
+ * of the descriptors that were open there, before the watch too, and nothing of
+ * the next process with its number, whose directory is watched anew. A
+ * truncation by path and a change of attributes, by the file's own path, a
+ * symbolic link or the link of /proc/self/fd, are told to the directory the
+ * file is in under its name there, and then to the file. execve tells of the
+ * open and the reads of a script and of its program, of the script's close and,
+ * once the process that runs it ends, of the program's. A program that is open
+ * for writing is opened and closed by the execve that refuses it.
  *
  * inotify_init made with inline assembly
  * leaves the caller's EBX, which i386 code keeps its global offset table in, as
@@ -186,6 +186,7 @@ enum {
     TABLE_USED,
     QUEUE_USED,
     PROCESS_ENDED,
+    PROCESS_BEFORE,
     CUT_BY_PATH,
     CHANGED_BY_LINK,
     PROGRAM_RUN,
@@ -247,6 +248,7 @@ static const struct {
     {"table-used", "files and a directory of /proc and /sys read and written"},
     {"queue-used", "a message queue read, removed and closed"},
     {"process-ended", "the directory of a process that ended, whose number another has"},
+    {"process-before", "files of a process opened before the watch, closed after its end"},
     {"cut-by-path", "a file truncated by its path and by a link"},
     {"changed-by-link", "a file whose attributes are changed through a link"},
     {"program-run", "a script and its program run by execve"},
@@ -1298,6 +1300,66 @@ static int process_ended(int fd)
     return ok ? expect_as(fd, w, COUNT(w), PROCESS_ENDED, NAMED) : fail(PROCESS_ENDED);
 }
 
+/** The comm of a process, its fdinfo of `fd` and its directory in /proc are
+ * opened, and only then the directory, comm and the directory fdinfo are
+ * watched on the instance `fd`. The process ends, another takes its number, and
+ * the same of that one is watched: each close is told to the watches of the
+ * process that the descriptor was opened of, and that of its directory to
+ * /proc, and nothing to those of the next one. A caller that may not choose a
+ * process's number is not judged. Returns 0, or 1 once the failure is
+ * reported. */
+static int process_before(int fd)
+{
+    char number[12], name[12], dir[32], comm[40], info[40], file[56];
+    const struct want w[] = {{2, IN_CLOSE_NOWRITE, "comm"},
+                             {3, IN_CLOSE_NOWRITE, ""},
+                             {4, IN_CLOSE_NOWRITE, name},
+                             {1, IN_CLOSE_NOWRITE | IN_ISDIR, number},
+                             {2, IN_CLOSE_NOWRITE | IN_ISDIR, ""}};
+    pid_t pid = waiting(0), next;
+    int f, d, i, ok, why;
+
+    snprintf(number, sizeof number, "%d", (int)pid);
+    snprintf(name, sizeof name, "%d", fd);
+    snprintf(dir, sizeof dir, "/proc/%s", number);
+    snprintf(comm, sizeof comm, "%s/comm", dir);
+    snprintf(info, sizeof info, "%s/fdinfo", dir);
+    snprintf(file, sizeof file, "%s/%s", info, name);
+    ok = pid > 0 && (f = open(comm, O_RDONLY)) >= 0 && (d = open(dir, O_RDONLY)) >= 0 &&
+         (i = open(file, O_RDONLY)) >= 0 && inotify_add_watch(fd, "/proc", IN_CLOSE) == 1 &&
+         inotify_add_watch(fd, dir, IN_ALL_EVENTS) == 2 &&
+         inotify_add_watch(fd, comm, IN_ALL_EVENTS) == 3 &&
+         inotify_add_watch(fd, info, IN_ALL_EVENTS) == 4;
+    why = errno;
+    if (pid > 0) {
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+    }
+    errno = why;
+    if (!ok) {
+        return fail(PROCESS_BEFORE);
+    }
+    next = waiting(pid);
+    if (next < 0 && (errno == EACCES || errno == EPERM)) {
+        printf("inotifymusl: process-before: not judged: no right to choose a number\n");
+        close(f);
+        close(d);
+        close(i);
+        return 0;
+    }
+    ok = next == pid && inotify_add_watch(fd, dir, IN_ALL_EVENTS) == 5 &&
+         inotify_add_watch(fd, comm, IN_ALL_EVENTS) == 6 &&
+         inotify_add_watch(fd, info, IN_ALL_EVENTS) == 7 && close(f) == 0 && close(i) == 0 &&
+         close(d) == 0;
+    why = errno;
+    if (next > 0) {
+        kill(next, SIGKILL);
+        waitpid(next, NULL, 0);
+    }
+    errno = why;
+    return ok ? expect_as(fd, w, COUNT(w), PROCESS_BEFORE, NAMED) : fail(PROCESS_BEFORE);
+}
+
 /** Make the file "p/a" and the symbolic link "p/s/k" to it, and watch "p", the
  * file and "p/s" on the instance `fd` as 1, 2 and 3: the file's descriptor, or
  * -1 with errno. */
@@ -1523,9 +1585,9 @@ static int ends(void)
            alone(removed_order, REMOVED_ORDER) || alone(two_names, TWO_NAMES) ||
            alone(fifo_used, FIFO_USED) || alone(device_used, DEVICE_USED) ||
            alone(table_used, TABLE_USED) || alone(queue_used, QUEUE_USED) ||
-           alone(process_ended, PROCESS_ENDED) || alone(cut_by_path, CUT_BY_PATH) ||
-           alone(changed_by_link, CHANGED_BY_LINK) || alone(program_run, PROGRAM_RUN) ||
-           alone(program_written, PROGRAM_WRITTEN);
+           alone(process_ended, PROCESS_ENDED) || alone(process_before, PROCESS_BEFORE) ||
+           alone(cut_by_path, CUT_BY_PATH) || alone(changed_by_link, CHANGED_BY_LINK) ||
+           alone(program_run, PROGRAM_RUN) || alone(program_written, PROGRAM_WRITTEN);
 }
 
 int main(int argc, char **argv)

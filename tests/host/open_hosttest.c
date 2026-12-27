@@ -3145,6 +3145,13 @@ const struct synth_owner *vfs_proc_dir_owner(const struct vfs_ref *ref)
     return ref->mnt == &cwd_proc && cwd_owner.kept ? &cwd_owner : NULL;
 }
 
+/** No file of a process is watched here. */
+const struct synth_owner *vfs_proc_file_owner(const struct vfs_ref *ref)
+{
+    (void)ref;
+    return NULL;
+}
+
 /** No name is a mount point. */
 int vfs_leaf_mount(struct vfs_mount *mnt, void *node, const char *name)
 {

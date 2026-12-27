@@ -13107,17 +13107,20 @@ static int32_t synth_stat_ref(const struct vfs_ref *ref, const struct vpath *vp,
 int synth_node_ino(const struct vfs_ref *ref, uint64_t *ino)
 {
     const struct synth_owner *own = vfs_proc_dir_owner(ref);
+    const struct synth_owner *of = own ? own : vfs_proc_file_owner(ref);
     const struct vpath *vp = vfs_synth_vpath(ref->mnt, ref->node);
     struct kstat st;
     int32_t rc = 0;
 
     if (own) {
         *ino = own->ino;
+    } else if (of) {
+        *ino = procfs_ino_node(vp, of->node[2]);
     } else {
         rc = synth_stat_node(vp, &st, 1, 0);
         *ino = st.st_ino;
     }
-    return rc == 0 ? procfs_watch_ino(vp, own, ino) : rc;
+    return rc == 0 ? procfs_watch_ino(vp, of, ino) : rc;
 }
 
 /** Whether the synthetic node `vp` is a block device, a disk or a loop
@@ -16259,14 +16262,16 @@ long sys_access(isr_params_t *params)
     return access_path(AT_FDCWD, upath, (int)SC_ARG(params, 1), 0);
 }
 
-/** The errno of a watch of the synthetic node `vp`, of which `own` is the kept
- * owner or NULL: -ENOTDIR for no directory where the caller asks for one with
- * `dir`, then that of a caller that may not read it, or 0 with the number that
- * inotify knows it by (`procfs_watch_ino`) in `*ino` and whether it is a
- * directory in `*isdir`. A last link was followed with `follow`. */
-static int32_t watch_synth(const struct vpath *vp, const struct synth_owner *own, int follow,
-                           int dir, uint64_t *ino, int *isdir)
+/** The errno of a watch of the synthetic node `ref`, which the caller holds:
+ * -ENOTDIR for no directory where the caller asks for one with `dir`, then that
+ * of a caller that may not read it, or 0 with the number that inotify knows it
+ * by (`procfs_watch_ino`) in `*ino` and whether it is a directory in `*isdir`.
+ * A last link was followed with `follow`. */
+static int32_t watch_synth(const struct vfs_ref *ref, int follow, int dir, uint64_t *ino,
+                           int *isdir)
 {
+    const struct vpath *vp = vfs_synth_vpath(ref->mnt, ref->node);
+    const struct synth_owner *own = vfs_proc_dir_owner(ref);
     struct kstat s;
     int32_t rc;
 
@@ -16284,7 +16289,7 @@ static int32_t watch_synth(const struct vpath *vp, const struct synth_owner *own
                             : cred_access_bits((uint32_t)s.st_uid, (uint32_t)s.st_gid,
                                                s.st_mode & 0777u, CRED_R, 0);
     }
-    return rc == 0 ? procfs_watch_ino(vp, NULL, ino) : rc;
+    return rc == 0 ? procfs_watch_ino(vp, vfs_proc_file_owner(ref), ino) : rc;
 }
 
 /**
@@ -16309,7 +16314,7 @@ static int32_t watch_node(int fd, const struct vfs_ref *ref, int dir, uint32_t m
     do {
         seen = inotify_renumbers();
         if (vp) {
-            rc = watch_synth(vp, vfs_proc_dir_owner(ref), follow, dir, &ino, &isdir);
+            rc = watch_synth(ref, follow, dir, &ino, &isdir);
         } else {
             rc = vfs_getattr(ref->mnt, ref->node, &st);
             ino = st.ino;

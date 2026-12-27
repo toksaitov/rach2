@@ -189,13 +189,6 @@ One that the call refuses with
 .Er ETXTBSY
 is opened and closed by it.
 .Pp
-Where Linux differs: the close of a file of
-.Pa /proc/ Ns Ar pid
-that was opened before any watch was on
-.Pa /proc ,
-and whose process has ended since, is not reported to the watches of the next
-process with that number.
-.Pp
 The removal of a cgroup2 group does not end the watches of its directory and
 its files, on Linux too: they hear of the last closes of what was open, and go
 with
