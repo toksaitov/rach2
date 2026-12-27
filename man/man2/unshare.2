@@ -1,4 +1,4 @@
-.Dd December 24, 2026
+.Dd December 27, 2026
 .Dt UNSHARE 2
 .Os
 .Sh NAME
@@ -249,6 +249,8 @@ as an ordinary user, as a browser's sandbox does, and writes the maps of a
 new user namespace.
 It holds forty mount namespaces at once, each with a mount of its own, and
 writes a map of 340 extents to a child's user namespace from outside it.
+It removes a directory that another namespace has a mount on, and finds that
+mount gone from that namespace's table.
 .Sh ERRORS
 .Bl -tag -width "[EUSERS]"
 .It Bq Er EBADF

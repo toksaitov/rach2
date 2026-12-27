@@ -21918,6 +21918,7 @@ static int32_t unlink_locked(const struct vfs_ref *parent, const char *leaf, int
 static int32_t unlink_in(const struct vfs_ref *parent, const char *leaf, const char *path, int end,
                          const void *arg, const struct vfs_stamp *st)
 {
+    void *covered;
     int32_t rc;
 
     (void)path;
@@ -21927,7 +21928,7 @@ static int32_t unlink_in(const struct vfs_ref *parent, const char *leaf, const c
     } else if (vfs_synth_vpath(parent->mnt, parent->node)) {
         rc = end == PATH_END_SLASH ? synth_dev_slash(parent, leaf) : walk_handoff(st);
         rc = rc == 0 && end != PATH_END_SLASH ? synth_dev_remove(parent, leaf, 0) : rc;
-    } else if ((rc = vfs_leaf_mount(parent->mnt, parent->node, leaf)) != 0) {
+    } else if ((rc = vfs_leaf_mount_held(parent->mnt, parent->node, leaf, &covered)) != 0) {
         rc = rc > 0 ? -EBUSY : rc;
     } else {
         rc = unlink_locked(parent, leaf, end, st, 1);
@@ -21935,6 +21936,7 @@ static int32_t unlink_in(const struct vfs_ref *parent, const char *leaf, const c
             rc = vfs_given_write(parent->mnt);
             rc = rc == 0 ? unlink_locked(parent, leaf, end, st, 0) : rc;
         }
+        vfs_covered_gone(parent->mnt, covered, rc == 0);
     }
     return rc;
 }
@@ -22549,6 +22551,7 @@ long sys_mknodat(isr_params_t *params)
 static int32_t rmdir_in(const struct vfs_ref *parent, const char *leaf, const char *path, int end,
                         const void *arg, const struct vfs_stamp *st)
 {
+    void *covered;
     int32_t rc;
 
     (void)path;
@@ -22559,7 +22562,7 @@ static int32_t rmdir_in(const struct vfs_ref *parent, const char *leaf, const ch
     } else if (vfs_synth_vpath(parent->mnt, parent->node)) {
         rc = walk_handoff(st);
         rc = rc == 0 ? synth_dev_remove(parent, leaf, 1) : rc;
-    } else if ((rc = vfs_leaf_mount(parent->mnt, parent->node, leaf)) != 0) {
+    } else if ((rc = vfs_leaf_mount_held(parent->mnt, parent->node, leaf, &covered)) != 0) {
         rc = rc > 0 ? -EBUSY : rc;
     } else {
         struct vfs_ref victim;
@@ -22582,6 +22585,7 @@ static int32_t rmdir_in(const struct vfs_ref *parent, const char *leaf, const ch
         vfs_child_unlock(&victim);
         vfs_node_unlock(parent);
         vfs_name_unlock_changes(parent->mnt);
+        vfs_covered_gone(parent->mnt, covered, rc == 0);
     }
     return rc;
 }
@@ -22862,6 +22866,7 @@ static int32_t rename_in(const struct name_walk *from, const struct name_walk *t
                          int slash, const char *new_buf)
 {
     const struct vfs_ref *opar = &from->dir, *npar = &to->dir;
+    void *moved = NULL, *covered = NULL;
     int32_t rc;
 
     /* rename is within one mount; across two it is the common layer's
@@ -22885,20 +22890,22 @@ static int32_t rename_in(const struct name_walk *from, const struct name_walk *t
     if (rc != 0) {
         return rc;
     }
-    rc = vfs_leaf_mount(opar->mnt, opar->node, from->leaf);
-    rc = rc == 0 ? vfs_leaf_mount(npar->mnt, npar->node, to->leaf) : rc;
-    if (rc < 0) {
-        return rc;
-    }
+    rc = vfs_leaf_mount_held(opar->mnt, opar->node, from->leaf, &moved);
+    rc = rc == 0 ? vfs_leaf_mount_held(npar->mnt, npar->node, to->leaf, &covered) : rc;
     if (rc > 0) {
-        return (flags & (RENAME_NOREPLACE | RENAME_EXCHANGE))
-                   ? rename_on_mount(opar, from->leaf, npar, to->leaf, flags)
-                   : -EBUSY;
+        rc = (flags & (RENAME_NOREPLACE | RENAME_EXCHANGE))
+                 ? rename_on_mount(opar, from->leaf, npar, to->leaf, flags)
+                 : -EBUSY;
+    } else if (rc == 0) {
+        vfs_name_lock_changes(opar->mnt);
+        rc = rename_mounted_names(opar, from->leaf, npar, to->leaf, flags, slash, &from->st);
+        vfs_name_unlock_changes(opar->mnt);
+        vfs_places_settle();
     }
-    vfs_name_lock_changes(opar->mnt);
-    rc = rename_mounted_names(opar, from->leaf, npar, to->leaf, flags, slash, &from->st);
-    vfs_name_unlock_changes(opar->mnt);
-    vfs_places_settle();
+    /* What the new name had is gone, but in an exchange and when both names
+     * are one file's, which changes nothing. */
+    vfs_covered_gone(npar->mnt, covered, rc == 0 && !(flags & RENAME_EXCHANGE) && covered != moved);
+    vfs_covered_gone(opar->mnt, moved, 0);
     return rc;
 }
 

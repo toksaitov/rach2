@@ -1,4 +1,4 @@
-.Dd December 25, 2026
+.Dd December 27, 2026
 .Dt RENAME 2
 .Os
 .Sh NAME
@@ -203,7 +203,13 @@ A slash after either final name requires the source to be a directory:
 anything else, a symbolic link to a directory among them, returns
 .Er ENOTDIR ,
 as on Linux.
-Mount points cannot be renamed or replaced; under
+Mount points cannot be renamed or replaced, by whichever mount of the file
+system a path reached them.
+A name that only another mount namespace has a mount on is renamed, and the
+mount follows it; one that is replaced is gone, and the mount on it leaves its
+namespace as after a lazy unmount, as on Linux
+.Pq see Xr rmdir 2 .
+Under
 .Dv RENAME_NOREPLACE
 a
 .Fa newpath

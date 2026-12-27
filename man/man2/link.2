@@ -1,4 +1,4 @@
-.Dd December 24, 2026
+.Dd December 27, 2026
 .Dt LINK 2
 .Os
 .Sh NAME
@@ -225,7 +225,11 @@ and anything else, a symbolic link to a directory among them,
 .Er ENOTDIR ,
 as on Linux, and nothing is removed.
 On KRFFS the directory's write permission is checked first.
-A mount point is busy, and the synthetic
+A mount point is busy, by the rule of
+.Xr rmdir 2 :
+a file that only another mount namespace has a mount on is removed, and that
+mount leaves its namespace.
+The synthetic
 .Pa /dev
 and
 .Pa /proc
