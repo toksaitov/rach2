@@ -193,11 +193,17 @@ int xhci_device_open(struct xhci_ctrl *hc, const struct usb_location *where, int
     return -1;
 }
 
-/** Return -1: no device is addressed. */
+/* What the address of a device answers, -1 when no row sets it, and how often
+ * it was asked for. */
+static int address_answer = -1;
+static int address_asked;
+
+/** Return `address_answer`. */
 int xhci_device_address(struct xhci_ctrl *hc, int device)
 {
     (void)device;
-    return -1;
+    address_asked++;
+    return address_answer;
 }
 
 /** Return -1: no packet size is changed. */
@@ -270,6 +276,9 @@ static struct {
      * it opened, by DCI, a bit each. */
     int open_ok;
     uint32_t opened;
+    /* The error it returns instead, 0 for none, and how often it was asked. */
+    int open_error;
+    int open_asked;
 
     /* The first 32 control requests, each its bRequest, its descriptor
      * type for GET_DESCRIPTOR, and the low byte of its wIndex, packed as
@@ -409,6 +418,8 @@ static void ring_reset(void)
     ring.in_endpoints = 0;
     ring.open_ok = 0;
     ring.opened = 0;
+    ring.open_error = 0;
+    ring.open_asked = 0;
     ring.requests = 0;
 }
 
@@ -440,6 +451,10 @@ int xhci_endpoint_open(struct xhci_ctrl *hc, int device, const struct usb_endpoi
     int dci = endpoint->number * 2 + (endpoint->direction == USB_DIR_IN ? 1 : 0);
 
     (void)device;
+    ring.open_asked++;
+    if (ring.open_error) {
+        return ring.open_error;
+    }
     if (!ring.open_ok || ring_issue(CMD_OPEN, dci) != 0) {
         return -1;
     }
@@ -2384,6 +2399,7 @@ static void call_note(void)
  * completions, the last of them, and how many said FAILED. */
 static struct usb_function *cam_fn;
 static int cam_attached, cam_gone, cam_detached, cam_completions, cam_failed;
+static int cam_refusals; /* how many more times it finds no memory */
 static struct usb_completion cam_last;
 static uint32_t cam_order[16]; /* the generations completed, in order */
 
@@ -2393,10 +2409,14 @@ static int cam_match(const struct usb_function *function)
     return function->class_code == 14 && function->subclass == 3;
 }
 
-/** Take the function. */
+/** Take the function, once `cam_refusals` tries have found no memory. */
 static int cam_attach(struct usb_function *function)
 {
     call_note();
+    if (cam_refusals > 0) {
+        cam_refusals--;
+        return -ENOMEM;
+    }
     cam_fn = function;
     cam_attached++;
     return 0;
@@ -2729,6 +2749,126 @@ static void class_function_rows(void)
     class_sys_rows();
     usb_core_reset();
     port_present = 0;
+}
+
+/** Step `d` alone for `ms` milliseconds. */
+static void steps(struct usb_device_state *d, int ms)
+{
+    while (ms-- > 0) {
+        core_ms++;
+        step_device(d);
+    }
+}
+
+/** The address of a device, which finds no memory for its slot: asked for
+ * again each MEMORY_TRY_MS, the turn kept, and given up after MEMORY_MS. */
+static void memory_address_rows(void)
+{
+    struct usb_device_state *d;
+    uint32_t tries;
+
+    usb_core_reset();
+    ring_reset();
+    d = stick_at(0, ST_RECOVERY, 1);
+    enumerating[0] = 0;
+    address_asked = 0;
+    address_answer = -ENOMEM;
+    tries = usb_core_memory_tries();
+    step_device(d);
+    CHECK("memory: a slot refused memory leaves the device waiting",
+          d->state == ST_RECOVERY && address_asked == 1 && usb_core_memory_tries() == tries + 1);
+    CHECK("memory: with the turn kept, since no other may be addressed", enumerating[0] == 0);
+    steps(d, MEMORY_TRY_MS - 1);
+    CHECK("memory: it is not asked for again at once", address_asked == 1);
+    steps(d, 1);
+    CHECK("memory: but after a while", address_asked == 2 && d->state == ST_RECOVERY);
+    address_answer = 0;
+    steps(d, MEMORY_TRY_MS);
+    CHECK("memory: and the device goes on once there is some",
+          address_asked == 3 && d->state == ST_ADDRESS);
+
+    usb_core_reset();
+    d = stick_at(0, ST_RECOVERY, 1);
+    enumerating[0] = 0;
+    address_answer = -ENOMEM;
+    step_device(d);
+    steps(d, MEMORY_MS - 1);
+    CHECK("memory: it waits for four seconds", d->state == ST_RECOVERY && !port_refused[0]);
+    steps(d, 1);
+    CHECK("memory: and no longer, its port refused until it leaves",
+          d->state == ST_CLOSING && port_refused[0] == 1 && enumerating[0] == -1);
+    address_answer = -1;
+}
+
+/** The endpoints of a stick, which find no memory: the turn is another device's
+ * meanwhile, and each is asked for until it is open. */
+static void memory_endpoint_rows(void)
+{
+    struct usb_device_state *d;
+
+    usb_core_reset();
+    ring_reset();
+    d = stick_at(0, ST_OPEN_IN, 1);
+    d->interface.ep_number = 1;
+    d->interface.ep_out_number = 2;
+    enumerating[0] = 0;
+    ring.open_ok = 1;
+    ring.open_error = -ENOMEM;
+    step_device(d);
+    CHECK("memory: an endpoint refused memory lends the turn",
+          d->state == ST_OPEN_IN && enumerating[0] == -1 && ring.open_asked == 1);
+    enumerating[0] = 3;
+    ring.open_error = 0;
+    steps(d, 5 * MEMORY_TRY_MS);
+    CHECK("memory: and is not asked for while another has it",
+          ring.open_asked == 1 && enumerating[0] == 3 && d->state == ST_OPEN_IN);
+    enumerating[0] = -1;
+    steps(d, 1);
+    CHECK("memory: but as soon as the turn is free",
+          ring.open_asked == 2 && enumerating[0] == 0 && d->state == ST_OPEN_EP);
+    ring.answer = 1;
+    ring.open_error = -ENOMEM;
+    steps(d, 1);
+    CHECK("memory: a stick's second endpoint waits as the first",
+          d->state == ST_OPEN_OUT && ring.open_asked == 3 && enumerating[0] == -1);
+    ring.open_error = 0;
+    steps(d, MEMORY_TRY_MS);
+    CHECK("memory: and is opened", d->state == ST_OPEN_EP2 && ring.opened == (1u << 3 | 1u << 4));
+}
+
+/** The class driver of a camera, which finds no memory: it is offered the
+ * function again, and after MEMORY_MS no more. */
+static void memory_class_rows(void)
+{
+    struct usb_device_state *d;
+
+    cam_refusals = 3;
+    d = camera();
+    CHECK("memory: a driver without memory leaves the camera waiting",
+          d->state == ST_RUNNING && !cam_attached && cam_refusals == 2 && usb_core_waiting());
+    pump(2 * MEMORY_TRY_MS - 1);
+    CHECK("memory: and is offered it again", cam_refusals == 0 && !cam_attached);
+    pump(MEMORY_TRY_MS + 1);
+    CHECK("memory: until it takes it", cam_attached == 1 && d->state == ST_RUNNING);
+
+    cam_refusals = 1000000;
+    d = camera();
+    pump(MEMORY_MS - 20);
+    CHECK("memory: a driver has four seconds", d->state == ST_RUNNING && usb_core_waiting());
+    pump(40);
+    CHECK("memory: and the camera is then a device with no driver",
+          d->state != ST_RUNNING && port_refused[0] == 1 && !cam_attached);
+    cam_refusals = 0;
+    usb_core_reset();
+    port_present = 0;
+}
+
+/** Run the rows of a device that waits for memory. */
+static void memory_rows(void)
+{
+    memory_address_rows();
+    memory_endpoint_rows();
+    memory_class_rows();
 }
 
 /**
@@ -3078,6 +3218,7 @@ int main(int argc, char **argv)
     multi_boot_rows();
     multi_full_rows();
     feature_setup_rows();
+    memory_rows();
 
     /* A configuration as a device sends it. */
     walk(keyboard_config, (int)sizeof(keyboard_config), &info);

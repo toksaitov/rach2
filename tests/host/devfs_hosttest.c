@@ -930,6 +930,12 @@ void *kzalloc(size_t size)
     return __builtin_calloc(1, size);
 }
 
+/** A new node's slot from the host's heap, which has room at once. */
+void *sysfs_memory(size_t size)
+{
+    return kzalloc(size);
+}
+
 /** Allocate an ACL's entries from the host's heap. */
 void *kmalloc(size_t size)
 {

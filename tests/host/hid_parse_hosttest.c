@@ -18,6 +18,7 @@
  */
 
 #include "../../rach2/sys/usb/hid_input.h"
+#include "../../rach2/sys/lib/kerrno.h"
 
 extern int printf(const char *fmt, ...);
 extern int snprintf(char *s, unsigned long n, const char *fmt, ...);
@@ -144,10 +145,15 @@ struct evdev *evdev_make(const char *name, uint16_t bustype, uint16_t vendor, ui
     return evdev_make_in(NULL, name, bustype, vendor, product, keys);
 }
 
-/** Do nothing: a model device is seen once it is made. */
+/* The devices shown, and whether the slots of a touch device, or the workspace
+ * for its packets, find no memory. */
+static int shown;
+static int slots_refused, heap_refused;
+
+/** Count a device shown. */
 void evdev_register(struct evdev *d)
 {
-    (void)d;
+    shown += d != NULL;
 }
 
 /** Keep the phys and flags of `dev`. */
@@ -232,11 +238,15 @@ void evdev_set_prop(struct evdev *dev, unsigned int prop)
     dev->props |= 1u << prop;
 }
 
-/** Set up slots on the model device. */
+/** Set up slots on the model device, or return -ENOMEM while `slots_refused`
+ * is set. */
 int evdev_init_slots(struct evdev *dev, int slots, unsigned int flags)
 {
     int i;
 
+    if (slots_refused) {
+        return -ENOMEM;
+    }
     dev->slots = slots;
     evdev_set_abs(dev, ABS_MT_SLOT, 0, slots - 1, 0, 0);
     evdev_set_abs(dev, ABS_MT_TRACKING_ID, 0, 65535, 0, 0);
@@ -487,10 +497,11 @@ void mouse_push_packet(uint8_t buttons, int dx, int dy)
 void usb_stamp_wake(void)
 {}
 
-/** Allocate zero-filled packet workspace for the driver. */
+/** Allocate zero-filled packet workspace for the driver, none while
+ * `heap_refused` is set. */
 void *kzalloc(size_t size)
 {
-    return calloc(1, size);
+    return heap_refused ? NULL : calloc(1, size);
 }
 
 /** Release the packet workspace. */
@@ -1700,6 +1711,33 @@ static void mt_mixed_rows(void)
     drop(hid);
 }
 
+/** A keyboard and touchpad in one, of which the touchpad finds no memory:
+ * neither is shown, nothing is kept, and the same descriptor taken again shows
+ * both. */
+static void mt_no_memory_rows(void)
+{
+    struct hid_dev *hid;
+    int inputs, k;
+
+    for (k = 0; k < 2; k++) {
+        ndevs = shown = 0;
+        slots_refused = k == 0;
+        heap_refused = k == 1;
+        hid = connect(mixed_pad, sizeof(mixed_pad), "Mixed Pad", &inputs);
+        slots_refused = heap_refused = 0;
+        CHECK(k ? "and so does one with none for its packets"
+                : "a touchpad with no memory for its slots leaves its keyboard too",
+              inputs == -ENOMEM && hid->ninputs == 0 && hid->contacts == NULL);
+        CHECK("and nothing of the device is shown", shown == 0);
+        CHECK("and the device made for it is given back", k || (ndevs == 2 && devs[1].gone));
+        drop(hid);
+    }
+    ndevs = shown = 0;
+    hid = connect(mixed_pad, sizeof(mixed_pad), "Mixed Pad", &inputs);
+    CHECK("the same descriptor taken again shows both", inputs == 2 && shown == 2 && ndevs == 2);
+    drop(hid);
+}
+
 /** A preceding Physical collection does not change the pad button codes. */
 static void mt_physical_button_rows(void)
 {
@@ -2050,6 +2088,7 @@ int main(void)
     rows_multitouch();
     mt_feature_rows();
     mt_failed_mode_rows();
+    mt_no_memory_rows();
     mt_mixed_rows();
     mt_physical_button_rows();
     mt_sparse_apps_rows();

@@ -60,6 +60,8 @@ static int wakes;
 static int step_irq_on;
 static int step_held;
 static uint32_t step_us;
+/* What `usb_core_memory_tries` returns. */
+static uint32_t memory_tries;
 static int fails;
 
 #define CHECK(what, condition)                                  \
@@ -409,6 +411,12 @@ int usb_core_busy(void)
     return 0;
 }
 
+/** Return what the row gives: the tries of a device that waits for memory. */
+uint32_t usb_core_memory_tries(void)
+{
+    return memory_tries;
+}
+
 /** Return 0: no device has work under way. */
 int usb_core_waiting(void)
 {
@@ -640,6 +648,15 @@ static void check_thread(void)
     now_us += USB_REST_US;
     usb_serve_idle();
     CHECK("a second in which nothing moved is a rest", usb_quiet);
+    memory_tries++; /* a device plugged in has waited for memory all that second */
+    usb_serve_idle();
+    CHECK("but not after a try of a device that waits for memory", !usb_quiet);
+    now_us += USB_REST_US - 1;
+    usb_serve_idle();
+    CHECK("nor in the second after its last", !usb_quiet);
+    now_us++;
+    usb_serve_idle();
+    CHECK("and then it is again", usb_quiet);
 
     kernel_ticks += IDLE_LOOK_TICKS - kernel_ticks % IDLE_LOOK_TICKS;
     usb_poll();
