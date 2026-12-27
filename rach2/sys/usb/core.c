@@ -422,10 +422,11 @@ struct usb_device_state {
     /* Said once, so a device waiting for a slot does not say so every pass. */
     int waiting_said;
     /* A step found no memory (`memory_again`): whether it is to be made again,
-     * the `core_ms` of the next try, and the one of the last, 0 while no step
-     * has found none. */
+     * and the `core_ms` of the next try; and once the log has said that the
+     * device waits, the `core_ms` after which it waits no more. */
     int memory_wait;
     uint32_t memory_at;
+    int memory_said;
     uint32_t memory_by;
     /* A command whose result must be consumed before the device closes. */
     int abandoned;
@@ -965,9 +966,9 @@ static uint32_t memory_tries;
 static int memory_again(struct usb_device_state *d, int lend)
 {
     memory_tries++;
-    if (d->memory_by == 0) {
+    if (!d->memory_said) {
+        d->memory_said = 1;
         d->memory_by = core_ms + MEMORY_MS;
-        d->memory_by += d->memory_by == 0; /* 0 says that no step found none */
         klog(KLOG_INFO, "usb", "device: port %s: waiting for memory", path_of(d));
     }
     if ((int32_t)(core_ms - d->memory_by) >= 0) {
@@ -4994,7 +4995,7 @@ static void device_arrive(struct xhci_ctrl *hc, int owner, int port)
             dev_at(i)->slot = 0;
             dev_at(i)->address_tries = 0;
             dev_at(i)->memory_wait = 0;
-            dev_at(i)->memory_by = 0;
+            dev_at(i)->memory_said = 0;
             dev_at(i)->ep_dci = 0;
             dev_at(i)->closing_asked = 0;
             dev_at(i)->abandoned = 0;
