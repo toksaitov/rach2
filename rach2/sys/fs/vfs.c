@@ -90,6 +90,10 @@ static struct vfs_mount **mounts;
 static int mount_slots;
 static struct spinlock mount_table_lock = SPINLOCK_INIT;
 
+/* The binds that have their source and may not be in the table yet, on any file
+ * system (`source_begin`). Changed under `mount_table_lock`. */
+static volatile int binds_coming;
+
 static struct mutex tree_lock = {0,
                                  -1,
                                  0,
@@ -7902,7 +7906,7 @@ int vfs_binds_ready(struct vfs_rename_hold *h, const struct vfs_ref *opar, const
                     const struct vfs_ref *npar, const char *nleaf)
 {
     const struct vfs_mount *base = mount_base(opar->mnt);
-    int i, rc, found = 0;
+    int i, rc, found = binds_coming != 0;
 
     rcu_read_lock();
     for (i = 0; i < vfs_mount_slots() && !found; i++) {
@@ -12773,6 +12777,37 @@ static int tree_open_held(struct vfs_ref *sref, struct bind_source *src, int rec
     return rc;
 }
 
+/** Count `by` more binds, or fewer, under way (`binds_coming`). */
+static void binds_count(int by)
+{
+    uint32_t flags = spin_lock_irqsave(&mount_table_lock);
+
+    binds_coming += by;
+    spin_unlock_irqrestore(&mount_table_lock, flags);
+}
+
+/** Begin a bind of the source `sref` that a walk gave, of a file by the entry
+ * `entry`, until `source_end`. A rename that comes from here on finds it: by
+ * `binds_coming`, for the root the bind then takes from it (`vfs_binds_ready`),
+ * and that of a file by the entry (`vfs_name_mounted`), under the file's lock.
+ * One that has looked already is waited for, and the walk's stamp, which the
+ * bind checks after this, then holds no longer. May sleep. */
+static void source_begin(const struct vfs_ref *sref, const struct vfs_name *entry)
+{
+    binds_count(1);
+    vfs_rename_settle(sref->mnt);
+    if (entry && vfs_file_locked(sref->mnt)) {
+        vfs_node_lock(sref);
+        vfs_node_unlock(sref);
+    }
+}
+
+/** End what `source_begin` began, with the bind in the table or given up. */
+static void source_end(void)
+{
+    binds_count(-1);
+}
+
 int vfs_tree_open(const struct vfs_place *source, int rec, struct mntns *ns,
                   struct vfs_mount **made)
 {
@@ -12788,8 +12823,9 @@ int vfs_tree_open(const struct vfs_place *source, int rec, struct mntns *ns,
         rc = bp && real ? bind_resolve(source, VFS_WALK_SOURCE, &sref, &src.end) : -ENOMEM;
         if (rc == 0) {
             vfs_stamp_get(&src.stamp);
-            vfs_rename_settle(sref.mnt);
+            source_begin(&sref, src.end.name);
             rc = tree_open_held(&sref, &src, rec, ns->id, bp, made);
+            source_end();
         }
         bind_end_drop(&src.end);
         if (rc == 1) {
@@ -12823,7 +12859,7 @@ again:
     rc = bp && sreal && treal ? bind_resolve(&from, VFS_WALK_SOURCE, &sref, &src.end) : -ENOMEM;
     if (rc == 0) {
         vfs_stamp_get(&src.stamp);
-        vfs_rename_settle(sref.mnt);
+        source_begin(&sref, src.end.name);
         rc = bind_source(&sref, bp->full, bp->inner, sreal, &dir);
         if (rc == 0) {
             rc = bind_resolve(&to, VFS_WALK_COVER, &tref, &tend);
@@ -12833,6 +12869,7 @@ again:
         } else {
             rc = bind_refs(&sref, &tref, rec, &src, &tend, bp);
         }
+        source_end();
     }
     bind_end_drop(&tend);
     bind_end_drop(&src.end);
