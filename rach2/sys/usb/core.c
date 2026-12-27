@@ -948,6 +948,9 @@ static void subtree_gone(int hub);
 static void fn_gone_all(struct usb_device_state *d);
 static const char *path_of(const struct usb_device_state *d);
 
+/* The steps that found no memory, since the boot (`usb_core_memory_tries`). */
+static uint32_t memory_tries;
+
 /**
  * Whether the step of `d` that has just found no memory is to be made again, as
  * it is MEMORY_TRY_MS later (`memory_due`): 0 once MEMORY_MS have passed since
@@ -961,6 +964,7 @@ static const char *path_of(const struct usb_device_state *d);
  */
 static int memory_again(struct usb_device_state *d, int lend)
 {
+    memory_tries++;
     if (d->memory_by == 0) {
         d->memory_by = core_ms + MEMORY_MS;
         d->memory_by += d->memory_by == 0; /* 0 says that no step found none */
@@ -4944,6 +4948,7 @@ static uint32_t arrive_by;
  * `memory_again` does for a device with a record, and then refuse it. */
 static void arrive_again(struct xhci_ctrl *hc, int owner, int port)
 {
+    memory_tries++;
     arrive_asked = 1;
     if (!arrive_waits) {
         arrive_waits = 1;
@@ -5441,6 +5446,11 @@ int usb_core_busy(void)
         }
     }
     return busy;
+}
+
+uint32_t usb_core_memory_tries(void)
+{
+    return memory_tries;
 }
 
 int usb_core_waiting(void)

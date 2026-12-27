@@ -282,6 +282,11 @@ int usb_core_busy(void);
  */
 int usb_core_waiting(void);
 
+/** How often a step of a device being brought up found no memory, since the
+ * boot. The stack is not at rest while this grows: nothing moves on the
+ * controller then, and the device waits by the clock and goes on after it. */
+uint32_t usb_core_memory_tries(void);
+
 /*
  * Class drivers beyond the hub, HID and storage drivers, which the core
  * offers each function of a configured device that those three did not take.

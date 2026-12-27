@@ -290,10 +290,11 @@ static volatile int usb_quiet;
 static volatile int usb_missed;
 
 /** A value that changes whenever something moves on a controller after which
- * the stack may wait by the clock (`xhci_activity`). */
+ * the stack may wait by the clock (`xhci_activity`), and at each try of a
+ * device that waits for memory, which may be longer than USB_REST_US. */
 static uint32_t usb_activity(void)
 {
-    uint32_t count = 0;
+    uint32_t count = usb_core_memory_tries();
     int n;
 
     for (n = 0; n < xhci_controllers(); n++) {
