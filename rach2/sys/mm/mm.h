@@ -281,11 +281,20 @@ void mm_set_interp(struct mm *mm, const char *path);
 
 /**
  * Keep the file at `ref` as the program of `mm`, or its ELF interpreter
- * when it already has a program: a
- * description of it that opens nothing (`fs_exe_open`). The caller holds the
- * node, as a walk leaves it held. 0, -ETXTBSY for a writer, or -ENOMEM.
+ * when it already has a program: a description of it that opens nothing
+ * (`fs_exe_open`), and that keeps no writer out before `mm_exe_reserve`. The
+ * caller holds the node, as a walk leaves it held. 0 or -ENOMEM.
  */
 int mm_exe_open(struct mm *mm, const struct vfs_ref *ref);
+
+/**
+ * Keep writers from the file at `ref`, which `mm_exe_open` had `mm` keep last,
+ * for as long as an address space keeps it. A step of its own, so that an exec
+ * tells of the file's open before the refusal, as Linux's `do_open_execat`
+ * does. The caller still holds the node. 0, or -ETXTBSY for a file that is
+ * open for writing, whose description `mm` keeps to its end.
+ */
+int mm_exe_reserve(struct mm *mm, const struct vfs_ref *ref);
 
 /** Take a user's count of `mm`, for a caller that runs in it or that found
  * it as the address space of a process that runs in it, with no sleep

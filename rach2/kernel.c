@@ -1678,9 +1678,9 @@ static void boot_exec_done(void)
 /**
  * Load the file held in `boot_ctx` into `mm` at `bias` above its own addresses,
  * as `*img` then says, and keep it with the address space as its program, or as
- * its interpreter when it has a program (`mm_exe_open`). The caller puts
- * `img->file` once the regions are made. 0, or a negative errno, with
- * `img->file` NULL.
+ * its interpreter when it has a program (`mm_exe_open`), closed to writers
+ * (`mm_exe_reserve`). The caller puts `img->file` once the regions are made. 0,
+ * or a negative errno, with `img->file` NULL.
  */
 static int boot_load(struct mm *mm, uintptr_t bias, elf_image_t *img)
 {
@@ -1692,6 +1692,9 @@ static int boot_load(struct mm *mm, uintptr_t bias, elf_image_t *img)
     }
     if (rc == 0) {
         rc = mm_exe_open(mm, &boot_ctx.ref);
+    }
+    if (rc == 0) {
+        rc = mm_exe_reserve(mm, &boot_ctx.ref);
     }
     if (rc != 0) {
         vm_file_put(map);
