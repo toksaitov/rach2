@@ -6597,19 +6597,14 @@ int vfs_node_ino(struct vfs_mount *mnt, void *node, uint64_t *ino)
  * (`inotify_watches`). */
 
 /** The attributes of `node`, into `st`; 0, or -1 when the type has no
- * `getattr` or it fails. One refused memory waits for it (`refusal_wait`), as
- * the change that inotify is to tell of may be made. */
+ * `getattr` or it fails. Under the locks of a change, which reclaim may need,
+ * so nothing waits for memory here: no type's `getattr` asks for any but
+ * FUSE's, which sees to that itself. */
 static int watched_node(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 {
-    uint64_t since = 0;
-    int rc = -1;
+    const struct vfs_ops *ops = mnt->type->ops;
 
-    if (mnt->type->ops->getattr) {
-        do {
-            rc = mnt->type->ops->getattr(mount_base(mnt), node, st);
-        } while (rc == -ENOMEM && refusal_wait(&since));
-    }
-    return rc == 0 ? 0 : -1;
+    return ops->getattr && ops->getattr(mount_base(mnt), node, st) == 0 ? 0 : -1;
 }
 
 int vfs_numbers_move(const struct vfs_mount *m)
@@ -6699,10 +6694,42 @@ static int entry_rcu(struct vfs_mount *mnt, void *dir, const char *name, void **
                            : dcache_lookup_rcu(base, dir, name, found, NULL);
 }
 
-/** Put in `*node` the directory that is the entry `name` of `dir`, held, when a
+/**
+ * Give the descriptions open on the directory `node`, the entry `name` of
+ * `dir`, a record of that entry where they have none, since no open made one
+ * before a watch was on the file system. The record is one for each mount they
+ * are open by, `deleted` from the start when that is set. 0, or -ENOMEM.
+ */
+static int dir_named(struct vfs_mount *mnt, void *dir, const char *name, void *node, int deleted)
+{
+    struct vfs_name *place;
+    struct vfs_ref parent;
+    int rc = 0, more = 1;
+
+    parent.node = dir ? dir : mount_base(mnt)->root;
+    while (more && (parent.mnt = fd_dir_unplaced(mnt, node)) != NULL) {
+        rc = deleted ? vfs_name_capture_deleted(&parent, name, &place)
+                     : vfs_name_capture(&parent, name, &place);
+        more = place != NULL; /* refused, or a type whose names have no record */
+        if (place) {
+            fd_dir_place(parent.mnt, node, place);
+        }
+        vfs_name_put(place);
+        vfs_desc_drop(parent.mnt);
+    }
+    return rc;
+}
+
+/**
+ * Put in `*node` the directory that is the entry `name` of `dir`, held, when a
  * description may be open on it (`fd_dir_opens`), for `dir_unnamed` once the
- * entry is gone; else NULL. 0, or -ENOMEM, with which the caller fails before
- * it has changed anything. */
+ * entry is gone; else NULL. The descriptions have the record of the entry from
+ * here on (`dir_named`), and the removal marks it deleted, so that the watches
+ * of `dir` hear of what is done through them until the last close, as Linux's
+ * dentry keeps its parent and its name. 0, or -ENOMEM, with which the caller
+ * fails before it has changed anything: once the entry is gone nothing may
+ * wait for memory, under locks that reclaim may need.
+ */
 static int dir_opened(struct vfs_mount *mnt, void *dir, const char *name, void **node)
 {
     void *found;
@@ -6720,47 +6747,29 @@ static int dir_opened(struct vfs_mount *mnt, void *dir, const char *name, void *
     if (rc != 0) {
         return rc == -ENOMEM ? rc : 0;
     }
-    if (fd_dir_opens(found)) {
-        *node = found;
-    } else {
+    if (!fd_dir_opens(found)) {
         node_put(mnt, found);
+        return 0;
     }
+    rc = dir_named(mnt, dir, name, found, 0);
+    if (rc != 0) {
+        node_put(mnt, found);
+        return rc;
+    }
+    *node = found;
     return 0;
 }
 
-/**
- * Give the descriptions open on the directory `node`, whose entry `name` of
- * `dir` was removed with `gone` set, the record of that entry where they have
- * none, since no open made one before a watch was on the file system, so that
- * the watches of `dir` hear of what is done through them until the last close,
- * as Linux's dentry keeps its parent and its name. The record is one for each
- * mount they are open by. `node` is what `dir_opened` gave, and is let go of.
- * The entry is gone, so a record that is refused memory waits for reclaim here
- * (`refusal_wait`), and only when that was in vain is nothing told. May sleep.
- */
+/** Let go of `node`, what `dir_opened` gave. With `gone`, its entry `name` of
+ * `dir` was removed, and a description that was opened on it since `dir_opened`
+ * looked gets its record here, unless that finds no memory. May sleep. */
 static void dir_unnamed(struct vfs_mount *mnt, void *dir, const char *name, void *node, int gone)
 {
-    struct vfs_name *place;
-    struct vfs_ref parent;
-    uint64_t since = 0;
-    int rc = 0;
-
     if (!node) {
         return;
     }
-    parent.node = dir ? dir : mount_base(mnt)->root;
-    while (gone && rc == 0 && (parent.mnt = fd_dir_unplaced(mnt, node)) != NULL) {
-        do {
-            refusals_forget();
-            rc = vfs_name_capture_deleted(&parent, name, &place);
-        } while (rc == -ENOMEM && refusal_wait(&since));
-        if (rc == 0 && place) {
-            fd_dir_place(parent.mnt, node, place);
-        } else {
-            rc = -ENOMEM;
-        }
-        vfs_name_put(place);
-        vfs_desc_drop(parent.mnt);
+    if (gone) {
+        (void)dir_named(mnt, dir, name, node, 1);
     }
     node_put(mnt, node);
 }
