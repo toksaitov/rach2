@@ -2923,6 +2923,31 @@ static void overlap_fin_rows(void)
 }
 
 /**
+ * Check a SYN to a listener with no memory for the connection: it has no
+ * answer and leaves nothing behind, and the same SYN sent again, with memory,
+ * is answered.
+ */
+static void short_syn_rows(void)
+{
+    struct socket lsock;
+
+    reset_all();
+    sock_clear(&lsock);
+    CHECK("a listener for a SYN with no memory", tcp_listen(&lsock, 91) == 0);
+    n_segs = 0;
+    kheap_host_pages_left = 1;
+    rx(5556, 91, 7000, 0, F_SYN, 65535, (const char *)0, 0);
+    CHECK("a SYN with memory for one of its two rings has no answer",
+          n_segs == 0 && tcp_mem_pages() == 0 &&
+              !tcp_find_conn(net_addr4(net_ip_addr), 91, net_addr4(PEER), 5556));
+    kheap_host_pages_left = -1;
+    rx(5556, 91, 7000, 0, F_SYN, 65535, (const char *)0, 0);
+    CHECK("and one with a SYN and ACK when it comes again",
+          n_segs == 1 && last_flags() == (F_SYN | F_ACK));
+    reset_all();
+}
+
+/**
  * Check what an open sizes a send buffer by, the segments the peer's SYN lets
  * it send, and a send that is refused memory: it queues what the block it has
  * takes, then nothing, and its buffer is made smaller, so that there is no room
@@ -2984,7 +3009,7 @@ static void short_memory_rows(void)
  * Run the rows of what a connection refuses and what it takes from a
  * segment it lets on: refused_ack_rows, keepalive_refused_rows,
  * resent_rows, sent_history_rows, sent_refused_rows, old_ack_bound_rows,
- * overlap_fin_rows and short_memory_rows.
+ * overlap_fin_rows, short_syn_rows and short_memory_rows.
  */
 static void judged_segment_rows(void)
 {
@@ -2995,6 +3020,7 @@ static void judged_segment_rows(void)
     sent_refused_rows();
     old_ack_bound_rows();
     overlap_fin_rows();
+    short_syn_rows();
     short_memory_rows();
 }
 
