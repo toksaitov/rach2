@@ -86,29 +86,41 @@ void vfs_node_unlock(const struct vfs_ref *ref)
     }
 }
 
-/** The sleeping lock `vfs_node_lock` takes for `ref`: the node's own, which
- * the type gives (`node_lock`), or the mount's namespace lock; NULL for a
- * type that locks its files but does not give the lock. */
+/** The sleeping lock of the node `ref` itself, which its type gives
+ * (`node_lock`), or NULL for a type that has none for each file or does not
+ * give it. */
 static struct sleep_lock *node_sleep_lock(const struct vfs_ref *ref)
 {
     struct vfs_mount *base = base_of(ref->mnt);
 
-    if (!base->type->file_locked) {
-        return &base->ns;
-    }
-    return base->type->ops->node_lock ? base->type->ops->node_lock(base, ref_node(ref)) : NULL;
+    return base->type->file_locked && base->type->ops->node_lock
+               ? base->type->ops->node_lock(base, ref_node(ref))
+               : NULL;
 }
 
-int vfs_node_trylock(const struct vfs_ref *ref)
+void vfs_node_share(const struct vfs_ref *ref)
 {
     struct sleep_lock *l = node_sleep_lock(ref);
 
-    return l && sleep_lock_try(l);
+    if (l) {
+        sleep_lock_share(l);
+    } else {
+        vfs_node_lock(ref);
+    }
 }
 
-void vfs_node_untry(const struct vfs_ref *ref)
+void vfs_node_unshare(const struct vfs_ref *ref)
 {
-    sleep_lock_give(node_sleep_lock(ref));
+    struct sleep_lock *l = node_sleep_lock(ref);
+
+    if (!l) {
+        vfs_node_unlock(ref);
+        return;
+    }
+    sleep_lock_unshare(l);
+    if (current_proc && current_proc->file_locks == 0) {
+        dcache_drain();
+    }
 }
 
 void vfs_write_lock(const struct vfs_ref *ref)

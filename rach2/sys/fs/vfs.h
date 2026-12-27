@@ -556,9 +556,8 @@ struct vfs_ops {
      * refuses. */
     int (*bmap)(struct vfs_mount *mnt, void *node, uint32_t index, uint64_t *block, uint32_t *size);
     /* The sleeping lock `lock_node` takes for the held node `node`, for a
-     * caller that may only try it and must not reach the work the type's
-     * `unlock_node` does at a call's end (`vfs_node_trylock`). NULL for a
-     * type that does not set `file_locked`. */
+     * caller that shares it (`vfs_node_share`). NULL for a type that does not
+     * set `file_locked`, and for one whose lock is not to be shared. */
     struct sleep_lock *(*node_lock)(struct vfs_mount *mnt, void *node);
     /* Look `name`, neither `.` nor `..`, up in the directory `dir` for a walk
      * (`struct walk` in vfs.c), in its RCU read section and without the mount's
@@ -1923,18 +1922,18 @@ int vfs_node_lock_killable(const struct vfs_ref *ref);
 /** Give back one take of the lock `vfs_node_lock` took for `ref`. */
 void vfs_node_unlock(const struct vfs_ref *ref);
 
-/**
- * Take the lock `vfs_node_lock` takes for `ref` only when it is free, as
- * `sleep_lock_try` does: 1 with it held, or 0 when anyone holds it, the
- * caller among them. For reclaim, which may run under any lock and must
- * neither wait nor take again a lock whose holder is changing what it
- * guards. The hold ends with `vfs_node_untry`, which does none of the work
- * `vfs_node_unlock` does at the end of a call, such as reaping the nodes
- * the call let go. Any context but an interrupt.
+/** Take the lock of the regular file `ref` together with the others that share
+ * it, for a caller that changes nothing it covers, as a fault that brings a
+ * page of the file into memory: a write, a truncation and any other change of
+ * the file, which take the lock alone (`vfs_node_lock`), come before the share
+ * or after it, as Linux's come under the mapping's `invalidate_lock`. A type
+ * that gives no lock of each file (`vfs_ops.node_lock`) has it taken alone. The
+ * caller holds no lock of a file and none of a mount's namespace, and takes the
+ * lock in no other way before `vfs_node_unshare`. Sleeps.
  */
-int vfs_node_trylock(const struct vfs_ref *ref);
-/** Give back the hold `vfs_node_trylock` took for `ref`. */
-void vfs_node_untry(const struct vfs_ref *ref);
+void vfs_node_share(const struct vfs_ref *ref);
+/** Give back the share `vfs_node_share` took of `ref`'s lock. */
+void vfs_node_unshare(const struct vfs_ref *ref);
 
 /**
  * Take the write lock of the regular file `ref` (`vfs_ops.lock_write`) on a

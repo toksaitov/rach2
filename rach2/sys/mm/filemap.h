@@ -144,10 +144,11 @@ int filemap_disk_pages(const struct vm_file *f);
  * Reclaim the frame at `phys` when it holds a page of an ext2 file's pages in
  * memory, which its private and shared mappings map, for the scan of the
  * inactive file list (lru.c), as Linux's shrink_folio_list frees a clean
- * page cache folio: under the file's lock, taken only when free, every
- * entry that maps the page is taken (`paging_take_disk`), the page leaves
- * the file's pages, and its eviction is remembered (`lru_remember`), so
- * that the next access reads it again and counts as a refault. A page a
+ * page cache folio: every entry that maps the page is taken
+ * (`paging_take_disk`), the page leaves the file's pages, and its eviction is
+ * remembered (`lru_remember`), so that the next access reads it again and
+ * counts as a refault. No lock of the file is taken, which others may hold for
+ * long, the caller among them. A page a
  * shared mapping has stored into stays, and the flusher is asked to write
  * it, as Linux's reclaim leaves dirty file pages to the flusher; once
  * written it is clean for a later scan. A page that anything but the file's
@@ -203,31 +204,18 @@ struct filemap_hand {
  * `filemap_scan` for the memory group the calling thread reclaims for
  * (`mem_reclaim_in`), whose pages alone it takes, from the group's own place
  * `hand`, which it moves: the machine's walk takes other pages, and its rounds,
- * by which a turn of kswapd ends, must not count a walk that left them. It
- * waits for the lock of a file that is held, two ticks in all. With interrupts
- * on, in a process that holds no lock.
+ * by which a turn of kswapd ends, must not count a walk that left them. With
+ * interrupts on, in a process that holds no lock.
  */
 uint32_t filemap_scan_group(struct filemap_hand *hand, uint32_t want, uint32_t scan,
                             uint32_t *scanned, int *ended);
-
-/**
- * Rest for two ticks at the end of a write(2) of the file `ino` of `mnt`, with
- * every lock of the write let go, when reclaim has found the file's lock held:
- * reclaim never waits for that lock, and a program that writes a file with one
- * large call after another lets it go for an instant between two, so that the
- * file's pages in memory could not be given back while it wrote. Linux's
- * reclaim takes a folio's own lock alone. Nothing for a file that no program
- * maps, for one whose last rest ended less than two ticks before, or for a
- * caller that holds a file's lock. Sleeps.
- */
-void filemap_write_rest(const struct vfs_mount *mnt, uint64_t ino);
 
 /** Whether the file `ino` of `mnt` has resident pages for any private or
  * shared mapping, a page that a fault of one reads now, or dirty pages its
  * last mapping left, which descriptor writes must update and fsync writes
  * (`filemap_sync_file`). Asked under the file's lock (`vfs_node_lock`), a no
  * stays true until it is let go, since a page joins a file's pages only at a
- * fault, which takes that lock. */
+ * fault, which shares that lock. */
 int filemap_disk_mapped(const struct vfs_mount *mnt, uint64_t ino);
 
 /** Whether the pages in memory of the disk file `ino` of `mnt` may hold
@@ -301,8 +289,8 @@ void filemap_pin_dirty(struct vm_file *f, uint32_t pgoff);
  * reference on the page is held across the copy, which may sleep; the page is
  * mapped (`kmap_cpu`) only to copy each piece of at most 512 bytes into a
  * buffer on the stack, so no mapping is held across the user copy, whose fault
- * may wait for a file's lock. The page is looked for under the file's lock,
- * which this takes and lets go before the copy.
+ * may wait for a file's lock. No lock of the file is taken: the bytes are those
+ * of the page as it was found, though a truncation frees it meanwhile.
  */
 int32_t filemap_read_resident(const struct open_file *ofd, uint64_t off, char *dst, uint32_t count);
 
@@ -314,7 +302,7 @@ int32_t filemap_read_resident(const struct open_file *ofd, uint64_t off, char *d
  * of a file with no record hold past it, such as one of the RAM root, are
  * taken out of them too, private copies among them. The caller holds the
  * file's lock, or the mount's namespace lock on a type whose changes take
- * that (`file_locks_changes`), under which a fault looks for a page, so that
+ * that (`file_locks_changes`), under which a fault brings a page in, so that
  * none brings one in again. On another type, such as FUSE, it holds neither:
  * the size is set already, past which no later fault finds a page, and a
  * fault under way begins again, since the count of zaps moved. */

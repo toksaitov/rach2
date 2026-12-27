@@ -257,9 +257,13 @@ uintptr_t shmem_map_page(struct shmem *sh, uint32_t pgoff);
 int shmem_get_page(struct shmem *sh, uint32_t pgoff, int sized, uintptr_t *phys);
 
 /** The frame of page `pgoff` if the memory has one, else 0, a page in swap
- * among the 0s; nothing is allocated and no reference is taken, so a lock of
- * the caller's keeps the page there. */
+ * among the 0s; nothing is allocated and no reference is taken, so the answer
+ * is that of a moment unless something of the caller's keeps the page there. */
 uintptr_t shmem_resident(struct shmem *sh, uint32_t pgoff);
+
+/** Which of the `count` pages, at most 32, from `first` on have a frame, a bit
+ * each, as `shmem_resident` finds one, all of one moment. */
+uint32_t shmem_resident_run(struct shmem *sh, uint32_t first, uint32_t count);
 
 /** Whether page `pgoff` of the memory is in memory, for mincore(2): in a frame
  * of its own, unless it is only set aside (`shmem_allocate`), as Linux's
@@ -292,25 +296,30 @@ uint32_t shmem_lend_run(struct shmem *sh, uint32_t first, uint32_t count, int si
 
 /** `shmem_adopt` of each frame `phys[i]` that bit i of `which` names, as page
  * `first + i`, each with two references of the caller's, the table's and
- * the mapping's; `phys[i]` becomes what `shmem_adopt` returns. Nothing else
- * may change the memory's pages meanwhile. Returns the pages it has, a bit
- * each. */
+ * the mapping's; `phys[i]` becomes what `shmem_adopt` returns. Others may add
+ * pages and take them meanwhile, since each page is looked at and added in one
+ * hold of the lock. Returns the pages it has, a bit each. */
 uint32_t shmem_adopt_run(struct shmem *sh, uint32_t first, uint32_t which, uintptr_t *phys);
 
-/**
- * Take page `pgoff` out of the table when it holds the frame `phys`, the
- * table's reference passing to the caller, as reclaim evicts a file's clean
- * page: 1, or 0 with nothing changed. The caller holds the file's lock, as a
- * truncation does, so that no fault maps the page meanwhile.
+/** Take page `pgoff` out of the table when it holds the frame `phys` and
+ * `may(arg, pgoff, phys)` says so, asked in the hold of the table's lock that
+ * takes the page, in which nobody can find it there: 1, the table's reference
+ * passing to the caller, or 0 with nothing changed. This is how reclaim evicts
+ * a file's clean page, as Linux's __remove_mapping freezes a folio's references
+ * and looks whether it is dirty under the lock of the mapping's xarray
+ * (mm/vmscan.c). `may` takes no lock but one that comes after the table's, and
+ * does not sleep.
  */
-int shmem_take(struct shmem *sh, uint32_t pgoff, uintptr_t phys);
+int shmem_take(struct shmem *sh, uint32_t pgoff, uintptr_t phys,
+               int (*may)(void *arg, uint32_t pgoff, uintptr_t phys), void *arg);
 
 /**
  * Find the first page from `*pgoff` on that has a frame, for a walk of the
- * table of a disk file, whose lock the caller holds: the frame, with the page
- * in `*pgoff`, or 0 at the table's end or once `*looks` entries were looked at.
- * Each entry, or gap between two leaves, takes one off `*looks`, and `*pgoff`
- * is where the walk goes on.
+ * table of a disk file: the frame, with the page in `*pgoff`, or 0 at the
+ * table's end or once `*looks` entries were looked at. No reference is taken,
+ * so the frame may be another page's by the time the caller looks at it. Each
+ * entry, or gap between two leaves, takes one off `*looks`, and `*pgoff` is
+ * where the walk goes on.
  */
 uintptr_t shmem_next(struct shmem *sh, uint32_t *pgoff, uint32_t *looks);
 

@@ -2131,6 +2131,50 @@ static int page_made(struct shmem *sh, uint32_t i)
     return phys != 0;
 }
 
+/* The spinlocks held (spinlock_host.c). */
+extern int host_spin_held;
+
+/* What `take_may` answers, and how often it was asked. */
+static int may_says = 1, may_asked;
+
+/** The condition of a take, asked with the table's lock held. */
+static int take_may(void *arg, uint32_t pgoff, uintptr_t phys)
+{
+    (void)pgoff;
+    (void)phys;
+    may_asked++;
+    CHECK(host_spin_held == 1 && (!arg || ((struct shmem *)arg)->lock.locked));
+    return may_says;
+}
+
+/** A page leaves its table only when it is the frame named and the condition
+ * says so, which is asked of such a page alone; and a look at a run of pages
+ * finds those with a frame on either side of a leaf's end. */
+static void table_take(void)
+{
+    const uint32_t first = SHMEM_LEAF - 2u;
+    struct shmem sh;
+    uintptr_t phys;
+
+    k_memset(&sh, 0, sizeof(sh));
+    shmem_init(&sh);
+    CHECK(shmem_resident_run(&sh, first, 32) == 0);
+    CHECK(page_made(&sh, first) && page_made(&sh, SHMEM_LEAF) && page_made(&sh, first + 31u));
+    CHECK(shmem_resident_run(&sh, first, 32) == (1u | 1u << 2 | 1u << 31));
+    CHECK(shmem_resident_run(&sh, first + 1u, 1) == 0 && shmem_resident_run(&sh, first, 1) == 1u);
+    phys = shmem_resident(&sh, first);
+    may_asked = may_says = 0;
+    CHECK(!shmem_take(&sh, first, phys, take_may, &sh) && may_asked == 1);
+    CHECK(shmem_resident(&sh, first) == phys && host_spin_held == 0);
+    may_says = 1;
+    CHECK(!shmem_take(&sh, first, phys + PAGE_SIZE, take_may, &sh) && may_asked == 1);
+    CHECK(!shmem_take(&sh, first + 1u, phys, take_may, &sh) && may_asked == 1);
+    CHECK(shmem_take(&sh, first, phys, take_may, &sh) && may_asked == 2);
+    CHECK(shmem_resident(&sh, first) == 0 && host_spin_held == 0);
+    free_frame(phys);
+    shmem_free(&sh);
+}
+
 /**
  * The nodes of a table. Pages far apart, one at the first page past the reach
  * of each number of levels and one at the last a file may have, are each found
@@ -2179,7 +2223,7 @@ static void table_nodes(void)
     CHECK(shmem_resident(&sh, far[4]) == 0 && heap_blocks < had);
     had = heap_blocks;
     phys = shmem_resident(&sh, far[3]);
-    CHECK(shmem_take(&sh, far[3], phys) == 1 && heap_blocks < had);
+    CHECK(shmem_take(&sh, far[3], phys, take_may, NULL) == 1 && heap_blocks < had);
     free_frame(phys);
     had = heap_blocks;
     CHECK(shmem_truncate(&sh, (uint64_t)far[2] * PAGE_SIZE) == 0 && heap_blocks < had);
@@ -2372,8 +2416,8 @@ static void disk_count(void)
     more = alloc_user_frame();
     CHECK(shmem_adopt(&file, 9, more) == more && disk_frames() == 5);
     CHECK(shmem_adopt(&other, 0, apart) == apart && disk_frames() == 5);
-    CHECK(shmem_take(&file, 1, phys[1]) && disk_frames() == 4);
-    CHECK(!shmem_take(&file, 1, phys[1]) && disk_frames() == 4);
+    CHECK(shmem_take(&file, 1, phys[1], take_may, NULL) && disk_frames() == 4);
+    CHECK(!shmem_take(&file, 1, phys[1], take_may, NULL) && disk_frames() == 4);
     shmem_size_set(&file, 10 * PAGE_SIZE);
     CHECK(shmem_punch(&file, 2 * PAGE_SIZE, PAGE_SIZE) == 0 && disk_frames() == 3);
     CHECK(shmem_truncate(&file, PAGE_SIZE) == 0 && disk_frames() == 1);
@@ -2401,6 +2445,7 @@ int main(void)
 
     adopted_run();
     next_frame();
+    table_take();
     table_nodes();
     nodes_refused();
     memory_refused();
