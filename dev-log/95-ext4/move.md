@@ -52,7 +52,7 @@ OLD is the first copy of the old volume and COPY the second; ROOT and NEW are th
 * **Stops it:** a volume or a root image that is not clean, a disk, a partition or a UUID that is not `target`'s, a system other than recovery, a second reading that differs, a full disk. A lost network does not: the piece is tried again, and after four minutes the program says so.
 * **Way back:** as step 1. When `out` refused the volume or the image, the restart and the checks of (f) mend it.
 * **Time:** `out` 1,889 s, of them 272 for the second reading, `seal` 40 s, `copy` 113 s (R). L: 28 minutes for the first reading; 5 to 9 for the second, which goes by the machine's own disk and took 9 on 25 December; 8 for `seal`, which reads the file at its whole length; 8 for `copy`.
-* **Size:** the first copy is as long as the partition, 137 GiB. The second has the blocks in use, compressed, and is refused unless the Mac's own disk has 113 GiB free.
+* **Size:** the first copy is as long as the partition, 137 GiB. The second has the blocks in use, compressed, and is refused unless the Mac's own disk has 113 GiB free, or with `copy -s BYTES` room for the length measured before.
 
 ### 3. The list
 

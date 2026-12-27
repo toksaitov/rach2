@@ -21,7 +21,10 @@ this file has the order of the commands.
                           refused unless the volume and the root image in it
                           are clean
   seal old|new IMAGE      read IMAGE whole and note what it is
-  copy IMAGE COPY         old's used blocks, compressed, into COPY, compared
+  copy [-s BYTES] IMAGE COPY
+                          old's used blocks, compressed, into COPY, compared; the
+                          disk needs room for BYTES, the length measured before,
+                          and without -s for the blocks as they are
   uncopy COPY IMAGE       the volume again from COPY alone; free blocks are zeros,
                           so its way into the partition is `back -u`
   sum                     whether the partition still has the sum of `out`
@@ -67,6 +70,8 @@ def arguments():
     sub.add_argument("image")
     for name, first, second in (("copy", "image", "copy"), ("uncopy", "copy", "image")):
         sub = commands.add_parser(name, add_help=False)
+        if name == "copy":
+            sub.add_argument("-s", dest="size", type=int)
         sub.add_argument(first)
         sub.add_argument(second)
     return parser.parse_args()
@@ -116,7 +121,7 @@ def run(args):
         seal = steps.seal_image(args.image, notes(f"{args.which}.seal"), progress)
         return f"sealed: {seal.sum}"
     if args.command == "copy":
-        length = steps.copy_old(args.image, args.copy, notes, progress)
+        length = steps.copy_old(args.image, args.copy, notes, progress, args.size)
         return f"the copy is whole: {length} bytes"
     if args.command == "uncopy":
         pack.open_copy(args.copy, args.image, progress)

@@ -527,16 +527,19 @@ def seal_image(image, path, progress):
     return seal
 
 
-def copy_old(image, copy, notes, progress):
+def copy_old(image, copy, notes, progress, size=None):
     """The second copy of step 2's volume, or the rest of it, and then the mark
     that it has been compared: the sum of the seal it was compared with, and
-    where the two files are."""
+    where the two files are. The disk must have room for size bytes, or for the
+    blocks in use when the copy's length was not measured before."""
     seal, mark = Seal.load(notes("old.seal"), image), notes("copy.mark")
     with contextlib.suppress(FileNotFoundError):
         os.unlink(mark)
         flush_dir(mark)
     there = os.path.getsize(copy) if os.path.exists(copy) else 0
-    need_room(copy, max(seal.head["used"] * 4096 - there, 0), "the second copy")
+    if size is None:
+        size = seal.head["used"] * 4096
+    need_room(copy, max(size - there, 0), "the second copy")
     length = pack.make_copy(image, seal, copy, progress)
     paths = {"image": os.path.abspath(image), "copy": os.path.abspath(copy)}
     replace(mark, (json.dumps({"seal": seal.sum, **paths}) + "\n").encode())
