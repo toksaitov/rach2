@@ -584,12 +584,13 @@ struct block_request {
     uint32_t deadline;   /* tick at which the next period ends */
     uint32_t taken_tick; /* the deadlines' clock when it was taken */
     uint32_t overdue;    /* periods passed unanswered */
-    int unsent;          /* its device's `sender` has yet to send it */
+    int unsent;          /* its device's `sender` has yet to send it, or to
+                          * send it again */
     uint32_t periods;    /* as many, but counted on after a reset of its device
                           * and once it is given up on */
     int late;            /* a period passed, and the device is yet to be told */
-    int again;           /* the driver took its command back from a silent device
-                          * and sends it a second and last time */
+    int again;           /* times the driver took its command back from a silent
+                          * device to send it once more */
     int renewed;         /* its periods began again after a reset of its device */
     int held_by_caller;  /* until the caller has read the answer or given up */
     int held_by_device;  /* until the device has answered */
@@ -850,6 +851,15 @@ int block_device_holds(block_device_t *device);
  * command, so that every one has all the periods.
  */
 void block_request_sent(struct block_request *request);
+
+/**
+ * The driver of a device with a `sender` has `request` back from the device,
+ * which holds its command no more, and is to send it again
+ * (`block_request_sent`). Its periods begin again, and as before its first
+ * command none passes while another of the sender's is out. From any context,
+ * with locks of the driver's held or none.
+ */
+void block_request_returned(struct block_request *request);
 
 /** Advance the request deadlines; the timer calls it once per tick. */
 void block_request_tick(void);

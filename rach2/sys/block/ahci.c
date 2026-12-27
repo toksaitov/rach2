@@ -180,43 +180,54 @@
    10.1.2). */
 #define AHCI_ENGINE_TICKS TICK_HZ
 
-/* The ticks a device that is back has at least to say which disk it is before
-   its link is reset again, five seconds, as Linux's first try has
-   (`ata_eh_identify_timeouts`, drivers/ata/libata-eh.c:89): a disk may post its
-   signature before it can read what it answers with. */
+/* The ticks a device has to answer a question about a failed command, five
+   seconds. */
 #define AHCI_ASK_TICKS (5u * TICK_HZ)
+
+/* The ticks a device that is back after a reset has to say which disk it is,
+   from the first question on, before its link is reset again: a disk may post
+   its signature before it can read what it answers with. The port is given up
+   after the last. They are Linux's `ata_eh_identify_timeouts`
+   (drivers/ata/libata-eh.c:89), 5, 10 and 30 s, with five more for the last,
+   which Linux's resets take between them. */
+#define AHCI_NAME_TRIES 3u
+static const uint32_t ahci_name_ticks[AHCI_NAME_TRIES] = {5u * TICK_HZ, 10u * TICK_HZ,
+                                                          35u * TICK_HZ};
 
 /* The ticks a device has to come back after each reset of its link in a row
    (`ahci_away_long`): those of Linux's `ata_eh_reset_timeouts`
    (drivers/ata/libata-eh.c:81), of which the first two are enough for most
    disks to spin up, the third is for one that needs more than 30 seconds of
-   rest, and the fourth is a last chance. The minute they take is less than the
-   periods of a request that waits. */
+   rest, and the fourth is a last chance. With `ahci_name_ticks` for a device
+   that comes back late each time they take 110 s at most, less than the periods
+   of a request that waits. */
 #define AHCI_AWAY_TRIES 4u
 static const uint32_t ahci_away_ticks[AHCI_AWAY_TRIES] = {10u * TICK_HZ, 10u * TICK_HZ,
                                                           35u * TICK_HZ, 5u * TICK_HZ};
 
-/* The ticks after which a command on the interrupt-driven path is taken for one
-   that the device will not answer, when a period of its request ends
-   (`ahci_late`): a second less than three of the four periods the request pool
-   waits, which begin again with each command sent for the request
-   (`ahci_issue`), so that the pool never gives a request up before the driver
-   has tried it again, however long it waited behind others. A disk that needs a
-   minute for a command is so waited for as if there were no reset, and a
-   command that was lost runs again. Linux takes a command back after 30 s, a
-   flush after 60, and sends it five times more (`SD_TIMEOUT` and
-   `SD_MAX_RETRIES`, drivers/scsi/sd.h). AHCI_LATE_PERIODS of its request must
-   have ended meanwhile too, since the clock of a guest that stood moves on by
-   minutes in which the disk could not answer, and the pool takes them for one
-   period. */
-#define AHCI_LATE_TICKS   (89u * TICK_HZ)
-#define AHCI_LATE_PERIODS 3u
+/* How long a command on the interrupt-driven path has for its answer, in
+   periods of 30 s of its request (`ahci_patience`): one, and a flush two, as on
+   Linux (`SD_TIMEOUT` and `SD_FLUSH_TIMEOUT_MULTIPLIER`, drivers/scsi/sd.h), so
+   that a dead disk is found out as soon. The command then runs again after a
+   reset, with a period more each time, up to three of the four that the request
+   pool waits and that begin again with each command sent (`ahci_issue`): a disk
+   that needs a minute and a half for a command is slow and has it. AHCI_SENDS
+   sendings take 180 s, those of Linux's six tries of 30 s, and a flush's 240.
+   A period is taken for over a second early (`ahci_out_long`), since the pool
+   and the port count from two moments. As many periods of the request must have
+   ended too, and one more after a period in which the clock moved on by more
+   than a period, as a guest's does that stood for minutes in which the disk
+   could not answer: the pool takes them for one. */
+#define AHCI_PERIOD_TICKS (30u * TICK_HZ)
+#define AHCI_LATE_MOST    3u
+#define AHCI_SENDS        3
 
 /* The resets a port gets for a device that comes back from each and answers no
-   command between them; at the next one the port is given up. The fourth
+   command between them; at the next one the port is given up. Two requests that
+   are sent AHCI_SENDS times each take it there, in six minutes. The fourth
    failure in a row lowers the port's setting (`ahci_too_many`), at which it has
    as many again, so it is given up only once nothing is left to lower. */
-#define AHCI_RESETS 3
+#define AHCI_RESETS 5
 
 /* The steps of a polled command's wait from one read of the port's
    interrupt status to the next, for a fatal error that leaves the slot's
@@ -454,10 +465,12 @@ struct ahci_disk {
     /* The resets made since the device last ended a command, for a command it
      * did not answer (`ahci_start_over`) or that met a COMINIT
      * (`ahci_restarted`), or an engine that a question it refused left running,
-     * all of them at the port's present setting; and how often the link was
-     * reset again for a device that did not come back. */
+     * all of them at the port's present setting; how often the link was reset
+     * again for a device that did not come back; and how often one that did had
+     * not said in time which disk it is (`ahci_away_long`). */
     int resets;
     uint32_t away;
+    uint32_t unnamed;
     /* The tries that the request `tried`, a generation, has had again after an
      * error, and those of the polled command that has the port. The request
      * runs at the head of the queue until it ends, so one count is enough. */
@@ -2373,23 +2386,25 @@ static void ahci_refused(struct ahci_disk *d, uint32_t pace)
 
 /**
  * Look whether the device of `d`'s port, whose link was reset, has had its time
- * since then: `ahci_away_ticks` to come back, and `AHCI_ASK_TICKS` from the
- * first question on to say which disk it is. The link is then reset again, or
- * the port given up after the last of `AHCI_AWAY_TRIES` resets. Every look at
- * such a port ends here, those of a polled caller too, so that a device is
- * reset again with no timer and no request's period to do it. The link is given
- * a lower speed first where Linux's error handler does so (`ata_eh_reset`,
- * `ata_eh_handle_dev_fail`): when it did not come up, when the device was there
- * and answered no question after two resets, and before the last. Returns 0
- * while the device has time left, and else 1.
+ * since then: `ahci_away_ticks` to come back, or once it is back
+ * `ahci_name_ticks` from the first question on to say which disk it is. The
+ * link is then reset again, or the port given up after the last of
+ * `AHCI_AWAY_TRIES` resets or of `AHCI_NAME_TRIES` without an answer. Every
+ * look at such a port ends here, those of a polled caller too, so that a device
+ * is reset again with no timer and no request's period to do it. The link is
+ * given a lower speed first where Linux's error handler does so
+ * (`ata_eh_reset`, `ata_eh_handle_dev_fail`): when it did not come up, when the
+ * device was there and answered no question after two resets, and before the
+ * last. Returns 0 while the device has time left, and else 1.
  */
 static int ahci_away_long(struct ahci_disk *d)
 {
-    if (ahci_age(d, &d->reset_at) < ahci_away_ticks[d->away] ||
-        (d->questioned && ahci_age(d, &d->asked_at) < AHCI_ASK_TICKS)) {
+    if (d->questioned ? ahci_age(d, &d->asked_at) < ahci_name_ticks[d->unnamed]
+                      : ahci_age(d, &d->reset_at) < ahci_away_ticks[d->away]) {
         return 0;
     }
-    if (d->away + 1u == AHCI_AWAY_TRIES) {
+    d->unnamed += d->questioned != 0;
+    if (d->unnamed == AHCI_NAME_TRIES || d->away + 1u == AHCI_AWAY_TRIES) {
         ahci_port_end(d, "the device did not come back");
         return 1;
     }
@@ -2456,7 +2471,7 @@ static int ahci_asked_look(struct ahci_disk *d)
         return 1;
     }
     d->relinked = 0;
-    d->away = 0;
+    d->away = d->unnamed = 0;
     d->speed = ahci_link_speed(d->port);
     klog(KLOG_INFO, "ahci", "port %d: the device is back after %d ms", d->port,
          (int)(ahci_age(d, &d->reset_at) * (1000u / TICK_HZ)));
@@ -3068,10 +3083,11 @@ static void ahci_finish_queued(struct ahci_disk *d, uint32_t sact)
 
 /** Put `r`, whose command the device no longer holds, back at the head of `d`'s
  * queue, to run again alone. Its periods begin again, since it may wait for the
- * device to come back from a reset first. Under the port's lock. */
+ * device to come back from a reset first, and none passes while one ahead of it
+ * is out. Under the port's lock. */
 static void ahci_put_back(struct ahci_disk *d, struct block_request *r)
 {
-    block_request_sent(r);
+    block_request_returned(r);
     r->queued = d->queue_head;
     d->queue_head = r;
     if (!d->queue_tail) {
@@ -3102,16 +3118,16 @@ static int ahci_put_back_tags(struct ahci_disk *d, uint32_t tags)
 /**
  * Take the request `r`, of generation `generation`, back from `d`'s device,
  * which holds its command no more: it runs again at the head of the queue, or
- * ends with `EIO` when it had run twice and the port's setting is what it was.
- * Returns 1 when it runs again. Under the port's lock.
+ * ends with `EIO` when it was sent AHCI_SENDS times and the port's setting is
+ * what it was. Returns 1 when it runs again. Under the port's lock.
  */
 static int ahci_take_back(struct ahci_disk *d, struct block_request *r, uint32_t generation)
 {
-    if (r->again && !d->lowered) {
+    if (r->again >= AHCI_SENDS - 1 && !d->lowered) {
         block_request_complete(r, generation, -EIO);
         return 0;
     }
-    r->again = 1;
+    r->again++;
     ahci_put_back(d, r);
     return 1;
 }
@@ -3453,10 +3469,10 @@ static void ahci_drain_queued(struct ahci_disk *d)
  * alone, a write's flush half too. A command that does not leave the slot
  * within five seconds is taken back, once, to run again after the caller's
  * (`ahci_start_over`). One that runs again already is left to the device, since
- * to take it back would fail it: its request's periods bound it (`ahci_late`).
- * The interrupt that would have completed a finished command finds nothing
- * active. Each drain that finds a command in flight is counted for
- * `disk-drains` (`block_count_drain`). Returns 0 with nothing in flight,
+ * each time it is taken back is one of its tries: its request's periods bound
+ * it (`ahci_late`). The interrupt that would have completed a finished command
+ * finds nothing active. Each drain that finds a command in flight is counted
+ * for `disk-drains` (`block_count_drain`). Returns 0 with nothing in flight,
  * `AHCI_BUSY_OUT` with that command still out, or `AHCI_BUSY_RECOVER`, after
  * one look, with the port recovering and its requests not let go yet.
  */
@@ -3653,8 +3669,17 @@ static void ahci_handler(isr_params_t *params)
     }
 }
 
-/** Whether a command of `d`'s on the interrupt-driven path has been out for
- * `AHCI_LATE_TICKS` and `AHCI_LATE_PERIODS`. Under the port's lock. */
+/** The periods that the command of `r` which is out on `d` has for its answer,
+ * more each time it runs again (AHCI_LATE_MOST). */
+static uint32_t ahci_patience(const struct ahci_disk *d, const struct block_request *r)
+{
+    uint32_t n = (r == d->active && d->flushing ? 2u : 1u) + (uint32_t)r->again;
+
+    return n < AHCI_LATE_MOST ? n : AHCI_LATE_MOST;
+}
+
+/** Whether a command of `d`'s on the interrupt-driven path has been out for its
+ * time (`ahci_patience`). Under the port's lock. */
 static int ahci_out_long(const struct ahci_disk *d)
 {
     uint32_t out = d->active ? 1u << AHCI_SLOT : d->sactive, t;
@@ -3662,9 +3687,18 @@ static int ahci_out_long(const struct ahci_disk *d)
 
     for (t = 0; t < AHCI_TAGS; t++) {
         const struct block_request *r = d->active ? d->active : d->tag_req[t];
+        uint64_t age = now - d->sent[t];
+        uint32_t n, ended;
 
-        if ((out & (1u << t)) && now - d->sent[t] >= AHCI_LATE_TICKS &&
-            r->periods - d->sent_periods[t] >= AHCI_LATE_PERIODS) {
+        if (!(out & (1u << t))) {
+            continue;
+        }
+        n = ahci_patience(d, r);
+        ended = r->periods - d->sent_periods[t];
+        if (n < AHCI_LATE_MOST && age >= (ended + 1u) * AHCI_PERIOD_TICKS) {
+            n++;
+        }
+        if (age >= n * AHCI_PERIOD_TICKS - TICK_HZ && ended >= n) {
             return 1;
         }
     }
@@ -3677,12 +3711,12 @@ static int ahci_out_long(const struct ahci_disk *d)
  * the link, so that the device holds none of them, as libata's error handler
  * does at a command's timeout (`ata_eh_reset`, drivers/ata/libata-eh.c), and
  * put their requests at the head of the queue, the lowest tag first, to run
- * again one at a time, each once (`ahci_take_back`). A write that the device
- * had already done is done again with the same bytes, and nothing newer is on
- * its sectors, since no request that shares one runs beside it and the request
- * pool refuses a write over one it gave up on. A flush covers what it covered,
- * since it runs again after the writes it waited for. The reset is one that
- * counts (`ahci_halt_look`). Under the port's lock with interrupts off.
+ * again one at a time (`ahci_take_back`). A write that the device had already
+ * done is done again with the same bytes, and nothing newer is on its sectors,
+ * since no request that shares one runs beside it and the request pool refuses
+ * a write over one it gave up on. A flush covers what it covered, since it runs
+ * again after the writes it waited for. The reset is one that counts
+ * (`ahci_halt_look`). Under the port's lock with interrupts off.
  */
 static void ahci_start_over(struct ahci_disk *d)
 {
@@ -4178,7 +4212,7 @@ int ahci_init(void)
         d->stuck = 0; /* the controller's reset has stopped every engine */
         d->down = d->halting = d->relink = d->relinked = 0;
         d->asked = d->questioned = 0;
-        d->away = 0;
+        d->away = d->unnamed = 0;
         d->pace = 0;
         d->counts = 0;
         d->uncounted = 0;
