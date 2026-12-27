@@ -1404,10 +1404,14 @@ static int rtl8168_tx(void *dev, const uint8_t *data, uint16_t len)
     return NETDEV_TX_OK;
 }
 
-/* Bound the number of descriptors between network-stack lock acquisitions.
- * A full poll keeps the sources masked and asks for another poll, as Linux's
- * NAPI does when a driver returns its budget. */
-#define R8168_POLL_BUDGET   8
+/* The descriptors of one pass, which the stack takes in one bracket of its
+ * lock: Linux's NAPI_POLL_WEIGHT (include/linux/netdevice.h), the budget its
+ * rtl8169_poll is given, so that as many segments of a stream come together
+ * and can be joined. A full pass keeps the sources masked and asks for
+ * another, as NAPI does when a driver returns its budget, with a service
+ * point between the two; a quarter of the ring stays out of the chip's hands
+ * for the time of a pass, since the stack reads the buffers in place. */
+#define R8168_POLL_BUDGET   64
 #define R8168_STORM_ENTRIES 16
 
 struct r8168_batch {
