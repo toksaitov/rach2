@@ -909,7 +909,8 @@ static void *model_frame(uintptr_t phys)
  * the temporary slots, else `p`. */
 static void *model_host(const void *p)
 {
-    unsigned long long va = (unsigned long long)p; /* the host's width, not uintptr_t's */
+    /* the host's width, not uintptr_t's; GCC extends a 32-bit pointer's sign */
+    unsigned long long va = (unsigned long long)p & (~0ull >> (64 - 8 * sizeof(p)));
 
     if (va >= KVA_TEMP && va - KVA_TEMP < KVA_TEMP_SLOTS * PAGE_SIZE) {
         pte_t e = temp_table[(va - KVA_TEMP) / PAGE_SIZE];
