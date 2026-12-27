@@ -91,6 +91,13 @@ static void cfg_set_bar(int i, uint64_t phys, uint64_t len, uint32_t flags)
     }
 }
 
+/** The heap's zeroed memory: no row's list of functions outgrows its first
+ * array. */
+void *sysfs_memory(size_t size)
+{
+    return kzalloc(size);
+}
+
 /** The command register, or a BAR. */
 uint32_t pci_read_config32(uint8_t bus, uint8_t device, uint8_t function, uint8_t offset)
 {

@@ -10,6 +10,7 @@
 
 #include "arch/arch.h"
 #include "boot.h"
+#include "fs/sysfs.h"
 #include "klog.h"
 #include "pci.h"
 #include "kio.h"
@@ -335,9 +336,10 @@ static void pci_list_size(struct pci_place *p)
 }
 
 /**
- * Append a function to the list, reading its class and sizing its BARs;
- * false, with the reason in the log, when the list is full and no longer
- * one can be had.
+ * Append a function to the list, reading its class and sizing its BARs. A
+ * longer list is waited for as long as there is no memory (`sysfs_memory`),
+ * since a card is announced once; false, with the reason in the log, at the
+ * boot, which cannot wait, and for a victim of the OOM killer.
  */
 static bool pci_list_add(uint8_t bus, uint8_t device, uint8_t function, uint32_t id, uint8_t header)
 {
@@ -345,7 +347,7 @@ static bool pci_list_add(uint8_t bus, uint8_t device, uint8_t function, uint32_t
     uint32_t cls, flags;
 
     if (pci_list_len == pci_list_cap) {
-        bigger = kmalloc((size_t)pci_list_cap * 2 * sizeof(*bigger));
+        bigger = sysfs_memory((size_t)pci_list_cap * 2 * sizeof(*bigger));
         if (bigger == NULL) {
             klog(KLOG_WARN, "pci", "list: full at %d functions: no memory for more", pci_list_cap);
             return false;

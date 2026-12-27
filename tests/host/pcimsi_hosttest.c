@@ -245,6 +245,12 @@ void *kmalloc(size_t size)
     return NULL;
 }
 
+/** The same for a request that waits. */
+void *sysfs_memory(size_t size)
+{
+    return kmalloc(size);
+}
+
 /** Nothing comes from the heap, so nothing goes back. */
 void kfree(void *p)
 {

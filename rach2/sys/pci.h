@@ -499,9 +499,9 @@ void pci_rescan_unlock(void);
 /**
  * List the functions of the slot `bus`:`device` that the list lacks, as
  * Linux's pci_scan_slot does when a hot plug controller says a card came:
- * each is read, sized and put in its place (`pci_nth`). The caller has
- * `pci_rescan_lock`. Returns how many functions were added; 0 for an empty
- * slot or a full list.
+ * each is read, sized and put in its place (`pci_nth`), and a longer list is
+ * waited for while there is no memory. The caller has `pci_rescan_lock`.
+ * Returns how many functions were added; 0 for an empty slot.
  */
 int pci_slot_add(uint8_t bus, uint8_t device);
 

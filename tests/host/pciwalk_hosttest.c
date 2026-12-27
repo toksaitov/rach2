@@ -309,6 +309,27 @@ void *kmalloc(size_t size)
     return p;
 }
 
+/* The waits for memory that pass before the heap serves again; 0 has a wait
+ * given up, as at the boot, which cannot wait. */
+static int heap_waits;
+
+/** A block of the heap, asked for again after each wait a row allows. */
+void *sysfs_memory(size_t size)
+{
+    void *p = kmalloc(size);
+
+    while (!p && heap_waits > 0) {
+        if (--heap_waits == 0) {
+            heap_refuses = 0;
+        }
+        p = kmalloc(size);
+    }
+    if (p) {
+        memset(p, 0, size);
+    }
+    return p;
+}
+
 /** Give back a block of `kmalloc`'s. */
 void kfree(void *p)
 {
@@ -599,8 +620,8 @@ static void model_many(void)
     }
 }
 
-/** The list moves to the heap as it grows, and stops with a warning when
- * the heap refuses. */
+/** The list moves to the heap as it grows, waits for the heap's memory, and
+ * stops with a warning when the wait is given up. */
 static void heap_rows(void)
 {
     pci_device_t d;
@@ -623,7 +644,13 @@ static void heap_rows(void)
     heap_refuses = 1;
     check(!pci_nth(PCI_FIRST_MAX, &d) && pci_nth(PCI_FIRST_MAX - 1, &d) && warnings == 1,
           "a refused heap stops the list at the first array with a warning");
-    heap_refuses = 0;
+    list_forget();
+    heap_refuses = 1;
+    heap_waits = 3;
+    check(pci_nth(PCI_FIRST_MAX, &d) && at(&d, 0, PCI_FIRST_MAX / 8, PCI_FIRST_MAX % 8) &&
+              heap_waits == 0 && warnings == 1,
+          "the function past the first array waits for the longer list");
+    check(pci_nth(239, &d) && !pci_nth(240, &d) && heap_live == 1, "and the list is whole");
     list_forget();
 }
 

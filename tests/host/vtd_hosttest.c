@@ -8,6 +8,7 @@
  * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/hrtimer_host.c
  * host-deps: tests/host/compat/mutex_none.c
+ * host-deps: tests/host/compat/memory_wait_host.c
  *
  * The model is written from the VT-d specification. Each unit has its
  * register file, the root and remapping table pointers it latched, and
