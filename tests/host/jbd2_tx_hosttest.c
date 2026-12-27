@@ -282,6 +282,21 @@ void bcache_drop_owned(block_device_t *dev, uint64_t owner, uint64_t since)
     drop_since = since;
 }
 
+/* The same for the ranges that a file gives up, in sectors. */
+static uint32_t cuts;
+static uint64_t cut_file, cut_sector, cut_count, cut_since;
+
+void bcache_drop_range(block_device_t *dev, uint64_t owner, uint64_t sector, uint64_t count,
+                       uint64_t since)
+{
+    (void)dev;
+    cuts++;
+    cut_file = owner;
+    cut_sector = sector;
+    cut_count = count;
+    cut_since = since;
+}
+
 /* ---- the log, and the loss of power ---- */
 
 #define LOG_MOST 4096u
@@ -1522,6 +1537,54 @@ static void removed_row(void)
     drop_look(7, 0, -1, "no journal");
 }
 
+/** Take three blocks of 1 KiB from block 100 on out of file `ino`: their data
+ * is dropped but for what went dirty up to `since`, or with `since` -1 none of
+ * it is. */
+static void cut_look(uint32_t ino, uint32_t mode, int since, const char *what)
+{
+    static struct ext2_node n;
+    uint32_t was = cuts;
+
+    n.ino = ino;
+    n.mode = mode;
+    ext2_tx_data_cut(&em, &n, 100, 3);
+    CHECK(cuts == was + (since >= 0) &&
+              (since < 0 || (cut_file == ino && cut_sector == 200 && cut_count == 6 &&
+                             cut_since == (uint64_t)since)),
+          "%s: %u drops, since %lu", what, (unsigned)(cuts - was), (unsigned long)cut_since);
+}
+
+/** What a file has dirty of blocks that leave it is dropped, but for what the
+ * transaction that commits has yet to write: the data that was dirty when it
+ * closed. */
+static void cut_row(void)
+{
+    struct jbd2_tx *closed;
+
+    row = "cut";
+    begin(4096, 1024, 1024, 4);
+    em.journal = &J;
+    em.block_shift = 10;
+    cut_look(7, S_IFREG_, 0, "no transaction");
+    cut_look(7, S_IFDIR_, -1, "a directory");
+    ext2_start(&tx, 1, 0);
+    CHECK(jbd2_data_add(&tx.handle, 7, 0, 4095) == 0, "no range for a file");
+    cut_look(7, S_IFREG_, 0, "the running transaction has it");
+    ext2_tx_end(&tx);
+    dirty_marks = 30;
+    closed = commit_close();
+    dirty_marks = 50;
+    cut_look(7, S_IFREG_, 30, "a commit waits for it");
+    cut_look(8, S_IFREG_, 0, "a file the commit does not name");
+    closed->state = JBD2_TX_LOGGING;
+    cut_look(7, S_IFREG_, 0, "the commit has written it");
+    closed->data->file = 0; /* no block of the volume */
+    J.error = -EIO;
+    drop_all();
+    em.journal = 0;
+    cut_look(7, S_IFREG_, -1, "no journal");
+}
+
 /* ---- the random load ---- */
 
 static int committing; /* the thread is inside a commit, so no start may wait */
@@ -1669,6 +1732,7 @@ int main(int argc, char **argv)
         table_row();
         data_row();
         removed_row();
+        cut_row();
         load(300);
         CHECK(copies_frozen > 0 && revokes_back > 0 && waits + asks > 0,
               "void: the load froze %u copies and took %u revokes back", (unsigned)copies_frozen,

@@ -284,13 +284,14 @@ int jbd2_data_add(struct jbd2_handle *h, uint64_t file, uint64_t first, uint64_t
 
 /** Whether the transaction that commits, whose ID goes to `*tid`, may still
  * have to put data of file `file` on the disk (`jbd2_data_add`): then what was
- * dirty of it as that transaction closed must be written, since a stop after
- * its commit brings the file back with the blocks it names. No older
- * transaction needs any, since its commit has written it. The caller has seen
- * to it that the running one names nothing of the file that a replay would
- * bring back, as when the file is an orphan in it, and takes no more data for
- * it. */
-int jbd2_data_due(struct jbd2 *j, uint64_t file, uint32_t *tid);
+ * dirty of it as that transaction closed, up to the cache's mark that goes to
+ * `*closed_at`, must be written, since a stop after its commit brings the file
+ * back with the blocks it names. What went dirty later it does not write. No
+ * older transaction needs any, since its commit has written it. The caller has
+ * seen to it that the running one names nothing of the file that a replay would
+ * bring back, as when the file is an orphan in it or the caller's handle takes
+ * the blocks out of it, and takes no more data for it. */
+int jbd2_data_due(struct jbd2 *j, uint64_t file, uint32_t *tid, uint64_t *closed_at);
 
 /* For the commit. */
 

@@ -338,6 +338,16 @@ void ext2_tx_data_drop(struct ext2_mount *mount, const struct ext2_node *n)
     (void)n;
 }
 
+/** Nor the data of blocks that a file gives up. */
+void ext2_tx_data_cut(struct ext2_mount *mount, const struct ext2_node *n, ext2_blk_t blk,
+                      uint32_t count)
+{
+    (void)mount;
+    (void)n;
+    (void)blk;
+    (void)count;
+}
+
 void ext2_tx_note(struct ext2_mount *mount, struct ext2_node *n, int data)
 {
     (void)mount;

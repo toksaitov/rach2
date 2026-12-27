@@ -58,6 +58,7 @@
 struct dirty_list {
     struct bbuf *head;
     struct bbuf *tail;
+    uint32_t count; /* the buffers on a list of the index of the classes */
 };
 
 static int version_done(const struct bbuf *v);
@@ -665,6 +666,7 @@ static void kin_link(struct bbuf *b)
     } else {
         list->tail = b;
     }
+    list->count++;
 }
 
 /** Take `b` off its list of the index, if any. */
@@ -685,6 +687,7 @@ static void kin_unlink(struct bbuf *b)
     } else {
         list->tail = b->kin_prev;
     }
+    list->count--;
     b->kin = 0;
     b->kin_prev = 0;
     b->kin_next = 0;
@@ -7829,15 +7832,15 @@ int bcache_sync_owned_upto(block_device_t *dev, uint64_t owner, uint64_t upto)
     return rc;
 }
 
-/** Write nothing of the dirty `b`, of a removed file alone (`mixed`), unless it
- * is held: the file's sectors are clean, and with no others dirty or kept the
- * buffer is emptied, since the disk lacks what it holds. Both locks are
- * held. */
-static void owned_drop(struct bbuf *b)
+/** Write nothing of what the dirty `b`, of one file alone (`mixed`), has of
+ * that file's data in `sectors`, unless it is held: those sectors are clean,
+ * and with no others dirty or kept the buffer is emptied, since the disk lacks
+ * what it holds. Both locks are held. */
+static void owned_drop(struct bbuf *b, uint32_t sectors)
 {
-    uint32_t file = (uint32_t)b->owner, of = sectors_of(b, WHOLE_BUFFER, file);
+    uint32_t file = (uint32_t)b->owner, of = sectors_of(b, sectors, file);
 
-    if (taken(b) || b->older || (b->refused & of)) {
+    if (!of || taken(b) || b->older || (b->refused & of)) {
         return;
     }
     files_forget(b, of);
@@ -7868,11 +7871,74 @@ void bcache_drop_owned(block_device_t *dev, uint64_t owner, uint64_t since)
         next = b->kin_next;
         stat_visits++;
         if (b->dev == dev && b->owner == owner && b->dirtied > since) {
-            owned_drop(b);
+            owned_drop(b, WHOLE_BUFFER);
         }
         if (++n % OWNED_STEP == 0) {
             cache_unlock(flags);
             flags = cache_lock();
+        }
+    }
+    cache_unlock(flags);
+    wb_give();
+}
+
+/** The sectors that block `blk` of `dev` has of the `count` from `sector` on,
+ * a bit each. */
+static uint32_t sectors_within(const block_device_t *dev, uint64_t blk, uint64_t sector,
+                               uint64_t count)
+{
+    uint64_t first = blk << block_places(dev), end = first + (block_whole(dev) / BLOCK_SECTOR_SIZE);
+    uint32_t from, to;
+
+    if (sector >= end || sector + count <= first) {
+        return 0;
+    }
+    from = sector > first ? (uint32_t)(sector - first) : 0;
+    to = (uint32_t)((sector + count < end ? sector + count : end) - first);
+    return ((1u << (to - from)) - 1u) << from;
+}
+
+/* A range of fewer blocks than the owner's bucket has buffers is looked up
+ * block by block, and a longer one found in the bucket, so that a file with
+ * little dirty costs little however long the range is, and one given up in many
+ * small runs does not pay for the whole bucket at each. */
+void bcache_drop_range(block_device_t *dev, uint64_t owner, uint64_t sector, uint64_t count,
+                       uint64_t since)
+{
+    const struct dirty_list *list = &kin_owned[owner % KIN_BUCKETS];
+    uint64_t first = sector >> block_places(dev), last, blk;
+    struct bbuf *b, *next;
+    uint32_t flags, n = 0;
+
+    if (!dev->journal_wrote || count == 0) {
+        return;
+    }
+    last = (sector + count - 1) >> block_places(dev);
+    wb_take();
+    flags = cache_lock();
+    if (last - first < list->count) {
+        for (blk = first; blk <= last; blk++) {
+            b = index_find(dev, blk);
+            if (b && b->dirty && b->owner == owner && b->dirtied > since) {
+                owned_drop(b, sectors_within(dev, blk, sector, count));
+            }
+            if (++n % OWNED_STEP == 0) {
+                cache_unlock(flags);
+                flags = cache_lock();
+            }
+        }
+    } else {
+        for (b = list->head; b; b = next) {
+            next = b->kin_next;
+            stat_visits++;
+            if (b->dev == dev && b->owner == owner && b->dirtied > since && b->blk >= first &&
+                b->blk <= last) {
+                owned_drop(b, sectors_within(dev, b->blk, sector, count));
+            }
+            if (++n % OWNED_STEP == 0) {
+                cache_unlock(flags);
+                flags = cache_lock();
+            }
         }
     }
     cache_unlock(flags);

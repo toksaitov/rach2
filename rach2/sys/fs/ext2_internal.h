@@ -1332,6 +1332,8 @@ int ext2_tx_forget(struct ext2_mount *em, ext2_blk_t blk);
 int ext2_tx_untake(struct ext2_mount *em, ext2_blk_t blk);
 int ext2_tx_data(struct ext2_mount *em, const struct ext2_node *n, uint64_t from, uint64_t len);
 void ext2_tx_data_drop(struct ext2_mount *em, const struct ext2_node *n);
+void ext2_tx_data_cut(struct ext2_mount *em, const struct ext2_node *n, ext2_blk_t blk,
+                      uint32_t count);
 void ext2_tx_note(struct ext2_mount *em, struct ext2_node *n, int data);
 uint32_t ext2_tx_tid(const struct ext2_mount *em);
 int ext2_tx_wait(struct ext2_mount *em, uint32_t tid);

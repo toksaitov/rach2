@@ -2103,17 +2103,47 @@ int ext2_blocks_fit(struct ext2_mount *em, uint64_t need)
     return 0;
 }
 
+/** Leave unwritten what the cache has dirty of the blocks of `list`, which
+ * leave `n` in the caller's handle (`ext2_tx_data_cut`), a run of neighbours at
+ * a time: a punch lists them from the file's end, so most follow one
+ * another. */
+static void punch_data_cut(struct ext2_mount *em, const struct ext2_node *n,
+                           const struct punch_list *list)
+{
+    int i = 0;
+
+    while (i < list->count) {
+        uint32_t first = list->blocks[i], last = first;
+
+        for (i++; i < list->count; i++) {
+            if (first != 0 && list->blocks[i] == first - 1) {
+                first--;
+            } else if (list->blocks[i] == last + 1) {
+                last++;
+            } else {
+                break;
+            }
+        }
+        ext2_tx_data_cut(em, n, first, last - first + 1);
+    }
+}
+
 /**
  * Free the blocks of `list`, whose pointers in `n` are cleared and stored
  * `first`: kept for later when the room allows (`late_keep`), the kept ones
- * made first when it is full, and otherwise freed now (`punch_free_now`).
- * The list is emptied. The caller holds `n`'s lock and no group's lock. 0,
- * or the -errno of a failed device.
+ * made first when it is full, and otherwise freed now (`punch_free_now`). On a
+ * volume with a journal the data that the cache has dirty of them is left
+ * unwritten first (`punch_data_cut`). The list is emptied. The caller holds
+ * `n`'s lock and no group's lock. 0, or the -errno of a failed device.
  */
 int ext2_punch_free(struct ext2_mount *em, struct ext2_node *n, struct punch_list *list)
 {
-    int kept = late_keep(em, list);
+    int kept;
 
+    if (em->journal && n) {
+        punch_data_cut(em, n, list);
+    }
+    kept = late_keep(em, list);
     if (kept < 0 && ext2_late_free(em) >= 0) {
         kept = late_keep(em, list);
     }
@@ -2199,6 +2229,9 @@ int ext2_block_free(struct ext2_mount *em, struct ext2_node *n, ext2_blk_t blk, 
         err = 0;
         for (i = 0; (how & EXT2_FREE_META) && err == 0 && i < run; i++) {
             err = ext2_tx_forget(em, blk + i);
+        }
+        if (n && how == 0) {
+            ext2_tx_data_cut(em, n, blk, run);
         }
         if (err == 0) {
             ext2_group_fetch(em, blk);

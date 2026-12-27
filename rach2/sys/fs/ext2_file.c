@@ -807,14 +807,15 @@ static int cut_spare(struct ext2_mount *em, const struct ext2_node *n)
  * The first handle has the new size, and for a cut the file's note as an orphan
  * with it, so that a stop at any later point leaves the rest of the cut to the
  * next mount. Then the tail of the last block is zeroed and the blocks past the
- * size are given back in handles of their own (`ext2_orphan_cut`). Their data
- * stays in the cache, dirty as it was, so the commit under way, whose inode may
- * still name them under the old size, puts it on the disk first all the same;
- * nobody gets the blocks before a later commit. A cut that fails there keeps
- * its new size and its note, and whatever makes the file longer ends it first
- * (`ext2_cut_finish`) and clears what stands behind the end in the last block
- * (`ext2_tail_clear`). The fresh blocks that stay are then told to the volume
- * with the size (`ext2_fresh_end`), so that the change is whole after a stop.
+ * size are given back in handles of their own (`ext2_orphan_cut`). What the
+ * cache has dirty of them is left unwritten there (`ext2_tx_data_cut`), but for
+ * what the commit under way waits for, whose inode may still name them under
+ * the old size; nobody gets the blocks before a later commit. A cut that fails
+ * there keeps its new size and its note, and whatever makes the file longer
+ * ends it first (`ext2_cut_finish`) and clears what stands behind the end in
+ * the last block (`ext2_tail_clear`). The fresh blocks that stay are then told
+ * to the volume with the size (`ext2_fresh_end`), so that the change is whole
+ * after a stop.
  *
  * On a strict mount all of it is on the medium at the return. The caller holds
  * `n`'s lock and no handle. 0 or -errno.
