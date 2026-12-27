@@ -693,12 +693,27 @@ static void ovl_unmount(struct vfs_mount *mnt)
     call_rcu(&fs->rcu, fs_free);
 }
 
+/** Resolve the path of a layer, a relative one from the working directory, as
+ * Linux's `ovl_mount_dir` does. 0 or a negative errno. */
+static int find_layer(const char *path, struct vfs_ref *ref)
+{
+    struct vfs_ref cwd;
+    int rc = path[0] == '/' ? 1 : vfs_resolve_cwd(&cwd);
+
+    if (rc) {
+        return rc < 0 ? rc : vfs_resolve(NULL, path, 0, ref, NULL, 0);
+    }
+    rc = vfs_resolve(&cwd, path, 0, ref, NULL, 0);
+    vfs_ref_release(&cwd);
+    return rc;
+}
+
 /** Resolve and pin a directory of a backing type with stable node handles. */
 static int take_layer(struct vfs_mount *mnt, const char *path, struct vfs_ref *ref, int write)
 {
     struct vfs_stat st;
     struct vfs_mount *real;
-    int rc = vfs_resolve(NULL, path, 0, ref, NULL, 0);
+    int rc = find_layer(path, ref);
 
     if (rc) {
         return rc;

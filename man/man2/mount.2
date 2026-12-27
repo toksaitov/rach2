@@ -71,6 +71,7 @@ with colon-separated directories in lookup order, and
 and
 .Cm workdir=
 with separate directories on one writable mount.
+A relative path among them starts at the caller's working directory.
 A mount with only lower directories is read-only.
 The upper and work directories must be on ext2, ext3, ext4 or tmpfs.
 A file is copied into the upper layer before a write, and a whiteout

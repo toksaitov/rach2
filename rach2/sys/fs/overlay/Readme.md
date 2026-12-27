@@ -6,7 +6,7 @@ An overlay joins directory trees. It reads the first visible entry in its upper 
 
 `mount -t overlay overlay -o lowerdir=/newer:/older,upperdir=/upper,workdir=/work /merged` mounts a writable view. For a read-only view with no upper directory, give `-r` and omit both `upperdir` and `workdir`. The mounting process needs CAP_SYS_ADMIN and CAP_DAC_OVERRIDE in the first user namespace.
 
-Layers must be directories on ext2 or tmpfs. Upper and work must be separate, disjoint trees on the same writable mount, disjoint from every lower tree. Reserve the work tree for the overlay and leave the backing trees alone while the overlay is mounted. The directories and their mounts stay held until the overlay has released them.
+Layers must be directories on ext2 or tmpfs, and a relative path of one starts at the caller's working directory. Upper and work must be separate, disjoint trees on the same writable mount, disjoint from every lower tree. Reserve the work tree for the overlay and leave the backing trees alone while the overlay is mounted. The directories and their mounts stay held until the overlay has released them.
 
 ## Interfaces
 
