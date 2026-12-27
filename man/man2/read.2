@@ -529,9 +529,9 @@ give it only for a vector with bytes, and return zero for one without.
 .It Er ENETUNREACH
 A stream connection timed out while its local address was gone.
 .It Er ENOMEM
-No memory could be had, after a wait of four seconds for it, for the first
-page of the file; when none can be had for a later page after such a wait,
-the bytes before it are returned.
+No memory could be had, after a wait for it, for the first page of the file;
+when none can be had for a later page after such a wait, the bytes before it
+are returned.
 Or a page of the file that a mapping holds in memory could not be given a
 temporary kernel mapping, which on i686 has 1024 slots; the bytes of the
 pages before it are returned instead when there are any.
