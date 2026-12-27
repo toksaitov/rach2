@@ -3783,7 +3783,7 @@ static int init_root_image(void)
              index);
         return -1;
     }
-    dev = loop_mount_hold(index); /* for good: the root is never unmounted */
+    dev = loop_mount_hold(index); /* until the root's mount ends */
     ext = dev ? ext_root_at(dev, 0, dev->sector_count) : 0;
     if (!ext) {
         klog(KLOG_ERR, "root", "image: %s on %s has no ext file system", path, part);

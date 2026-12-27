@@ -85,12 +85,12 @@ struct krffs_inode {
 /* A mounted volume, allocated at mount and freed at unmount, or the boot root,
  * which stays. */
 struct krffs_volume {
-    struct rcu_head rcu; /* first, for `memory_free` */
-    block_device_t *dev; /* NULL for the boot root */
-    struct vfs_mount *mnt;
-    krffs_mount_t *fs;    /* the region: `region`, or the boot root's (krffs.c) */
-    krffs_mount_t region; /* a volume's, which is the whole device */
-    int writable;         /* set at mount; VFS_MS_RDONLY in mnt->flags stops writes later */
+    struct rcu_head rcu;   /* first, for `memory_free` */
+    block_device_t *dev;   /* NULL for the boot root */
+    struct vfs_mount *mnt; /* NULL once the boot root's is unmounted (`kv_unmount`) */
+    krffs_mount_t *fs;     /* the region: `region`, or the boot root's (krffs.c) */
+    krffs_mount_t region;  /* a volume's, which is the whole device */
+    int writable;          /* set at mount; VFS_MS_RDONLY in mnt->flags stops writes later */
     struct sleep_lock ring;
     struct spinlock lock;
     struct krffs_inode *nodes; /* the records, one per node held */
@@ -1830,12 +1830,14 @@ static void volume_free(struct krffs_volume *vol)
 
 /** Free what the mount kept in memory, the root directory's record among it,
  * after the unmount has written everything back. The boot root's stays, for the
- * page cache's writes and the shutdown, which ask it. */
+ * page cache's writes and the shutdown, which ask it; it only forgets the
+ * mount, whose record is freed a grace period later. */
 static void kv_unmount(struct vfs_mount *mnt)
 {
     struct krffs_volume *vol = vol_of(mnt);
 
     if (is_boot_root(vol)) {
+        rcu_assign_pointer(vol->mnt, NULL);
         return;
     }
     refused_end(vol->dev);
@@ -2150,11 +2152,20 @@ static struct krffs_volume *root_volume;
  * (`vfs_device_failed`): the root is on no mount's device. The page cache
  * keeps a page whose write failed dirty for a later write that may succeed;
  * after a failed flush the pages are clean and the next sync flushes again
- * without writing them. It calls this from any context (`pc_on_failure`), a
- * page fault's eviction among them. */
+ * without writing them. Once a pivot_root has left the boot root and it is
+ * unmounted, no description is left to tell, and the error is dropped. It calls
+ * this from any context (`pc_on_failure`), a page fault's eviction among
+ * them. */
 static void page_failed(int rc)
 {
-    vfs_wb_err_set(root_volume->mnt, rc);
+    struct vfs_mount *mnt;
+
+    rcu_read_lock();
+    mnt = rcu_dereference(struct vfs_mount, root_volume->mnt);
+    if (mnt) {
+        vfs_wb_err_set(mnt, rc);
+    }
+    rcu_read_unlock();
 }
 
 /** The `krffs_throttle` of the boot root. */
@@ -2198,9 +2209,24 @@ static int boot_root_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t 
     return 0;
 }
 
+/* The mount is entered first, as sync(2) enters one, so that no unmount that
+ * begins later frees the lock under its waiter. */
 int krffs_root_keep(uint64_t until)
 {
-    return !root_volume || vfs_ns_keep_until(root_volume->mnt, until) == 0;
+    struct vfs_ending end;
+    struct vfs_mount *mnt;
+    int entered;
+
+    do {
+        rcu_read_lock();
+        mnt = root_volume ? rcu_dereference(struct vfs_mount, root_volume->mnt) : NULL;
+        entered = mnt && vfs_enter_sync(mnt, &end) == 0;
+        rcu_read_unlock();
+        if (!mnt) {
+            return 1;
+        }
+    } while (!entered && vfs_unmounts_wait(until));
+    return entered && vfs_ns_keep_until(mnt, until) == 0;
 }
 
 const struct vfs_type vfs_krffs_volume_type = {

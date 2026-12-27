@@ -184,6 +184,21 @@ int vfs_ns_keep_until(struct vfs_mount *mnt, uint64_t until)
 
 #endif
 
+/** The shutdown's entry of the boot root, which no row makes. */
+int vfs_enter_sync(struct vfs_mount *mnt, struct vfs_ending *end)
+{
+    (void)mnt;
+    (void)end;
+    return 0;
+}
+
+/** The shutdown's wait for an unmount, which no row makes. */
+int vfs_unmounts_wait(uint64_t deadline)
+{
+    (void)deadline;
+    return 0;
+}
+
 /** The boot root's page cache, which no row has: nothing to write. */
 int pc_sync_wait(void)
 {

@@ -1126,7 +1126,8 @@ int vfs_ending_wait(struct vfs_ending *end)
 }
 
 /** The wait condition of `vfs_unmounts_wait`: the tick at `arg` has come, or no
- * mount of a disk is being unmounted. */
+ * mount of a disk is being unmounted, nor the boot's KRFFS root, whose record
+ * names no disk. */
 static int unmounts_over(void *arg)
 {
     int i, n, busy = 0;
@@ -1139,7 +1140,8 @@ static int unmounts_over(void *arg)
     for (i = 0; i < n && !busy; i++) {
         const struct vfs_mount *m = mount_slot(i);
 
-        busy = m && m->dev && !m->bind_of && *(const volatile int *)&m->state == VFS_UNMOUNTING;
+        busy = m && (m->dev || m->type == &vfs_krffs_type) && !m->bind_of &&
+               *(const volatile int *)&m->state == VFS_UNMOUNTING;
     }
     rcu_read_unlock();
     return !busy;

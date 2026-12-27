@@ -19,8 +19,9 @@ extern const struct vfs_type vfs_krffs_volume_type;
 extern const struct vfs_type vfs_krffs_type;
 
 /** Take the namespace lock of the boot root for good, for the shutdown, waiting
- * until the tick `until` for the change under way: whether it is had, after
- * which nobody changes the root (`vfs_ns_keep_until`). */
+ * until the tick `until` for the change or the unmount under way: whether it
+ * is had, after which nobody changes the root (`vfs_ns_keep_until`). A root
+ * mounted no more has nobody to change it, and the answer is 1. */
 int krffs_root_keep(uint64_t until);
 
 #endif /* _KRFFSMOUNT_H_ */

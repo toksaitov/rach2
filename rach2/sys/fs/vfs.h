@@ -1815,9 +1815,9 @@ void vfs_leave_own(struct vfs_mount *mnt);
  * again; or -EINTR for a thread that is to end. The unmount may
  * need any lock, so the caller holds none, and is on no mount. */
 int vfs_ending_wait(struct vfs_ending *end);
-/** For a power off, wait until no mount of a disk is being unmounted, until the
- * tick `deadline` at most. 1, or 0 when that has come. Called as
- * `vfs_ending_wait` is. */
+/** For a power off, wait until no mount of a disk is being unmounted, a KRFFS
+ * boot root among them, until the tick `deadline` at most. 1, or 0 when that
+ * has come. Called as `vfs_ending_wait` is. */
 int vfs_unmounts_wait(uint64_t deadline);
 /** End an operation `vfs_enter` counted, on this processor or another, and
  * wake an unmount that waits for the mount's operations to end. */
