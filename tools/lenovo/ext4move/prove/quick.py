@@ -6,7 +6,9 @@ size, most of it zeros, fits into memory, and the room is not asked for. With
 PROGRAM=volmake it is volmake that runs so.
 
 LOSE_DISK=PATH:N takes the external disk away: from the N-th read or write of
-the file PATH on, each fails as those of an unplugged disk do.
+the file PATH on, each fails as those of an unplugged disk do. FULL_DISK=PATH:N
+fills it: from the N-th write on, each finds no room. FREE=BYTES is the room that
+every disk says it has.
 
 HOLD=WHEN[,WHEN...] has volmove stop, as SIGSTOP stops it, once its record has
 the mark WHEN, or as many pieces as the number WHEN says, so that what started
@@ -19,6 +21,7 @@ import os
 import runpy
 import signal
 import sys
+import types
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -63,8 +66,9 @@ if SPARSE:
     steps.need_room = lambda *_: None
 
 
-def unplug(path, after):
-    """Have the reads and writes of path fail once `after` of them are done."""
+def unplug(path, after, error=errno.ENXIO):
+    """Have the reads and writes of path fail once `after` of them are done, or
+    its writes alone for want of room."""
     left = [after]
 
     def fails(act):
@@ -72,7 +76,7 @@ def unplug(path, after):
             if os.readlink(f"/proc/self/fd/{fd}") == path:
                 left[0] -= 1
                 if left[0] < 0:
-                    raise OSError(errno.ENXIO, os.strerror(errno.ENXIO))
+                    raise OSError(error, os.strerror(error))
             return act(fd, *rest)
 
         return call
@@ -80,7 +84,8 @@ def unplug(path, after):
     class Os:
         """os, but for the two calls that move a file's bytes."""
 
-        pread, pwrite = staticmethod(fails(os.pread)), staticmethod(fails(os.pwrite))
+        pread = staticmethod(os.pread if error == errno.ENOSPC else fails(os.pread))
+        pwrite = staticmethod(fails(os.pwrite))
 
         def __getattr__(self, name):
             return getattr(os, name)
@@ -110,8 +115,12 @@ def hold(places):
 
 if "HOLD" in os.environ:
     hold(os.environ["HOLD"].split(","))
-if "LOSE_DISK" in os.environ:
-    name, _, count = os.environ["LOSE_DISK"].rpartition(":")
-    unplug(os.path.realpath(name), int(count))
+for word, fault in (("LOSE_DISK", errno.ENXIO), ("FULL_DISK", errno.ENOSPC)):
+    if word in os.environ:
+        name, _, count = os.environ[word].rpartition(":")
+        unplug(os.path.realpath(name), int(count), fault)
+if "FREE" in os.environ:
+    room = types.SimpleNamespace(f_bavail=int(os.environ["FREE"]), f_frsize=1)
+    os.statvfs = lambda _: room
 sys.argv[0] = os.path.join(os.path.dirname(HERE), os.environ.get("PROGRAM", "volmove"))
 runpy.run_path(sys.argv[0], run_name="__main__")

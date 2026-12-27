@@ -524,6 +524,28 @@ def second_copy(bench, _, __):
     case.end()
 
 
+def measured_copy(bench, _, __):
+    """`copy` asks for the room of the blocks in use, or of the length given,
+    and goes on after a disk that was full in the middle."""
+    case = Case(bench, "measured-copy", bench.old)
+    whole, copy = read(f"{bench.top}/copy"), f"{case.dir}/copy"
+    free = len(whole) + (2 << 20)  # what quick.py has it keep free is 1 MiB
+    old, length = (bench.old_image, copy), ("-s", str(len(whole)))
+    case.expect(3, "copy", *old, says="free beside", FREE=str(free))
+    case.expect(3, "copy", "-s", str(free), *old, says="free beside", FREE=str(free))
+    assert not os.path.exists(copy), "a refused copy left a file"
+    case.expect(1, "copy", *length, *old, says="is full", FREE=str(free), FULL_DISK=f"{copy}:3")
+    there = os.path.getsize(copy)
+    assert 0 < there < len(whole) and not os.path.exists(f"{case.notes}/copy.mark")
+    case.ok("copy", *length, *old, FREE=str(free - there))
+    assert read(copy) == whole
+    again = f"{case.dir}/again.img"
+    case.ok("uncopy", copy, again)
+    made = read(again)
+    assert all(made[a : a + n] == bench.old[a : a + n] for a, n in bench.used(bench.old))
+    case.end()
+
+
 def rotten_copy(bench, _, __):
     """A second copy that has a wrong byte when it is compared stops `copy`,
     and the same command then goes on from the frame that has it."""
@@ -790,7 +812,7 @@ def main():
         jobs += [(copies_read, "", 0)]
         jobs += [(out_again, "", 0)]
         jobs += [(struck, "", 0)]
-        jobs += [(rotten_copy, "", 0)]
+        jobs += [(rotten_copy, "", 0), (measured_copy, "", 0)]
         jobs += [(torn_flush, "", 0)]
         jobs += [(unplugged, n, WRITING) for n in ("in", "back")]
         for name in ("in", "back"):
