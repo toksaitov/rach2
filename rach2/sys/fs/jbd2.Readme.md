@@ -11,7 +11,7 @@ ext3 and ext4 write each change of their metadata to a journal, a file of the vo
 1. It takes the locks of its files and directories, and holds no buffer.
 2. `jbd2_start` opens a handle with room for the most blocks it may change and the most it may free.
 3. For each change it holds the buffer, asks leave with `jbd2_access` before the first byte changes, makes the change, and says so with `jbd2_dirty`. Both name a range inside one block of the volume.
-4. `jbd2_forget` frees a metadata block, and `jbd2_untake` gives back one that the same handle took, which needs no room. `jbd2_data_add` names a range of a file that must be on the disk before the transaction commits.
+4. `jbd2_forget` frees a metadata block, and `jbd2_untake` gives back one that the same handle took, which needs no room. `jbd2_data_add` names a range of a file that must be on the disk before the transaction commits, and `jbd2_data_due` says whether the commit under way may still have to write some of a file's.
 5. `jbd2_stop` closes the handle. With `sync` set it asks for the commit and waits for nothing.
 
 A call whose work has no bound asks for more with `jbd2_extend`, which gives it at once or refuses. When it is refused, the call brings the volume to a point where it is whole, closes its handle and opens the next.
@@ -86,7 +86,7 @@ Each handle counts the blocks and revokes it has left. One that asks past them i
 A journal has a thread (`thread_serve`), which commits the running transaction 5 seconds after its first handle, when somebody asks, and when it has no room left for the next handle. The order of a commit is what makes it whole or absent:
 
 1. The transaction is closed. Once its last handle has ended the commit asks whether the file system still takes changes (`ops->stopped`), and aborts the journal if not. Then it takes its blocks of the log.
-2. The data of its files goes to the disk (`ops->data`).
+2. The data of its files goes to the disk (`ops->data`), what was dirty when the transaction closed (`closed_at`): what was written later belongs to the next one, or to another file that has got the number.
 3. The revokes, the descriptors and the copies of the blocks go to the log, in any order. The file system sees each copy first ([below](#data-the-disk-refuses)).
 4. A flush, then the commit block, then another flush. Without the first flush a disk may keep the commit block and lose a copy. Without the second the commit would be answered for and could still be lost.
 5. `ops->committed` is called, and those who wait are woken.

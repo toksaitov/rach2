@@ -396,6 +396,13 @@ int ext2_tx_data(struct ext2_mount *m, const struct ext2_node *n, uint64_t from,
     return 0;
 }
 
+/** Drop nothing: a removed file's data goes to the disk like any other. */
+void ext2_tx_data_drop(struct ext2_mount *m, const struct ext2_node *n)
+{
+    (void)m;
+    (void)n;
+}
+
 void ext2_tx_note(struct ext2_mount *m, struct ext2_node *n, int data)
 {
     (void)m;

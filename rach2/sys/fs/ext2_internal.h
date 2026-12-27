@@ -589,6 +589,12 @@ struct ext2_node {
      * size or map, on a volume with a journal (`ext2_tx_note`): what `fsync`
      * and `fdatasync` wait for. Under the node lock. */
     uint32_t sync_tid, datasync_tid;
+    /* The transaction that made the inode and the cache's count of marks then,
+     * while the node that made it is in memory on a volume with a journal, or
+     * 0: what an older transaction names under its number, or was dirty
+     * before, is of the file that had the number (`ext2_tx_data_drop`). */
+    uint32_t made_tid;
+    uint64_t made_at;
     struct ext4_extent_cache extent;
     struct ext2_fresh *fresh;       /* what the volume lacks of a file being written, or NULL */
     struct ext2_handle file_handle; /* shared by opens of a non-directory */
@@ -1324,6 +1330,7 @@ int ext2_tx_dirty(struct ext2_mount *em, struct bbuf *b, uint32_t at, uint32_t l
 int ext2_tx_forget(struct ext2_mount *em, ext2_blk_t blk);
 int ext2_tx_untake(struct ext2_mount *em, ext2_blk_t blk);
 int ext2_tx_data(struct ext2_mount *em, const struct ext2_node *n, uint64_t from, uint64_t len);
+void ext2_tx_data_drop(struct ext2_mount *em, const struct ext2_node *n);
 void ext2_tx_note(struct ext2_mount *em, struct ext2_node *n, int data);
 uint32_t ext2_tx_tid(const struct ext2_mount *em);
 int ext2_tx_wait(struct ext2_mount *em, uint32_t tid);
@@ -1446,7 +1453,7 @@ int ext2_node_write_marked(struct ext2_mount *em, struct ext2_node *n);
 int ext2_fsync(struct vfs_mount *mnt, void *handle);
 int ext2_fdatasync(struct vfs_mount *mnt, void *handle);
 int ext2_write_data(struct vfs_mount *mnt, struct ext2_node *n);
-int ext2_commit_data(void *arg, uint64_t file, uint64_t first, uint64_t last);
+int ext2_commit_data(void *arg, uint64_t file, uint64_t first, uint64_t last, uint64_t upto);
 int ext2_commit_all(struct ext2_mount *em);
 int ext2_node_commit(struct ext2_mount *em, struct ext2_node *n, int data_only);
 int ext2_node_commit_strict(struct ext2_mount *em, struct ext2_node *n);

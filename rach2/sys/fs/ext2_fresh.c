@@ -715,7 +715,8 @@ void ext2_fresh_write(struct ext2_mount *em, struct ext2_node *n)
         seen = *n->fresh;
     }
     ext2_em_finish_node(em, n);
-    if (!there || ext2_commit_data(em, n->ino, 0, ~(uint64_t)0) != 0 || !fresh_enter(em, n)) {
+    if (!there || ext2_commit_data(em, n->ino, 0, ~(uint64_t)0, ~(uint64_t)0) != 0 ||
+        !fresh_enter(em, n)) {
         return;
     }
     if (n->fresh && n->fresh->serial == seen.serial && !n->fenced && ext2_writes(em)) {

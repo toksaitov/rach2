@@ -7795,6 +7795,11 @@ void bcache_recovering(block_device_t *dev, int active)
  * file's sync is no reason to give up the order the marks promise. */
 int bcache_sync_owned(block_device_t *dev, uint64_t owner)
 {
+    return bcache_sync_owned_upto(dev, owner, ~(uint64_t)0);
+}
+
+int bcache_sync_owned_upto(block_device_t *dev, uint64_t owner, uint64_t upto)
+{
     struct sync_scope scope;
     int rc;
 
@@ -7804,12 +7809,62 @@ int bcache_sync_owned(block_device_t *dev, uint64_t owner)
     k_memset(&scope, 0, sizeof(scope));
     wb_take();
     scope.owner = owner;
-    scope.since = marks;
+    scope.since = upto < marks ? upto : marks;
     scope.flags = unflushed_flags(dev);
     scope.levels = SYNC_LEVELS;
     rc = sync_passes(dev, &scope);
     wb_give();
     return rc;
+}
+
+/** Write nothing of the dirty `b`, of a removed file alone (`mixed`), unless it
+ * is held: the file's sectors are clean, and with no others dirty or kept the
+ * buffer is emptied, since the disk lacks what it holds. Both locks are
+ * held. */
+static void owned_drop(struct bbuf *b)
+{
+    uint32_t file = (uint32_t)b->owner, of = sectors_of(b, WHOLE_BUFFER, file);
+
+    if (taken(b) || b->older || (b->refused & of)) {
+        return;
+    }
+    files_forget(b, of);
+    b->checked &= ~of;
+    sectors_clean(b, of);
+    if (!b->dirty && !pinned(b)) {
+        make_empty(b);
+    }
+}
+
+/* The buffers of one owner are in one bucket of the index, so that a file with
+ * nothing dirty costs a look at few. `cache_spin` is given up after each
+ * OWNED_STEP of them, since interrupts are off under it; the links are
+ * `wb_lock`'s. */
+#define OWNED_STEP 64u
+
+void bcache_drop_owned(block_device_t *dev, uint64_t owner, uint64_t since)
+{
+    struct bbuf *b, *next;
+    uint32_t flags, n = 0;
+
+    if (!dev->journal_wrote) {
+        return;
+    }
+    wb_take();
+    flags = cache_lock();
+    for (b = kin_owned[owner % KIN_BUCKETS].head; b; b = next) {
+        next = b->kin_next;
+        stat_visits++;
+        if (b->dev == dev && b->owner == owner && b->dirtied > since) {
+            owned_drop(b);
+        }
+        if (++n % OWNED_STEP == 0) {
+            cache_unlock(flags);
+            flags = cache_lock();
+        }
+    }
+    cache_unlock(flags);
+    wb_give();
 }
 
 /* The last pass of a sync alone, since a directory's entries are no `first`

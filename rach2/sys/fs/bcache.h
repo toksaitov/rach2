@@ -700,6 +700,24 @@ int bcache_sync_slot(block_device_t *dev, uint64_t blk, uint64_t owner);
  */
 int bcache_sync_owned(block_device_t *dev, uint64_t owner);
 
+/** `bcache_sync_owned` without the buffers that went dirty after the mark
+ * `upto` (`bcache_marks`). */
+int bcache_sync_owned_upto(block_device_t *dev, uint64_t owner, uint64_t upto);
+
+/**
+ * File `owner` of `dev`, a device with a journal, is removed, and no commit
+ * waits for its data: write none of what went dirty of it (`bcache_data`) after
+ * the mark `since` (`bcache_marks`), 0 for all, as Linux drops the pages of an
+ * inode it evicts (`truncate_inode_pages_final`). A buffer with nothing else to
+ * write is
+ * emptied, so that a later reader of the block gets the disk's bytes. One that
+ * is held stays as it is, since its write is under way, and so does one whose
+ * dirty parts are several files' (`mixed`), which a write of the others takes
+ * along. Nobody reads or writes the file any more, and its blocks go to no
+ * other before this returns. The caller holds no buffer.
+ */
+void bcache_drop_owned(block_device_t *dev, uint64_t owner, uint64_t since);
+
 /**
  * Write one shared block of `dev` if it is in the cache and dirty, alone and
  * without the flush that ends a sync, and with the flush for a `first`. A

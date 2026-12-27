@@ -1056,6 +1056,23 @@ int bcache_sync_owned(block_device_t *dev, uint64_t owner)
     return 0;
 }
 
+/** Likewise: nothing is dirty. */
+void bcache_drop_owned(block_device_t *dev, uint64_t owner, uint64_t since)
+{
+    (void)dev;
+    (void)owner;
+    (void)since;
+}
+
+/** Likewise. */
+int bcache_sync_owned_upto(block_device_t *dev, uint64_t owner, uint64_t upto)
+{
+    (void)dev;
+    (void)owner;
+    (void)upto;
+    return 0;
+}
+
 /** Sync a dirty table block to the durable copy in the forced store row;
  * otherwise succeed without a write, as the reservation rows require. */
 int bcache_sync_block(block_device_t *dev, uint64_t blk)

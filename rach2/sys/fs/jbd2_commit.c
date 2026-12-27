@@ -452,7 +452,7 @@ static int commit_data(struct jbd2 *j, const struct jbd2_tx *tx)
     int rc = j->error;
 
     for (d = tx->data; d && rc == 0; d = d->next) {
-        rc = j->ops->data(j->arg, d->file, d->first, d->last);
+        rc = j->ops->data(j->arg, d->file, d->first, d->last, tx->closed_at);
         rc = rc ? rc : j->error;
     }
     return rc;

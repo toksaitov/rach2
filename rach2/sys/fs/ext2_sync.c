@@ -275,15 +275,18 @@ static int late_free_admitted(struct ext2_mount *em, uint64_t before)
  * cache by then, and no page is looked at here. All of the file's go, not the
  * bytes from `first` to `last` alone, since the cache knows a block's file and
  * not its place there; a buffer with blocks of several files goes with each of
- * them (`ext2_data_mark`). Takes no lock of a node. 0 or -errno.
+ * them (`ext2_data_mark`). What went dirty after the mark `upto` stays: a file
+ * replaced after its transaction closed gives its number to the next one made,
+ * whose data that commit does not wait for, as Linux's does not. Takes no lock
+ * of a node. 0 or -errno.
  */
-int ext2_commit_data(void *arg, uint64_t file, uint64_t first, uint64_t last)
+int ext2_commit_data(void *arg, uint64_t file, uint64_t first, uint64_t last, uint64_t upto)
 {
     struct ext2_mount *em = arg;
 
     (void)first;
     (void)last;
-    return bcache_sync_owned(em->dev, file);
+    return bcache_sync_owned_upto(em->dev, file, upto);
 }
 
 /** The newest transaction of `j` that a change made before now can be in: the
@@ -391,7 +394,7 @@ int ext2_node_commit(struct ext2_mount *em, struct ext2_node *n, int data_only)
         rc = -EIO;
     }
     if (rc == 0 && (n->mode & S_IFMT_) == S_IFREG_) {
-        rc = ext2_commit_data(em, n->ino, 0, ~(uint64_t)0);
+        rc = ext2_commit_data(em, n->ino, 0, ~(uint64_t)0, ~(uint64_t)0);
     }
     flushes = commit_flushes(j, tid);
     if (rc == 0) {
@@ -1062,7 +1065,7 @@ static int file_write_out(struct vfs_mount *mnt, void *handle, int data_only)
 
     rc = ext2_writeback_drain(em);
     if (rc == 0 && n && n->fresh && ext2_writes(em)) {
-        rc = ext2_commit_data(em, n->ino, 0, ~(uint64_t)0);
+        rc = ext2_commit_data(em, n->ino, 0, ~(uint64_t)0, ~(uint64_t)0);
     }
     if (rc != 0) {
         rc = ext2_writeback_error(em, rc);
@@ -1141,7 +1144,7 @@ int ext2_write_data(struct vfs_mount *mnt, struct ext2_node *n)
         if (n->fresh) {
             ext2_fresh_write(em, n);
         }
-        rc = ext2_commit_data(em, n->ino, 0, ~(uint64_t)0);
+        rc = ext2_commit_data(em, n->ino, 0, ~(uint64_t)0, ~(uint64_t)0);
     }
     ext2_refused_tell(em);
     return rc != 0 ? ext2_writeback_error(em, rc) : 0;
