@@ -420,7 +420,11 @@ static const struct {
                {6, "sched_rt_runtime_us", ""},
                {21, "ip_local_port_range", ""},
                {21, "conf", 0},
-               {29, "page-cluster", ""}};
+               {29, "page-cluster", ""},
+               {21, "tcp_rmem", ""},
+               {21, "tcp_wmem", ""},
+               {21, "tcp_mem", ""},
+               {21, "tcp_moderate_rcvbuf", ""}};
 
 /* The entries of the table. */
 #define SYNTH_SYS_TABLE ((int)(sizeof(sysents) / sizeof(sysents[0])))
@@ -646,7 +650,11 @@ static const int sys_writable_lone[] = {SYNTH_SYS_HOSTNAME,
                                         SYNTH_SYS_IP_LOCAL_PORT_RANGE,
                                         SYNTH_SYS_OVERCOMMIT_MEMORY,
                                         SYNTH_SYS_SWAPPINESS,
-                                        SYNTH_SYS_PAGE_CLUSTER};
+                                        SYNTH_SYS_PAGE_CLUSTER,
+                                        SYNTH_SYS_TCP_RMEM,
+                                        SYNTH_SYS_TCP_WMEM,
+                                        SYNTH_SYS_TCP_MEM,
+                                        SYNTH_SYS_TCP_MODERATE_RCVBUF};
 
 int synth_sys_writable(int entry)
 {

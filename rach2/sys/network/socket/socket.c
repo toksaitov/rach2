@@ -104,8 +104,8 @@ struct socket *socket_alloc(int type)
     sock->mhops6 = 1;
     sock->mloop6 = 1;
     sock->csum6 = -1;
-    sock->rcvbuf = SOCK_RCVBUF_DEFAULT;
-    sock->sndbuf = type == SOCK_STREAM ? SOCK_SNDBUF_STREAM : SOCK_SNDBUF_DEFAULT;
+    sock->rcvbuf = type == SOCK_STREAM ? tcp_rmem[1] : SOCK_RCVBUF_DEFAULT;
+    sock->sndbuf = type == SOCK_STREAM ? tcp_wmem[1] : SOCK_SNDBUF_DEFAULT;
     sock->pmtudisc = IP_PMTUDISC_WANT;
     sock->local_ip = sock->remote_ip = net_addr4(0);
     wait_queue_init(&sock->waiters);
@@ -1164,21 +1164,35 @@ int socket_tcp_goes_on(struct socket *sock, uint64_t deadline)
     return send_open(sock->tcb);
 }
 
-/** Copy the `n` bytes at `src` into the receive ring of `tcb` at the count
- * `at`, in at most two calls: the ring's size is a power of two and its index
- * wraps through a mask, so a run that crosses the end is two straight runs. */
-static void recv_ring_put(struct tcb *tcb, uint32_t at, const uint8_t *src, uint32_t n)
+/**
+ * Copy the first of the `len` bytes at `data` into the receive ring of `tcb`,
+ * `offset` past its `recv_tail`, and return how many: those the ring has places
+ * for and memory. The rest is dropped, counted in RcvPruned when memory was
+ * refused, and the peer sends it again, as Linux's tcp_try_rmem_schedule has
+ * it. Data past a hole gets no block before the next byte in order has one, so
+ * that the connection goes on when no other can be had.
+ */
+static uint16_t recv_ring_put(struct tcb *tcb, uint32_t offset, const uint8_t *data, uint16_t len)
 {
-    uint32_t head = at & (tcb->recv_size - 1);
-    uint32_t first = tcb->recv_size - head;
+    uint32_t free_space = tcp_buf_reach(&tcb->recv) - (tcb->recv_tail - tcb->recv_head);
+    uint32_t n = len, got;
 
-    if (first > n) {
-        first = n;
+    if (offset >= free_space) {
+        return 0;
     }
-    k_memcpy(tcb->recv_buf + head, src, first);
-    if (n > first) {
-        k_memcpy(tcb->recv_buf, src + first, n - first);
+    if (n > free_space - offset) {
+        n = free_space - offset;
     }
+    if (offset != 0 && tcp_buf_back(&tcb->recv, tcb->recv_tail, 1) == 0) {
+        got = 0;
+    } else {
+        got = tcp_buf_back(&tcb->recv, tcb->recv_tail + offset, n);
+    }
+    if (got < n) {
+        net_mib.tcp_rcv_pruned++;
+    }
+    tcp_buf_put(&tcb->recv, tcb->recv_tail + offset, data, got);
+    return (uint16_t)got;
 }
 
 /** The table of receive-buffer ends of `tcb`, the heap's or the block's
@@ -1223,14 +1237,17 @@ static void recv_seg_trim(struct tcb *tcb)
 
 /** Double the table of receive-buffer ends of `tcb` on the heap, its
  * entries kept in order from the first; refused when the table would take
- * more bytes than the receive ring, or the heap has no room. Returns 1, or
- * 0 when refused. */
+ * more bytes than the receive ring may, or TCP_RECV_SEG_BYTES, or the heap has
+ * no room. Returns 1, or 0 when refused. */
 static int recv_seg_grow(struct tcb *tcb)
 {
     uint32_t cap, i, *bigger;
-    uint32_t *table = recv_seg_table(tcb, &cap);
+    uint32_t *table = recv_seg_table(tcb, &cap), most = tcp_buf_reach(&tcb->recv);
 
-    if (cap > tcb->recv_size / (2u * (uint32_t)sizeof(uint32_t))) {
+    if (most > TCP_RECV_SEG_BYTES) {
+        most = TCP_RECV_SEG_BYTES;
+    }
+    if (cap > most / (2u * (uint32_t)sizeof(uint32_t))) {
         return 0;
     }
     bigger = kmalloc((size_t)cap * 2u * sizeof(uint32_t));
@@ -1269,34 +1286,28 @@ static void recv_seg_add(struct tcb *tcb)
 }
 
 /**
- * `recv_head` and `recv_tail` are free-running counts, masked to the ring's
- * size where they index it. The wake is for data, and comes only when bytes
- * were taken: a full ring takes none, and an edge-triggered registration for
- * input would be told of data with nothing new to read.
+ * The wake is for data, and comes only when bytes were taken: a full ring takes
+ * none, and an edge-triggered registration for input would be told of data with
+ * nothing new to read.
  */
 uint16_t socket_tcp_deliver(struct socket *sock, const uint8_t *data, uint16_t len)
 {
     struct tcb *tcb;
-    uint32_t free_space, copy_len;
+    uint16_t took;
 
     if (!sock || !sock->tcb)
         return 0;
     tcb = sock->tcb;
 
-    free_space = tcb->recv_size - (tcb->recv_tail - tcb->recv_head);
-    copy_len = (uint32_t)len;
-    if (copy_len > free_space)
-        copy_len = free_space;
+    took = recv_ring_put(tcb, 0, data, len);
+    tcb->recv_tail += took;
 
-    recv_ring_put(tcb, tcb->recv_tail, data, copy_len);
-    tcb->recv_tail += copy_len;
-
-    if (copy_len > 0) {
+    if (took > 0) {
         recv_seg_add(tcb);
         socket_publish(sock);
         wq_wake(&sock->waiters, WQ_DATA);
     }
-    return (uint16_t)copy_len;
+    return took;
 }
 
 /** The bytes go where the stream puts them once the hole is filled. Data
@@ -1304,22 +1315,7 @@ uint16_t socket_tcp_deliver(struct socket *sock, const uint8_t *data, uint16_t l
  * a byte of a stream has one value. */
 uint16_t socket_tcp_hold(struct socket *sock, uint32_t offset, const uint8_t *data, uint16_t len)
 {
-    struct tcb *tcb;
-    uint32_t free_space, copy_len;
-
-    if (!sock || !sock->tcb)
-        return 0;
-    tcb = sock->tcb;
-
-    free_space = tcb->recv_size - (tcb->recv_tail - tcb->recv_head);
-    if (offset >= free_space)
-        return 0;
-    copy_len = (uint32_t)len;
-    if (copy_len > free_space - offset)
-        copy_len = free_space - offset;
-
-    recv_ring_put(tcb, tcb->recv_tail + offset, data, copy_len);
-    return (uint16_t)copy_len;
+    return sock && sock->tcb ? recv_ring_put(sock->tcb, offset, data, len) : 0;
 }
 
 void socket_tcp_release(struct socket *sock, uint32_t n)
@@ -1360,21 +1356,19 @@ int socket_tcp_wait(struct socket *sock, uint64_t deadline)
     return socket_stream_wait(sock, tcp_recv_ready, sock, deadline);
 }
 
-/** The bytes lie in the ring in at most two straight runs (`recv_ring_put`). */
 int socket_tcp_copy(const struct socket *sock, uint32_t off, uint8_t __user *buf, uint32_t len)
 {
     const struct tcb *tcb = sock->tcb;
-    uint32_t head = (tcb->recv_head + off) & (tcb->recv_size - 1);
-    uint32_t first = tcb->recv_size - head;
+    uint32_t done = 0;
 
-    if (first > len) {
-        first = len;
-    }
-    if (copy_to_user(buf, tcb->recv_buf + head, first) != 0) {
-        return -EFAULT;
-    }
-    if (len > first && copy_to_user(buf + first, tcb->recv_buf, len - first) != 0) {
-        return -EFAULT;
+    while (done < len) {
+        uint32_t run = len - done;
+        const uint8_t *from = tcp_buf_run(&tcb->recv, tcb->recv_head + off + done, &run);
+
+        if (copy_to_user(buf + done, from, run) != 0) {
+            return -EFAULT;
+        }
+        done += run;
     }
     return 0;
 }
@@ -1383,6 +1377,7 @@ void socket_tcp_take(struct socket *sock, uint32_t n)
 {
     struct tcb *tcb = sock->tcb;
 
+    tcp_buf_drop(&tcb->recv, tcb->recv_head, tcb->recv_head + n);
     tcb->recv_head += n;
     if (tcp_mark_from(tcb, tcb->recv_head) == TCP_NO_MARK) {
         tcb->urg_state = TCP_URG_NONE; /* the read has passed the mark */

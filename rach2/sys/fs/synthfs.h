@@ -572,6 +572,12 @@ int synth_sys_count(void);
 /* The entry of vm/page-cluster, whose value is mm/swap.h's
  * `vm_page_cluster`, which takes a write. */
 #define SYNTH_SYS_PAGE_CLUSTER           97
+/* The entries of net/ipv4's tcp_rmem, tcp_wmem and tcp_mem, of three numbers
+ * each, and tcp_moderate_rcvbuf, whose values are tcp/tcpbuf.h's. */
+#define SYNTH_SYS_TCP_RMEM               98
+#define SYNTH_SYS_TCP_WMEM               99
+#define SYNTH_SYS_TCP_MEM                100
+#define SYNTH_SYS_TCP_MODERATE_RCVBUF    101
 #define SYNTH_IPV4_PROMOTE_SECONDARIES   0
 #define SYNTH_IPV4_FORWARDING            1
 #define SYNTH_IPV4_KEYS                  2

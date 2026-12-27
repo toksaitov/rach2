@@ -6,6 +6,7 @@
 #include "../socket/address.h"
 #include "../socket/socklock.h"
 #include "../../timer.h"
+#include "tcpbuf.h"
 
 /*
  * tcp: the Transmission Control Protocol. Each connection, and each
@@ -37,51 +38,52 @@
  * a card's largest MTU, 1500 bytes, less 40 bytes of IPv4 and TCP headers.
  * A SYN offers its interface's MTU less the headers, at most this, and a
  * segment sent fits the path's MTU. */
-#define TCP_HDR_SIZE        20
-#define TCP_MSS             1460
-#define TCP_INIT_SEGS       4 /* initial congestion window, in segments (RFC 6928) */
-#define TCP_INIT_CWND       (TCP_INIT_SEGS * TCP_MSS)
+#define TCP_HDR_SIZE       20
+#define TCP_MSS            1460
+#define TCP_INIT_SEGS      4 /* initial congestion window, in segments (RFC 6928) */
+#define TCP_INIT_CWND      (TCP_INIT_SEGS * TCP_MSS)
 /* The segment size a peer gets when its SYN has no MSS option (RFC 9293),
  * and the least one may ask for: Linux's floor against a peer that asks
  * for tiny segments to make a sender do more work per byte. */
-#define TCP_MSS_DEFAULT     536
-#define TCP_MSS_MIN         48
-/* The window field's largest value, and the send ring's size: 64 KiB, in
- * the control block, a power of two, since the ring's indexes wrap by a
- * mask, and one byte more than the largest unscaled window, so that a
- * link's round trip and not the ring bounds what is in flight. The window
- * offered is the receive ring's free space clamped to what the field can
- * carry at the connection's scale (`tcp_rcv_window`), so that an empty ring
- * of 64 KiB does not offer 0. */
-#define TCP_WINDOW_SIZE     65535
-#define TCP_RING_SIZE       65536
-/* Policy: a connection's receive ring, a heap allocation apart from the
- * control block, is 64 KiB, as the send ring is, or 512 KiB when the
- * machine has more than TCP_BIG_RING_FRAMES frames free as the connection
- * opens, offered through the window scale option (RFC 7323): a window is
- * what a round trip carries, and a round trip of 67 ms moves 7.8 MB/s in
- * 512 KiB and 978 KB/s in 64 KiB. */
-#define TCP_RECV_RING_SMALL 65536u
-#define TCP_RECV_RING_LARGE 524288u
-#define TCP_BIG_RING_FRAMES 32768u
+#define TCP_MSS_DEFAULT    536
+#define TCP_MSS_MIN        48
+/* The window field's largest value, and the largest shift of the window scale
+ * option (RFC 7323, section 2.3). */
+#define TCP_WINDOW_SIZE    65535
+#define TCP_WSCALE_MAX     14
+/* Policy: the new bytes one output sends, and one step of a send copies: 64
+ * KiB, some 45 segments, since an output runs with interrupts off. The
+ * acknowledgements of what went bring the output back for the rest. */
+#define TCP_OUTPUT_MAX     65536u
+/* Policy: the bytes in flight to a peer on this machine, whose segments wait on
+ * a loopback backlog that holds `netdev_max_backlog` datagrams, a thousand, of
+ * every program, and drops one too many. They are acknowledged as soon as they
+ * are delivered, so more would carry nothing faster. */
+#define TCP_LOOP_FLIGHT    65536u
+/* How long a send that was refused memory waits before it asks again, when no
+ * acknowledgement comes first: 20 ms, within the 200 that Linux's
+ * sk_stream_wait_memory draws from. */
+#define TCP_MEM_TICKS      (TICK_HZ / 50u)
 /* How many connections with bytes the driver refused a tick sends for, in
  * rotation, so that a full card does not hold the timer for every blocked
  * connection's wait and no connection waits behind the others for ever. */
-#define TCP_TICK_PUMPS      4
+#define TCP_TICK_PUMPS     4
 /* Policy: a connection keeps data that arrived past a hole in up to eight
  * ranges of sequence numbers, which covers the losses of one window of a
  * path that loses a few segments of it. */
-#define TCP_OOO_RANGES      8
+#define TCP_OOO_RANGES     8
 /* The SACK blocks an acknowledgement names at most: four, 36 bytes of
  * options, when a segment has no timestamps (RFC 2018). */
-#define TCP_SACK_BLOCKS     4
+#define TCP_SACK_BLOCKS    4
 /* The ranges a sender keeps of those the peer's SACK options reported
  * (`struct tcb`'s `sack_start`): twice what an option holds, since each
  * acknowledgement names only the newest ranges. */
-#define TCP_SACK_SCORE      8
+#define TCP_SACK_SCORE     8
 /* The ends of receive buffers a block keeps in itself; more go to a table
  * on the heap (`recv_seg_heap`). */
-#define TCP_RECV_SEGS       32
+#define TCP_RECV_SEGS      32
+/* The most bytes of the table of receive buffers on the heap. */
+#define TCP_RECV_SEG_BYTES 524288u
 
 /* The timers are written in milliseconds and kept in ticks of the kernel's
  * clock; TCP_MS rounds up, so that no timer is shorter than asked or 0. */
@@ -363,20 +365,35 @@ struct tcb {
     uint32_t ooo_end[TCP_OOO_RANGES];
 
     /*
-     * The send ring, of TCP_RING_SIZE bytes, and the receive ring, of
-     * `recv_size` bytes, a power of two, each from the heap; a listener has
-     * neither, and a block in TIME_WAIT gives both back once no program can
-     * read from it (`tcp_time_wait_trim`). Each head and tail counts bytes
-     * and wraps at 2^32, and its index into the ring is the count masked
-     * with the ring's size less one, so the bytes in a ring are its tail
-     * less its head in unsigned arithmetic. `send_ack` is the count of the
-     * oldest byte not yet acknowledged.
+     * The send ring and the receive ring, each a buffer of blocks (tcpbuf.h). A
+     * listener has neither open, and a block in TIME_WAIT closes both once no
+     * program can read from it (`tcp_time_wait_trim`). Each head and tail
+     * counts bytes and wraps at 2^32, so the bytes in a ring are its tail less
+     * its head in unsigned arithmetic. `send_ack` is the count of the oldest
+     * byte not yet acknowledged. The sizes they may take are the socket's
+     * `sndbuf` and `rcvbuf`, which grow with the connection.
      */
-    uint8_t *send_buf;
+    struct tcp_buf send, recv;
     uint32_t send_head, send_tail; /* head = next to send, tail = next to fill */
-    uint8_t *recv_buf;
-    uint32_t recv_size;
     uint32_t recv_head, recv_tail; /* head = next to read, tail = next to fill */
+    /* A segment of the path, and the memory Linux takes for one, by which the
+     * send buffer is sized (`tcp_buffers_begin`). */
+    uint32_t seg_size, seg_mem;
+    /* The tick at which a send that was refused memory asks again, and until
+     * then the send buffer's room is what its blocks hold; 0 = none. */
+    uint32_t mem_due;
+    /* 1 when the peer is on this machine, over the loopback. */
+    uint8_t loop;
+    /* The growth of the receive buffer, as Linux's rcvq_space: the bytes read
+     * in the last round trip measured, and where the reader was, and when, as
+     * this one began. */
+    uint32_t rcvq_space, rcvq_at, rcvq_us;
+    /* The peer's round trip as its data shows it, Linux's rcv_rtt_est: eight
+     * times the least microseconds a window took to come, 0 before the first,
+     * and, once `rcv_rtt_on`, the number at which the window under way ends
+     * and the time it began. */
+    uint32_t rcv_rtt_us, rcv_rtt_seq, rcv_rtt_at;
+    uint8_t rcv_rtt_on;
     /*
      * The receive buffers of the bytes in the receive ring, as Linux's
      * receive queue holds them in its sk_buffs, which a stream receive
@@ -387,7 +404,8 @@ struct tcb {
      * given back when every buffer has been read. Each in-order segment the
      * ring takes is a buffer, and so are the bytes past a hole that its
      * filling makes readable at once. Only when the table would take more
-     * bytes than the ring, or the heap has no room, does a new buffer join
+     * bytes than the ring may, or TCP_RECV_SEG_BYTES, or the heap has no room,
+     * does a new buffer join
      * the last, as Linux's tcp_prune_queue has tcp_collapse join the queue's
      * buffers once their overhead passes the receive buffer. Linux also
      * joins an in-order segment to the queue's tail whenever
@@ -851,10 +869,11 @@ int tcp_send(struct socket *sock, const uint8_t __user *buf, int len, int urgent
 void tcp_close(struct socket *sock);
 
 /**
- * The bytes a send may queue on `tcb` now: what its ring has free, or with
- * SO_SNDBUF set on its socket, what half the buffer leaves, as Linux's
- * sk_stream_memory_free judges the bytes queued, data and overhead,
- * against the doubled value. The caller has the socket.
+ * The bytes a send may queue on `tcb` now: what its socket's send buffer has
+ * free (`tcp_snd_limit`), as Linux's sk_stream_memory_free judges the bytes
+ * queued; after a send that was refused memory, and until the next
+ * acknowledgement or TCP_MEM_TICKS later, no more than the ring's blocks take.
+ * The caller has the socket.
  */
 uint32_t tcp_send_room(const struct tcb *tcb);
 
@@ -1020,12 +1039,11 @@ int tcp_snapshot(struct tcp_row **rows);
 /* The connections as /proc/net/sockstat and /proc/net/snmp count them, in
  * the terms Linux counts its sockets in. */
 struct tcp_counts {
-    int inuse;      /* in a state other than CLOSED and TIME_WAIT */
-    int orphan;     /* in such a state with no socket left */
-    int tw;         /* in TIME_WAIT */
-    int alloc;      /* every block not in TIME_WAIT */
-    int estab;      /* ESTABLISHED or CLOSE_WAIT, Linux's CurrEstab */
-    uint32_t bytes; /* the blocks, their receive rings and send histories */
+    int inuse;  /* in a state other than CLOSED and TIME_WAIT */
+    int orphan; /* in such a state with no socket left */
+    int tw;     /* in TIME_WAIT */
+    int alloc;  /* every block not in TIME_WAIT */
+    int estab;  /* ESTABLISHED or CLOSE_WAIT, Linux's CurrEstab */
 };
 
 /** Count the control blocks into `c`. */

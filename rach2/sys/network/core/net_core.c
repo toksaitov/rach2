@@ -7,6 +7,7 @@
 #include "../../arch/arch.h"
 #include "../../lib/kirq.h"
 #include "../../lib/spinlock.h"
+#include "../../mm/paging.h"
 #include "../../panic.h"
 #include "../../proc/mutex.h"
 #include "../../proc/percpu.h"
@@ -92,23 +93,25 @@ void write32be(uint8_t *p, uint32_t value)
 }
 
 /**
- * The TCP and socket lists are emptied before the probe, so that they are
- * ready before a card can deliver its first frame; ARP, IP, ICMP and UDP
- * keep their state in statics that start zeroed. Which cards come up is the
- * driver table's (`netdev_probe`). The boot line's address was read before
- * there was an interface to put it on, so it is published once the probe
- * has brought one up (`netconf_publish`), and the `rach2.ifaddr=` entries
- * are applied after it (`netconf_apply_by_mac`). Neighbour discovery
- * draws its key before any card comes up (`nd6_init`). Each card the probe
- * left up then takes its IPv6 link-local address and starts neighbour
- * discovery (`netconf_set_up`).
+ * The TCP and socket lists are emptied before the probe, so that they are ready
+ * before a card can deliver its first frame, and the sizes of TCP's buffers set
+ * from the memory the heap can take them from; ARP, IP, ICMP and UDP keep their
+ * state in statics that start zeroed. Which cards come up is the driver table's
+ * (`netdev_probe`). The boot line's address was read before there was an
+ * interface to put it on, so it is published once the probe has brought one up
+ * (`netconf_publish`), and the `rach2.ifaddr=` entries are applied after it
+ * (`netconf_apply_by_mac`). Neighbour discovery draws its key before any card
+ * comes up (`nd6_init`). Each card the probe left up then takes its IPv6
+ * link-local address and starts neighbour discovery (`netconf_set_up`).
  */
 int init_network(void)
 {
+    size_t heap = KVA_HEAP_SIZE / PAGE_SIZE, frames = frame_total_count();
     int i, found;
 
     ip_loop_init();
     tcp_init();
+    tcp_mem_init((uint32_t)(frames < heap ? frames : heap));
     socket_init();
     nd6_init();
 
