@@ -176,7 +176,9 @@ A file of `/proc/sys` is read and written as Linux 6.12.115's handler of it read
 | `net/core/netdev_budget_usecs` | `proc_dointvec_minmax` | 2 * USEC_PER_SEC / HZ to INT_MAX |
 | `net/ipv4/ip_forward` | `devinet_sysctl_forward`, of `proc_dointvec` | any int, `conf/all/forwarding` read and written |
 | `net/ipv4/tcp_keepalive_time`, `tcp_keepalive_intvl` | `proc_dointvec_jiffies` | -INT_MAX / HZ to INT_MAX / HZ seconds |
-| `net/ipv4/tcp_keepalive_probes`, `tcp_mtu_probing`, `tcp_retries2` | `proc_dou8vec_minmax` | 0 to 255 |
+| `net/ipv4/tcp_keepalive_probes`, `tcp_moderate_rcvbuf`, `tcp_mtu_probing`, `tcp_retries2` | `proc_dou8vec_minmax` | 0 to 255 |
+| `net/ipv4/tcp_rmem`, `tcp_wmem` | `proc_dointvec_minmax` over three ints | 1 to INT_MAX each |
+| `net/ipv4/tcp_mem` | `proc_doulongvec_minmax` over three unsigned longs | any |
 | `net/ipv4/ip_local_port_range` | `ipv4_local_port_range`, of `proc_dointvec_minmax` over two ints | 1 to 65535 each, the high end not below the low end and the low end from 1024 |
 | `net/ipv4/conf/*/promote_secondaries` | `devinet_conf_proc`, of `proc_dointvec` | any int |
 | `net/ipv4/conf/*/forwarding` | `devinet_sysctl_forward`, of `proc_dointvec` | any int |
