@@ -571,7 +571,7 @@ No finding stays open. What was known before the review is in [its brief](review
 
 Files and volumes:
 
-* On ext4, a move that fails, and whose undoing the disk refuses too, leaves the file or the directory with both names. Both lead to it, and the volume asks for `e2fsck`, which mends it. The installed system has no ext4.
+* On ext4, a move that fails, and whose undoing the disk refuses too, leaves the file or the directory with both names. Both lead to it, and the volume asks for `e2fsck`, which mends it. The installed system has it on `/data` since 27 December.
 * On ext2 without a journal, a rename within a block of a directory changes both names in one write of the block. A disk that wrote only a part of the block when the power went can leave neither, and the check puts the file or the directory in `lost+found`. The same holds for a new name, whose entry and the shortened record in front of it go in one write, so that the names behind it can be out of reach when the two lie in two sectors; and for a copy in the directory of its original, which is then removed. Linux 6.18.67's ext2 does the same in all three: `ext2_rename` adds the new name and removes the old one (fs/ext2/namei.c:377, 391), each change is marked in the cache alone (`ext2_commit_chunk`, dir.c:84), and `ext2_handle_dirsync` writes nothing unless `sync` or `dirsync` holds for the directory (dir.c:444). To write the first change before the second would cost each such call a write and a flush of the disk, and would make a stop with two names of a directory likelier, at which the check asks a person. ext3 and ext4 do not have the tear, since both changes are in one commit of the journal. The installed system has it.
 
 Disks:
@@ -588,7 +588,6 @@ The boot menu:
 
 Memory:
 
-* On i686 the kernel's heap has 256 MiB of addresses whatever the memory, where Linux's i386 kernel has up to 896 MiB for the same. When they are used up, a process is ended with memory free, the one whose end gives the most of them back, as Linux ends one when that memory is used up, and a request that the kernel makes for itself or under a lock is refused. Another place for the heap needs another layout of i686's addresses. The installed system is x86-64 and has the whole fault that is in the table below.
 * While programs use up the memory and write to a volume in an image that is itself in an image of a tmpfs, a write that finds the volume full can take up to 8 s: it waits for the journal's commit, which gives removed files' blocks back, and that commit for the volume below. Linux waits there too (`ext4_should_retry_alloc`); its longest call was 5 s in one run of each load. With room on the volume the longest took 2 s. The longer waits of this load, and the stands, are repaired in the table below.
 
 KVM:
@@ -629,6 +628,16 @@ These faults of the installed system, `c6294dd20f`, came up on the night of 25 D
 * After a grow of a volume that was cut short, the check at the mount called sound blocks lost.
 
 Two more repairs of the batch are of faults that the installed system does not have, since its kernel is the x86-64 one and GCC builds it: on i686 the kernel could stop in the middle of a program's work, and TinyCC compiled some calls and comparisons wrongly, which broke a kernel built on Rach2 itself.
+
+## What ran on the release of 27 December
+
+The suites did not run on this code before its release, by the owner's order. The last full run is that of 26 December, at 5f63925424. The repairs that came after e5f180439a stand on these alone:
+
+* Each repair has its own narrow proof: its fault forced on the kernel before it and gone after it by the same load, beside Linux where Linux has the same call, as the parts of this directory say. Both kernels link at the released commit.
+* A run of the suites that these repairs can touch began on 27 December at 4364f3b8f8 and was stopped by the owner's order before its end. 32 of its words had passed. `mount` failed on i686, by a race in its test program `lagprobe dirty`, and `datapart` on both architectures, by the watchdog's word in a wait of ten seconds; both are repaired, and neither suite has run again. The code that came after that commit was in no suite.
+* The system of the LENOVO was started in QEMU from its ext4 root image with the kernel of 08579b55b6, up to its login window.
+
+The style suite, the host tests as a whole, and the LENOVO's native cases and acceptance did not run either. A short list of suites runs once on the released commit after the release, and what it finds is repaired as a fix-up.
 
 ## Faults of the installed system
 
