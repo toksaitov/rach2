@@ -11,14 +11,18 @@
 #include "icmp.h"
 #include "../net.h"
 #include "../core/byteorder.h"
+#include "../core/rxblock.h"
+#include "../socket/socket.h"
 
 /* A fragment held: its place in the datagram's data, in bytes, and its
- * bytes, which follow the structure in the same block. */
+ * bytes, in the same block. */
 struct ip_frag_piece {
     struct ip_frag_piece *next; /* the next by offset */
     uint32_t off;
     uint32_t len;
+    uint32_t at; /* where its bytes begin in the block */
 };
+#define PIECE_BYTES(p) ((const uint8_t *)(p) + (p)->at)
 
 /* A datagram being reassembled. A queue is free when `used` is 0. */
 struct ip_frag_queue {
@@ -40,6 +44,10 @@ struct ip_frag_queue {
     uint8_t *first;
     uint16_t hdr_len;
     uint32_t mem; /* the bytes of the heap this queue holds */
+    /* What the last fragment was received by and with (`ip_rx_ifindex`,
+     * `ip_rx_mark`), for a datagram that is delivered later than it. */
+    int ifindex;
+    uint32_t mark;
 };
 
 static struct ip_frag_queue ip_frag_queues[IP_FRAG_QUEUES];
@@ -169,36 +177,74 @@ static int ip_frag_room(struct ip_frag_queue *keep, uint32_t need)
     return 0;
 }
 
+/** Whether every byte of the datagram of `q` has come. */
+static int ip_frag_whole(const struct ip_frag_queue *q)
+{
+    return q->total != 0 && q->have == q->total && q->first;
+}
+
 /**
  * Build the datagram `q` holds, free the queue, and deliver the datagram:
  * the first fragment's header with the whole length, no fragment fields and
- * its checksum again, then the data in order.
+ * its checksum again, then the data in order. The datagram is built in a block
+ * that its socket may keep (core/rxblock.h). When no memory holds it, the queue
+ * stays as it is and the timer comes back at the next tick, until the time of
+ * the reassembly is out: Linux links the fragments as they are and needs none.
  */
 static void ip_frag_complete(struct ip_frag_queue *q)
 {
     uint32_t len = (uint32_t)q->hdr_len + q->total;
     int to_broadcast = q->to_broadcast;
     struct ip_frag_piece *p;
-    uint8_t *dg;
+    struct rx_blocks outer;
+    uint8_t *block, *dg;
 
-    if (len > 0xFFFFu || !(dg = kmalloc(len))) {
+    if (len > 0xFFFFu) {
         net_mib.ip_in_discards++;
         net_mib.ip_reasm_fails++;
         ip_frag_free(q);
         return;
     }
+    block = kmalloc(RX_BLOCK_HEAD + len);
+    if (!block) {
+        svc_timer_by(&ip_frag_timer, (uint32_t)kernel_ticks + 1);
+        return;
+    }
+    dg = block + RX_BLOCK_HEAD;
     k_memcpy(dg, q->first, q->hdr_len);
     write16be(dg + 2, (uint16_t)len);
     write16be(dg + 6, 0);
     write16be(dg + 10, 0);
     write16be(dg + 10, ip_checksum(dg, q->hdr_len));
     for (p = q->pieces; p; p = p->next) {
-        k_memcpy(dg + q->hdr_len + p->off, (const uint8_t *)(p + 1), p->len);
+        k_memcpy(dg + q->hdr_len + p->off, PIECE_BYTES(p), p->len);
     }
     ip_frag_free(q);
     net_mib.ip_reasm_oks++;
+    rx_block_begin(&outer, block, RX_BLOCK_HEAD + len);
     ip_deliver(dg, (uint16_t)len, to_broadcast);
-    kfree(dg);
+    kfree(rx_block_end(&outer));
+}
+
+/** The fragment of `len` bytes at `data`, `off` bytes into the data of the
+ * datagram, as a piece of a queue: a copy, or, when no memory holds that, the
+ * block it came in (core/rxblock.h); NULL when it came in none. */
+static struct ip_frag_piece *ip_frag_piece_of(const uint8_t *data, uint32_t off, uint32_t len)
+{
+    struct ip_frag_piece *p = kmalloc(sizeof(*p) + len);
+
+    if (p) {
+        p->at = (uint32_t)sizeof(*p);
+        k_memcpy((uint8_t *)(p + 1), data, len);
+    } else if (rx_block_size(data)) {
+        p = rx_block_take();
+        p->at = (uint32_t)(data - (const uint8_t *)p);
+    }
+    if (p) {
+        p->off = off;
+        p->len = len;
+    }
+    return p;
 }
 
 /**
@@ -262,24 +308,25 @@ void ip_frag_input(const uint8_t *data, uint16_t len, uint16_t hdr_len, int to_b
         ip_frag_kill(q);
         return;
     }
-    p = kmalloc(sizeof(struct ip_frag_piece) + flen);
-    if (!p) {
-        net_mib.ip_in_discards++;
-        return;
-    }
     if (foff == 0) {
         q->first = kmalloc(hdr_len);
         if (!q->first) {
-            kfree(p);
             net_mib.ip_in_discards++;
             return;
         }
         k_memcpy(q->first, data, hdr_len);
         q->hdr_len = hdr_len;
     }
-    p->off = foff;
-    p->len = flen;
-    k_memcpy((uint8_t *)(p + 1), data + hdr_len, flen);
+    p = ip_frag_piece_of(data + hdr_len, foff, flen);
+    if (!p) {
+        if (foff == 0) {
+            kfree(q->first);
+            q->first = 0;
+        }
+        net_mib.ip_in_discards++;
+        return;
+    }
+    cost += p->at - (uint32_t)sizeof(struct ip_frag_piece);
     p->next = *link;
     *link = p;
     q->npieces++;
@@ -287,13 +334,33 @@ void ip_frag_input(const uint8_t *data, uint16_t len, uint16_t hdr_len, int to_b
     q->mem += cost;
     ip_frag_mem += cost;
 
-    if (q->total != 0 && q->have == q->total && q->first) {
+    q->ifindex = ip_rx_ifindex;
+    q->mark = ip_rx_mark;
+    if (ip_frag_whole(q)) {
         ip_frag_complete(q);
     }
 }
 
+/** Deliver the datagram of `q`, which was whole before memory could be had for
+ * it, as its last fragment would have been (`ip_frag_complete`). */
+static void ip_frag_again(struct ip_frag_queue *q)
+{
+    const struct netns *was = ip_ns;
+    uint32_t was_mark = ip_rx_mark;
+    int was_index = ip_rx_ifindex;
+
+    ip_ns = q->ns;
+    ip_rx_mark = q->mark;
+    ip_rx_ifindex = q->ifindex;
+    ip_frag_complete(q);
+    ip_ns = was;
+    ip_rx_mark = was_mark;
+    ip_rx_ifindex = was_index;
+}
+
 /**
- * Give up the reassemblies whose time is out, each counted in ReasmTimeout
+ * Deliver the datagrams that waited whole for memory (`ip_frag_again`), and
+ * give up the reassemblies whose time is out, each counted in ReasmTimeout
  * and ReasmFails; one whose first fragment came is answered with a time
  * exceeded of code 1 (`icmp_time_exceeded`), as Linux answers it. The
  * others name their times to the timer.
@@ -309,7 +376,12 @@ static void ip_frag_expire(void)
             continue;
         }
         if ((int32_t)((uint32_t)kernel_ticks - q->expires) < 0) {
-            svc_timer_by(&ip_frag_timer, q->expires);
+            if (ip_frag_whole(q)) {
+                ip_frag_again(q);
+            }
+            if (q->used) {
+                svc_timer_by(&ip_frag_timer, q->expires);
+            }
             continue;
         }
         if (!q->dead) {
@@ -321,7 +393,7 @@ static void ip_frag_expire(void)
             const struct netns *was = ip_ns;
 
             k_memcpy(ip_frag_quote, q->first, q->hdr_len);
-            k_memcpy(ip_frag_quote + q->hdr_len, (const uint8_t *)(q->pieces + 1), n);
+            k_memcpy(ip_frag_quote + q->hdr_len, PIECE_BYTES(q->pieces), n);
             write16be(ip_frag_quote + 2, (uint16_t)(q->hdr_len + n));
             ip_ns = q->ns;
             icmp_time_exceeded(ip_frag_quote, (uint16_t)(q->hdr_len + n), ICMP_TIME_REASM);

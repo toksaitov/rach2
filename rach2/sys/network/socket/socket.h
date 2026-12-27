@@ -189,8 +189,9 @@ struct net_txopt {
 };
 
 /*
- * One received datagram, from the heap, with what a receive reports of it;
- * its `len` bytes follow the record. A UDP datagram keeps its sender in
+ * One received datagram, a block of the heap that begins with this record of
+ * what a receive reports of it and has its `len` bytes `at` bytes from the
+ * start. A UDP datagram keeps its sender in
  * `src` and `port`; a raw one its IP source in `src`; a packet socket's its
  * link address in `lladdr`, `pkttype` and `llproto`, and its interface in
  * `info.ifindex`. An error record holds the original destination in `src`
@@ -199,6 +200,8 @@ struct net_txopt {
 struct sock_dgram {
     struct sock_dgram *next;
     uint32_t len;
+    uint32_t at;
+    uint32_t held; /* what the queue is charged for it, the block's bytes */
     net_addr_t src;
     uint16_t port;
     struct net_rxinfo info;
@@ -207,6 +210,10 @@ struct sock_dgram {
     uint16_t llproto;
     struct net_rxerror error;
 };
+
+/* The bytes before the packet in a block that a datagram's queue may take over
+ * (core/rxblock.h): room for the record, the longest a keeper puts there. */
+#define RX_BLOCK_HEAD ((uint32_t)sizeof(struct sock_dgram))
 
 /*
  * A queue of received datagrams in arrival order, whole, within a budget
@@ -231,8 +238,16 @@ struct sock_dgq {
 struct sock_dgram *sock_dgq_put(struct sock_dgq *q, int rcvbuf, const struct sock_dgram *meta,
                                 const uint8_t *data, uint32_t len);
 
+/** `sock_dgq_put` of a datagram that nobody but the queue reads any more, which
+ * takes over the block that `data` lies in and so needs no memory, as Linux
+ * queues the sender's sk_buff. A datagram that fills less than half of its
+ * block is copied into one of its size while memory can be had, so that small
+ * ones do not spend the budget by large blocks. */
+struct sock_dgram *sock_dgq_keep(struct sock_dgq *q, int rcvbuf, const struct sock_dgram *meta,
+                                 const uint8_t *data, uint32_t len);
+
 /** The bytes of the datagram `d`. */
-#define SOCK_DGRAM_DATA(d) ((uint8_t *)((d) + 1))
+#define SOCK_DGRAM_DATA(d) ((uint8_t *)(d) + (d)->at)
 
 /** Unlink the oldest datagram of `q` and return it for the caller to free
  * with `kfree`, or NULL when `q` is empty. The caller has the queue: the

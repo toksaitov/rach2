@@ -8,6 +8,7 @@
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
 #include "../../rtc.h"
+#include "../core/rxblock.h"
 #include "../ip/icmp.h"
 #include "../ip6/icmp6.h"
 
@@ -28,26 +29,21 @@ int net_rxerror_fatal(const struct net_rxerror *e)
 }
 
 /**
- * The record is charged with its datagram, so that many small datagrams
- * spend the budget by the heap they hold and not by their bytes alone, as
- * Linux charges a buffer's true size. It is stamped with the time it was
- * queued, which SO_TIMESTAMP reports.
+ * Append `d`, a block of `held` bytes with the datagram's `len` bytes `at`
+ * bytes into it, to `q`, with `meta`'s fields. The record is charged with its
+ * datagram, so that many small datagrams spend the budget by the heap they hold
+ * and not by their bytes alone, as Linux charges a buffer's true size. It is
+ * stamped with the time it was queued, which SO_TIMESTAMP reports. Returns `d`.
  */
-struct sock_dgram *sock_dgq_put(struct sock_dgq *q, int rcvbuf, const struct sock_dgram *meta,
-                                const uint8_t *data, uint32_t len)
+static struct sock_dgram *dgq_add(struct sock_dgq *q, struct sock_dgram *d,
+                                  const struct sock_dgram *meta, uint32_t at, uint32_t len,
+                                  uint32_t held)
 {
-    struct sock_dgram *d;
-
-    if (q->held > (uint32_t)rcvbuf) {
-        return NULL;
-    }
-    d = kmalloc(sizeof(*d) + len);
-    if (!d) {
-        return NULL;
-    }
     *d = *meta;
     d->next = NULL;
     d->len = len;
+    d->at = at;
+    d->held = held;
     {
         int64_t sec, nsec;
 
@@ -55,7 +51,6 @@ struct sock_dgram *sock_dgq_put(struct sock_dgq *q, int rcvbuf, const struct soc
         d->info.tsec = sec;
         d->info.tnsec = (int32_t)nsec;
     }
-    k_memcpy(SOCK_DGRAM_DATA(d), data, len);
     if (q->tail) {
         q->tail->next = d;
     } else {
@@ -64,8 +59,48 @@ struct sock_dgram *sock_dgq_put(struct sock_dgq *q, int rcvbuf, const struct soc
     q->tail = d;
     q->count++;
     q->bytes += len;
-    q->held += (uint32_t)sizeof(*d) + len;
+    q->held += held;
     return d;
+}
+
+/** Append a copy of the datagram in the block `d` of its size, unless `d` is
+ * NULL, which is returned. */
+static struct sock_dgram *dgq_copy(struct sock_dgq *q, struct sock_dgram *d,
+                                   const struct sock_dgram *meta, const uint8_t *data, uint32_t len)
+{
+    if (!d) {
+        return NULL;
+    }
+    k_memcpy(d + 1, data, len);
+    return dgq_add(q, d, meta, (uint32_t)sizeof(*d), len, (uint32_t)sizeof(*d) + len);
+}
+
+struct sock_dgram *sock_dgq_put(struct sock_dgq *q, int rcvbuf, const struct sock_dgram *meta,
+                                const uint8_t *data, uint32_t len)
+{
+    if (q->held > (uint32_t)rcvbuf) {
+        return NULL;
+    }
+    return dgq_copy(q, kmalloc(sizeof(struct sock_dgram) + len), meta, data, len);
+}
+
+struct sock_dgram *sock_dgq_keep(struct sock_dgq *q, int rcvbuf, const struct sock_dgram *meta,
+                                 const uint8_t *data, uint32_t len)
+{
+    uint32_t need = (uint32_t)sizeof(struct sock_dgram) + len, size = rx_block_size(data);
+    struct sock_dgram *d = NULL;
+
+    if (q->held > (uint32_t)rcvbuf) {
+        return NULL;
+    }
+    if (size == 0 || size / 2 > need) {
+        d = size ? kmalloc(need) : rx_block_alloc(need);
+    }
+    if (d || size == 0) {
+        return dgq_copy(q, d, meta, data, len);
+    }
+    d = rx_block_take();
+    return dgq_add(q, d, meta, (uint32_t)(data - (const uint8_t *)d), len, size);
 }
 
 struct sock_dgram *sock_dgq_pop(struct sock_dgq *q)
@@ -81,7 +116,7 @@ struct sock_dgram *sock_dgq_pop(struct sock_dgq *q)
     }
     q->count--;
     q->bytes -= d->len;
-    q->held -= (uint32_t)sizeof(*d) + d->len;
+    q->held -= d->held;
     return d;
 }
 
@@ -109,6 +144,6 @@ int sock_dgq_peek(const struct sock_dgq *q, uint32_t offset, uint8_t *buf, int l
     if (n > (uint32_t)len) {
         n = (uint32_t)len;
     }
-    k_memcpy(buf, (const uint8_t *)(d + 1) + offset, n);
+    k_memcpy(buf, (const uint8_t *)d + d->at + offset, n);
     return (int)n;
 }

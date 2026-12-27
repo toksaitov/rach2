@@ -49,6 +49,12 @@
  * no driver, with a packet hook and without. `ipfrag.c` is
  * compiled in too, and the receive rows reassemble a datagram from its
  * fragments.
+ *
+ * The last rows refuse the heap's blocks while a packet is delivered, which is
+ * how a datagram was lost after its send had returned: a frame that a bridge
+ * passes on, a datagram that its socket keeps, one that is forwarded and waits
+ * for ARP, and fragments each go on in the block they came in, and a datagram
+ * that is whole when no memory holds it is delivered at a later tick.
  */
 
 extern int printf(const char *fmt, ...);
@@ -74,6 +80,7 @@ extern int memcmp(const void *a, const void *b, unsigned long n);
 #include "../../rach2/sys/arch/x86/kcpu.h"
 #include "../../rach2/sys/cmdline.h"
 #include "../../rach2/sys/vdso.h"
+#include "../../rach2/sys/network/core/rxblock.h"
 #include "compat/svctimer_host.h"
 #include "compat/hrtimer_host.h"
 
@@ -197,11 +204,13 @@ void icmp_frag_needed(const uint8_t *dgram, uint16_t len, uint32_t mtu)
     (void)mtu;
 }
 
-/** The model forwards on no interface. */
+static int forwarding; /* whether the interfaces forward */
+
+/** Whether the model forwards, on every interface alike. */
 int netconf4_forwarding(const struct netdev *nd)
 {
     (void)nd;
-    return 0;
+    return forwarding;
 }
 
 /* The first two bytes and the length of each UDP payload, in the order they
@@ -391,10 +400,21 @@ uint64_t tick_div64(uint64_t n, uint64_t d, uint64_t *rem)
 
 static int udp_refused; /* `udp_rx` finds no memory for the datagram while set */
 
+/* While `udp_keeps` is set, `udp_rx` keeps the datagram as a socket's queue
+ * does: the block it lies in, or NULL when it lies in none, and its header. */
+static int udp_keeps;
+static void *udp_kept;
+static const uint8_t *udp_kept_ip;
+static int udp_ifindex; /* the interface of the last datagram (`ip_rx_ifindex`) */
+
 /** Record and count a UDP datagram received; return 0. */
 int udp_rx(const uint8_t *iph, const uint8_t *data, uint16_t len)
 {
-    (void)iph;
+    udp_ifindex = ip_rx_ifindex;
+    if (udp_keeps) {
+        udp_kept = rx_block_size(iph) ? rx_block_take() : 0;
+        udp_kept_ip = iph;
+    }
     if (udp_refused) {
         current_proc->call_refused = CALL_REFUSED;
         current_proc->heap_refused = 1;
@@ -682,10 +702,20 @@ static uint32_t tx_whole_bytes;
 static uint16_t tx_whole_id;
 static int tx_whole_ids_agree, tx_whole_last;
 
-/** Record a frame handed to the driver and answer it with `tx_answer`. */
+/* The peer of the card's while it stands for a veth, whose send puts the frame
+ * on the backlog, or NULL. */
+static struct netdev *tx_peer;
+
+/** Record a frame handed to the driver and answer it with `tx_answer`, or with
+ * the backlog's answer for `tx_peer`. */
 int netdev_tx(struct netdev *nd, const uint8_t *frame, uint16_t len)
 {
     unsigned i;
+
+    if (tx_peer) {
+        tx_frames++;
+        return ip_loop_put_frame(tx_peer, frame, len) == 0 ? NETDEV_TX_OK : NETDEV_TX_DROPPED;
+    }
 
     if (len >= 14 + 20 && read16be(frame + 12) == 0x0800) {
         const uint8_t *ip = frame + 14;
@@ -957,7 +987,7 @@ static void check_tx_path(unsigned path, uint16_t len)
     unsigned frags = FRAGMENTS(len);
 
     if (path == 0) {
-        const uint8_t *dg = (const uint8_t *)(LOOP->first + 1);
+        const uint8_t *dg = (const uint8_t *)LOOP->first + LOOP->first->at;
 
         CHECK("loopback queues the complete IP datagram",
               LOOP->qlen == 1 && LOOP->first->len == 20u + len && read16be(dg + 2) == 20 + len &&
@@ -1556,7 +1586,7 @@ static void test_tx_group_lo(void)
     CHECK("a send to a group by lo goes onto the loopback backlog from 127.0.0.1",
           ip_tx_opts(0, group, IP_PROTO_UDP, data, sizeof(data), 1, IP_PMTUDISC_WANT, 7) == 0 &&
               tx_frames == 0 && lo_cpus[0].n.packets == 1 && LOOP->last &&
-              read32be((const uint8_t *)(LOOP->last + 1) + 12) == loop);
+              read32be((const uint8_t *)LOOP->last + LOOP->last->at + 12) == loop);
     CHECK("and so does one from 127.0.0.1 that names no card",
           ip_tx_opts(loop, group, IP_PROTO_UDP, data, sizeof(data), 1, IP_PMTUDISC_WANT, 0) == 0 &&
               tx_frames == 0 && lo_cpus[0].n.packets == 2);
@@ -2120,6 +2150,222 @@ static void test_tx_holds(void)
  *
  * Returns 0 when every check passes and 1 otherwise.
  */
+extern unsigned long kheap_host_largest;
+extern long kheap_host_blocks;
+
+/* The block a frame lay in when the bridge of `test_handed` passed it on, and
+ * what the backlog answered. */
+static const void *passed_block;
+static int passed_rc;
+static const uint8_t udp_whole[40000];
+
+/** The bridge's receive: pass each frame on to the second card. */
+static void pass_on(struct netdev *nd, struct netdev *port, const uint8_t *frame, uint16_t len)
+{
+    (void)nd;
+    (void)port;
+    passed_block = ip_tx_here()->rx.in.mem;
+    passed_rc = ip_loop_put_frame(&second_iface, frame, len);
+}
+
+/** Put on the backlog, as a veth's send does, a frame of UDP for `the_iface`
+ * with `len` bytes of payload at `off` of a datagram, `more` of which follow
+ * it, to 10.0.2.`host`. Returns its block. */
+static void *handed_put(unsigned host, unsigned off, unsigned len, int more)
+{
+    static uint8_t f[1514];
+    unsigned n = build_eth(f, 0x0800), i;
+    uint8_t *ip = f + n;
+
+    memcpy(f, the_iface.mac, 6);
+    n += build_ip(ip, IP_PROTO_UDP, len);
+    ip[4] = 0x77;
+    ip[6] = (uint8_t)((more ? 0x20u : 0u) | off / 8 >> 8);
+    ip[7] = (uint8_t)(off / 8);
+    ip[19] = (uint8_t)host;
+    restamp(ip);
+    for (i = 0; i < len; i++) {
+        f[n + i] = (uint8_t)((off + i) * 7);
+    }
+    CHECK("a veth's frame goes on the backlog",
+          ip_loop_put_frame(&the_iface, f, (uint32_t)(n + len)) == 0);
+    return LOOP->last;
+}
+
+/** Whether the `len` bytes at `p` are those `handed_put` wrote from `off`. */
+static int handed_bytes(const uint8_t *p, unsigned off, unsigned len)
+{
+    unsigned i;
+
+    for (i = 0; i < len && p[i] == (uint8_t)((off + i) * 7); i++) {
+    }
+    return i == len;
+}
+
+/** Drain the backlog while the heap gives no block of more than `largest`
+ * bytes. */
+static void handed_drain(unsigned long largest)
+{
+    kheap_host_largest = largest;
+    ip_loop_drain_from(IP_LOOP_FROM_TIMER);
+    kheap_host_largest = 0;
+}
+
+/** Let the timers of the network run at the next tick, while the heap gives no
+ * block of more than `largest` bytes. */
+static void handed_tick(unsigned long largest)
+{
+    kernel_ticks++;
+    kheap_host_largest = largest;
+    (void)svc_timers_pass();
+    kheap_host_largest = 0;
+}
+
+/** Begin a row of `test_handed`: no packet anywhere, and two cards up. Returns
+ * the blocks of the heap in use. */
+static long handed_begin(void)
+{
+    reset();
+    loop_reset();
+    ip_hold_forget(0);
+    second_iface.index = 2;
+    second_iface.up = 1;
+    second_iface.mtu = 1500;
+    second_iface.rx_packets = 0;
+    arp_known = 0;
+    tx_answer = NETDEV_TX_OK;
+    tx_frames = 0;
+    tx_whole_bytes = 0;
+    return kheap_host_blocks;
+}
+
+/** A frame that a bridge passes on, and datagrams that their socket keeps. */
+static void test_handed_kept(void)
+{
+    static const struct netdev_link_kind kind = {.port_rx = pass_on};
+    static struct netdev bridge = {.name = "br0", .index = 3, .up = 1, .link_kind = &kind};
+    long blocks = handed_begin();
+    void *block;
+
+    the_iface.master = &bridge;
+    block = handed_put(15, 0, 600, 0);
+    handed_drain(1);
+    the_iface.master = 0;
+    CHECK("a bridge passes a frame on in its own block",
+          passed_block == block && passed_rc == 0 && second_iface.rx_packets == 1);
+    CHECK("which reaches the port layer, and is freed",
+          to_udp == 1 && udp_seen[0].len == 600 && kheap_host_blocks == blocks);
+
+    udp_keeps = 1;
+    block = handed_put(15, 0, 600, 0);
+    handed_drain(1);
+    CHECK("a socket keeps the block its datagram came in",
+          to_udp == 2 && udp_kept == block && kheap_host_blocks == blocks + 1 &&
+              handed_bytes(udp_kept_ip + 20, 0, 600));
+    kfree(udp_kept);
+    CHECK("and so for one the machine sends itself",
+          ip_tx(net_ip_addr, IP_PROTO_UDP, udp_whole, 40000, IP_TTL_DEFAULT) == 0);
+    block = LOOP->last;
+    handed_drain(1);
+    CHECK("however long", to_udp == 3 && udp_kept == block && udp_seen[2].len == 40000);
+    kfree(udp_kept);
+    udp_keeps = 0;
+}
+
+/** A datagram forwarded that waits for ARP. */
+static void test_handed_forward(const uint8_t *mac)
+{
+    long blocks = handed_begin();
+
+    forwarding = 1;
+    (void)handed_put(99, 0, 600, 0);
+    handed_drain(1);
+    CHECK("a datagram forwarded waits for ARP in the block it came in",
+          tx_frames == 0 && ip_tx_here()->rx.spare.mem == 0 && kheap_host_blocks == blocks + 1);
+    ip_hold_resolved(&the_iface, 0x0A000263u, mac);
+    CHECK("and leaves whole", tx_frames == 1 && tx_len == 14 + 20 + 600 &&
+                                  handed_bytes(tx_whole, 0, 600) && kheap_host_blocks == blocks);
+    forwarding = 0;
+}
+
+/** A datagram of `len` bytes by a veth, whose peer's address comes while there
+ * is no memory: `what` says where it goes on. */
+static void test_handed_held(const uint8_t *mac, uint16_t len, const char *what)
+{
+    long blocks = handed_begin();
+
+    second_iface.ip = 0x0A000263u;
+    CHECK("a datagram by a veth waits for its peer's address",
+          ip_tx(second_iface.ip, IP_PROTO_UDP, udp_whole, len, IP_TTL_DEFAULT) == 0 &&
+              LOOP->qlen == 0);
+    tx_peer = &second_iface;
+    kheap_host_largest = 1;
+    ip_hold_resolved(&the_iface, second_iface.ip, mac);
+    kheap_host_largest = 0;
+    tx_peer = 0;
+    CHECK(what, tx_frames == FRAGMENTS(len) && LOOP->qlen == tx_frames &&
+                    kheap_host_blocks == blocks + (long)tx_frames);
+    ifaces = 2;
+    the_iface.ip = 0; /* the sender is another machine to the peer */
+    handed_drain(0);
+    the_iface.ip = net_ip_addr;
+    CHECK("which are freed once it is received",
+          to_udp == 1 && udp_seen[0].len == len && kheap_host_blocks == blocks);
+    second_iface.ip = 0;
+    ifaces = 1;
+}
+
+/** Fragments, each kept in its block, and the datagram they make, which needs a
+ * block of its own and waits for it with the fragments held. */
+static void test_handed_fragments(void)
+{
+    long blocks = handed_begin();
+
+    net_mib.ip_reasm_oks = net_mib.ip_reasm_timeout = net_mib.ip_in_discards = 0;
+    udp_ifindex = 0;
+    udp_keeps = 1;
+    (void)handed_put(15, 0, 800, 1);
+    (void)handed_put(15, 800, 800, 0);
+    handed_drain(64);
+    CHECK("fragments are held in the blocks they came in",
+          ip_frag_mem >= 1600 && net_mib.ip_in_discards == 0 && kheap_host_blocks == blocks + 3);
+    CHECK("and a whole datagram that no memory holds asks for the next tick",
+          to_udp == 0 && svc_timer_left(&ip_frag_timer) == 1);
+    handed_tick(64);
+    CHECK("and for the one after", to_udp == 0 && svc_timer_left(&ip_frag_timer) == 1);
+    handed_tick(0);
+    CHECK("then it is delivered, as received by its interface",
+          to_udp == 1 && udp_seen[0].len == 1600 && udp_ifindex == the_iface.index &&
+              net_mib.ip_reasm_oks == 1 && udp_kept && handed_bytes(udp_kept_ip + 20, 0, 1600));
+    CHECK("in one block, with those of its fragments freed",
+          ip_frag_mem == 0 && kheap_host_blocks == blocks + 1);
+    kfree(udp_kept);
+    udp_keeps = 0;
+
+    (void)handed_put(15, 0, 800, 1);
+    (void)handed_put(15, 800, 800, 0);
+    handed_drain(64);
+    kernel_ticks += (uint64_t)IP_FRAG_TIMEOUT_SECONDS * TICK_HZ;
+    handed_tick(64);
+    CHECK("one that no memory holds until its time is out is given up",
+          to_udp == 1 && net_mib.ip_reasm_timeout == 1 && ip_frag_mem == 0 &&
+              kheap_host_blocks == blocks);
+}
+
+/** Deliver packets while the heap refuses their copies: each is kept in the
+ * block it came in (core/rxblock.h), which is freed once. */
+static void test_handed(void)
+{
+    static const uint8_t mac[6] = {0x02, 0x22, 0x33, 0x44, 0x55, 0x66};
+
+    test_handed_kept();
+    test_handed_forward(mac);
+    test_handed_held(mac, 600, "and with no memory goes on the backlog in its own block");
+    test_handed_held(mac, 5000, "or in the blocks set aside for its fragments");
+    test_handed_fragments();
+    loop_reset();
+}
+
 int main(void)
 {
     uint8_t f[256];
@@ -2297,6 +2543,7 @@ int main(void)
     test_source_on();
     test_tx_group_lo();
     test_tx_group_ttl0();
+    test_handed();
 
     if (fails == 0) {
         printf("packet_hosttest: PASS\n");

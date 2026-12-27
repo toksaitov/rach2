@@ -22,6 +22,7 @@
 #include "../net.h"
 #include "../netconf.h"
 #include "../core/byteorder.h"
+#include "../core/rxblock.h"
 #include "../ethernet/ethernet.h"
 #include "../driver/netdev.h"
 #include "../ip/ip.h"
@@ -114,9 +115,11 @@ struct nd6_entry {
 struct nd6_hold {
     struct netdev *out;
     uint8_t hop[IP6_ADDR_LEN];
-    uint32_t len; /* bytes at `data`, the fixed header included */
-    uint32_t mtu; /* the most its fragments may be, 0 when it may not be cut */
-    uint8_t *data;
+    uint32_t len;    /* bytes at `data`, the fixed header included */
+    uint32_t mtu;    /* the most its fragments may be, 0 when it may not be cut */
+    uint8_t *data;   /* `rx_held_alloc`'s */
+    uint8_t *frames; /* for one past `mtu`, the blocks its fragments are queued in
+                        when no other can be had then, else NULL */
 };
 
 struct nd6_conf {
@@ -192,12 +195,24 @@ static const struct nd6_conf_ns *conf_ns_read(const struct netns *ns)
     return c ? c : &conf_first;
 }
 
+/** Take the datagram held in `h` out of its slot, which is free then. */
+static struct nd6_hold hold_take(struct nd6_hold *h)
+{
+    struct nd6_hold was = *h;
+
+    h->data = 0;
+    h->frames = 0;
+    h->len = 0;
+    return was;
+}
+
 /** Free the datagram held in `h` and the slot. */
 static void hold_free(struct nd6_hold *h)
 {
-    kfree(h->data);
-    h->data = 0;
-    h->len = 0;
+    struct nd6_hold was = hold_take(h);
+
+    rx_held_free(was.data);
+    rx_list_free(was.frames);
 }
 
 /* The key of the random numbers, and the count that makes each draw. */
@@ -874,6 +889,43 @@ static int xmit(struct netdev *out, const uint8_t *mac, const uint8_t *dgram, ui
     return 0;
 }
 
+/** Send the held datagram `h`, taken out of its slot, to `mac`, as `release`
+ * says, and free it. The answer that brings it here may be delivered while no
+ * memory is free, so that what it leaves in is a spare block of the send. */
+static void release_one(struct nd6_hold *h, const uint8_t *mac)
+{
+    uint32_t cut = nd6_link_mtu(h->out);
+    const uint8_t *d = h->data;
+    struct rx_blocks outer;
+
+    if (h->mtu && h->mtu < cut) {
+        cut = h->mtu;
+    }
+    if (h->len <= cut) {
+        rx_held_begin(&outer, h->data, h->len, 0, 0);
+        xmit(h->out, mac, d, (uint16_t)h->len);
+        rx_held_end(&outer);
+        rx_list_free(h->frames);
+        return;
+    }
+    if (h->frames) {
+        rx_held_begin(&outer, h->data, h->len, h->frames, RX_HELD_HEAD + h->mtu);
+    }
+    if (h->mtu) {
+        frag6_output(h->out, h->hop, d + 8, d + 24, d[6], d + IP6_HDR_SIZE,
+                     (uint16_t)(h->len - IP6_HDR_SIZE), d[7],
+                     (uint8_t)(((d[0] & 0x0f) << 4) | (d[1] >> 4)), cut);
+    } else {
+        net_mib6.ip6_frag_fails++;
+        icmp6_error(h->out, d, (uint16_t)(h->len > 0xffffu ? 0xffffu : h->len),
+                    ICMP6_PACKET_TOO_BIG, 0, cut < IP6_MTU_MIN ? IP6_MTU_MIN : cut);
+    }
+    if (h->frames) {
+        rx_held_end(&outer);
+    }
+    rx_held_free(h->data);
+}
+
 /** Send the datagrams held for `e`, whose station address is now known, in
  * the network namespace of `e`'s interface, whatever namespace `ip_ns`
  * names, as `fail` answers them. Each leaves its slot first, since the
@@ -882,35 +934,15 @@ static int xmit(struct netdev *out, const uint8_t *mac, const uint8_t *dgram, ui
 static void release(struct nd6_entry *e)
 {
     const struct netns *was = ip_ns;
+    struct nd6_hold h;
     int i;
 
     ip_ns = e->nd->ns;
     for (i = 0; i < ND6_HOLD_SLOTS; i++) {
-        struct nd6_hold h = hold6[i];
-        const uint8_t *d = h.data;
-        uint32_t cut;
-
-        if (!h.len || h.out != e->nd || !ip6_equal(h.hop, e->addr)) {
-            continue;
+        if (hold6[i].len && hold6[i].out == e->nd && ip6_equal(hold6[i].hop, e->addr)) {
+            h = hold_take(&hold6[i]);
+            release_one(&h, e->mac);
         }
-        hold6[i].data = 0;
-        hold6[i].len = 0;
-        cut = nd6_link_mtu(h.out);
-        if (h.mtu && h.mtu < cut) {
-            cut = h.mtu;
-        }
-        if (h.len <= cut) {
-            xmit(h.out, e->mac, d, (uint16_t)h.len);
-        } else if (h.mtu) {
-            frag6_output(h.out, h.hop, d + 8, d + 24, d[6], d + IP6_HDR_SIZE,
-                         (uint16_t)(h.len - IP6_HDR_SIZE), d[7],
-                         (uint8_t)(((d[0] & 0x0f) << 4) | (d[1] >> 4)), cut);
-        } else {
-            net_mib6.ip6_frag_fails++;
-            icmp6_error(h.out, d, (uint16_t)(h.len > 0xffffu ? 0xffffu : h.len),
-                        ICMP6_PACKET_TOO_BIG, 0, cut < IP6_MTU_MIN ? IP6_MTU_MIN : cut);
-        }
-        kfree(h.data);
     }
     ip_ns = was;
 }
@@ -936,13 +968,11 @@ static void fail(struct nd6_entry *e)
     ip_ns = nd->ns;
     answering = e;
     for (i = 0; i < ND6_HOLD_SLOTS; i++) {
-        struct nd6_hold h = hold6[i];
+        if (hold6[i].len && hold6[i].out == nd && ip6_equal(hold6[i].hop, addr)) {
+            struct nd6_hold h = hold_take(&hold6[i]);
 
-        if (h.len && h.out == nd && ip6_equal(h.hop, addr)) {
-            hold6[i].data = 0;
-            hold6[i].len = 0;
             icmp6_unreach_hop(nd, h.data, h.len > 0xffffu ? 0xffffu : (uint16_t)h.len);
-            kfree(h.data);
+            hold_free(&h);
         }
     }
     answering = outer;
@@ -950,12 +980,14 @@ static void fail(struct nd6_entry *e)
 }
 
 /**
- * Keep the datagram of `len` bytes at `data`, a block of the heap the queue
- * now owns, for `hop` on `out`, in a free slot, or in place of the one put
- * in longest ago when none is. `mtu` is the most its fragments may be
- * when it leaves, or 0 for one that may not be cut.
+ * Keep the datagram of `len` bytes at `data`, `rx_held_alloc`'s, which the
+ * queue now owns with the blocks `frames` for its fragments, for `hop` on
+ * `out`, in a free slot, or in place of the one put in longest ago when none
+ * is. `mtu` is the most its fragments may be when it leaves, or 0 for one that
+ * may not be cut.
  */
-static void hold(struct netdev *out, const uint8_t *hop, uint8_t *data, uint32_t len, uint32_t mtu)
+static void hold(struct netdev *out, const uint8_t *hop, uint8_t *data, uint8_t *frames,
+                 uint32_t len, uint32_t mtu)
 {
     struct nd6_hold *h = &hold6[0];
     static uint32_t victim;
@@ -976,6 +1008,7 @@ static void hold(struct netdev *out, const uint8_t *hop, uint8_t *data, uint32_t
     h->len = len;
     h->mtu = mtu;
     h->data = data;
+    h->frames = frames;
 }
 
 /** Solicit `e`'s address by multicast, from the held datagram's source
@@ -999,27 +1032,46 @@ static int usable(const struct nd6_entry *e)
 }
 
 /**
- * Hold the datagram of `len` bytes at `data`, a block of the heap the queue
- * takes, for `hop` on `out`, whose station address is not known, and ask
- * for it unless a solicitation is out already. `mtu` is as `hold` says.
- * Returns 0, or -ENOBUFS when the cache has no entry to give the hop, the
- * block freed.
+ * Hold a copy of the datagram of fixed header `hdr` and `plen` bytes of payload
+ * at `payload` for `hop` on `out`, whose station address is not known, and ask
+ * for it unless a solicitation is out already. `mtu` is as `hold` says; for a
+ * datagram past it, blocks are set aside for its fragments. Returns 0, or
+ * -ENOBUFS when the cache has no entry to give the hop, or for want of memory,
+ * noted by `call_refused_note`.
  */
-static int miss(struct netdev *out, const uint8_t *hop, struct nd6_entry *e, uint8_t *data,
-                uint32_t len, uint32_t mtu)
+static int miss(struct netdev *out, const uint8_t *hop, const uint8_t *hdr, const uint8_t *payload,
+                uint32_t plen, uint32_t mtu)
 {
+    struct nd6_entry *e = find(out, hop);
+    uint32_t len = IP6_HDR_SIZE + plen, unit;
+    uint8_t *data = rx_held_alloc(len), *frames = 0;
     uint8_t src[IP6_ADDR_LEN];
 
+    if (data && mtu && len > mtu) {
+        unit = (mtu - IP6_HDR_SIZE - IP6_FRAG_HDR_SIZE) & ~7u;
+        frames = rx_list_alloc(RX_HELD_HEAD + mtu, (plen + unit - 1) / unit);
+        if (!frames) {
+            rx_held_free(data);
+            data = 0;
+        }
+    }
+    if (!data) {
+        net_mib6.ip6_out_discards++;
+        return call_refused_note(-ENOBUFS);
+    }
     if (!e) {
         e = alloc(out, hop);
         if (!e) {
-            kfree(data);
+            rx_held_free(data);
+            rx_list_free(frames);
             net_mib6.ip6_out_discards++;
             return -ENOBUFS;
         }
     }
+    k_memcpy(data, hdr, IP6_HDR_SIZE);
+    k_memcpy(data + IP6_HDR_SIZE, payload, plen);
     k_memcpy(src, data + 8, IP6_ADDR_LEN);
-    hold(out, hop, data, len, mtu);
+    hold(out, hop, data, frames, len, mtu);
     e->used = NOW;
     if (e->state != ND6_INCOMPLETE) {
         e->state = ND6_INCOMPLETE;
@@ -1035,7 +1087,6 @@ int nd6_output(struct netdev *out, const uint8_t *hop, const uint8_t *dgram, uin
                uint32_t mtu)
 {
     struct nd6_entry *e = find(out, hop);
-    uint8_t *copy;
 
     net_assert_link();
     if (usable(e)) {
@@ -1047,21 +1098,13 @@ int nd6_output(struct netdev *out, const uint8_t *hop, const uint8_t *dgram, uin
         e->used = NOW;
         return xmit(out, e->mac, dgram, len);
     }
-    copy = kmalloc(len);
-    if (!copy) {
-        net_mib6.ip6_out_discards++;
-        return call_refused_note(-ENOBUFS);
-    }
-    k_memcpy(copy, dgram, len);
-    return miss(out, hop, e, copy, len, mtu);
+    return miss(out, hop, dgram, dgram + IP6_HDR_SIZE, len - (uint32_t)IP6_HDR_SIZE, mtu);
 }
 
 int nd6_output_whole(struct netdev *out, const uint8_t *hop, const uint8_t *hdr,
                      const uint8_t *payload, uint16_t plen, uint32_t mtu, int *held)
 {
     struct nd6_entry *e = find(out, hop);
-    uint32_t len = (uint32_t)IP6_HDR_SIZE + plen;
-    uint8_t *copy;
 
     net_assert_link();
     *held = 0;
@@ -1069,14 +1112,7 @@ int nd6_output_whole(struct netdev *out, const uint8_t *hop, const uint8_t *hdr,
         return 0;
     }
     *held = 1;
-    copy = kmalloc(len);
-    if (!copy) {
-        net_mib6.ip6_out_discards++;
-        return call_refused_note(-ENOBUFS);
-    }
-    k_memcpy(copy, hdr, IP6_HDR_SIZE);
-    k_memcpy(copy + IP6_HDR_SIZE, payload, plen);
-    return miss(out, hop, e, copy, len, mtu);
+    return miss(out, hop, hdr, payload, plen, mtu);
 }
 
 /**

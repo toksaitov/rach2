@@ -710,7 +710,7 @@ void socket_udp_deliver_info(struct socket *sock, net_addr_t src_ip, uint16_t sr
     }
     spin_lock(&sock->rx_lock);
     meta.info.drops = sock->drops;
-    kept = sock_dgq_put(&sock->rq, sock->rcvbuf, &meta, data, len) != NULL;
+    kept = sock_dgq_keep(&sock->rq, sock->rcvbuf, &meta, data, len) != NULL;
     sock->drops += !kept;
     spin_unlock(&sock->rx_lock);
     if (!kept) {

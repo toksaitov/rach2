@@ -37,7 +37,8 @@
  * SO_LINGER waits for the peer in a program's thread, and not in a kernel
  * thread. A send that has queued a part waits for room and goes on, unless it
  * may not wait, a signal is pending or the connection ends (`goes_on_rows`).
- * The protocol layers are substitutes.
+ * A datagram delivered in a block of the heap is kept in that block when no
+ * memory is free (`gram_kept`). The protocol layers are substitutes.
  *
  * The word a poll reads, `ready`, is checked through a stream's life, and at
  * every wake: a stream's word must already say what its state answers when
@@ -45,6 +46,7 @@
  * nothing and sleep.
  */
 #include "network/socket/socket.c"
+#include "network/core/rxblock.h"
 #include "ns_first.h"
 
 extern int printf(const char *format, ...);
@@ -569,6 +571,67 @@ static void gram_taken(void)
     current_proc = NULL;
 }
 
+extern unsigned long kheap_host_largest;
+extern long kheap_host_blocks;
+
+/** Deliver to `sock`, as the loopback backlog does, a datagram of `len` bytes
+ * in a block of its own that has `after` bytes more, while the heap gives
+ * blocks of `largest` bytes at most. Returns whether the queue has it. */
+static int gram_in_block(struct socket *sock, uint32_t len, uint32_t after, unsigned long largest)
+{
+    uint32_t size = RX_BLOCK_HEAD + 28 + len + after, i;
+    uint8_t *mem = kmalloc(size), *left;
+    struct rx_blocks outer;
+
+    for (i = 0; i < len; i++) {
+        mem[RX_BLOCK_HEAD + 28 + i] = (uint8_t)(i * 3);
+    }
+    kheap_host_largest = largest;
+    rx_block_begin(&outer, mem, size);
+    socket_udp_deliver(sock, net_addr4(0x0A000002u), 7, mem + RX_BLOCK_HEAD + 28, (uint16_t)len);
+    left = rx_block_end(&outer);
+    kheap_host_largest = 0;
+    kfree(left);
+    return !left;
+}
+
+/** The queue of a UDP socket takes a datagram over with its block, charged for
+ * the whole block, and needs no memory. One that fills less than half of its
+ * block is copied while memory can be had, and one that a full queue refuses
+ * leaves the block to the delivery. */
+static void gram_kept(void)
+{
+    static struct socket udp;
+    long blocks = kheap_host_blocks;
+    struct sock_dgram *d;
+    uint8_t buf[1000];
+    uint32_t i;
+
+    udp.type = SOCK_DGRAM;
+    udp.rcvbuf = 6000;
+    CHECK(gram_in_block(&udp, 1000, 0, 1) && udp.rq.count == 1 && udp.drops == 0,
+          "with no memory a datagram is queued in the block it came in");
+    CHECK(udp.rq.held == RX_BLOCK_HEAD + 1028 && udp.rq.bytes == 1000,
+          "which the queue is charged for whole");
+    CHECK(sock_dgq_peek(&udp.rq, 0, buf, sizeof(buf)) == 1000, "it is read whole");
+    for (i = 0; i < 1000 && buf[i] == (uint8_t)(i * 3); i++) {
+    }
+    CHECK(i == 1000, "with its bytes");
+    CHECK(!gram_in_block(&udp, 100, 2000, 0) && udp.rq.count == 2 &&
+              udp.rq.held == 2 * RX_BLOCK_HEAD + 1028 + 100,
+          "a small one in a large block is copied");
+    CHECK(gram_in_block(&udp, 100, 2000, 1) && udp.rq.count == 3 && udp.drops == 0,
+          "and with no memory keeps the block");
+    CHECK(gram_in_block(&udp, 3000, 0, 1) && udp.rq.held > 6000, "until the queue is full");
+    CHECK(!gram_in_block(&udp, 10, 0, 1) && udp.rq.count == 4 && udp.drops == 1,
+          "when a datagram is dropped and counted");
+    while ((d = sock_dgq_pop(&udp.rq)) != NULL) {
+        kfree(d);
+    }
+    CHECK(udp.rq.held == 0 && udp.rq.bytes == 0 && kheap_host_blocks == blocks,
+          "the reads give back what was charged, and every block is freed once");
+}
+
 /**
  * The answers of a stream, a UDP socket and a listener after shutdown(2) or
  * a close, as the file's comment lists them.
@@ -899,6 +962,7 @@ int main(void)
     CHECK(woken == &listener.waiters && woken_kinds == (WQ_ALL | WQ_TELL(WQ_DATA)),
           "a connection queued on a listener wakes it for every kind and tells of input");
     gram_taken();
+    gram_kept();
     shutdown_rows();
     ready_rows();
     linger_rows();

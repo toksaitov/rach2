@@ -18,6 +18,8 @@
 #include "../tcp/tcp.h"
 #include "../arp/arp.h"
 #include "../core/byteorder.h"
+#include "../core/rxblock.h"
+#include "../socket/socket.h"
 #include "../ethernet/ethernet.h"
 #include "../driver/netdev.h"
 #include "../socket/raw.h"
@@ -158,6 +160,7 @@ void ip_rx(const uint8_t *data, uint16_t len, int from_loopback)
         return;
     }
     ct.looped = from_loopback;
+    ct.own = rx_block_bytes(data);
     if (!ip_hooks_rx(NET_HOOK_PRE_ROUTING, &data, &total_len, &mark, &ct)) {
         goto done;
     }
@@ -206,6 +209,7 @@ void ip_deliver(const uint8_t *data, uint16_t total_len, int to_broadcast)
     struct ct_path ct = {0};
 
     ct.looped = ip_rx_ifindex == 0;
+    ct.own = rx_block_bytes(data);
     ip_deliver_path(data, total_len, to_broadcast, &ct);
     kfree(ct.rewrite);
 }
@@ -317,8 +321,10 @@ static struct ip_hold {
     uint32_t due;   /* the tick of its search's next step */
     uint8_t probes; /* the requests its search has sent */
     uint16_t len;
-    uint32_t mtu; /* the most its fragments may be, 0 when it may not be cut */
-    uint8_t *datagram;
+    uint32_t mtu;      /* the most its fragments may be, 0 when it may not be cut */
+    uint8_t *datagram; /* `rx_held_alloc`'s */
+    uint8_t *frames;   /* for one past `mtu`, the blocks its fragments are queued
+                          in when no other can be had then, else NULL */
 } ip_hold[IP_HOLD_SLOTS];
 
 /* The timer of the searches, started for the next step of any. */
@@ -328,13 +334,29 @@ static struct svc_timer ip_hold_timer = NET_TIMER_INIT(ip_hold_step);
 static int ip_fragment_to(struct netdev *out, const uint8_t *mac, const uint8_t *hdr,
                           const uint8_t *payload, uint16_t plen, uint32_t mtu, uint8_t *buf);
 
+/** Take the datagram held in `h` out of its slot, which is free then. */
+static struct ip_hold ip_hold_take(struct ip_hold *h)
+{
+    struct ip_hold was = *h;
+
+    h->datagram = 0;
+    h->frames = 0;
+    h->len = 0;
+    return was;
+}
+
 /** Free the datagram held in `h` and free the slot. */
 static void ip_hold_free(struct ip_hold *h)
 {
-    kfree(h->datagram);
-    h->datagram = 0;
-    h->len = 0;
+    struct ip_hold was = ip_hold_take(h);
+
+    rx_held_free(was.datagram);
+    rx_list_free(was.frames);
 }
+
+/* The most payload that a fragment of at most `mtu` bytes carries after a
+ * header of `hlen`, a multiple of 8. */
+#define IP_FRAG_UNIT(mtu, hlen) (((mtu) - (hlen)) & ~7u)
 
 /** The slot of a datagram that waits for `hop` on `out`, whose search is
  * every such datagram's, or NULL when none waits. */
@@ -366,13 +388,22 @@ static int ip_hold_put(struct netdev *out, uint32_t hop, const uint8_t *hdr, con
 {
     uint16_t hlen = (uint16_t)((hdr[0] & 0x0F) * 4);
     uint16_t len = (uint16_t)(hlen + plen);
-    uint8_t *copy = kmalloc(len);
+    uint8_t *copy = rx_held_alloc(len), *frames = 0;
     const struct ip_hold *search = ip_hold_of(out, hop);
     uint32_t now = (uint32_t)kernel_ticks, due = search ? search->due : now + IP_HOLD_STEP;
     uint8_t probes = search ? search->probes : 1;
     struct ip_hold *h = &ip_hold[0];
     int i;
 
+    if (copy && mtu && len > mtu) {
+        uint32_t unit = IP_FRAG_UNIT(mtu, hlen);
+
+        frames = rx_list_alloc(RX_HELD_HEAD + mtu, (plen + unit - 1u) / unit);
+        if (!frames) {
+            rx_held_free(copy);
+            copy = 0;
+        }
+    }
     if (!copy) {
         net_mib.ip_out_discards++;
         return call_refused_note(-ENOBUFS);
@@ -402,6 +433,7 @@ static int ip_hold_put(struct netdev *out, uint32_t hop, const uint8_t *hdr, con
     h->len = len;
     h->mtu = mtu;
     h->datagram = copy;
+    h->frames = frames;
     svc_timer_by(&ip_hold_timer, due);
     if (!search) {
         arp_request(out, hop);
@@ -410,15 +442,26 @@ static int ip_hold_put(struct netdev *out, uint32_t hop, const uint8_t *hdr, con
 }
 
 /** Send the held datagram `h`, taken out of its slot, by `nd` to `mac`, as
- * `ip_hold_resolved` says. */
+ * `ip_hold_resolved` says, and free it. The answer that brings it here may be
+ * delivered while no memory is free, so that what it leaves in is a spare block
+ * of the send. */
 static void ip_hold_send(struct netdev *nd, const uint8_t *mac, const struct ip_hold *h)
 {
     uint32_t cut = h->mtu && h->mtu < nd->mtu ? h->mtu : nd->mtu;
     const struct netns *was = ip_ns;
+    struct rx_blocks outer;
 
     if (h->len <= cut) {
+        rx_held_begin(&outer, h->datagram, h->len, 0, 0);
         ethernet_tx(nd, mac, ETH_TYPE_IP, h->datagram, h->len);
-    } else if (h->mtu) {
+        rx_held_end(&outer);
+        rx_list_free(h->frames);
+        return;
+    }
+    if (h->frames) {
+        rx_held_begin(&outer, h->datagram, h->len, h->frames, RX_HELD_HEAD + h->mtu);
+    }
+    if (h->mtu) {
         uint16_t hlen = (uint16_t)((h->datagram[0] & 0x0F) * 4);
 
         ip_fragment_to(nd, mac, h->datagram, h->datagram + hlen, (uint16_t)(h->len - hlen), cut,
@@ -429,6 +472,10 @@ static void ip_hold_send(struct netdev *nd, const uint8_t *mac, const struct ip_
         icmp_frag_needed(h->datagram, h->len, cut);
         ip_ns = was;
     }
+    if (h->frames) {
+        rx_held_end(&outer);
+    }
+    rx_held_free(h->datagram);
 }
 
 /** Each datagram leaves its slot before it is sent, since the answer to one
@@ -438,15 +485,13 @@ void ip_hold_resolved(struct netdev *nd, uint32_t hop, const uint8_t *mac)
     int i;
 
     for (i = 0; i < IP_HOLD_SLOTS; i++) {
-        struct ip_hold h = ip_hold[i];
+        struct ip_hold h;
 
-        if (h.len == 0 || h.out != nd || h.hop != hop) {
+        if (ip_hold[i].len == 0 || ip_hold[i].out != nd || ip_hold[i].hop != hop) {
             continue;
         }
-        ip_hold[i].datagram = 0;
-        ip_hold[i].len = 0;
+        h = ip_hold_take(&ip_hold[i]);
         ip_hold_send(nd, mac, &h);
-        kfree(h.datagram);
     }
 }
 
@@ -465,13 +510,10 @@ static void ip_hold_fail(struct netdev *out, uint32_t hop)
     arp_stats.res_failed++;
     ip_ns = out->ns;
     while ((h = ip_hold_of(out, hop)) != 0 && h->probes >= IP_HOLD_PROBES) {
-        uint8_t *datagram = h->datagram;
-        uint16_t len = h->len;
+        struct ip_hold failed = ip_hold_take(h);
 
-        h->datagram = 0;
-        h->len = 0;
-        icmp_unreachable(datagram, len, ICMP_HOST_UNREACH);
-        kfree(datagram);
+        icmp_unreachable(failed.datagram, failed.len, ICMP_HOST_UNREACH);
+        ip_hold_free(&failed);
     }
     ip_ns = was;
 }
@@ -532,7 +574,8 @@ void ip_hold_forget(struct netdev *nd)
 }
 
 /* A datagram on the loopback backlog, or a frame a veth sends its peer
- * (`ip_loop_put_frame`): this header and the bytes, a block of the heap. */
+ * (`ip_loop_put_frame`): a block of the heap that begins with this header and
+ * has the bytes `at` bytes from its start. */
 struct loop_dgram {
     struct loop_dgram *next;
     /* For a frame (`ip_loop_put_frame`), the interface that receives it,
@@ -542,9 +585,16 @@ struct loop_dgram {
     int ifindex;            /* IPv6: the card it is received as by, 0 for `lo` */
     uint32_t mark;          /* its packet mark, `ip_mark` when put, which its
                                receive's hooks see */
-    uint32_t len;           /* its bytes, which follow; 0 once `ip_loop_ns_gone` dropped it */
+    uint32_t len;           /* its bytes; 0 once `ip_loop_ns_gone` dropped it */
     int alone;              /* whether its delivery has the stack to itself (`loop_alone`) */
+    uint32_t at;            /* where its bytes begin */
+    uint32_t size;          /* the block's bytes when a keeper of the packet may
+                               take it (core/rxblock.h), else 0 */
 };
+
+/* A block that a keeper may take has room for the longest record that one puts
+ * at its start, a datagram socket's. */
+typedef char loop_dgram_fits[sizeof(struct loop_dgram) <= RX_BLOCK_HEAD ? 1 : -1];
 
 /*
  * The loopback backlog, one for each processor, as Linux's softnet_data: the
@@ -617,10 +667,10 @@ static union {
     char pad[64];
 } loop_softnet[NR_CPUS] __attribute__((aligned(64)));
 
-/* Each processor's context (ip.h), on a cache line of its own. */
+/* Each processor's context (ip.h), on cache lines of its own. */
 static union {
     struct ip_tx_context here;
-    char pad[64];
+    char pad[(sizeof(struct ip_tx_context) + 63u) / 64u * 64u];
 } ip_tx_contexts[NR_CPUS] __attribute__((aligned(64)));
 
 struct ip_tx_context *ip_tx_here(void)
@@ -737,6 +787,13 @@ static void loop_ask_drain(struct loop_queue *q, process_t *p)
     }
 }
 
+/** Whether the datagram whose IP header is at `dg` may be kept in its block:
+ * all but TCP's segments, whose bytes go to the ring of the connection. */
+static int loop_kept(const uint8_t *dg)
+{
+    return ((dg[0] >> 4) == 6 ? dg[6] : dg[9]) != IP_PROTO_TCP;
+}
+
 /** Whether the datagram at `dg` is delivered in a `net_lock` bracket. A whole
  * one of TCP or UDP is delivered beside other packets (`net_enter`), since all
  * its way changes has a lock or is the processor's own. The rest are few, and
@@ -799,6 +856,8 @@ int ip_loop_put_parts(const uint8_t *hdr, uint32_t hlen, const uint8_t *payload,
                       int ifindex)
 {
     uint32_t total_len = hlen + plen;
+    int kept = loop_kept(hdr);
+    uint32_t head = kept ? RX_BLOCK_HEAD : (uint32_t)sizeof(struct loop_dgram);
     struct loop_queue *q = loop_queue_here();
     struct loop_dgram *d;
     struct netdev *lo;
@@ -813,11 +872,11 @@ int ip_loop_put_parts(const uint8_t *hdr, uint32_t hlen, const uint8_t *payload,
         loop_drop(lo);
         return 0;
     }
-    d = kmalloc(sizeof(*d) + total_len);
+    d = kmalloc(head + total_len);
     if (!d) {
         return call_refused_note(-ENOBUFS);
     }
-    at = (uint8_t *)(d + 1);
+    at = (uint8_t *)d + head;
     k_memcpy(at, hdr, hlen);
     if (plen) {
         k_memcpy(at + hlen, payload, plen);
@@ -828,6 +887,8 @@ int ip_loop_put_parts(const uint8_t *hdr, uint32_t hlen, const uint8_t *payload,
     d->mark = ip_mark;
     d->len = total_len;
     d->alone = loop_alone(at);
+    d->at = head;
+    d->size = kept ? head + total_len : 0;
     loop_append(q, d);
     if (lo && lo->lo_cpus) {
         lo->lo_cpus[arch_cpu_id()].n.packets++;
@@ -839,23 +900,32 @@ int ip_loop_put_parts(const uint8_t *hdr, uint32_t hlen, const uint8_t *payload,
 int ip_loop_put_frame(struct netdev *to, const uint8_t *frame, uint32_t len)
 {
     struct loop_queue *q = loop_queue_here();
+    uint32_t size = rx_block_size(frame), at = RX_BLOCK_HEAD;
     struct loop_dgram *d;
 
     if (q->qlen > (uint32_t)netdev_max_backlog) {
         loop_drop(to);
         return -ENOBUFS;
     }
-    d = kmalloc(sizeof(*d) + len);
-    if (!d) {
-        return call_refused_note(-ENOBUFS);
+    if (size) {
+        d = rx_block_take();
+        at = (uint32_t)(frame - (const uint8_t *)d);
+    } else {
+        size = at + len;
+        d = rx_block_alloc(size);
+        if (!d) {
+            return call_refused_note(-ENOBUFS);
+        }
+        k_memcpy((uint8_t *)d + at, frame, len);
     }
-    k_memcpy(d + 1, frame, len);
     d->dev = to;
     d->ns = to->ns;
     d->ifindex = 0;
     d->mark = 0;
     d->len = len;
     d->alone = 1;
+    d->at = at;
+    d->size = size;
     loop_append(q, d);
     return 0;
 }
@@ -1035,7 +1105,7 @@ static int ip_fragment_to(struct netdev *out, const uint8_t *mac, const uint8_t 
                           const uint8_t *payload, uint16_t plen, uint32_t mtu, uint8_t *buf)
 {
     uint32_t hlen = (uint32_t)(hdr[0] & 0x0F) * 4u;
-    uint32_t unit = (mtu - hlen) & ~7u;
+    uint32_t unit = IP_FRAG_UNIT(mtu, hlen);
     uint16_t field = read16be(hdr + 6);
     uint32_t base = (uint32_t)(field & IP_FRAG_OFFSET) * 8u;
     uint8_t later[60];
@@ -1343,6 +1413,7 @@ static int ip_tx_hooked(struct netdev *out, uint32_t hop, const uint8_t *payload
         k_memcpy(dg, ip_tx_buf, IP_HDR_SIZE);
     }
     k_memcpy(dg + IP_HDR_SIZE, payload, plen);
+    ct.own = dg;
     pkt.data = dg;
     pkt.len = len;
     pkt.room = room;
@@ -1594,6 +1665,8 @@ static void ip_forward(const uint8_t *data, uint16_t len, uint32_t mark, struct 
     }
     room = dg == ip_fwd_buf ? ETH_MTU : len;
     k_memcpy(dg, data, len);
+    rx_block_done();
+    ct->own = dg;
     dg[8]--;
     write16be(dg + 10, 0);
     write16be(dg + 10, ip_checksum(dg, (uint16_t)hlen));
@@ -1707,12 +1780,17 @@ static int loop_take(struct loop_queue *q)
     return q->taken != 0;
 }
 
-/** Deliver the datagram at the head of the process queue of `q` and free it. */
+/** Deliver the datagram at the head of the process queue of `q` and free its
+ * block, unless who keeps the datagram has taken it, and may have freed it by
+ * then (core/rxblock.h). */
 static void loop_deliver(struct loop_queue *q)
 {
-    struct loop_dgram *d = q->taken;
-    const uint8_t *dg = (const uint8_t *)(d + 1);
-    int was = ip_rx_ifindex;
+    struct loop_dgram *d = q->taken, *next = d->next;
+    const uint8_t *dg = (const uint8_t *)d + d->at;
+    int was = ip_rx_ifindex, offered = d->size != 0;
+    struct rx_blocks outer;
+
+    rx_block_begin(&outer, offered ? d : 0, d->size);
 
     ip_rx_ifindex = 0;
     ip_ns = d->ns;
@@ -1729,9 +1807,12 @@ static void loop_deliver(struct loop_queue *q)
     ip_ns = 0;
     ip_rx_mark = 0;
     ip_rx_ifindex = was;
-    q->taken = d->next;
+    q->taken = next;
     q->out++;
-    kfree(d);
+    kfree(rx_block_end(&outer));
+    if (!offered) {
+        kfree(d);
+    }
 }
 
 /**
