@@ -43,6 +43,9 @@
 static unsigned char rx_last[2048];
 static unsigned rx_last_len;
 static unsigned rx_calls;
+/* The first byte of each of the first frames delivered since `rx_calls` was
+ * last 0, by which a row tells the buffers and their order. */
+static unsigned char rx_first[384];
 /* The network lock's balance: locks taken and not released, and whether a
  * release ever came without a lock. The test holds the driver to releasing
  * every lock it takes. */
@@ -74,6 +77,9 @@ void ethernet_rx(struct netdev *nd, const unsigned char *data, unsigned short le
     }
     if (rx_calls == 0) {
         rx_first_at = model_log_len;
+    }
+    if (rx_calls < sizeof(rx_first)) {
+        rx_first[rx_calls] = len ? data[0] : 0;
     }
     rx_calls++;
     rx_last_len = len;
@@ -1838,6 +1844,147 @@ static void message_rows(void)
     CHECK(rx_calls == 1, "a look still requests a poll after a storm");
 }
 
+/** Have the chip fill the `n` receive descriptors from the driver's place on
+ * with frames of 64 bytes, the first `bad` of them in error, each beginning
+ * with its descriptor's index, and raise the receive source. */
+static void pass_arrive(unsigned n, unsigned bad)
+{
+    unsigned i;
+
+    for (i = 0; i < n; i++) {
+        unsigned idx = (r8168_rx_cur + i) % R8168_RX_RING;
+
+        r8168_rx_buf[idx][0] = (unsigned char)idx;
+        r8168_rx_ring[idx].opts1 = R8168_DESC_FS | R8168_DESC_LS |
+                                   (i < bad ? R8168_DESC_RX_RES : 0) |
+                                   (idx == R8168_RX_RING - 1 ? R8168_DESC_EOR : 0) | (64 + 4);
+    }
+    model_reg[R8168_INTRSTATUS] = R8168_INTR_RXOK;
+    rx_calls = 0;
+    model_net_takes = 0;
+}
+
+/** Whether the `n` frames delivered since `rx_calls` was 0 were those of the
+ * descriptors from `first` on, in the ring's order. */
+static int pass_in_order(unsigned first, unsigned n)
+{
+    unsigned i;
+
+    for (i = 0; i < n; i++) {
+        if (rx_calls <= i || rx_first[i] != (unsigned char)((first + i) % R8168_RX_RING)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/** Whether the `n` descriptors from `first` on are the chip's again, each
+ * with a whole buffer and the last of the ring alone with its mark. */
+static int pass_given_back(unsigned first, unsigned n)
+{
+    unsigned i;
+
+    for (i = 0; i < n; i++) {
+        unsigned idx = (first + i) % R8168_RX_RING;
+        unsigned want =
+            R8168_DESC_OWN | R8168_RX_BUF_SIZE | (idx == R8168_RX_RING - 1 ? R8168_DESC_EOR : 0);
+
+        if (r8168_rx_ring[idx].opts1 != want) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/** The rows of a pass of 64 of 100 frames and of the pass after it, and of
+ * exactly 64 frames with the empty pass after them. */
+static void pass_full_rows(void)
+{
+    unsigned ended = rx_pass_ended, deferred = r8168_msi_deferred;
+
+    pass_arrive(100, 0);
+    model_message();
+    CHECK(rx_calls == 64 && pass_in_order(0, 64), "pass: 64 frames of 100 are handed up");
+    CHECK(model_net_takes == 1 && rx_pass_ended == ended + 1,
+          "pass: in one bracket of the network's lock and one pass of the joining");
+    CHECK(r8168_pending && m_r16(R8168_INTRMASK) == 0 && r8168_msi_deferred == deferred + 1,
+          "pass: a full pass keeps the card masked and asks for another");
+    CHECK(r8168_rx_cur == 64 && pass_given_back(0, 64) &&
+              !(r8168_rx_ring[64].opts1 & R8168_DESC_OWN),
+          "pass: the chip has the 64 descriptors again and the 65th waits");
+    r8168_run_poll();
+    CHECK(rx_calls == 100 && pass_in_order(0, 100) && model_net_takes == 2,
+          "pass: the next pass hands up the 36 left");
+    CHECK(!r8168_pending && m_r16(R8168_INTRMASK) == R8168_INTR_ENABLED &&
+              r8168_msi_deferred == deferred + 1,
+          "pass: a pass under 64 returns to the card's messages");
+
+    pass_arrive(64, 0);
+    model_message();
+    CHECK(rx_calls == 64 && r8168_pending && m_r16(R8168_INTRMASK) == 0,
+          "pass: exactly 64 frames are a full pass");
+    r8168_run_poll();
+    CHECK(rx_calls == 64 && model_net_takes == 1 && !r8168_pending &&
+              m_r16(R8168_INTRMASK) == R8168_INTR_ENABLED,
+          "pass: the empty pass after it takes no bracket and returns to the messages");
+}
+
+/** The rows of 70 descriptors of which the first ten are in error. */
+static void pass_error_rows(void)
+{
+    unsigned cur = r8168_rx_cur;
+
+    pass_arrive(70, 10);
+    model_message();
+    CHECK(rx_calls == 54 && r8168_rx_cur == cur + 64 && r8168_pending && r8168_rx_errors == 10 &&
+              note_rx_errors == 10,
+          "pass: ten descriptors in error count toward the 64");
+    r8168_run_poll();
+    CHECK(rx_calls == 60 && r8168_rx_cur == cur + 70 && !r8168_pending,
+          "pass: and the six behind them come in the next");
+}
+
+/** The rows of 80 frames of which the pass of the first 64 crosses the end of
+ * the ring. */
+static void pass_wrap_rows(void)
+{
+    unsigned cur = r8168_rx_cur, start = cur % R8168_RX_RING;
+
+    CHECK(start != 0 && start + 64 > R8168_RX_RING, "wrap: the next pass crosses the ring's end");
+    pass_arrive(80, 0);
+    model_message();
+    CHECK(rx_calls == 64 && pass_in_order(start, 64),
+          "wrap: a pass hands up the last descriptors and then the first, in order");
+    CHECK(r8168_rx_cur == cur + 64 && pass_given_back(start, 64) &&
+              !(r8168_rx_ring[(start + 64) % R8168_RX_RING].opts1 & R8168_DESC_OWN),
+          "wrap: all 64 are the chip's again, the ring's last alone with its mark");
+    r8168_run_poll();
+    CHECK(rx_calls == 80 && pass_in_order(start, 80) && pass_given_back(start, 80),
+          "wrap: the next pass goes on behind it");
+    CHECK(!r8168_pending && m_r16(R8168_INTRMASK) == R8168_INTR_ENABLED,
+          "wrap: and returns to the messages");
+}
+
+/**
+ * A pass of the receive ring is 64 descriptors at most, as Linux's rtl8169_poll
+ * is given NAPI_POLL_WEIGHT: the frames of one reach the stack in one bracket
+ * and one pass of the joining, a full one keeps the card masked and asks for
+ * another, one under 64 returns to the card's messages, a descriptor in error
+ * counts as rtl_rx counts it, and a pass that crosses the end of the ring takes
+ * the first descriptors after the last.
+ */
+static void pass_rows(void)
+{
+    model_reset();
+    CHECK(rtl8168_init(&model_iface, 0) == NETDEV_UP && model_handler != 0, "pass: start the card");
+    r8168_threaded = 1;
+    pass_full_rows();
+    pass_error_rows();
+    pass_wrap_rows();
+    rtl8168_stop(model_iface.dev);
+    CHECK(!model_bad_lock && !lock_depth && !model_ring_lock, "pass: lock order and balance");
+}
+
 int main(int argc, char **argv)
 {
     int a, b, c, d, e;
@@ -2437,6 +2584,7 @@ int main(int argc, char **argv)
     }
 
     deferred_rows();
+    pass_rows();
     check_buffers();
     CHECK(!model_bad_lock && !model_ring_lock && !lock_depth,
           "driver and network lock ordering and balance");
