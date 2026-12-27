@@ -49,9 +49,10 @@ void tcp_join_end(void);
  * A segment is joined to those before it when it is the next in sequence, has
  * data, no more of it than the first had, and the same acknowledgement, window,
  * options and mark, and no flag but ACK and PSH, as Linux's tcp_gro_receive
- * joins them. One with PSH, or shorter than the first, is the last. Any other
- * segment of a stream comes after what is held of it, so that TCP sees a stream
- * in the order the card did.
+ * joins them, and the whole with its IP header stays below Linux's 64 KiB. One
+ * with PSH, or shorter than the first, is the last. Any other segment of a
+ * stream comes after what is held of it, so that TCP sees a stream in the order
+ * the card did.
  */
 void tcp_join_rx(struct tcp_seg *seg);
 

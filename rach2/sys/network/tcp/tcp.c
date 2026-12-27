@@ -8098,7 +8098,7 @@ static int tcp_rx_keep(struct tcb *tcb, const struct tcp_seg *seg, uint32_t at, 
 /**
  * Leave the segment `seg` to the call that has the socket of `tcb`. A joined
  * one that finds no room whole is left as the segments it came in, as far as
- * they do, since a heap in pieces that has none of 32 KiB has some of 2 KiB for
+ * they do, since a heap in pieces that has none of 64 KiB has some of 2 KiB for
  * long, and the peer would send a stream's data again and again into it. What
  * finds no room is dropped, which the peer mends by sending it again. The
  * caller holds the socket's spinlock.

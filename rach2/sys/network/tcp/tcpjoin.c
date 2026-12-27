@@ -16,15 +16,18 @@
 #include "../../mm/kheap.h"
 #include "../core/byteorder.h"
 #include "../ip/ip.h"
+#include "../ip6/ip6.h"
 #include "../net.h"
+#include "../socket/socket.h"
 #include "tcp.h"
 
 /* The streams a processor holds at once, as many as a hash bucket of Linux's
- * (MAX_GRO_SKBS), and the pages one may fill, half of what Linux lets a joined
- * segment have, since the other half gained nothing. */
+ * (MAX_GRO_SKBS); the most bytes of a joined segment and the IP header before
+ * it, as skb_gro_receive keeps them below GRO_LEGACY_MAX_SIZE; and the pages of
+ * a buffer that holds as many. */
 #define JOIN_STREAMS 8
-#define JOIN_PAGES   8u
-#define JOIN_BYTES   (JOIN_PAGES * PAGE_SIZE)
+#define JOIN_BYTES   65535u
+#define JOIN_PAGES   (JOIN_BYTES / PAGE_SIZE + 1u)
 
 /* A stream's segments held as one, none while `seg.segs` is 0: `seg`, whose
  * bytes are in `buf`, what the network layer said of each, and the sequence
@@ -95,13 +98,20 @@ static struct join *join_find(struct joins *js, const struct tcp_seg *seg)
     return NULL;
 }
 
+/** The most bytes a joined segment of the stream of `seg` may have, its header
+ * among them: what an IP header without options leaves of JOIN_BYTES. */
+static uint32_t join_room(const struct tcp_seg *seg)
+{
+    return JOIN_BYTES - (seg->dst_ip.family == AF_INET6 ? IP6_HDR_SIZE : IP_HDR_SIZE);
+}
+
 /** Whether `seg`, of the stream `j` holds and with `len` bytes of data, may be
  * joined to it (`tcp_join_rx`). */
 static int join_fits(const struct join *j, const struct tcp_seg *seg, uint32_t len)
 {
     const uint8_t *a = j->seg.data, *b = seg->data;
 
-    return read32be(b + 4) == j->next && len <= j->seg.size && j->seg.len + len <= JOIN_BYTES &&
+    return read32be(b + 4) == j->next && len <= j->seg.size && j->seg.len + len <= join_room(seg) &&
            j->mark == ip_rx_mark && seg->hdr_len == j->seg.hdr_len &&
            read32be(b + 8) == read32be(a + 8) && read16be(b + 14) == read16be(a + 14) &&
            k_bytes_same((const char *)a + TCP_HDR_SIZE, (const char *)b + TCP_HDR_SIZE,
@@ -152,7 +162,7 @@ void tcp_join_rx(struct tcp_seg *seg)
     if (j) {
         join_flush(js, j);
     }
-    if (js->open && joins_on && !(flags & TCP_PSH) && seg->len <= JOIN_BYTES &&
+    if (js->open && joins_on && !(flags & TCP_PSH) && seg->len <= join_room(seg) &&
         (j = join_place(js)) != NULL) {
         j->seg = *seg;
         j->seg.data = k_memcpy(j->buf, seg->data, seg->len);
