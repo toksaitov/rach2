@@ -2,7 +2,7 @@
  * tcp_icmp_hosttest.c: the ICMP errors a TCP connection takes.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
- * host-deps: rach2/sys/network/tcp/rcvwnd.c
+ * host-deps: rach2/sys/network/tcp/rcvwnd.c rach2/sys/network/tcp/tcpbuf.c
  * host-deps: rach2/sys/network/socket/address.c rach2/sys/network/ip6/addr6.c
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: tests/host/compat/pressure_host.c
@@ -197,6 +197,8 @@ struct socket *socket_alloc(int type)
     }
     s = &pool[pooled++];
     k_memset(s, 0, sizeof(*s));
+    s->rcvbuf = tcp_rmem[1];
+    s->sndbuf = tcp_wmem[1];
     s->type = type;
     s->refcount = 1;
     return s;
@@ -398,7 +400,7 @@ static void rx(uint16_t dport, uint32_t seq, uint32_t ack, uint8_t flags)
 /** Open a connection from SELF_PORT to the peer and take its SYN-ACK. */
 static struct tcb *open_conn(struct socket *sock, uint32_t peer_seq)
 {
-    k_memset(sock, 0, sizeof(*sock));
+    sock_clear(sock);
     sock->type = SOCK_STREAM;
     sock->local_port = SELF_PORT;
     n_segs = 0;
@@ -412,7 +414,7 @@ static struct tcb *open_conn(struct socket *sock, uint32_t peer_seq)
  * SYN_SENT, with the SYN's sequence in `iss`. */
 static struct tcb *start_open(struct socket *sock, uint32_t *iss)
 {
-    k_memset(sock, 0, sizeof(*sock));
+    sock_clear(sock);
     sock->type = SOCK_STREAM;
     sock->local_port = SELF_PORT;
     n_segs = 0;

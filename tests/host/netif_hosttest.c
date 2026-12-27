@@ -433,6 +433,12 @@ int socket_tcp_copy(const struct socket *s, uint32_t off, uint8_t __user *buf, u
     return 0;
 }
 
+/** Nothing: no row's stream has a receive buffer. */
+void tcp_rcv_extend(struct tcb *tcb)
+{
+    (void)tcb;
+}
+
 /** Announce a receive window: nothing, since the stream has no peer. */
 void tcp_window_update(struct socket *s)
 {

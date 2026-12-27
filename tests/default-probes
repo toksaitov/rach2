@@ -230,6 +230,7 @@ musl/splicesockmusl
 # A blocking send on a stream socket: all of it goes, or a signal, SO_SNDTIMEO or
 # the connection's end cuts it.
 musl/tcpfullmusl
+musl/tcpgrowmusl
 # inotify on device nodes: opens and last closes, in /dev, on a tmpfs and of a
 # pseudo-terminal's slave.
 musl/devwatchmusl

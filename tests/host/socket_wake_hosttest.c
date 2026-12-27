@@ -9,6 +9,7 @@
  * host-deps: rach2/sys/network/socket/sockfilter.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/atomic_host.c
  * host-deps: rach2/sys/network/socket/socklock.c
+ * host-deps: rach2/sys/network/tcp/tcpbuf.c rach2/sys/tick.c
  * host-deps: tests/host/compat/net_beside_none.c
  * host-deps: tests/host/compat/fown_none.c
  *
@@ -50,6 +51,12 @@
 #include "ns_first.h"
 
 extern int printf(const char *format, ...);
+
+/** The clock a receive buffer grows by, which stands still here. */
+uint32_t timer_now_us(void)
+{
+    return 0;
+}
 
 /** No socket of the model has a cgroup to hold. */
 void cgroup_get(struct cgroup *group)
@@ -328,7 +335,7 @@ void tcp_forget_queued(struct socket *sock)
  * counts them for a socket with no SO_SNDBUF. */
 uint32_t tcp_send_room(const struct tcb *tcb)
 {
-    return TCP_RING_SIZE - (tcb->send_tail - tcb->send_ack);
+    return (uint32_t)tcp_wmem[1] - (tcb->send_tail - tcb->send_ack);
 }
 
 static int drains; /* the loopback's deliveries a sender asked for */
@@ -404,14 +411,6 @@ void kirq_restore(uint32_t flags)
 /** The kernel's tick count, which never moves in this model. */
 uint64_t tick_count(void)
 {
-    return 0;
-}
-
-/** The ticks of a time limit: none is set here. */
-uint64_t tick_span(int64_t sec, uint32_t nsec)
-{
-    (void)sec;
-    (void)nsec;
     return 0;
 }
 
@@ -640,14 +639,12 @@ static void shutdown_rows(void)
 {
     static struct socket tcp, udp;
     static struct tcb block;
-    static uint8_t ring[TCP_RECV_RING_SMALL];
     static const uint8_t bytes[4] = {1, 2, 3, 4};
     static uint8_t buf[8];
     struct socket *listener, *conn;
 
     k_memset(&block, 0, sizeof(block));
-    block.recv_buf = ring;
-    block.recv_size = sizeof(ring);
+    CHECK(tcp_buf_open(&block.recv, tcp_rmem) == 0, "a receive buffer can be opened");
     block.state = TCP_CLOSED;
     block.so_error = ECONNRESET;
     tcp.tcb = &block;
@@ -725,7 +722,6 @@ static int answers(struct socket *sock, int events, int empty)
 static void ready_rows(void)
 {
     static struct tcb block;
-    static uint8_t ring[TCP_RECV_RING_SMALL];
     static const uint8_t bytes[4] = {1, 2, 3, 4};
     static uint8_t buf[8];
     struct socket *sock = socket_alloc(SOCK_STREAM), *conn = socket_alloc(SOCK_STREAM);
@@ -737,8 +733,7 @@ static void ready_rows(void)
     wakes = late = 0;
     CHECK(answers(sock, POLLHUP | POLLOUT, 0), "a new stream polls POLLHUP and POLLOUT");
 
-    block.recv_buf = ring;
-    block.recv_size = sizeof(ring);
+    CHECK(tcp_buf_open(&block.recv, tcp_rmem) == 0, "a receive buffer can be opened");
     block.state = TCP_SYN_SENT;
     block.sock = sock;
     sock->tcb = &block;
@@ -747,7 +742,7 @@ static void ready_rows(void)
     block.state = TCP_ESTABLISHED;
     socket_tcp_connected(sock);
     CHECK(answers(sock, POLLOUT, 1), "a connection polls POLLOUT and has nothing to read");
-    block.send_tail = block.send_ack + TCP_RING_SIZE;
+    block.send_tail = block.send_ack + (uint32_t)tcp_wmem[1];
     socket_publish(sock);
     CHECK(answers(sock, 0, 1), "a full send ring polls nothing");
     block.send_ack = block.send_tail;
@@ -851,7 +846,7 @@ static int goes_on(struct socket *sock, tcp_state_t state, uint32_t acked, uint6
 
     k_memset(&sending, 0, sizeof(sending));
     sending.state = TCP_ESTABLISHED;
-    sending.send_tail = TCP_RING_SIZE;
+    sending.send_tail = (uint32_t)tcp_wmem[1];
     sending.sock = sock;
     sock->tcb = &sending;
     wait_state = state;
@@ -909,7 +904,6 @@ int main(void)
 {
     static struct socket udp, tcp, listener, conn;
     static struct tcb block;
-    static uint8_t ring[TCP_RECV_RING_SMALL];
     static const uint8_t bytes[4] = {1, 2, 3, 4};
 
     udp.rcvbuf = SOCK_RCVBUF_DEFAULT;
@@ -919,14 +913,13 @@ int main(void)
           "a datagram wakes a UDP socket for data alone");
 
     tcp.tcb = &block;
-    block.recv_buf = ring;
-    block.recv_size = sizeof(ring);
+    CHECK(tcp_buf_open(&block.recv, tcp_rmem) == 0, "a receive buffer can be opened");
     reset();
     CHECK(socket_tcp_deliver(&tcp, bytes, sizeof(bytes)) == sizeof(bytes),
           "a TCP connection takes the data delivered");
     CHECK(woken == &tcp.waiters && woken_kinds == WQ_DATA,
           "data wakes a TCP connection for data alone");
-    block.recv_tail = block.recv_head + block.recv_size;
+    block.recv_tail = block.recv_head + tcp_buf_reach(&block.recv);
     reset();
     CHECK(socket_tcp_deliver(&tcp, bytes, sizeof(bytes)) == 0 && woken == NULL && woken_kinds == 0,
           "data a full TCP receive ring takes none of wakes nothing");

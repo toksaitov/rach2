@@ -2,7 +2,7 @@
  * tcp_reset_hosttest.c: the segments a host off the path can forge.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
- * host-deps: rach2/sys/network/tcp/rcvwnd.c
+ * host-deps: rach2/sys/network/tcp/rcvwnd.c rach2/sys/network/tcp/tcpbuf.c
  * host-deps: rach2/sys/network/socket/address.c rach2/sys/network/ip6/addr6.c
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: tests/host/compat/pressure_host.c
@@ -205,6 +205,8 @@ struct socket *socket_alloc(int type)
     }
     s = &pool[pooled++];
     k_memset(s, 0, sizeof(*s));
+    s->rcvbuf = tcp_rmem[1];
+    s->sndbuf = tcp_wmem[1];
     s->type = type;
     s->refcount = 1;
     return s;
@@ -392,7 +394,7 @@ static void rx(uint16_t dport, uint32_t seq, uint32_t ack, uint8_t flags)
 /** Open a connection from SELF_PORT to the peer and take its SYN-ACK. */
 static struct tcb *open_conn(struct socket *sock, uint32_t peer_seq)
 {
-    k_memset(sock, 0, sizeof(*sock));
+    sock_clear(sock);
     sock->type = SOCK_STREAM;
     sock->local_port = SELF_PORT;
     n_segs = 0;
@@ -731,7 +733,7 @@ static void test_shutdown_syn_sent(void)
     struct socket sock;
 
     reset_all();
-    k_memset(&sock, 0, sizeof(sock));
+    sock_clear(&sock);
     sock.type = SOCK_STREAM;
     CHECK("an open from an ephemeral port can be started",
           tcp_connect(&sock, net_addr4(PEER), PEER_PORT) == 0 && sock.local_port != 0);
@@ -751,7 +753,7 @@ static void test_shutdown_syn_sent(void)
     tcp_close(&sock);
 
     reset_all();
-    k_memset(&sock, 0, sizeof(sock));
+    sock_clear(&sock);
     sock.type = SOCK_STREAM;
     sock.local_port = SELF_PORT;
     CHECK("an open from a bound port can be started",
@@ -779,7 +781,7 @@ static void test_shutdown_states(void)
     uint32_t iss, nxt;
 
     reset_all();
-    k_memset(&sock, 0, sizeof(sock));
+    sock_clear(&sock);
     sock.type = SOCK_STREAM;
     sock.local_port = SELF_PORT;
     CHECK("an open can be started", tcp_connect(&sock, net_addr4(PEER), PEER_PORT) == 0);
@@ -841,7 +843,7 @@ static void test_shutdown_listener(void)
     uint32_t iss;
 
     reset_all();
-    k_memset(&lsock, 0, sizeof(lsock));
+    sock_clear(&lsock);
     lsock.type = SOCK_STREAM;
     CHECK("a listener can be opened", tcp_listen(&lsock, SELF_PORT) == 0);
     lsock.listening = 1;
@@ -933,7 +935,7 @@ static void test_syn_sent(void)
     uint32_t iss;
 
     reset_all();
-    k_memset(&sock, 0, sizeof(sock));
+    sock_clear(&sock);
     sock.type = SOCK_STREAM;
     sock.local_port = SELF_PORT;
     CHECK("an open can be started", tcp_connect(&sock, net_addr4(PEER), PEER_PORT) == 0);
@@ -986,7 +988,7 @@ static void test_syn_rcvd(void)
                   skipped = net_mib.tcp_ack_skipped_challenge;
 
     reset_all();
-    k_memset(&lsock, 0, sizeof(lsock));
+    sock_clear(&lsock);
     lsock.type = SOCK_STREAM;
     CHECK("a listener can be opened", tcp_listen(&lsock, SELF_PORT) == 0);
     rx(SELF_PORT, 9000, 0, F_SYN);
@@ -1016,7 +1018,7 @@ static void test_syn_rcvd(void)
     tcp_close(&lsock);
 
     reset_all();
-    k_memset(&sock, 0, sizeof(sock));
+    sock_clear(&sock);
     sock.type = SOCK_STREAM;
     sock.local_port = SELF_PORT;
     CHECK("an open can be started", tcp_connect(&sock, net_addr4(PEER), PEER_PORT) == 0);
@@ -1050,7 +1052,7 @@ static void test_syn_rcvd_segments(void)
                   fails = net_mib.tcp_attempt_fails;
 
     reset_all();
-    k_memset(&lsock, 0, sizeof(lsock));
+    sock_clear(&lsock);
     lsock.type = SOCK_STREAM;
     CHECK("a listener can be opened", tcp_listen(&lsock, SELF_PORT) == 0);
     rx(SELF_PORT, 9000, 0, F_SYN);
@@ -1102,7 +1104,7 @@ static void test_syn_rcvd_ack_data(void)
     uint32_t iss;
 
     reset_all();
-    k_memset(&lsock, 0, sizeof(lsock));
+    sock_clear(&lsock);
     lsock.type = SOCK_STREAM;
     CHECK("a listener can be opened", tcp_listen(&lsock, SELF_PORT) == 0);
     rx(SELF_PORT, 9500, 0, F_SYN);
@@ -1134,7 +1136,7 @@ static void test_syn_rcvd_simultaneous(void)
     uint32_t iss, syns = net_mib.tcp_syn_challenge;
 
     reset_all();
-    k_memset(&sock, 0, sizeof(sock));
+    sock_clear(&sock);
     sock.type = SOCK_STREAM;
     sock.local_port = SELF_PORT;
     CHECK("an open can be started", tcp_connect(&sock, net_addr4(PEER), PEER_PORT) == 0);
@@ -1157,7 +1159,7 @@ static void test_syn_rcvd_simultaneous(void)
     tcp_close(&sock);
 
     reset_all();
-    k_memset(&sock, 0, sizeof(sock));
+    sock_clear(&sock);
     sock.type = SOCK_STREAM;
     sock.local_port = SELF_PORT;
     CHECK("another open can be started", tcp_connect(&sock, net_addr4(PEER), PEER_PORT) == 0);
@@ -1192,7 +1194,7 @@ static void test_syn_ack_resent(void)
     uint32_t iss, calls, syns, retrans;
 
     reset_all();
-    k_memset(&sock, 0, sizeof(sock));
+    sock_clear(&sock);
     sock.type = SOCK_STREAM;
     sock.local_port = SELF_PORT;
     CHECK("an open can be started", tcp_connect(&sock, net_addr4(PEER), PEER_PORT) == 0);
@@ -1235,7 +1237,7 @@ static void test_listener_gone(void)
 
     for (closed = 0; closed <= 2; closed++) {
         reset_all();
-        k_memset(&lsock, 0, sizeof(lsock));
+        sock_clear(&lsock);
         lsock.type = SOCK_STREAM;
         CHECK("a listener can be opened", tcp_listen(&lsock, SELF_PORT) == 0);
         rx(SELF_PORT, 9000, 0, F_SYN);
@@ -1248,7 +1250,7 @@ static void test_listener_gone(void)
                   tcbs == 0 && unrefs == 1);
         }
         if (closed == 2) {
-            k_memset(&later, 0, sizeof(later));
+            sock_clear(&later);
             later.type = SOCK_STREAM;
             CHECK("a listener can be opened on the port again", tcp_listen(&later, SELF_PORT) == 0);
         }
@@ -1287,7 +1289,7 @@ static void test_isn(void)
     reset_all();
     tcp_init();
     key_draws = 0;
-    k_memset(&sock, 0, sizeof(sock));
+    sock_clear(&sock);
     sock.type = SOCK_STREAM;
     sock.local_port = SELF_PORT;
     kernel_ticks = 123456;
@@ -1297,10 +1299,10 @@ static void test_isn(void)
     CHECK("an active open starts at the clock plus the keyed hash of its addresses and ports",
           n_segs == 1 && segs[0].seq == want && sock.tcb && sock.tcb->iss == want);
 
-    k_memset(&other, 0, sizeof(other));
+    sock_clear(&other);
     other.type = SOCK_STREAM;
     CHECK("a second open can be started", tcp_connect(&other, net_addr4(PEER), 80) == 0);
-    k_memset(&lsock, 0, sizeof(lsock));
+    sock_clear(&lsock);
     lsock.type = SOCK_STREAM;
     CHECK("a listener can be opened", tcp_listen(&lsock, 81) == 0);
     CHECK("later opens and listeners draw no key", key_draws == 4);
@@ -1308,7 +1310,7 @@ static void test_isn(void)
     tcp_close(&other);
     tcp_close(&lsock);
 
-    k_memset(&lsock, 0, sizeof(lsock));
+    sock_clear(&lsock);
     lsock.type = SOCK_STREAM;
     CHECK("the listener can be opened", tcp_listen(&lsock, SELF_PORT) == 0);
     kernel_ticks = 7;
@@ -1320,7 +1322,7 @@ static void test_isn(void)
 
     reset_all();
     tcp_init();
-    k_memset(&sock, 0, sizeof(sock));
+    sock_clear(&sock);
     sock.type = SOCK_STREAM;
     CHECK("an open after tcp_init can be started",
           tcp_connect(&sock, net_addr4(PEER), PEER_PORT) == 0);
