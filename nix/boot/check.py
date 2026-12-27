@@ -66,7 +66,8 @@ SILENCE = 90
 
 MIB = 1024 * 1024
 DATA_MIB = 192
-SPEC = "GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001,5"
+DISK_ID = "GPTID=1acef00d-0f1e-4d2c-8b3a-c0ffee000001"
+SPEC = DISK_ID + ",5"
 IMAGE = "/nixos/root.ext2"
 
 # The made-up store paths: the tools' and four generations'.
@@ -122,14 +123,19 @@ def profile(kind):
 
 
 class Machine:
-    """One disk and the QEMU that boots it. Its data partition and the root
-    image there have file systems of `kind`, and its metal root has one of
-    `root_kind`, `kind` too unless given."""
+    """One disk and the QEMU that boots it. Its data partition, which is the
+    entry `entry` of the table, and the root image there have file systems of
+    `kind`, and its metal root has one of `root_kind`, `kind` too unless
+    given."""
 
-    def __init__(self, work, silence, kind="ext2", root_kind=None):
+    def __init__(self, work, silence, kind="ext2", root_kind=None, entry=5):
         self.work = work
         self.kind = kind
         self.root_kind = root_kind or kind
+        self.entry = entry
+        self.spec = "%s,%d" % (DISK_ID, entry)
+        # QEMU's bound on the disk's writes, in bytes a second, or None.
+        self.slow = None
         self.silence = silence
         self.disk = os.path.join(work, "disk")
         self.log = os.path.join(work, "console")
@@ -174,8 +180,8 @@ class Machine:
         start = os.path.getsize(self.disk)
         os.truncate(self.disk, start + (DATA_MIB + 1) * MIB)
         run("sfdisk", "-q", "--relocate", "gpt-bak-std", self.disk)
-        run("sfdisk", "-q", "-N", "5", self.disk, input=b"start=%d, size=%d, type=linux\n"
-            % (start // 512, DATA_MIB * 2048))
+        run("sfdisk", "-q", "--append", self.disk, input=b"disk%d : start=%d, size=%d, type=linux\n"
+            % (self.entry, start // 512, DATA_MIB * 2048))
         self.data_at = start
         if self.root_kind != "ext2":
             with open(METAL_ROOT + self.root_kind, "rb") as f, open(self.disk, "r+b") as out:
@@ -198,7 +204,8 @@ class Machine:
 
     def wiring(self):
         """QEMU's options for the machine's disk and what else it has."""
-        return ["-drive", "file=%s,format=raw,if=ide" % self.disk]
+        return ["-drive", "file=%s,format=raw,if=ide" % self.disk + (
+            ",throttling.bps-write=%d" % self.slow if self.slow else "")]
 
     def get_data(self):
         """Copy the data partition out; returns the file."""
@@ -328,8 +335,8 @@ class Machine:
         machine with generation g1 up and proved on it."""
         self.start()
         self.login()
-        self.type("bootctl commit; bootctl image %s:%s; bootctl status" % (SPEC, IMAGE))
-        self.expect("root image: %s; the candidate boots it" % (SPEC + ":" + IMAGE))
+        self.type("bootctl commit; bootctl image %s:%s; bootctl status" % (self.spec, IMAGE))
+        self.expect("root image: %s; the candidate boots it" % (self.spec + ":" + IMAGE))
         self.expect("slot size")
         self.type("reboot")
         self.up("g1")
@@ -893,11 +900,12 @@ def case_refused(m):
             raise Failed("the journal's block did not reach its place")
 
 
-def volumes_of(kind, root_kind=None):
-    """Have a case's machine made with volumes of `kind`, and with a metal root
-    of `root_kind` when that is given."""
+def volumes_of(kind, root_kind=None, entry=5):
+    """Have a case's machine made with volumes of `kind`, with a metal root of
+    `root_kind` when that is given, and with its data partition the entry
+    `entry` of the table."""
     def mark(case):
-        case.kinds = (kind, root_kind or kind)
+        case.kinds = (kind, root_kind or kind, entry)
         return case
     return mark
 
@@ -995,6 +1003,137 @@ def case_starts_data4(m):
     """The three starts, each after a power cut, with a metal root of ext2
     beside a data partition and an image of ext4."""
     starts(m)
+
+
+def in_recovery(m):
+    """Wait for the recovery system's shell and copy the new root from the data
+    partition into its memory, where a release puts it."""
+    m.expect("recovery image")
+    m.expect("[#] ")
+    said = shell(m, "mkdir -p /mnt/d && mount -t ext4,ext3,ext2 -o ro /dev/disk0p6 /mnt/d && "
+                    "cp /mnt/d/new/* /tmp && umount /mnt/d; ls /tmp; cat /proc/cmdline")
+    for want in ("root.ext2.gz", "root.ext2.sha256", "rach2.slot=recovery"):
+        if want not in said:
+            raise Failed("no '%s' in: %s" % (want, said))
+
+
+def update(m, *lines):
+    """Run rach2-install --update in recovery and wait for each of `lines`."""
+    m.type("rach2-install --update /tmp/root.ext2.gz /dev/disk0; echo DO''NE")
+    for line in lines:
+        m.expect("rach2-install: .*" + line, never="(?m)^DONE$")
+
+
+def cut_half(m, new):
+    """Update the root and cut the power once half of `new`, the new root's
+    bytes, is on partition 3: of the blocks that were others before, the first
+    in the image's second half has come and the last, 4 MiB or more behind it,
+    not."""
+    at = m.root_at()
+    with open(m.disk, "rb", buffering=0) as f:
+        def there(b):
+            f.seek(at + b)
+            return f.read(4096) == new[b:b + 4096]
+
+        others = [b for b in range(len(new) // 2, len(new), 4096) if not there(b)]
+        if not others or others[0] > len(new) * 5 // 8 or others[-1] - others[0] < 4 * MIB:
+            raise Failed("the old root is too like the new one to tell a cut by")
+        update(m, "writing %d bytes into /dev/disk0p3" % len(new))
+        while not there(others[0]):
+            if m.qemu.poll() is not None or "what reached the root" in m.text[m.seen:]:
+                raise Failed("the write ended before the cut")
+            if m.silence and time.monotonic() - m.heard > m.silence:
+                raise m.gave_up("half of the new root was written")
+            time.sleep(0.02)
+        m.cut()
+        if there(others[-1]):
+            raise Failed("the new root was written before the cut")
+
+
+def updates(m, after=False):
+    """rach2-install --update writes a root of ext4 over the one there, on a
+    machine whose system runs from its image. After a cut in the middle of the
+    write recovery starts by itself, the system starts from its image, and the
+    update run again takes up the copy it kept and ends; `after` cuts that one
+    too, with the root written and not yet grown, and runs a third. The new
+    root then starts with the machine's own files, names the image, and starts
+    again as the fallback."""
+    with open(METAL_ROOT + "ext4", "rb") as f:
+        new = f.read()
+    files = [os.path.join(m.work, name) for name in ("root.ext2.gz", "root.ext2.sha256")]
+    run("sh", "-c", 'gzip -1 < "$1" > "$2" && sha256sum < "$1" > "$3"', "sh", METAL_ROOT + "ext4",
+        *files)
+    part = m.get_data()
+    debugfs(m, part, "mkdir /new", *("write %s /new/%s" % (f, os.path.basename(f)) for f in files))
+    m.put_data(part)
+    # Slow enough for a cut between two of the write's requests.
+    m.slow = 16 * MIB
+    m.start()
+    m.login()
+    # A used root: its files have moved to other blocks than the new root's, and
+    # its free blocks have bytes of their own.
+    shell(m, "find / -xdev -type f -links 1 -size +7 -size -4000 | while read -r f; do "
+             "cp -p $f /moved && mv /moved $f || rm -f /moved; done; "
+             "dd if=/dev/urandom of=/fill bs=64k; rm /fill; "
+             "echo mine > /root/mine; echo old > /etc/old; sync")
+    if not re.search(r"(?m)^\S+ / %s rw" % m.root_kind, shell(m, "cat /proc/mounts")):
+        raise Failed("the old root is not " + m.root_kind)
+    m.type("bootctl commit; bootctl image %s:%s; reboot" % (m.spec, IMAGE))
+    m.up("g1")
+    m.healthy("g1")
+    m.do("bootctl trial recovery")
+    m.reboot()
+    in_recovery(m)
+    cut_half(m, new)
+    m.start()
+    in_recovery(m)
+    m.type("bootctl --target /dev/disk0p1 trial candidate; sync; reboot -f")
+    m.up("g1", never="init: e2fsck")
+    m.healthy("g1")
+    m.reboot()
+    again = ("an update stopped after it began to write /dev/disk0p3; taking the copy of the old root "
+             "kept on /dev/disk0p6")
+    in_recovery(m)
+    if after:
+        update(m, again, "what reached the root is the image")
+        m.cut()
+        m.start()
+        in_recovery(m)
+    update(m, again, "what reached the root is the image", "writing the accounts",
+           "the candidate boots the new root and no longer the root image",
+           "the new root is armed for one trial boot", "updated: /dev/disk0p3 carries the new root")
+    m.reboot()
+    m.login(never="init: e2fsck")
+    said = shell(m, "cat /proc/mounts /root/mine; ls /etc/old")
+    if not re.search(r"(?m)^\S+ / ext4 rw", said) or "\nmine\n" not in said or \
+            "/etc/old: No such" not in said:
+        raise Failed("the new root is not the image with the machine's files: " + said)
+    m.type("bootctl commit; bootctl image %s:%s; reboot" % (m.spec, IMAGE))
+    m.up("g1")
+    m.healthy("g1")
+    m.do("bootctl trial fallback")
+    m.reboot()
+    m.login(never="init: e2fsck")
+    if "rach2.slot=fallback" not in shell(m, "cat /proc/cmdline"):
+        raise Failed("the new root is not the fallback")
+    m.type("poweroff")
+    m.qemu.wait()
+    run("e2fsck", "-fn", m.root())
+    fsck_clean(m)
+
+
+@volumes_of("ext4", "ext2", 6)
+def case_update_ext2(m):
+    """A root of ext4 is written over one of ext2 by rach2-install --update,
+    through a power cut in the middle of the write and one after it."""
+    updates(m, after=True)
+
+
+@volumes_of("ext4", "ext4", 6)
+def case_update_ext4(m):
+    """A root of ext4 is written over one of ext4 by rach2-install --update,
+    through a power cut in the middle of the write."""
+    updates(m)
 
 
 def debugfs(m, volume, *lines, write=True):
@@ -1678,7 +1817,10 @@ def main(args):
         print("usage: check.py [--keep] [--patient] [--list | CASE ...]", file=sys.stderr)
         return 2
     plain = ("ext2", "ext2")
-    kinds = {getattr(cases[name], "kinds", plain)[1] for name in names or cases} - {"ext2"}
+    kinds = {getattr(cases[name], "kinds", plain)[1] for name in names or cases}
+    if [name for name in names or cases if name.startswith("update")]:
+        kinds.add("ext4")
+    kinds.discard("ext2")
     for f in (BASE_DISK, NIX_INIT, BUSYBOX, BOOTCTL, E2FSCK, PASSWORD,
               *(METAL_ROOT + kind for kind in kinds)):
         if not os.path.exists(f):

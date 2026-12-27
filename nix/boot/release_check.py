@@ -6,7 +6,9 @@ data partition after it, empty here, and a small repository with master, a
 milestone's branch and the tree's own tools/flow in it. Then it runs that
 release.sh, from a record in which every step up to the commit of the GNU
 root is done, so that what runs is the build's fetch, the step `system` and
-the close. The small metal root stands in for the GNU root. The system
+the close. The small metal root stands in for the GNU root. Partition 3, the
+data partition and the root image are ext4, as a release makes them, but for
+the case `oldroot`, whose partition 3 is still ext2. The system
 installed is made up: a BusyBox shell as process 1, a Dropbear for SSH,
 programs named nix-store, nix-env, systemctl and journalctl that do the
 little the step asks of them, with a database that is a file of digests, and
@@ -401,11 +403,12 @@ def digest(path):
 
 class Machine(check.Machine):
     """The machine, with a network card whose SSH is the local port `port`, a
-    disk of a known serial, and a data partition that holds only a home."""
+    disk of a known serial, and a data partition that holds only a home. `kinds`
+    are the types of the data partition and of the metal root."""
 
-    def __init__(self, work, port):
+    def __init__(self, work, port, kinds=("ext4", "ext4")):
         self.port = port
-        super().__init__(work, None)
+        super().__init__(work, None, *kinds)
 
     def build(self):
         data = os.path.join(self.work, "data")
@@ -429,7 +432,7 @@ class RealMachine(check.Machine):
     def __init__(self, work, port, base):
         self.port = port
         self.base = base
-        super().__init__(work, None)
+        super().__init__(work, None, "ext4")
 
     def build(self):
         run("qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b", self.base, self.disk)
@@ -487,8 +490,9 @@ class Release:
     before = None
     selected = None
 
-    def __init__(self, work, patient, select):
+    def __init__(self, work, patient, select, kinds=("ext4", "ext4")):
         self.work = work
+        self.kinds = kinds
         self.patient = patient
         self.port = free_port()
         self.repo = os.path.join(work, "repo")
@@ -516,7 +520,7 @@ class Release:
 
     def machine(self):
         """Make the machine, switched off."""
-        return Machine(self.work, self.port)
+        return Machine(self.work, self.port, self.kinds)
 
     def path(self, kind):
         """The store path of the system `kind`."""
@@ -637,7 +641,7 @@ class Release:
         write(out + "images/nixos.closure", closure)
         write(out + "images/nixos.registration", registered)
         run("sh", os.path.join(REPO, "nix/boot/mkroot.sh"), check.NIX_INIT, top,
-            out + "images/nixos-root.ext2", "48M")
+            out + "images/nixos-root.ext2", "48M", env=dict(os.environ, NIX_ROOT_TYPE=self.m.kind))
         write(out + "images/nixos.image", "%d\n" % (48 * 1024))
         run("gzip", out + "images/nixos-root.ext2")
         names = ["rach2/kernel", "rach2-recovery/kernel", "utils/sbin/bootctl",
@@ -778,6 +782,15 @@ class Release:
     def master(self):
         """Origin's master."""
         return run("git", "-C", self.work + "/origin", "rev-parse", "master").strip()
+
+    def typed(self, **want):
+        """The volumes mounted at / and, as `data`, at /data have the types
+        that `want` gives."""
+        said = self.ask("cat /proc/mounts") or ""
+        for name, kind in want.items():
+            at = "/" if name == "root" else "/data"
+            if re.findall(r"(?m)^\S+ %s (ext[234]) " % at, said) != [kind]:
+                raise Failed("%s is not mounted as %s: %s" % (at, kind, said))
 
     def on_gnu(self):
         """The machine runs the GNU root and boots it by default."""
@@ -1070,12 +1083,14 @@ def real_select():
 
 def case_whole(r):
     """The step passes: the new system is installed, proved and the default,
-    in the time zone of the GNU root."""
+    in the time zone of the GNU root, with ext4 on all three volumes."""
     r.build("good")
     r.proved()
+    r.typed(root="ext4", data="ext4")
     r.ask("ln -sf ../usr/share/zoneinfo/Asia/Bishkek /etc/localtime; sync")
     r.passes()
     r.on_new("good")
+    r.typed(root="ext4")
     zone = r.ask("readlink /etc/localtime")
     if zone != "/etc/zoneinfo/Asia/Bishkek":
         raise Failed("the new system's time zone is " + str(zone))
@@ -1278,6 +1293,18 @@ def case_next(r):
     r.passes("-r")
     r.on_new("good2", "good")
     collected(r)
+
+
+@check.volumes_of("ext4", "ext2")
+def case_oldroot(r):
+    """Partition 3 is still ext2 beside a data partition and an image of ext4,
+    as on a machine installed before the GNU root became ext4: the first
+    release, two later ones that fail and one that passes end as `next`'s."""
+    r.typed(root="ext2", data="ext4")
+    case_next(r)
+    r.typed(root="ext4")
+    r.gnu_again()
+    r.typed(root="ext2", data="ext4")
 
 
 def collected(r):
@@ -1486,7 +1513,7 @@ def real_base(top, beside, demo):
     run("sfdisk", "-q", "--relocate", "gpt-bak-std", disk)
     run("sfdisk", "-q", "-N", "5", disk, input=b"start=%d, size=%d, type=linux\n"
         % (start // 512, REAL_DATA_MIB * 2048))
-    run("mke2fs", "-q", "-F", *check.profile("ext2"), "-L", "Rach2 data",
+    run("mke2fs", "-q", "-F", *check.profile("ext4"), "-L", "Rach2 data",
         "-E", "root_owner=0:0,offset=%d" % start, "-d", top + "/data", disk,
         "%dM" % REAL_DATA_MIB)
 
@@ -1510,8 +1537,9 @@ def main(args):
         cases = {k: f for k, f in cases.items()
                  if k == "next" or k.startswith("beside") and k != "besidenext"}
     elif real:
-        # These need a fault, a size or a lack that only the made-up system has.
-        for name in ("unverified", "room", "lacks"):
+        # These need a fault, a size, a lack or a root that only the made-up
+        # system has.
+        for name in ("unverified", "room", "lacks", "oldroot"):
             del cases[name]
     if names == ["--list"]:
         for name, f in cases.items():
@@ -1525,7 +1553,7 @@ def main(args):
         print("check: --demo is for the real cases beside the demo", file=sys.stderr)
         return 2
     needs = [check.BASE_DISK, check.NIX_INIT, check.BUSYBOX, check.BOOTCTL, check.E2FSCK,
-             DROPBEAR, KERNEL, KEY]
+             DROPBEAR, KERNEL, KEY] + ([] if real else [check.METAL_ROOT + "ext4"])
     if [n for n in names or cases if n.startswith("beside")] and not real:
         needs += [os.path.join(BUILD, f) for f in (
             "rach2-recovery/kernel", "images/rach2-recovery-with-key.krffs")]
@@ -1557,7 +1585,9 @@ def main(args):
                 # without the tail of a stand-in of this build.
                 select += "\nlenovo beside " + (
                     "0" * 64 if name == "besideother" else digest(demo + "/kernel" if demo else KERNEL))
-            r = RealRelease(work, patient, select, top) if real else Release(work, patient, select)
+            kinds = getattr(cases[name], "kinds", ("ext4", "ext4"))[:2]
+            r = RealRelease(work, patient, select, top) if real else Release(
+                work, patient, select, kinds)
             cases[name](r)
         except Failed as e:
             why = str(e)

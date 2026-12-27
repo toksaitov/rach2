@@ -72,7 +72,7 @@ nix-boot-check: nix-x86_64 nix-init busybox utils rach2 $(E2FSCK_BIN) \
 
 # The release's step that installs the system, on a disk of the same kind.
 nix-release-check: nix-x86_64 nix-init busybox utils rach2 $(E2FSCK_BIN) \
-                   $(IMAGES_DIR)/installer-test.disk
+                   $(IMAGES_DIR)/installer-test.disk $(IMAGES_DIR)/installer-root.ext4
 	python3 -I nix/boot/release_check.py $(NIX_CASES)
 
 # The same step with the real system, GNU root and native cases, which the
