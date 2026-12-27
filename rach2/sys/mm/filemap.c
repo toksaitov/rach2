@@ -196,7 +196,16 @@ struct dshare {
      * folios (PAGECACHE_TAG_DIRTY): a level comes on top when a page lies past
      * the leaves the tree reaches, so that a store far out in a large file
      * needs a few small blocks of the heap and no run of its pages. A node
-     * stays until the record goes. */
+     * stays until the record goes.
+     *
+     * The second half of a leaf has another bit for each page, set only beside
+     * the first: the page is owed to a pass, which found it dirty when it began
+     * (`dshare_owe`), as Linux tags such folios (PAGECACHE_TAG_TOWRITE,
+     * tag_pages_for_writeback, mm/page-writeback.c). A pass writes these alone,
+     * so that it ends however fast others store into the file. Passes at one
+     * time share the bits: a page that one of them has written since it was
+     * marked is in the file for the others too, and one whose write failed
+     * keeps both bits. */
     void *stored;    /* the top node, which with no level is a leaf; NULL for none */
     uint32_t levels; /* the nodes from the top one to a leaf, the leaf not counted */
     uint32_t ndirty; /* the bits set in `stored`, as `stored` is changed */
@@ -273,12 +282,13 @@ struct disk_read {
 };
 
 /* The entries of a node of `stored`; the bytes of a node and of a leaf, one
- * block of the heap for either; and the pages a leaf has a bit for: 4096 on
- * x86-64 and 2048 on i686. */
+ * block of the heap for either; the pages a leaf has its two bits for, 2048 on
+ * x86-64 and 1024 on i686; and the words of either half of a leaf. */
 #define DSHARE_NODE_BITS  6u
 #define DSHARE_NODE       (1u << DSHARE_NODE_BITS)
 #define DSHARE_NODE_BYTES (DSHARE_NODE * (uint32_t)sizeof(void *))
-#define DSHARE_LEAF       (DSHARE_NODE_BYTES * 8u)
+#define DSHARE_LEAF       (DSHARE_NODE_BYTES * 4u)
+#define DSHARE_WORDS      (DSHARE_LEAF / 32u)
 
 /* The ticks a pass goes on, at the least, before it rests for one for reclaim
  * (`dshare_rest`), and a file's writes between two rests, so that a program of
@@ -691,10 +701,10 @@ static uint32_t *dshare_leaf(struct dshare *ds, uint32_t i)
     return leaf && at == i ? *leaf : NULL;
 }
 
-/** Whether page `i` of `ds` may hold a store of a shared mapping
- * (`stored`). Takes `bits`; the caller holds the file's lock for an
- * answer that lasts. */
-static int dshare_stored(struct dshare *ds, uint32_t i)
+/** The bit of page `i` of `ds` in the half of its leaf that begins with word
+ * `half`, 0 or DSHARE_WORDS (`stored`). Takes `bits`; the caller holds the
+ * file's lock for an answer that lasts. */
+static int dshare_bit(struct dshare *ds, uint32_t i, uint32_t half)
 {
     const uint32_t *words;
     uint32_t flags;
@@ -702,9 +712,16 @@ static int dshare_stored(struct dshare *ds, uint32_t i)
 
     flags = spin_lock_irqsave(&ds->bits);
     words = dshare_leaf(ds, i);
-    set = words && (words[i % DSHARE_LEAF / 32u] >> (i % 32u) & 1u);
+    set = words && (words[half + i % DSHARE_LEAF / 32u] >> (i % 32u) & 1u);
     spin_unlock_irqrestore(&ds->bits, flags);
     return set;
+}
+
+/** Whether page `i` of `ds` may hold a store of a shared mapping, as
+ * `dshare_bit` says. */
+static int dshare_stored(struct dshare *ds, uint32_t i)
+{
+    return dshare_bit(ds, i, 0);
 }
 
 /** The dirty pages of `ds` (`ndirty`) now. Takes `bits`. */
@@ -809,8 +826,9 @@ static uint32_t dshare_bits(uint32_t w)
     return n;
 }
 
-/** Clear the dirty bit of page `i` of `ds`, if it is set, before a write of
- * the page. Takes `bits`, under the file's lock. */
+/** Clear the dirty bit of page `i` of `ds`, if it is set, and that of a page
+ * owed to a pass with it, before a write of the page. Takes `bits`, under the
+ * file's lock. */
 static void dshare_clear(struct dshare *ds, uint32_t i)
 {
     uint32_t *words, *w, flags;
@@ -820,6 +838,7 @@ static void dshare_clear(struct dshare *ds, uint32_t i)
     w = words ? &words[i % DSHARE_LEAF / 32u] : NULL;
     if (w && (*w & (1u << (i % 32u)))) {
         *w &= ~(1u << (i % 32u));
+        w[DSHARE_WORDS] &= ~(1u << (i % 32u));
         ds->ndirty--;
     }
     spin_unlock_irqrestore(&ds->bits, flags);
@@ -834,9 +853,10 @@ static uint32_t dshare_cut_locked(struct dshare *ds, void **at, uint32_t first, 
     uint32_t *words = *at, w = first % DSHARE_LEAF / 32u, keep, n = 0;
 
     keep = (1u << (first % 32u)) - 1u;
-    for (; w < DSHARE_LEAF / 32u; w++) {
+    for (; w < DSHARE_WORDS; w++) {
         n += dshare_bits(words[w] & ~keep);
         words[w] &= keep;
+        words[DSHARE_WORDS + w] &= keep;
         keep = 0;
     }
     ds->ndirty -= n;
@@ -1040,29 +1060,34 @@ static void dshare_drop(struct dshare *ds)
 /**
  * Write `len` bytes of frame `phys` at `at` through the writer of `ds`
  * (`wr_handle`), under the file's lock, which the type's write takes again,
- * as its holder may. A small stack buffer keeps no mapping of the frame
- * across a sleep, which `kmap_cpu` could not keep, needs no allocation at
- * unmap or exit, and takes no slot of `kmap_temp`'s pools, none of which
- * may be free. 0 or
- * the first write error.
+ * as its holder may. They go by way of `whole`, a page of the caller's: a block
+ * that is written whole is not read first, and one written in parts is, once
+ * the buffer cache lacks it, which cost a read for each page. Without that
+ * page (NULL) a small stack buffer does, so that no write-back fails for want
+ * of one. Neither keeps a mapping of the frame across a sleep, which `kmap_cpu`
+ * could not keep, or takes a slot of `kmap_temp`'s pools, none of which may be
+ * free. A write that ends short goes on from there, for the error that ended
+ * it. 0 or the first write error.
  */
-static int dshare_write_bytes(struct dshare *ds, uintptr_t phys, uint32_t len, uint64_t at)
+static int dshare_write_bytes(struct dshare *ds, uintptr_t phys, uint32_t len, uint64_t at,
+                              uint8_t *whole)
 {
-    uint8_t buf[1024];
-    uint32_t done = 0, flags;
+    uint8_t small[1024];
+    uint8_t *buf = whole ? whole : small;
+    uint32_t room = whole ? PAGE_SIZE : (uint32_t)sizeof(small), done = 0, flags;
 
     while (done < len) {
-        uint32_t take = len - done < sizeof(buf) ? len - done : (uint32_t)sizeof(buf);
+        uint32_t take = len - done < room ? len - done : room;
         uint8_t *page = kmap_cpu(phys, &flags);
         int32_t n;
 
         k_memcpy(buf, page + done, take);
         kunmap_cpu(page, flags);
         n = vfs_write(ds->mnt, ds->wr_handle, buf, take, at + done);
-        if (n != (int32_t)take) {
+        if (n <= 0) {
             return n < 0 ? n : -EIO;
         }
-        done += take;
+        done += (uint32_t)n;
     }
     return 0;
 }
@@ -1070,8 +1095,10 @@ static int dshare_write_bytes(struct dshare *ds, uintptr_t phys, uint32_t len, u
 /** Set the dirty bit of page `i` of `ds` again, after a failed write of
  * the page or one a device may have stored into, in the leaf that held it,
  * which the file's lock has kept; a pin's release may have set it
- * meanwhile. Takes `bits`, under the file's lock. */
-static void dshare_set(struct dshare *ds, uint32_t i)
+ * meanwhile. With `owed`, after the failure, the page is owed again as well,
+ * since a pass that runs beside the caller's may have marked it and must not
+ * pass over it. Takes `bits`, under the file's lock. */
+static void dshare_set(struct dshare *ds, uint32_t i, int owed)
 {
     uint32_t *words, flags;
 
@@ -1079,8 +1106,31 @@ static void dshare_set(struct dshare *ds, uint32_t i)
     words = dshare_leaf(ds, i);
     if (words) {
         dshare_set_locked(ds, words, i);
+        words[DSHARE_WORDS + i % DSHARE_LEAF / 32u] |= (owed ? 1u : 0u) << (i % 32u);
     }
     spin_unlock_irqrestore(&ds->bits, flags);
+}
+
+/** Mark the pages of `ds` from `first` up to `end`, or to the end of its word,
+ * that are dirty now as owed to the pass that begins (`stored`). A store before
+ * the call has set its page's dirty bit by now. Takes `bits` for one leaf at a
+ * time. */
+static void dshare_owe(struct dshare *ds, uint32_t first, uint32_t end)
+{
+    uint32_t i = first, w, flags, *words;
+    void **at;
+
+    do {
+        flags = spin_lock_irqsave(&ds->bits);
+        at = dshare_leaf_from(ds, &i);
+        words = at ? *at : NULL;
+        for (w = i % DSHARE_LEAF / 32u; words && w < DSHARE_WORDS && i < end; w++) {
+            words[DSHARE_WORDS + w] |= words[w];
+            /* No page comes after the word of the last a 32-bit index names. */
+            i = (i | 31u) == 0xFFFFFFFFu ? end : (i | 31u) + 1u;
+        }
+        spin_unlock_irqrestore(&ds->bits, flags);
+    } while (words && i < end);
 }
 
 /**
@@ -1110,9 +1160,9 @@ static void disk_reads_void(struct dshare *ds, uint64_t from, uint64_t end)
     }
 }
 
-/** The first page of `ds` from `i` up to `end` whose dirty bit is set, or
- * `end` for none, passing what has no leaf and a clear word whole. Takes
- * `bits` for each word it reads, under the file's lock. */
+/** The first page of `ds` from `i` up to `end` that is owed to a pass
+ * (`stored`), or `end` for none, passing what has no leaf and a clear word
+ * whole. Takes `bits` for each word it reads, under the file's lock. */
 static uint32_t dshare_next(struct dshare *ds, uint32_t i, uint32_t end)
 {
     uint32_t w, skip, flags;
@@ -1121,7 +1171,7 @@ static uint32_t dshare_next(struct dshare *ds, uint32_t i, uint32_t end)
     while (i < end) {
         flags = spin_lock_irqsave(&ds->bits);
         at = dshare_leaf_from(ds, &i);
-        w = at ? ((const uint32_t *)*at)[i % DSHARE_LEAF / 32u] >> (i % 32u) : 0u;
+        w = at ? ((const uint32_t *)*at)[DSHARE_WORDS + i % DSHARE_LEAF / 32u] >> (i % 32u) : 0u;
         spin_unlock_irqrestore(&ds->bits, flags);
         if (w != 0) {
             for (; !(w & 1u); w >>= 1) {
@@ -1141,8 +1191,8 @@ static uint32_t dshare_next(struct dshare *ds, uint32_t i, uint32_t end)
 static int filemap_share_disk(struct vm_file *f, uint32_t pgoff, uintptr_t *phys, uint32_t prot);
 
 /**
- * Write back through the writer of `ds` (`wr_handle`) the dirty pages of
- * `ds` in the word of `stored` that holds the first dirty page from `from`
+ * Write back through the writer of `ds` (`wr_handle`) the pages of `ds` owed
+ * to a pass in the word of `stored` that holds the first of them from `from`
  * up to `end` (`dshare_next`), cleaning them for the write as Linux's
  * folio_clear_dirty_for_io does
  * (mm/page-writeback.c:2987-3040). Under the file's lock (`vfs_node_lock`),
@@ -1167,8 +1217,9 @@ static int filemap_share_disk(struct vm_file *f, uint32_t pgoff, uintptr_t *phys
  * hole would allocate the hole's blocks. A bit on a page past the end or not
  * in memory has nothing to write and is cleared. A partial page's tail is
  * zeroed before writing, as Linux's mpage_writepage zeros bytes beyond EOF,
- * and the page goes by way of a stack buffer (`dshare_write_bytes`). A file
- * a loop device stands on is not written, as write(2) does not write it.
+ * and the page goes by way of `whole`, the pass's page of memory, or NULL
+ * (`dshare_write_bytes`). A file a loop device stands on is not written, as
+ * write(2) does not write it.
  *
  * A page whose write fails has its bit set again, for a later pass. A page
  * a device holds (`frame_pinned`) when its copy begins or after its write
@@ -1183,13 +1234,14 @@ static int filemap_share_disk(struct vm_file *f, uint32_t pgoff, uintptr_t *phys
  * such a mapping outright (writable_file_mapping_allowed,
  * mm/gup.c:1225-1260), as `pin_user` does. The file's lock, held throughout,
  * keeps a truncation and every new mark out. `*next` is set to the page
- * after that word, or to `end` when no page is dirty. Returns the pages
+ * after that word, or to `end` when no page is owed. Returns the pages
  * written, or the first failure,
  * -EBUSY for a loop device's file or the write's error, with the pages
  * after it still written. A failure other than -ENOMEM takes precedence
  * over -ENOMEM, so a refusal of memory cannot hide a failed write.
  */
-static int dshare_write_word(struct dshare *ds, uint32_t from, uint32_t end, uint32_t *next)
+static int dshare_write_word(struct dshare *ds, uint32_t from, uint32_t end, uint32_t *next,
+                             uint8_t *whole)
 {
     struct vfs_mount *mnt = ds->mnt;
     struct vfs_ref file;
@@ -1210,7 +1262,7 @@ static int dshare_write_word(struct dshare *ds, uint32_t from, uint32_t end, uin
     }
     *next = hi;
     for (i = lo; i < hi; i++) {
-        word |= (uint32_t)dshare_stored(ds, i) << (i - lo);
+        word |= (uint32_t)dshare_bit(ds, i, DSHARE_WORDS) << (i - lo);
     }
     if (word == 0) {
         rc = 0;
@@ -1235,9 +1287,9 @@ static int dshare_write_word(struct dshare *ds, uint32_t from, uint32_t end, uin
             kunmap_cpu(page, flags);
             pinned = frame_pinned(phys);
             disk_reads_void(ds, at, at + len);
-            page_rc = dshare_write_bytes(ds, phys, len, at);
+            page_rc = dshare_write_bytes(ds, phys, len, at, whole);
             if (page_rc != 0 || pinned || frame_pinned(phys)) {
-                dshare_set(ds, i);
+                dshare_set(ds, i, page_rc != 0);
             }
             if (page_rc == 0) {
                 wrote++;
@@ -1274,7 +1326,8 @@ static void dshare_rest(struct dshare *ds, uint64_t *since)
 /**
  * The one write-back pass over the pages of a disk file's record, which a
  * release, msync, fsync, sync(2), the flusher and the unmount of its base
- * all run: each dirty page of `ds` from page `first` up to page `end`
+ * all run: each page of `ds` from page `first` up to page `end` that is dirty
+ * when the pass begins (`dshare_owe`), and not one that a store reaches later,
  * written through the record's writer (`wr_handle`), a word of `stored` at
  * a time (`dshare_write_word`), which takes write access from the pages'
  * entries and clears their bits before it writes them, whether or not a
@@ -1301,8 +1354,9 @@ static void dshare_rest(struct dshare *ds, uint64_t *since)
  * It may hold this file's lock, as fallocate does, and those of the directories
  * of a rename, which come before it, but no other file's. The pass gives way
  * between words (`sched_service_point`) and rests there when reclaim wants the
- * file's lock (`dshare_rest`); nothing but the record of a failure allocates,
- * and a refusal of that is answered (`vfs_ino_err_set`).
+ * file's lock (`dshare_rest`). It allocates a page to write by and the record
+ * of a failure, and goes on without either (`dshare_write_bytes`,
+ * `vfs_ino_err_set`).
  *
  * The write-back of the cache that a file system asks of a writer past the
  * dirty limit is put off to between two words (`writeback_put_off`), since it
@@ -1314,6 +1368,7 @@ static int dshare_pass(struct dshare *ds, uint32_t first, uint32_t end)
     uint64_t start = tick_count(), since = start, clean;
     struct vfs_ref file;
     uint32_t i, next, flags;
+    uint8_t *whole;
     int rc = 0, wrote = 0, alone, have;
 
     flags = spin_lock_irqsave(&dshare_lock);
@@ -1326,12 +1381,14 @@ static int dshare_pass(struct dshare *ds, uint32_t first, uint32_t end)
         return 0;
     }
     vfs_ref_hold(&file);
+    whole = dshare_dirty(ds) != 0 ? kalloc_pages_try(1, NULL) : NULL;
     end = end < ds->sh.npages ? end : ds->sh.npages;
+    dshare_owe(ds, first, end);
     for (i = first; i < end; i = next) {
         int word_rc;
 
         writeback_put_off(1);
-        word_rc = dshare_write_word(ds, i, end, &next);
+        word_rc = dshare_write_word(ds, i, end, &next, whole);
         writeback_put_off(-1);
         if (word_rc > 0) {
             wrote = 1;
@@ -1340,6 +1397,9 @@ static int dshare_pass(struct dshare *ds, uint32_t first, uint32_t end)
         }
         sched_service_point();
         dshare_rest(ds, &since);
+    }
+    if (whole) {
+        kfree_pages(whole, 1);
     }
     flags = spin_lock_irqsave(&dshare_lock);
     clean = ds->clean;
