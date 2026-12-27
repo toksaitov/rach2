@@ -6708,9 +6708,9 @@ static int entry_rcu(struct vfs_mount *mnt, void *dir, const char *name, void **
  * Give the descriptions open on the directory `node`, the entry `name` of
  * `dir`, a record of that entry where they have none, since no open made one
  * before a watch was on the file system. The record is one for each mount they
- * are open by, `deleted` from the start when that is set. 0, or -ENOMEM.
+ * are open by. 0, or -ENOMEM.
  */
-static int dir_named(struct vfs_mount *mnt, void *dir, const char *name, void *node, int deleted)
+static int dir_named(struct vfs_mount *mnt, void *dir, const char *name, void *node)
 {
     struct vfs_name *place;
     struct vfs_ref parent;
@@ -6718,8 +6718,7 @@ static int dir_named(struct vfs_mount *mnt, void *dir, const char *name, void *n
 
     parent.node = dir ? dir : mount_base(mnt)->root;
     while (more && (parent.mnt = fd_dir_unplaced(mnt, node)) != NULL) {
-        rc = deleted ? vfs_name_capture_deleted(&parent, name, &place)
-                     : vfs_name_capture(&parent, name, &place);
+        rc = vfs_name_capture(&parent, name, &place);
         more = place != NULL; /* refused, or a type whose names have no record */
         if (place) {
             fd_dir_place(parent.mnt, node, place);
@@ -6731,21 +6730,23 @@ static int dir_named(struct vfs_mount *mnt, void *dir, const char *name, void *n
 }
 
 /**
- * Put in `*node` the directory that is the entry `name` of `dir`, held, when a
- * description may be open on it (`fd_dir_opens`), for `dir_unnamed` once the
- * entry is gone; else NULL. The descriptions have the record of the entry from
- * here on (`dir_named`), and the removal marks it deleted, so that the watches
- * of `dir` hear of what is done through them until the last close, as Linux's
- * dentry keeps its parent and its name. 0, or -ENOMEM, with which the caller
- * fails before it has changed anything: once the entry is gone nothing may
- * wait for memory, under locks that reclaim may need.
+ * Before the directory that is the entry `name` of `dir` is removed or
+ * replaced, give the descriptions open on it, when any may be
+ * (`fd_dir_opens`), the record of that entry (`dir_named`). The removal marks
+ * it deleted, so that the watches of `dir` hear of what is done through them
+ * until the last close, as Linux's dentry keeps its parent and its name. 0, or
+ * -ENOMEM, with which the caller fails before it has changed anything: once
+ * the entry is gone nothing may wait for memory, under locks that reclaim may
+ * need. The caller holds the lock of the directory that goes until the change
+ * has ended, so an open that marks it after this look, on a file system with a
+ * watch, has made its record before the change or walks again
+ * (`open_dir_placed` in syscall_fs.c).
  */
-static int dir_opened(struct vfs_mount *mnt, void *dir, const char *name, void **node)
+static int dir_opened(struct vfs_mount *mnt, void *dir, const char *name)
 {
     void *found;
     int rc, opened;
 
-    *node = NULL;
     rcu_read_lock();
     rc = entry_rcu(mnt, dir, name, &found);
     opened = rc == 0 ? fd_dir_opens(found) : rc == -EAGAIN;
@@ -6757,31 +6758,9 @@ static int dir_opened(struct vfs_mount *mnt, void *dir, const char *name, void *
     if (rc != 0) {
         return rc == -ENOMEM ? rc : 0;
     }
-    if (!fd_dir_opens(found)) {
-        node_put(mnt, found);
-        return 0;
-    }
-    rc = dir_named(mnt, dir, name, found, 0);
-    if (rc != 0) {
-        node_put(mnt, found);
-        return rc;
-    }
-    *node = found;
-    return 0;
-}
-
-/** Let go of `node`, what `dir_opened` gave. With `gone`, its entry `name` of
- * `dir` was removed, and a description that was opened on it since `dir_opened`
- * looked gets its record here, unless that finds no memory. May sleep. */
-static void dir_unnamed(struct vfs_mount *mnt, void *dir, const char *name, void *node, int gone)
-{
-    if (!node) {
-        return;
-    }
-    if (gone) {
-        (void)dir_named(mnt, dir, name, node, 1);
-    }
-    node_put(mnt, node);
+    rc = fd_dir_opens(found) ? dir_named(mnt, dir, name, found) : 0;
+    node_put(mnt, found);
+    return rc;
 }
 
 /** -EPERM when the entry `name` of `dir`, whose names the caller's lock keeps,
@@ -7327,7 +7306,7 @@ int vfs_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode)
 static int rmdir_change(struct vfs_mount *mnt, void *dir, const char *name, struct vfs_ref *child)
 {
     struct vfs_stat was, parent;
-    void *victim, *opened = NULL;
+    void *victim;
     int watched;
     int rc;
 
@@ -7339,7 +7318,7 @@ static int rmdir_change(struct vfs_mount *mnt, void *dir, const char *name, stru
         return rc != 0 ? rc : -EPERM; /* may_delete's rule */
     }
     watched = removal_watched(mnt, dir, name, &was, NULL, &parent);
-    rc = watched < 0 ? watched : dir_opened(mnt, dir, name, &opened);
+    rc = watched < 0 ? watched : dir_opened(mnt, dir, name);
     if (rc != 0) {
         return rc;
     }
@@ -7356,7 +7335,6 @@ static int rmdir_change(struct vfs_mount *mnt, void *dir, const char *name, stru
     }
     name_end(mnt, dir, name);
     names_end(mnt, WALK_COUNTED);
-    dir_unnamed(mnt, dir, name, opened, rc == 0);
     if (rc == 0 && watched) {
         watch_removed(mnt, parent.ino, name, IN_ISDIR, child);
     }
@@ -7926,7 +7904,7 @@ static int rename_change(const struct vfs_ref *opar, const char *oldname,
     int same;
     int swap = (flags & VFS_RENAME_EXCHANGE) != 0;
     struct vfs_rename_hold *moves;
-    void *victim, *opened = NULL;
+    void *victim;
     int users = 0;
     int rc;
 
@@ -7943,10 +7921,9 @@ static int rename_change(const struct vfs_ref *opar, const char *oldname,
     rc = rename_moves_dir(opar, oldname, npar, newname, swap, h);
     moves = rc > 0 ? h : NULL;
     rc = rc > 0 ? 0 : rc;
-    rc = rc == 0 && !swap ? dir_opened(mnt, newdir, newname, &opened) : rc;
+    rc = rc == 0 && !swap ? dir_opened(mnt, newdir, newname) : rc;
     rc = rc == 0 ? rename_watched(opar, oldname, npar, newname, &watch) : rc;
     if (rc != 0) {
-        watched_put(mnt, opened);
         return rc;
     }
     name_begin(mnt, olddir, oldname, 1);
@@ -7977,7 +7954,6 @@ static int rename_change(const struct vfs_ref *opar, const char *oldname,
     name_end(mnt, newdir, newname);
     name_end(mnt, olddir, oldname);
     names_end(mnt, WALK_RENAME);
-    dir_unnamed(mnt, newdir, newname, opened, rc == 0 && !same);
     if (rc == 0 && watch.told) {
         rename_told(mnt, oldname, newname, swap, users, &watch);
     }
