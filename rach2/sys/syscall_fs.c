@@ -3855,17 +3855,7 @@ static int32_t synth_path_record(int32_t fd, const struct vpath *vp, int flags, 
     return fd;
 }
 
-/* The file open_by_handle_at must open: the file system's base mount, which
- * the call holds, and the inode's number and generation. */
-struct handle_want {
-    const struct vfs_mount *base;
-    uint64_t ino;
-    uint32_t gen;
-};
-
-static int32_t handle_is(const struct vfs_ref *ref, const struct handle_want *want);
-static int32_t handle_check(struct vfs_ref *ref, const struct handle_want *want);
-static int32_t open_path(const char *name, int flags, const struct handle_want *want);
+static int32_t open_path(const char *name, int flags);
 static int32_t proc_fd_open_path(const struct vpath *vp, int flags);
 
 static int32_t open_named(const char *name, int flags, uint32_t mode, int end, int reserved);
@@ -6128,13 +6118,8 @@ static int open_found(struct vfs_ref *ref, const struct vfs_stat *dir, int flags
  * longer names. The stamp of the walk of the path as given is `first`,
  * which `walk_consume` points at from that walk until the open ends or runs
  * again; the walks of the links it follows keep it.
- *
- * `want`, NULL but for open_by_handle_at, is the file the open must reach: the
- * node its walk holds is checked against it (`handle_check`), before any open,
- * truncation or wait of its kind.
  */
-static int32_t open_file(const char *name, int flags, uint32_t mode, const struct handle_want *want,
-                         int reserved)
+static int32_t open_file(const char *name, int flags, uint32_t mode, int reserved)
 {
     struct vfs_ref ref;
     struct vfs_stat dir;
@@ -6196,8 +6181,7 @@ again:
         }
         flags &= ~O_TRUNC;
         fd_slot(current_proc->fds, fd)->ofd->watch_flags = OFD_WATCH_MADE;
-    } else if (rc != 0 || (rc = handle_check(&ref, want)) != 0 ||
-               (rc = open_found(&ref, &dir, flags, entry, &fd, name)) != OPEN_GO) {
+    } else if (rc != 0 || (rc = open_found(&ref, &dir, flags, entry, &fd, name)) != OPEN_GO) {
         goto checked;
     }
     fd_slot(current_proc->fds, fd)->ofd->name = entry;
@@ -6232,20 +6216,20 @@ out:
 /**
  * Open core shared by open and openat: O_PATH goes to `open_path`, which
  * names the file and opens nothing, a legacy device name, "fb" or "mouse",
- * to `open_device_name`, except for open_by_handle_at's `want`, and any
- * other path to `open_file`. Returns the fd or -errno.
+ * to `open_device_name`, and any other path to `open_file`. Returns the fd or
+ * -errno.
  */
-static int32_t do_open(const char *name, int flags, uint32_t mode, const struct handle_want *want)
+static int32_t do_open(const char *name, int flags, uint32_t mode)
 {
     int rc;
 
     if (flags & O_PATH) {
-        return open_path(name, flags, want);
+        return open_path(name, flags);
     }
-    if (!want && open_device_name(name, flags, &rc)) {
+    if (open_device_name(name, flags, &rc)) {
         return rc;
     }
-    return open_file(name, flags, mode, want, -1);
+    return open_file(name, flags, mode, -1);
 }
 
 #define MS_REMOUNT     32
@@ -7499,12 +7483,10 @@ static int32_t open_cached_table(struct vfs_ref *ref, char *path, int flags, str
  * Install it on success, or free it on error. A walk that must fall back leaves
  * the reservation in `*reserved` when that is supplied, for the second try of
  * the absolute open, which has none to take when a file O_TRUNC was to cut, or
- * a directory, has lost its name since the walk. `want`, NULL but for
- * open_by_handle_at, is the file the walk must reach (`handle_is`), which is
- * asked before anything is opened.
+ * a directory, has lost its name since the walk.
  */
 static int32_t open_cached_file(int fd, char *path, struct unlocked_path *up, int flags,
-                                const struct handle_want *want, int *reserved)
+                                int *reserved)
 {
     struct vfs_name *entry = NULL;
     struct vfs_stat st;
@@ -7516,10 +7498,7 @@ static int32_t open_cached_file(int fd, char *path, struct unlocked_path *up, in
                           VFS_WALK_TABLES | ((flags & O_NOFOLLOW) ? VFS_WALK_NOFOLLOW : 0) |
                               (create ? VFS_WALK_CREATE : 0),
                           &ref, &entry);
-    if (rc == 0 && (rc = handle_is(&ref, want)) != 0) {
-        vfs_name_put(entry);
-        vfs_cached_release(&ref);
-    } else if (rc == 0 && vfs_synth_vpath(ref.mnt, ref.node)) {
+    if (rc == 0 && vfs_synth_vpath(ref.mnt, ref.node)) {
         vfs_name_put(entry); /* no description of such a node keeps one */
         rc = path ? unlocked_path_text(path, up) : CALL_WHOLE;
         if (rc == 0) {
@@ -7605,10 +7584,8 @@ static int32_t open_cached_path_table(struct vfs_ref *ref, char *path, struct un
  * Other files need the entry the walk records. Neither opens the node or takes
  * a file access right; a type that has a pin takes one for the description.
  * Leave a path whose links `ofd_record_path` replaces to the open's second try.
- * `want` is as in `open_cached_file`.
  */
-static int32_t open_cached_path(char *path, struct unlocked_path *up, int flags,
-                                const struct handle_want *want)
+static int32_t open_cached_path(char *path, struct unlocked_path *up, int flags)
 {
     struct vfs_name *entry = NULL;
     struct vfs_ref ref;
@@ -7625,12 +7602,6 @@ static int32_t open_cached_path(char *path, struct unlocked_path *up, int flags,
     rc = resolve_unlocked(path, up, walk | VFS_WALK_TABLES, &ref, directory ? NULL : &entry);
     if (rc != 0) {
         return rc == VFS_CACHED_MISS ? CALL_LOCKED : rc;
-    }
-    rc = handle_is(&ref, want);
-    if (rc != 0) {
-        vfs_name_put(entry);
-        vfs_cached_release(&ref);
-        return rc;
     }
     if (vfs_synth_vpath(ref.mnt, ref.node) || (!up->at.mnt && name_opens_locked(path_name(path)))) {
         vfs_name_put(entry); /* no description of such a node keeps one */
@@ -7684,11 +7655,9 @@ static int32_t open_cached_path(char *path, struct unlocked_path *up, int flags,
  * the directory it is relative to. O_PATH takes the same walk with no file open
  * (`open_cached_path`). With `whole` 0 a name below a descriptor may be kept
  * alone, which is CALL_WHOLE with nothing done for a node of /proc, /sys or
- * /dev, whose description keeps a whole path. `want` is the file
- * open_by_handle_at must reach (`handle_is`), and NULL for any other open.
+ * /dev, whose description keeps a whole path.
  */
-static int32_t open_unlocked_by(int dirfd, char *raw, int flags, int end, int whole,
-                                const struct handle_want *want, int *reserved)
+static int32_t open_unlocked_by(int dirfd, char *raw, int flags, int end, int whole, int *reserved)
 {
     char *path = raw;
     char *joined = NULL;
@@ -7731,7 +7700,7 @@ static int32_t open_unlocked_by(int dirfd, char *raw, int flags, int end, int wh
         return CALL_LOCKED;
     }
     if (flags & O_PATH) {
-        rc = open_cached_path(path, &up, flags, want);
+        rc = open_cached_path(path, &up, flags);
         path_buf_put(joined);
         return rc;
     }
@@ -7740,7 +7709,7 @@ static int32_t open_unlocked_by(int dirfd, char *raw, int flags, int end, int wh
         unlocked_path_drop(joined, &up);
         return fd;
     }
-    rc = open_cached_file(fd, path, &up, flags, want, raw[0] == '/' ? reserved : NULL);
+    rc = open_cached_file(fd, path, &up, flags, raw[0] == '/' ? reserved : NULL);
     path_buf_put(joined);
     return rc;
 }
@@ -7749,9 +7718,9 @@ static int32_t open_unlocked_by(int dirfd, char *raw, int flags, int end, int wh
  * the whole path. */
 static int32_t open_unlocked(int dirfd, char *raw, int flags, int end, int *reserved)
 {
-    int32_t rc = open_unlocked_by(dirfd, raw, flags, end, 0, NULL, reserved);
+    int32_t rc = open_unlocked_by(dirfd, raw, flags, end, 0, reserved);
 
-    return rc == CALL_WHOLE ? open_unlocked_by(dirfd, raw, flags, end, 1, NULL, reserved) : rc;
+    return rc == CALL_WHOLE ? open_unlocked_by(dirfd, raw, flags, end, 1, reserved) : rc;
 }
 
 /**
@@ -8126,7 +8095,7 @@ static int32_t place_open_locked(const struct vfs_place *at, int flags)
     struct vpath vp;
 
     if (at->path) {
-        return open_path(path_name(at->path), flags, NULL);
+        return open_path(path_name(at->path), flags);
     }
     if (fd_get(current_proc->fds, at->fd) == NULL) {
         return -EBADF;
@@ -8512,12 +8481,12 @@ static int32_t openat2_unlocked(int dirfd, const char *name, const struct open_h
         return rc;
     }
     if (flags & O_PATH) {
-        rc = open_cached_path(real, &up, flags, NULL);
+        rc = open_cached_path(real, &up, flags);
     } else if ((fd = fd_alloc(current_proc->fds)) < 0) {
         vfs_cached_release(&up.start);
         rc = fd;
     } else {
-        rc = open_cached_file(fd, real, &up, flags, NULL, NULL);
+        rc = open_cached_file(fd, real, &up, flags, NULL);
     }
     path_buf_put(r.cwd);
     return rc == CALL_LOCKED && create ? openat2_new_unlocked(dirfd, name, how, flags, real) : rc;
@@ -12321,26 +12290,17 @@ struct kstat {
     /* The inode's generation, which a file handle carries; 0 on a type that
      * keeps none. stat64 and statx do not report it. */
     uint32_t st_gen;
-    /* Whether a handle reopens the file (`handle_decodable`), read while its
+    /* Whether a handle reopens the file (`vfs_has_numbers`), read while its
      * mount was held: the number alone may be another mount's by now. */
     int st_reopens;
 };
-
-/** Whether the files of the mount `m` reopen from a handle: those of ext2 and
- * tmpfs (see `sys_name_to_handle_at`). The caller holds the mount. */
-static int handle_decodable(const struct vfs_mount *m)
-{
-    const struct vfs_type *t = m ? vfs_mount_base(m)->type : NULL;
-
-    return t && (ext2_drives(t) || t == &vfs_tmpfs_type);
-}
 
 /** Put in `kst` what it says of the mount `m` its file is on, which the caller
  * holds. */
 static void kstat_mount(struct kstat *kst, const struct vfs_mount *m)
 {
     kst->st_mnt_id = procfs_mount_id(m);
-    kst->st_reopens = handle_decodable(m);
+    kst->st_reopens = m && vfs_has_numbers(m);
 }
 
 /**
@@ -13564,9 +13524,9 @@ static int32_t open_named(const char *name, int flags, uint32_t mode, int end, i
         flags = (flags | O_DIRECTORY) & ~O_NOFOLLOW;
     }
     if (reserved >= 0) {
-        return open_file(name, flags, mode, NULL, reserved);
+        return open_file(name, flags, mode, reserved);
     }
-    return do_open(name, flags, mode, NULL);
+    return do_open(name, flags, mode);
 }
 
 /**
@@ -13764,7 +13724,7 @@ int32_t mount_open_root(struct vfs_mount *m, int flags)
  * and with AT_EMPTY_PATH, the two duplications, F_GETFD, F_SETFD, F_GETFL
  * and close; read, write and the other calls on a descriptor are -EBADF.
  */
-static int32_t open_path(const char *name, int flags, const struct handle_want *want)
+static int32_t open_path(const char *name, int flags)
 {
     struct vfs_ref ref;
     struct vfs_name *entry = NULL;
@@ -13777,7 +13737,6 @@ static int32_t open_path(const char *name, int flags, const struct handle_want *
     }
     rc = vfs_resolve_entry(name, (flags & O_NOFOLLOW) ? VFS_WALK_NOFOLLOW : 0, &ref, NULL, &entry,
                            NULL);
-    rc = rc == 0 ? handle_check(&ref, want) : rc;
     if (rc != 0) {
         vfs_name_put(entry);
         return rc;
@@ -15573,11 +15532,10 @@ long sys_statx(isr_params_t *params)
  * mount, is a FID, which AT_HANDLE_FID asks for, and which identifies the
  * file and reopens nothing, as Linux's of a type without export operations.
  */
-#define MAX_HANDLE_SZ     128
-#define FILEID_INO64_GEN  0x51
-#define HANDLE_BYTES      12u
-#define AT_HANDLE_FID     0x200
-#define HANDLE_WALK_DEPTH 64
+#define MAX_HANDLE_SZ    128
+#define FILEID_INO64_GEN 0x51
+#define HANDLE_BYTES     12u
+#define AT_HANDLE_FID    0x200
 
 /* struct file_handle's fixed part, which f_handle's bytes follow. */
 struct linux_file_handle {
@@ -15655,129 +15613,11 @@ long sys_name_to_handle_at(isr_params_t *params)
     return rc;
 }
 
-/* One directory of `handle_find`'s walk: held, open, where its listing is,
- * and the length of its path in the walk's buffer. */
-struct handle_level {
-    struct vfs_ref dir;
-    void *h;
-    uint32_t cursor;
-    uint32_t len;
+/* The file a handle names: its inode's number and generation. */
+struct handle_want {
+    uint64_t ino;
+    uint32_t gen;
 };
-
-/** Open the held directory `dir` as level `l` of a walk, its path `len`
- * bytes long; on failure `dir` is released. 0, or the type's error. */
-static int32_t handle_push(struct handle_level *l, struct vfs_ref *dir, uint32_t len)
-{
-    int32_t rc = vfs_open_node(dir->mnt, dir->node, 0, &l->h);
-
-    if (rc != 0) {
-        vfs_ref_release(dir);
-        return rc;
-    }
-    l->dir = *dir;
-    l->cursor = 0;
-    l->len = len;
-    return 0;
-}
-
-/** Close and release level `l` of a walk. */
-static void handle_pop(struct handle_level *l)
-{
-    vfs_release(l->dir.mnt, l->h);
-    vfs_ref_release(&l->dir);
-}
-
-/**
- * Take the entry `de` of the walk's level `depth` of `lv`: put its path in
- * `out` after the level's, and give 1 when it has the inode `ino`; else
- * open it as the next level when it is a directory of the mount of `root`
- * that fits, and give 0. `*depth` is then the deeper level's. -ENOMEM for a
- * directory that there is no memory to open; one with another error, as a
- * name removed since, is passed by.
- */
-static int handle_entry(struct handle_level *lv, int *depth, const struct vfs_dirent *de,
-                        const struct vfs_ref *root, uint64_t ino, char *out)
-{
-    struct handle_level *l = &lv[*depth];
-    uint32_t len = (uint32_t)k_strlen(de->name);
-    uint32_t n = l->len + (l->len ? 1u : 0u) + len;
-    struct vfs_ref dir;
-    int32_t rc;
-
-    if ((de->name[0] == '.' && (!de->name[1] || (de->name[1] == '.' && !de->name[2]))) ||
-        n + 1 > VFS_PATH_MAX || (de->ino != ino && !de->is_dir)) {
-        return 0;
-    }
-    if (l->len) {
-        out[l->len] = '/';
-    }
-    k_memcpy(out + n - len, de->name, len + 1);
-    if (de->ino == ino) {
-        return 1;
-    }
-    if (*depth + 1 >= HANDLE_WALK_DEPTH) {
-        return 0;
-    }
-    rc = vfs_resolve(&l->dir, de->name, VFS_WALK_NOFOLLOW, &dir, 0, 0);
-    if (rc == 0 && dir.mnt != root->mnt) {
-        vfs_ref_release(&dir);
-    } else if (rc == 0) {
-        rc = handle_push(&lv[*depth + 1], &dir, n);
-        *depth += rc == 0;
-    }
-    return rc == -ENOMEM ? rc : 0;
-}
-
-/**
- * Find the entry of inode `ino` below the directory `root`, held, on its mount:
- * its path from there, without a leading slash, into `out` of VFS_PATH_MAX
- * bytes, "" for the directory itself. The tree is read depth first
- * through the type's readdir, as find(1) reads it, each directory on the way
- * down held and open; a directory that is another mount's place is passed
- * by, as is one past HANDLE_WALK_DEPTH or a path that does not fit. The
- * directories are read as getdents64 reads them, under their type's own lock,
- * and need no other. 0, or -ESTALE when no entry has the inode, or -ENOMEM,
- * which ends the walk at once, since the file may be in what it did not read.
- */
-static int32_t handle_find(const struct vfs_ref *root, uint64_t ino, char *out)
-{
-    struct handle_level *lv = kmalloc(sizeof(*lv) * HANDLE_WALK_DEPTH);
-    struct vfs_dirent *de = kmalloc(sizeof(*de));
-    struct vfs_ref dir;
-    struct vfs_stat st;
-    int depth;
-    int32_t rc = -ESTALE, got;
-
-    out[0] = '\0';
-    if (!lv || !de) {
-        rc = -ENOMEM;
-    } else if (vfs_getattr(root->mnt, root->node, &st) == 0 && st.ino == ino) {
-        rc = 0;
-    } else if (vfs_enter(root->mnt) == 0) {
-        dir = *root;
-        vfs_ref_hold(&dir);
-        got = handle_push(&lv[0], &dir, 0);
-        depth = got == 0 ? 0 : -1;
-        while (depth >= 0 && rc == -ESTALE && got != -ENOMEM) {
-            struct handle_level *l = &lv[depth];
-
-            got = vfs_readdir(l->dir.mnt, l->h, &l->cursor, de);
-            if (got > 0) {
-                got = handle_entry(lv, &depth, de, root, ino, out);
-                rc = got > 0 ? 0 : rc;
-            } else if (got != -ENOMEM) {
-                handle_pop(&lv[depth--]);
-            }
-        }
-        while (depth >= 0) {
-            handle_pop(&lv[depth--]);
-        }
-        rc = got == -ENOMEM ? got : rc;
-    }
-    kfree(lv);
-    kfree(de);
-    return rc;
-}
 
 /**
  * Read the user's handle `uh` for open_by_handle_at, of a file of the mount
@@ -15799,8 +15639,8 @@ static int32_t handle_read(const struct linux_file_handle __user *uh, const stru
     if (h.handle_bytes == 0 || h.handle_bytes > MAX_HANDLE_SZ || h.handle_type < 0) {
         return -EINVAL;
     }
-    if (h.handle_type != FILEID_INO64_GEN || h.handle_bytes != HANDLE_BYTES ||
-        !handle_decodable(m)) {
+    if (h.handle_type != FILEID_INO64_GEN || h.handle_bytes != HANDLE_BYTES || !m ||
+        !vfs_has_numbers(m)) {
         return -ESTALE;
     }
     if (copy_from_user(bytes, (const char __user *)uh + sizeof(h), sizeof(bytes)) != 0) {
@@ -15818,106 +15658,70 @@ static int32_t handle_read(const struct linux_file_handle __user *uh, const stru
 }
 
 /**
- * Take the directory that a search for a file of the mount `m` begins at into
- * `top`, entered and held, with its path from the caller's root in `path`, a
- * path page: the caller's root when that is on `m`, a directory of it below its
- * own root too, and the root of `m` otherwise. 0; -ESTALE for a mount that is
- * going or is outside the caller's root; -ENOMEM; or `vfs_node_path`'s error.
+ * The path that shows the caller the file `ref`, whose mount it has entered,
+ * into `path`, a path page: by the record `entry` of its name, or for a
+ * directory by its parents, with two slashes in front for one outside the
+ * caller's root (`path_in_root_at`). "/" for a file with no name at hand and
+ * for a directory that its mount does not show, as Linux gives those
+ * (`prepend_path`, fs/d_path.c).
  */
-static int32_t handle_top(struct vfs_mount *m, struct vfs_ref *top, char *path)
+static void handle_path(const struct vfs_ref *ref, struct vfs_name *entry, char *path)
 {
-    int32_t rc;
+    struct vfs_stat st;
+    int deleted = 0, outside = 0;
+    int32_t rc = vfs_getattr(ref->mnt, ref->node, &st);
 
-    if (current_proc->fs->root_mnt && vfs_root_take(top) == 0) {
-        if (top->mnt == m) {
-            path[0] = '/';
-            path[1] = '\0';
-            return 0;
-        }
-        vfs_ref_release(top);
+    if (rc == 0 && entry) {
+        rc = vfs_name_path(entry, ref->node, path, VFS_PATH_MAX, &deleted);
+    } else if (rc == 0) {
+        rc = (st.mode & S_IFMT) == S_IFDIR ? dir_node_path(ref->mnt, ref->node, path, VFS_PATH_MAX)
+                                           : -ENOENT;
     }
-    if (vfs_enter_held(m) != 0) {
-        return -ESTALE;
+    rc = rc == 0 ? path_in_root_at(path, &outside) : rc;
+    if (rc != 0 || deleted ||
+        (outside && path_put_outside(path, VFS_PATH_MAX, (int)k_strlen(path)) < 0)) {
+        path[0] = '/';
+        path[1] = '\0';
     }
-    top->mnt = m;
-    top->node = m->root;
-    vfs_ref_hold(top);
-    rc = vfs_node_path(m, m->root, path, VFS_PATH_MAX);
-    if (rc == 0) {
-        rc = path_in_root(path);
-        rc = rc == 0 || rc == -ENOMEM ? rc : -ESTALE;
-    }
-    if (rc != 0) {
-        vfs_ref_release(top);
-    }
-    return rc;
 }
 
 /**
- * The path from the caller's root of the file of inode `ino` on the mount
- * `m` into `path`, a path page: that of the directory `handle_top` begins at
- * and the path `handle_find` gives below it. 0, or -ESTALE for a mount that is
- * going, a file it does not find or one outside the caller's root,
- * -ENAMETOOLONG, or -ENOMEM.
+ * Open the file `ref`, which a handle found, with `flags`, by its node, as
+ * `proc_fd_reopen` opens one, so that what has its name by now is never opened
+ * in its place. `entry` is the record of its name or NULL, and `path` is
+ * recorded as the path it was opened by. The reference and the record are given
+ * back or go to the description. The descriptor or a negative errno.
  */
-static int32_t handle_path(struct vfs_mount *m, uint64_t ino, char *path)
+static int32_t handle_open_node(struct vfs_ref *ref, struct vfs_name *entry, const char *path,
+                                int flags)
 {
-    char *rel = path_buf_get();
-    struct vfs_ref top;
-    uint32_t n;
     int32_t rc;
+    int fd;
 
-    if (!rel) {
-        return -ENOMEM;
+    if (flags & O_PATH) {
+        flags &= O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+        return path_install(ref, entry, path_name(path), flags);
     }
-    rc = handle_top(m, &top, path);
-    if (rc == 0) {
-        rc = handle_find(&top, ino, rel);
-        vfs_ref_release(&top);
-    }
-    n = rc == 0 ? (uint32_t)k_strlen(path) : 0;
-    if (rc == 0 && rel[0] && n + 1 + k_strlen(rel) + 1 > VFS_PATH_MAX) {
-        rc = -ENAMETOOLONG;
-    }
-    if (rc == 0 && rel[0]) {
-        if (n > 1) {
-            path[n++] = '/';
-        }
-        k_memcpy(path + n, rel, k_strlen(rel) + 1);
-    }
-    path_buf_put(rel);
-    return rc;
-}
-
-/** Whether the held node `ref` that an open's walk found is the file `want`
- * names, as open_by_handle_at asks, since a rename and a new file at the path
- * `handle_find` gave may have come between the search and the walk: the same
- * file system, and the inode's number and generation that `stat` and
- * name_to_handle_at give. 0, at once for a NULL `want`; otherwise -ESTALE, or
- * the error of the attributes' read. */
-static int32_t handle_is(const struct vfs_ref *ref, const struct handle_want *want)
-{
-    struct kstat kst;
-    int32_t rc;
-
-    if (!want) {
-        return 0;
-    }
-    if (vfs_synth_vpath(ref->mnt, ref->node) || vfs_mount_base(ref->mnt) != want->base) {
-        return -ESTALE;
-    }
-    rc = vfs_fill_stat64(&kst, ref);
-    return rc != 0 ? rc : kst.st_ino == want->ino && kst.st_gen == want->gen ? 0 : -ESTALE;
-}
-
-/** `handle_is` of the node `ref`, held with its mount's walk lock, which for
- * any answer but 0 is let go of, and `ref` released. */
-static int32_t handle_check(struct vfs_ref *ref, const struct handle_want *want)
-{
-    int32_t rc = handle_is(ref, want);
-
-    if (rc != 0) {
+    fd = fd_alloc(current_proc->fds);
+    if (fd < 0) {
         vfs_ref_release(ref);
+        rc = fd;
+    } else if (open_special(ref, fd, flags, entry, &rc)) {
+        vfs_name_put(entry);
+        entry = NULL;
+    } else {
+        rc = open_mounted_node(ref, flags);
+        if (rc != 0) {
+            fd_free(current_proc->fds, fd);
+        } else {
+            fd_slot(current_proc->fds, fd)->ofd->name = entry;
+            entry = NULL;
+            rc = open_install(ref, fd, path_name(path), flags, NULL);
+        }
+    }
+    vfs_name_put(entry);
+    if (rc >= 0) {
+        open_done(rc, path_name(path), flags);
     }
     return rc;
 }
@@ -15954,38 +15758,38 @@ static int32_t handle_mount(int dirfd, struct vfs_mount **m)
 }
 
 /**
- * Open the file `want` names on the mount `m`, which the caller holds, by the
- * path `handle_path` finds for it, with `flags`, in the two tries of open(2)
- * (`open_unlocked_by`, then `do_open` as `open_named` calls it). A file that
- * the search did not find, or that its path no longer reaches, is looked for
- * again when a name has changed since the search began, since Linux opens the
- * inode itself; one that is gone is not found then. The descriptor or a
- * negative errno.
+ * Open the file `want` names on the mount `m`, which the caller holds, with
+ * `flags`. A file that the type did not find is looked for again when a name
+ * has changed since the search began, which may have passed by one that was
+ * moved meanwhile (`vfs_by_number`). The descriptor or a negative errno.
  */
 static int32_t handle_open(struct vfs_mount *m, int flags, const struct handle_want *want)
 {
     char *path = path_buf_get();
-    int32_t rc = path ? -ESTALE : -ENOMEM;
+    struct vfs_name *entry = NULL;
+    struct vfs_ref ref;
+    int32_t rc = !path ? -ENOMEM : vfs_enter_held(m) != 0 ? -ESTALE : 0;
     int tries, calm = 0;
     uint64_t seq = 0;
 
-    for (tries = 0; (rc == -ESTALE || rc == -ENOENT) && tries < NAME_TRIES; tries++) {
+    if (rc != 0) {
+        path_buf_put(path);
+        return rc;
+    }
+    rc = -ESTALE;
+    for (tries = 0; rc == -ESTALE && tries < NAME_TRIES; tries++) {
         if (calm && vfs_seq_still(seq)) {
             break;
         }
         calm = vfs_seq_read(&seq);
-        rc = handle_path(m, want->ino, path);
-        if (rc != 0) {
-            continue;
-        }
+        rc = vfs_by_number(m, want->ino, want->gen, &ref, &entry);
+    }
+    if (rc == 0) {
+        handle_path(&ref, entry, path);
         walk_gate(WALK_GATE_HANDOFF);
-        rc = open_unlocked_by(AT_FDCWD, path, flags, 0, 1, want, NULL);
-        if (rc == CALL_LOCKED) {
-            rc = do_open(path_name(path), flags, 0, want);
-            if (rc >= 0) {
-                open_done(rc, path_name(path), flags);
-            }
-        }
+        rc = handle_open_node(&ref, entry, path, flags);
+    } else {
+        vfs_leave(m);
     }
     path_buf_put(path);
     return rc;
@@ -15997,25 +15801,26 @@ static int32_t handle_open(struct vfs_mount *m, int flags, const struct handle_w
  *
  * The mount is that of what the descriptor refers to, the working
  * directory's for AT_FDCWD, and the call holds it to its end, as Linux holds
- * the descriptor's path. The file with the handle's inode is found on it,
- * below the caller's root (`handle_path`), and opened by its path from there as
- * open(2) opens it (`handle_open`), with `flags` less O_CREAT and O_EXCL, and
- * O_NOFOLLOW, so that a symbolic link opens only with O_PATH, as Linux
- * opens the inode itself. The node the open's walk holds must be the
- * handle's file, of the same inode and generation, which is checked before
- * the open goes on (`handle_is`): a FIFO, a
- * device or a truncation is never reached through another file, and
- * O_TRUNC is applied by the open itself, with open(2)'s checks of write
- * permission and of a read-only mount. O_TMPFILE, which would make a file
- * in the handle's directory, is refused. The caller must be privileged, as
- * Linux asks CAP_DAC_READ_SEARCH.
+ * the descriptor's path. The caller must have CAP_DAC_READ_SEARCH in the first
+ * user namespace, and then reaches every file of the mount's file system, one
+ * outside its own root or outside the part a bind shows among them, as Linux's
+ * `may_decode_fh` allows (fs/fhandle.c in 6.18). Linux also lets a caller with
+ * CAP_SYS_ADMIN over the file system's or the mount namespace's user namespace
+ * open directories; this refuses it.
+ *
+ * The file with the handle's inode number and generation is found by the number
+ * (`vfs_by_number`), and its node is opened as open(2) opens the node its walk
+ * ends at (`handle_open_node`), through the mount, whose read-only and nodev
+ * flags count, with `flags` less O_CREAT and O_EXCL, and O_NOFOLLOW, so that a
+ * symbolic link opens only with O_PATH. O_TMPFILE, which would make a file in
+ * the handle's directory, is refused.
  *
  * The descriptor, or -EBADF for a descriptor that is not open, -EPERM for an
  * unprivileged caller, -EFAULT, -EINVAL for a handle_bytes of 0 or above
  * MAX_HANDLE_SZ or a negative handle_type, -EOPNOTSUPP for O_TMPFILE,
  * -ESTALE for a handle of another kind or size, of a mount whose files do
- * not reopen or that is going, or of a file that is gone or outside the
- * caller's root, -ENOMEM, or open(2)'s error.
+ * not reopen or that is going, or of a file that is gone, -ENOMEM, or
+ * open(2)'s error.
  */
 long sys_open_by_handle_at(isr_params_t *params)
 {
@@ -16038,7 +15843,6 @@ long sys_open_by_handle_at(isr_params_t *params)
         rc = -EOPNOTSUPP;
     }
     if (rc == 0) {
-        want.base = vfs_mount_base(m);
         rc = handle_open(m, flags | O_NOFOLLOW, &want);
     }
     if (m && vfs_mount_put(m)) {
@@ -22354,8 +22158,7 @@ static int32_t core_file_open(char *path)
     do {
         fd = do_unlink(path);
         if (fd != -ENOMEM) {
-            fd = do_open(path_name(path), 1 /* O_WRONLY */ | O_CREAT | O_EXCL | O_NOFOLLOW, 0600,
-                         NULL);
+            fd = do_open(path_name(path), 1 /* O_WRONLY */ | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
         }
     } while (fd == -ENOMEM && core_ask_again(&since));
     return fd;

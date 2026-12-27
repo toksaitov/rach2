@@ -113,20 +113,27 @@ and with
 .Dv O_NOFOLLOW ,
 so that a symbolic link opens only with
 .Dv O_PATH .
-The file is found by its inode on the mount, below the mount's root, or
-below the caller's own root when that is a directory of the mount, and
-opened by its present path, from the caller's root, with
+The file is found by its inode number, whatever name it has by now, and
+opened itself, with
 .Xr open 2 Ns 's
-checks; a file renamed since the handle was made is found under its new
-name, and one with no name below the caller's root is
-.Er ESTALE .
-The file the open's walk reaches must be on the same file system and
-have the handle's inode and generation.
-That is checked before the file is opened: a FIFO, a device or a
-truncation is never reached through another file.
-When a rename came between the search and the open, the file is searched for
-again, up to eight times; a file that is gone is
-.Er ESTALE .
+checks of its mode and of the mount, so that a FIFO, a device or a
+truncation is never reached through another file that took its name.
+It may be any file of the mount's file system, as on Linux: one outside the
+caller's own root, one under another mount, and one that
+.Fa mount_fd Ns 's
+mount, a bind of another directory, does not show.
+A
+.Pa ..
+from a directory that its mount does not show is
+.Er ENOENT .
+.Xr fchdir 2
+to such a directory, and a new file in it, are
+.Er ENOENT
+too, where Linux allows them.
+On ext2, ext3 and ext4 a removed file that something still holds open is
+found as well; on tmpfs it is
+.Er ESTALE ,
+where Linux opens it, and so is a file that is gone.
 A search or an open that finds no memory is made again whole once the
 kernel has taken some back from its caches, for four seconds at most, and
 then fails with
@@ -141,8 +148,12 @@ does, with its checks of write permission and of a read-only mount.
 .Dv O_TMPFILE
 fails with
 .Er EOPNOTSUPP .
-The caller must be privileged, as Linux asks
-.Dv CAP_DAC_READ_SEARCH .
+The caller must have
+.Dv CAP_DAC_READ_SEARCH
+in the first user namespace.
+Linux also lets the root of the user namespace that owns the file system or
+the mounts open a directory by a handle; Rach2 refuses that with
+.Er EPERM .
 .Ss System call interface
 On i686 the calls are numbers 341 and 342, which the x86-64 kernel's
 compat table gives an i386 program too, and on x86-64 numbers 303 and
@@ -216,12 +227,13 @@ is below 12.
 .It Bq Er EPERM
 The caller of
 .Fn open_by_handle_at
-is not privileged.
+does not have
+.Dv CAP_DAC_READ_SEARCH
+in the first user namespace.
 .It Bq Er ESTALE
 The handle is of another type or size, the mount's files do not reopen,
-the mount is being unmounted, no file of the mount has the handle's
-inode, the path found reaches another file or one of another generation,
-or the file is outside the caller's root.
+the mount is being unmounted, or no file of the file system has the handle's
+inode number and generation.
 .El
 .Pp
 .Fn open_by_handle_at

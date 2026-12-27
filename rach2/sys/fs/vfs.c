@@ -2955,6 +2955,69 @@ int vfs_dir_name(struct vfs_mount *mnt, void *node, struct vfs_name **out)
     return rc;
 }
 
+int vfs_has_numbers(const struct vfs_mount *mnt)
+{
+    return mnt->type->ops->by_number != NULL;
+}
+
+/** A record of the entry `leaf` in the held directory `dir`, if it names the
+ * held node `node` once the record is made, from when a change of the entry is
+ * told to it; NULL for one that changes meanwhile, or without memory. */
+static struct vfs_name *entry_record(const struct vfs_ref *dir, const char *leaf, const void *node)
+{
+    struct vfs_mount *base = mount_base(dir->mnt);
+    struct vfs_name *name = NULL;
+    struct walk_seen seen;
+    void *found;
+    int noted, same;
+
+    (void)walk_seen_begin(&seen, NULL);
+    noted =
+        walk_cacheable(base) ? dcache_seen(&seen, base, dir->node, leaf) : walk_seen_others(&seen);
+    if (!noted || vfs_name_capture_at(dir, leaf, &seen, &name) != 0 || !name) {
+        return NULL;
+    }
+    same = base->type->ops->lookup(base, dir->node, leaf, &found) == 0;
+    if (same) {
+        same = found == node;
+        node_put(dir->mnt, found);
+    }
+    if (!same) {
+        vfs_name_put(name);
+        name = NULL;
+    }
+    return name;
+}
+
+int vfs_by_number(struct vfs_mount *mnt, uint64_t ino, uint32_t gen, struct vfs_ref *ref,
+                  struct vfs_name **name)
+{
+    struct vfs_mount *base = mount_base(mnt);
+    char leaf[VFS_NAME_MAX + 1];
+    struct vfs_ref dir;
+    struct vfs_stat st;
+    int rc;
+
+    *name = NULL;
+    if (!vfs_has_numbers(mnt)) {
+        return -ESTALE;
+    }
+    rc = base->type->ops->by_number(base, ino, gen, &ref->node, &dir.node, leaf);
+    if (rc != 0) {
+        return rc;
+    }
+    ref->mnt = mnt;
+    dir.mnt = mnt;
+    if (!dir.node && dcache_parent_of(base, ref->node, &dir.node, leaf, sizeof(leaf)) < 0) {
+        return 0;
+    }
+    if (vfs_getattr(mnt, ref->node, &st) == 0 && (st.mode & 0170000u) != 0040000u) {
+        *name = entry_record(&dir, leaf, ref->node);
+    }
+    vfs_ref_put(&dir);
+    return 0;
+}
+
 /** Enter `mnt` and hold `node` on it for a cached walk, into `cur`, when the
  * walk may stand there: 0, or WALK_AGAIN with nothing taken. The caller holds a
  * lock or a hold that keeps both while this runs, and may hold a spinlock:
@@ -9913,6 +9976,7 @@ static const struct vfs_ops devfs_vops = {
     0, /* known_ino */
     0, /* write_range */
     0, /* data_error */
+    0, /* by_number */
 };
 
 static const struct vfs_ops procfs_vops = {
@@ -9989,6 +10053,7 @@ static const struct vfs_ops procfs_vops = {
     0, /* known_ino */
     0, /* write_range */
     0, /* data_error */
+    0, /* by_number */
 };
 
 static const struct vfs_ops sysfs_vops = {
@@ -10065,6 +10130,7 @@ static const struct vfs_ops sysfs_vops = {
     0, /* known_ino */
     0, /* write_range */
     0, /* data_error */
+    0, /* by_number */
 };
 
 /** The constructor of a synthetic mount: its root is a node of the directory

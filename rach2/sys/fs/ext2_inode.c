@@ -630,6 +630,13 @@ int ext2_fast_link(const struct ext2_mount *em, const struct ext2_node *n)
     return (n->mode & S_IFMT_) == S_IFLNK_ && n->blocks == attr;
 }
 
+/** Whether inode `ino` is one of the file system's own, which no name names. */
+static int ino_reserved(const struct ext2_mount *em, uint32_t ino)
+{
+    return ino != EXT2_ROOT_INO &&
+           (ino < em->first_ino || ino == em->journal_ino || ino == em->orphan_ino);
+}
+
 /**
  * The inode slot getter: the byte offset of inode `ino`'s slot into `*at`,
  * once its number passes Linux's check for a slot of kind `kind`
@@ -648,8 +655,7 @@ int ext2_slot_at(struct ext2_mount *em, int kind, uint32_t ino, uint64_t *at)
 {
     if (ino == 0 || ino > em->inodes) {
         klog(KLOG_WARN, "ext2", "inode %d is past the count %d", (int)ino, (int)em->inodes);
-    } else if (kind != READ_QUIET && ino != EXT2_ROOT_INO &&
-               (ino < em->first_ino || ino == em->journal_ino || ino == em->orphan_ino)) {
+    } else if (kind != READ_QUIET && ino_reserved(em, ino)) {
         klog(KLOG_WARN, "ext2", "inode %d: bad inode number", (int)ino);
     } else {
         *at = ext2_inode_offset(em, ino);
@@ -1085,6 +1091,44 @@ struct ext2_node *ext2_node_for(struct ext2_mount *em, uint32_t ino, int *rc)
 struct ext2_node *ext2_node_try(struct ext2_mount *em, uint32_t ino, int *rc)
 {
     return node_for(em, ino, 0, rc);
+}
+
+/**
+ * The `by_number` of ext2, which reads the one inode, as Linux's
+ * `ext4_nfs_get_inode` does (fs/ext4/super.c), and knows no name of it. The
+ * slot of an inode that is not in memory is looked at first without a report
+ * (`ext2_inode_check_load`), since a handle may carry any number, that of an
+ * inode freed or never used among them, and none of them is damage. A file
+ * with no name that something holds open is found, as on Linux. A slot that
+ * cannot be read, or whose checksum is wrong, is -ESTALE, as Linux answers.
+ */
+int ext2_by_number(struct vfs_mount *mnt, uint64_t ino, uint32_t gen, void **node, void **dir,
+                   char *leaf)
+{
+    struct ext2_mount *em = ext2_em_of(mnt);
+    struct ext2_node *n;
+    int rc = 0;
+
+    (void)leaf;
+    *dir = NULL;
+    if (ino == 0 || ino > em->inodes || ino_reserved(em, (uint32_t)ino)) {
+        return -ESTALE;
+    }
+    if (!ext2_node_there(em, (uint32_t)ino)) {
+        n = kzalloc(sizeof(*n));
+        rc = n ? ext2_inode_check_load(em, (uint32_t)ino, n) : -ENOMEM;
+        if (rc == 0 && (n->nlink == 0 || n->generation != gen)) {
+            rc = -ESTALE;
+        }
+        kfree(n);
+    }
+    n = rc == 0 ? ext2_node_for(em, (uint32_t)ino, &rc) : NULL;
+    if (n && n->generation != gen) {
+        ext2_put(mnt, n);
+        n = NULL;
+    }
+    *node = n;
+    return n ? 0 : rc == -ENOMEM ? rc : -ESTALE;
 }
 
 /** The `hold` of `vfs_ops`: one more hold on `node`, which the caller or the

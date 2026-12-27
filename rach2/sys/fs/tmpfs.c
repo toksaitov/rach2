@@ -90,7 +90,7 @@ struct tmpfs_dirent {
     struct tmpfs_dirent *prev;
     struct tmpfs_dirent *hnext; /* the chain, left as it was once out, for a walk on it */
     struct tmpfs_dirent **hat;  /* the link of the chain that points at the entry */
-    const struct tmpfs_node *dir;
+    struct tmpfs_node *dir;
     struct tmpfs_node *node;
     char *name;
     uint32_t hash; /* `name_hash` of the two */
@@ -2943,6 +2943,44 @@ static void tmpfs_unlock_write(struct vfs_mount *mnt, void *node)
     sleep_lock_give(&((struct tmpfs_node *)node)->write_lock);
 }
 
+/**
+ * The `by_number` of tmpfs: the root, or the node that an entry of the table of
+ * names gives, each chain read in an RCU section of its own. A name that a
+ * rename moves meanwhile may be passed by, so the caller looks again when one
+ * has changed. A file with no name is not found. The numbers of a mount are
+ * never given again, so the generation is always 0.
+ */
+static int tmpfs_by_number(struct vfs_mount *mnt, uint64_t ino, uint32_t gen, void **node,
+                           void **dir, char *leaf)
+{
+    struct tmpfs_mount *tm = (struct tmpfs_mount *)mnt->priv;
+    struct tmpfs_dirent *e;
+    uint32_t i;
+
+    *dir = NULL;
+    *node = NULL;
+    if (gen == 0 && ino == tm->root->ino) {
+        (void)node_ref(tm->root, 1);
+        *node = tm->root;
+        return 0;
+    }
+    for (i = 0; gen == 0 && !*node && i <= names_mask; i++) {
+        rcu_read_lock();
+        for (e = rcu_dereference(struct tmpfs_dirent, name_table[i]); e && !*node;
+             e = rcu_dereference(struct tmpfs_dirent, e->hnext)) {
+            if (e->node->tm == tm && e->node->ino == ino && tmpfs_hold_unless_gone(mnt, e->node)) {
+                *node = e->node;
+                if (tmpfs_hold_unless_gone(mnt, e->dir)) {
+                    *dir = e->dir;
+                    k_memcpy(leaf, e->name, k_strlen(e->name) + 1u);
+                }
+            }
+        }
+        rcu_read_unlock();
+    }
+    return *node ? 0 : -ESTALE;
+}
+
 static const struct vfs_ops tmpfs_ops = {
     tmpfs_lookup,
     0, /* lookup_rest */
@@ -3017,6 +3055,7 @@ static const struct vfs_ops tmpfs_ops = {
     0, /* known_ino */
     0, /* write_range */
     0, /* data_error */
+    tmpfs_by_number,
 };
 
 const struct vfs_type vfs_tmpfs_type = {"tmpfs", tmpfs_mount,    &tmpfs_ops,   1, 0, 1,
