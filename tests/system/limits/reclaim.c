@@ -1,10 +1,10 @@
 /*
  * Prove memory.high's throttle and reclaim, the reclaim of a mapped file's
  * pages at memory.high and memory.max, the work of a program with a few pages
- * left for files, the end of a runaway read from the disk, the swap of a group
- * at memory.max and its count, and memory.low's protection, as Linux's cgroup
- * v2 gives them, in a disposable RAM boot with swap off or on a partition, and
- * power off.
+ * left for files, mappings that bring their pages in at memory.max, the end of
+ * a runaway read from the disk, the swap of a group at memory.max and its
+ * count, and memory.low's protection, as Linux's cgroup v2 gives them, in a
+ * disposable RAM boot with swap off or on a partition, and power off.
  */
 
 #define _GNU_SOURCE
@@ -20,6 +20,7 @@
 #include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/swap.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -50,6 +51,9 @@
  * reclaim at memory.max asks for, and the pages of the file it works on. */
 #define FEW_LEFT  8
 #define FEW_PAGES 1024
+
+/* What each mapping takes that is to have its pages when the call returns. */
+#define FILLED_MIB 4
 
 /* With swap on, what a program in a group of memory.max HIGH_MIB takes, and the
  * memory.swap.max with which it does not fit. */
@@ -502,6 +506,73 @@ static void few_worker(int in, int out, long limit)
     (void)hear(in);
 }
 
+/** Whether every page of the `bytes` at `p` is in memory. */
+static int resident(void *p, long bytes)
+{
+    static unsigned char there[FILLED_MIB * MIB / PAGE];
+    long i;
+
+    if (p == MAP_FAILED || mincore(p, (size_t)bytes, there) != 0) {
+        return 0;
+    }
+    for (i = 0; i < bytes / PAGE; i++) {
+        if (!(there[i] & 1)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/** Map private anonymous memory of `bytes` with `flags` too, once the pages of
+ * the file "high" fill the group. */
+static void *map_full(long bytes, int flags)
+{
+    read_file("high");
+    return mmap(NULL, (size_t)bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | flags,
+                -1, 0);
+}
+
+/** The program that asks for its pages at once: at each call the group is full
+ * of a file's pages, and each finds all of its own there when it returns, by
+ * MAP_POPULATE and MAP_LOCKED, and after mlockall(MCL_FUTURE) by mmap, mremap
+ * and brk. Say so, and wait. */
+static void filler(int in, int out, long unused)
+{
+    const long size = FILLED_MIB * MIB;
+    void *p = map_full(size, MAP_POPULATE);
+    uintptr_t top;
+
+    (void)unused;
+    if (!resident(p, size) || munmap(p, (size_t)size) != 0) {
+        _exit(93);
+    }
+    p = map_full(size, MAP_LOCKED);
+    if (!resident(p, size) || munmap(p, (size_t)size) != 0) {
+        _exit(94);
+    }
+    if (mlockall(MCL_FUTURE) != 0) {
+        _exit(95);
+    }
+    p = map_full(size, 0);
+    if (!resident(p, size) || munmap(p, (size_t)size) != 0) {
+        _exit(96);
+    }
+    p = map_full(PAGE, 0);
+    read_file("high");
+    p = mremap(p, PAGE, (size_t)size, MREMAP_MAYMOVE);
+    if (!resident(p, size) || munmap(p, (size_t)size) != 0) {
+        _exit(97);
+    }
+    top = ((uintptr_t)syscall(SYS_brk, 0) + PAGE - 1) & ~(uintptr_t)(PAGE - 1);
+    read_file("high");
+    if ((uintptr_t)syscall(SYS_brk, top + (uintptr_t)size) != top + (uintptr_t)size ||
+        !resident((void *)top, size)) {
+        _exit(98);
+    }
+    say(out, 'r');
+    (void)hear(in);
+}
+
 /** A throttled group's grower: touch `kib` KiB of anonymous memory, say
  * so, and on 'v' say whether it still holds what was written. */
 static void grower(int in, int out, long kib)
@@ -716,6 +787,27 @@ static void check_few(void)
     retire(&worker);
     remove_group("/few");
     check(unlink(DATA "/copy") == 0, "remove the copy");
+}
+
+/** A mapping that is to have its pages when the call returns has them in a
+ * group at its memory.max, whose pages of files give their place. */
+static void check_filled(void)
+{
+    char limit[32];
+    struct kid worker;
+
+    make_file("high", HIGH_FILE_MIB);
+    snprintf(limit, sizeof(limit), "%dM\n", HIGH_MIB);
+    group("/filled");
+    set("/filled", "memory.max", limit);
+    if (swapping) {
+        set("/filled", "memory.swap.max", "0\n"); /* or it may swap out those it has */
+    }
+    worker = spawn("/filled", filler, 0);
+    ready(&worker, "a mapping brings all of its pages in at its group's memory.max");
+    check(no_oom("/filled"), "the group of the mappings brought in counts no OOM");
+    retire(&worker);
+    remove_group("/filled");
 }
 
 /** Run this program again from the data partition as the runaway. */
@@ -1039,6 +1131,7 @@ int main(int argc, char **argv)
     check_window("memory.high", "\nhigh ", HIGH_SLACK);
     check_window("memory.max", "\nmax ", 0);
     check_few();
+    check_filled();
     check_runaway();
     if (swapping) {
         check_swapped();
