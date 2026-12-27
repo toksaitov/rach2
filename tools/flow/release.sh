@@ -169,6 +169,14 @@
 #   contains origin/master, and neither moves master nor closes a milestone. A
 #   STATE of its own keeps its record apart from the release's. Every later
 #   start of the same install, -r among them, takes -i again.
+# * -n: no tests, on the owner's order to release SHA before they have run.
+#   -f's DETAIL then says what was not run and names the last full run, the
+#   record's line of the full step says `not run` before it, no card is filed
+#   for the suites and the native cases, and the release's card says that the
+#   tests were not run. The acceptance, the native cases on both
+#   systems and the workloads are left out; the trial boots' own checks, the
+#   read-backs and the way back to the installed system stay. Every later
+#   start of the same release, -r among them, takes -n again.
 # * -x MACHINE: leave out MACHINE, mac or windows, as -o leaves out both, and
 #   file no card for it. The record says `skip MACHINE`. Every later start of
 #   the same release takes the same -x again; the owner decides when a release
@@ -488,7 +496,7 @@ COPY=$OWNER/build/worktrees/release
 ARCH_DIR=build/x86_64
 RECOVERY_IMAGE=images/rach2-recovery-with-key.krffs
 WSL='MSYS_NO_PATHCONV=1 wsl.exe -- bash -s'
-USAGE='usage: release.sh [-r] [-o] [-x MACHINE]... [-c N]... [-f DETAIL] [-s STATE] M SHA
+USAGE='usage: release.sh [-r] [-o] [-x MACHINE]... [-c N]... [[-n] -f DETAIL] [-s STATE] M SHA
        release.sh -i [-r] [-o] [-x MACHINE]... -f DETAIL [-s STATE] M SHA
        release.sh -p [-o] [-x MACHINE]... [-s STATE] M SHA
        release.sh -a MACHINE [-s STATE] M SHA'
@@ -603,11 +611,11 @@ cards()
     parent=$(sed -n 's/^card release //p' "$state/record" | tail -n 1)
     for s in full mac windows trial accept system close; do
         case $s in
-            full) t="Run every suite on Ubuntu in WSL" ;;
+            full) [ -z "$untested" ] || continue; t="Run every suite on Ubuntu in WSL" ;;
             mac) has mac || continue; t="Run every suite but style on the Mac" ;;
             windows) has windows || continue; t="Run every suite but style on Windows" ;;
             trial) [ -z "$beside" ] || continue; t="Install the release on the Lenovo and start it on a trial boot" ;;
-            accept) [ -z "$beside" ] || continue; t="Run the Lenovo's native cases and acceptance on the trial boot" ;;
+            accept) [ -z "$beside$untested" ] || continue; t="Run the Lenovo's native cases and acceptance on the trial boot" ;;
             system) new_system || continue; t="Install the new system on the Lenovo and prove it by a trial boot and a reboot" ;;
             close) t="Move master to the release and close the milestone" ;;
         esac
@@ -1066,7 +1074,7 @@ full()
         failure) full_failed "$2"; return 0 ;;
     esac
     if [ -n "$byhand" ]; then
-        mark full "$byhand${listed:+, of $listed only}"
+        mark full "${untested:+not run: }$byhand${listed:+, of $listed only}"
         return 0
     fi
     [ "$(setting release full)" != wsl ] ||
@@ -3682,7 +3690,7 @@ kept_preflight()
 $kp_kept
 $kp_clips
 EOF
-    if [ -n "$beside$installonly" ] || done_ lenovo; then
+    if [ -n "$beside$installonly$untested" ] || done_ lenovo; then
         return 0
     fi
     case " $(sed -n 's/^again lenovo //p' "$state/record") " in
@@ -4314,21 +4322,25 @@ $ON_DATA"
             fail system "the trial boot: the checks' programs could not be linked at /run/rach2-checks: $(tail -n 1 "$state/nixstage.log")"
         say "system: the checks' programs $tools are at /run/rach2-checks"
     fi
-    native_stage
-    id=milestone$milestone-$(echo "$sha" | cut -c 1-12)-system-$(date -u '+%m%d-%H%M%S')
-    native_run || fail system "the native cases' run $id failed: $(
-        c=''
-        for f in "$state/$id"/collection-*.out; do [ ! -f "$f" ] || c=$f; done
-        # shellcheck disable=SC2086 # the cases are words
-        lenovo_failed "$c" $words | tr '\n' ' ')"
-    say "system: the native cases passed in the run $id"
-    workloads=$(setting lenovo system-checks)
-    for c in $workloads; do
-        check_sh "$c" > "$state/nixcheck.log" 2>&1 ||
-            fail system "the workload $c failed: $(tail -n 1 "$state/nixcheck.log")"
-        cat "$state/nixcheck.log" >> "$state/log"
-    done
-    [ -z "$workloads" ] || say "system: the workloads passed: $workloads"
+    if [ -n "$untested" ]; then
+        say "system: the native cases and the workloads are not run"
+    else
+        native_stage
+        id=milestone$milestone-$(echo "$sha" | cut -c 1-12)-system-$(date -u '+%m%d-%H%M%S')
+        native_run || fail system "the native cases' run $id failed: $(
+            c=''
+            for f in "$state/$id"/collection-*.out; do [ ! -f "$f" ] || c=$f; done
+            # shellcheck disable=SC2086 # the cases are words
+            lenovo_failed "$c" $words | tr '\n' ' ')"
+        say "system: the native cases passed in the run $id"
+        workloads=$(setting lenovo system-checks)
+        for c in $workloads; do
+            check_sh "$c" > "$state/nixcheck.log" 2>&1 ||
+                fail system "the workload $c failed: $(tail -n 1 "$state/nixcheck.log")"
+            cat "$state/nixcheck.log" >> "$state/log"
+        done
+        [ -z "$workloads" ] || say "system: the workloads passed: $workloads"
+    fi
 
     # From the commit on, somebody may work on the system, whatever becomes of
     # this release, so its image is no longer one that a release may replace.
@@ -4401,7 +4413,7 @@ close()
         *) closed="milestone $names is closed" ;;
     esac
     report close pass "Master is at $sha, and $closed${kept:+; $kept}."
-    report release pass "Released $sha on every machine${beside:+, but the GNU root, its install and its native cases on the Lenovo were left out beside the demo}."
+    report release pass "Released $sha on every machine${untested:+, without its tests, which were not run}${beside:+, but the GNU root, its install and its native cases on the Lenovo were left out beside the demo}."
     for n in $milestone $(sed -n 's/^also //p' "$state/record"); do
         net sh "$repo/tools/flow/board.sh" archive "$n" > /dev/null ||
             later "board.sh archive $n failed"
@@ -4425,7 +4437,8 @@ main()
     skip=
     byhand=
     installonly=
-    while getopts a:c:f:im:oprs:w:x: o; do
+    untested=
+    while getopts a:c:f:im:noprs:w:x: o; do
         case $o in
             a) restart=$OPTARG ;;
             c)
@@ -4441,6 +4454,7 @@ main()
                 byhand=$OPTARG ;;
             i) installonly=1 ;;
             m) macrun=$OPTARG ;;
+            n) untested=1 ;;
             o) only=1 ;;
             p) prepare=1 ;;
             r) rerun=1 ;;
@@ -4457,6 +4471,7 @@ main()
     shift $((OPTIND - 1))
     if [ $# -ne 2 ] || { [ -n "$prepare" ] && [ -n "$rerun$also$byhand" ]; } ||
         { [ -n "$installonly" ] && { [ -n "$prepare$restart$also" ] || [ -z "$byhand" ]; }; } ||
+        { [ -n "$untested" ] && { [ -n "$prepare$restart$installonly" ] || [ -z "$byhand" ]; }; } ||
         { [ -n "$restart" ] && [ -n "$prepare$rerun$macrun$detached$also$only$skip$byhand" ]; }; then
         echo "$USAGE" >&2
         exit 2
@@ -4541,7 +4556,7 @@ main()
         done
         # shellcheck disable=SC2086 # the flags are a word each
         exec perl "$repo/tools/flow/hold.pl" run -k 3600 "$rl_dir" sh "$repo/tools/flow/release.sh" \
-            ${rerun:+-r} ${only:+-o} ${prepare:+-p} ${installonly:+-i} $rl_also ${byhand:+-f "$byhand"} \
+            ${rerun:+-r} ${only:+-o} ${prepare:+-p} ${installonly:+-i} ${untested:+-n} $rl_also ${byhand:+-f "$byhand"} \
             -s "$state" "$milestone" "$sha"
     fi
     unset RACH2_RELEASE_HELD
@@ -4698,7 +4713,7 @@ main()
 
     # Acceptance reads the boot's own records out of /dev/bootlog, a ring
     # that the native cases' messages overwrite, so it runs before them.
-    if [ -z "$beside$installonly" ] && ! done_ accept; then
+    if [ -z "$beside$installonly$untested" ] && ! done_ accept; then
         step=accept
         mkdir -p build/images
         make krffs > "$state/krffs.log" 2>&1 || later "the host KRFFS tools did not build"
@@ -4707,7 +4722,7 @@ main()
         mark accept "metal-accept: PASS"
     fi
 
-    if [ -z "$beside$installonly" ] && has lenovo && ! done_ lenovo; then
+    if [ -z "$beside$installonly$untested" ] && has lenovo && ! done_ lenovo; then
         where || fail lenovo "the machine answered as another machine"
         [ -n "$now" ] || later "the machine does not answer"
         [ "$now" = "system candidate" ] || fail lenovo "the machine runs $now, not the trial boot"
