@@ -13160,7 +13160,8 @@ static int32_t wakealarm_store(const char *text, uint32_t count)
  * Send the uevent `action` of the device `key` of `node`, whose uevent file
  * is the attribute `attr`, with the lines of `env` (or none for NULL), the
  * device's variables and its subsystem, as Linux's kobject_uevent_env sends
- * a device's. 0, -ENOENT for a device that is gone, -ENOMEM or -E2BIG.
+ * a device's, once there is memory for it (`sysfs_memory`). 0, -ENOENT for a
+ * device that is gone, -ENOMEM for a victim of the OOM killer, or -E2BIG.
  */
 static int32_t procfs_sys_uevent(int node, int key, int attr, const char *action, const char *env)
 {
@@ -13172,9 +13173,10 @@ static int32_t procfs_sys_uevent(int node, int key, int attr, const char *action
                             : node == SYSFS_RFKILL     ? "rfkill"
                                                        : "block";
     struct procfs_text vars;
+    struct call_marks was;
     struct vpath vp;
     int32_t rc;
-    int got = key;
+    int got;
 
     k_memset(&vp, 0, sizeof(vp));
     vp.kind = VNODE_SYS_FILE;
@@ -13182,10 +13184,22 @@ static int32_t procfs_sys_uevent(int node, int key, int attr, const char *action
     vp.syskey = key;
     vp.procfile = attr;
     procfs_text_init(&vars);
-    rc = procfs_gen_sysfile(&vars, &vp, &got);
-    if (vars.nomem) {
+    call_marks_keep(&was);
+    for (;;) {
+        refusals_forget();
+        got = key;
+        rc = procfs_gen_sysfile(&vars, &vp, &got);
+        if (!vars.nomem) {
+            break;
+        }
         rc = -ENOMEM; /* the generators of the attributes give -1 for it */
+        if (!refusal_wait_work(NULL)) {
+            break;
+        }
+        kfree(vars.buf);
+        procfs_text_init(&vars);
     }
+    call_marks_put(&was);
     if (rc >= 0) {
         synth_sys_path(node, key, path, (int)sizeof(path));
         rc = sysfs_uevent_path(path, subsystem, action, env, vars.buf, (uint32_t)vars.len);

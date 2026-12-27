@@ -26,7 +26,6 @@
  * host-deps: rach2/sys/fs/dpath.c
  * host-deps: tests/host/compat/kirq_none.c
  * host-deps: tests/host/compat/mutex_none.c
- * host-deps: tests/host/compat/work_wait_none.c
  * host-deps: tests/host/compat/walkseq_host.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/lib/kstd.c
@@ -909,12 +908,38 @@ void proc_children_usage(const struct tgroup *tg, struct child_usage *u)
     u->maj_flt = tg->cmaj_flt;
 }
 
+/* The milliseconds until there is memory, 0 while there is some, and how often
+ * a request waited one. */
+static int short_ms, short_waits;
+
+/** Whether a request finds no memory, which marks the call as the kernel's
+ * heap does. */
+static int heap_short(void)
+{
+    if (short_ms > 0 && current_proc) {
+        current_proc->call_refused = 1;
+    }
+    return short_ms > 0;
+}
+
+/** A millisecond's wait: 0 after four seconds of them for a caller that gives
+ * `since`, and at once while nothing is short. */
+int mem_work_wait(uint64_t *since)
+{
+    if (short_ms == 0 || (since && ++*since > 4000)) {
+        return 0;
+    }
+    short_ms--;
+    short_waits++;
+    return 1;
+}
+
 /** The host's allocation, counted in `allocations`, or NULL while
- *  `refuse` is set. */
+ *  `refuse` is set or memory is short. */
 void *kmalloc(size_t size)
 {
     allocations++;
-    return refuse ? NULL : malloc(size);
+    return refuse || heap_short() ? NULL : malloc(size);
 }
 
 /** Free what `kmalloc` or `kzalloc` gave. */
@@ -923,10 +948,10 @@ void kfree(void *ptr)
     free(ptr);
 }
 
-/** The host's zeroed allocation, which never fails. */
+/** The host's zeroed allocation, or NULL while memory is short. */
 void *kzalloc(size_t size)
 {
-    void *p = malloc(size);
+    void *p = heap_short() ? NULL : malloc(size);
 
     if (p) {
         k_memset(p, 0, size);
@@ -1651,14 +1676,24 @@ static char uevents[32768];
 static uint32_t uevents_len;
 static int uevents_sent;
 
-/** Keep the uevent `msg` of `len` bytes after those before it. */
-void netlink_uevent(const uint8_t *msg, uint32_t len)
+/* The milliseconds until a late uevent can be kept, 0 while one can. */
+static int uevents_full;
+
+/** Keep the uevent `msg` of `len` bytes after those before it, or refuse it
+ * while it may wait and there is no room. */
+int netlink_uevent(const uint8_t *msg, uint32_t len, int waits)
 {
+    if (waits && uevents_full > 0) {
+        short_ms = 1; /* for the wait before the next try */
+        uevents_full--;
+        return -EAGAIN;
+    }
     if (uevents_len + len <= sizeof(uevents)) {
         k_memcpy(uevents + uevents_len, msg, len);
         uevents_len += len;
     }
     uevents_sent++;
+    return 0;
 }
 
 static uint8_t pci_bytes[4096];
@@ -4781,6 +4816,35 @@ static void drm_file_rows(void)
           "and the sink's EDID whole");
 }
 
+/** Uevents that find no memory for ten seconds, for their variables, their
+ * bytes or their place among the late ones: each is sent once there is some, in
+ * the order of its number. */
+static void uevent_short_rows(void)
+{
+    process_t *saved = current_proc;
+    uint32_t mark = uevents_len;
+    int sent = uevents_sent;
+
+    current_proc = &process;
+    short_ms = 10000;
+    drm_kms_hotplug_event(&row_dev);
+    check(short_ms == 0 && uevents_sent == sent + 1 && uevent_has(mark, 0, "HOTPLUG=1"),
+          "a uevent without memory for ten seconds is sent then");
+    mark = uevents_len;
+    short_ms = 10000;
+    check(sysfs_pci_uevent(0x20, "add") == 0 && uevents_sent == sent + 2 &&
+              uevent_has(mark, 0, "SUBSYSTEM=pci"),
+          "and so is a PCI function's");
+    mark = uevents_len;
+    uevents_full = 10000;
+    drm_kms_hotplug_event(&row_dev);
+    check(uevents_full == 0 && uevents_sent == sent + 3 && uevent_has(mark, 0, "HOTPLUG=1"),
+          "and one that finds the late ones' room full");
+    short_ms = short_waits = 0;
+    process.call_refused = 0;
+    current_proc = saved;
+}
+
 /**
  * A hotplug, a write of a uevent file and a forced status send their
  * uevents, and unregistering sends `remove` and leaves nothing.
@@ -6426,6 +6490,7 @@ int main(int argc, char **argv)
     drm_register_rows();
     drm_link_rows();
     drm_file_rows();
+    uevent_short_rows();
     drm_event_rows();
     drm_ident_rows();
     pci_config_rows();

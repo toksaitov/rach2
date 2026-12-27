@@ -205,9 +205,11 @@ int mem_core_wait(uint64_t *since);
  * or the message that gives a daemon a file back: a thread that is ending, or
  * one of the kernel's, whom the other waits send away, sleeps a tick at a time
  * for four seconds at most, as Linux's allocator ends a thread's wait for a
- * page neither for SIGKILL nor for its exit. 0 at once with interrupts off, as
- * at the start of the kernel. With no spinlock held and no lock that reclaim
- * takes. May sleep.
+ * page neither for SIGKILL nor for its exit. `since` NULL sets no limit, for
+ * work that nobody does again: it then waits whatever refused the request, and
+ * only for a victim of the OOM killer is the answer 0, as Linux's allocator
+ * fails one. 0 at once with interrupts off, as at the start of the kernel. With
+ * no spinlock held and no lock that reclaim takes. May sleep.
  */
 int mem_work_wait(uint64_t *since);
 

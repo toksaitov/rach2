@@ -1672,13 +1672,30 @@ static void late_after(unsigned ms)
     (void)svc_timers_pass();
 }
 
+/** A uevent sent while the room of late notices is full: nothing is sent when
+ * its sender can wait, and it comes after those kept once there is room. */
+static void late_uevent(struct socket *monitor)
+{
+    static const uint8_t event[200] = "add@/devices/model";
+
+    CHECK(netlink_uevent(event, sizeof(event), 1) == -EAGAIN && !monitor->so_error);
+    short_from(0);
+    late_after(20);
+    CHECK(netlink_uevent(event, sizeof(event), 1) == 0);
+    CHECK(take(monitor) == (int)sizeof(event) && received[0] == event[0]);
+    short_from(1);
+    CHECK(netlink_uevent(event, sizeof(event), 1) == 0 && netlink_pending(monitor) == -1);
+    short_from(0);
+    late_after(20);
+    CHECK(take(monitor) == (int)sizeof(event) && netlink_pending(monitor) == -1 && !late_used);
+}
+
 /** Two listeners of a group, for which memory is short: what one has not got
- * it gets later, in order, and it is told ENOBUFS after four seconds without
- * memory, when the room of late notices is full, or at once at its own
- * bound. */
+ * it gets later, in order, however long there is none, and it is told ENOBUFS
+ * when the room of late notices is full, or at once at its own bound. */
 static void late_notices(void)
 {
-    struct socket one, two;
+    struct socket one, two, monitor;
     unsigned n, kept;
 
     k_memset(&one, 0, sizeof(one));
@@ -1705,19 +1722,25 @@ static void late_notices(void)
     CHECK(!late_used && svc_timer_left(&late_timer) == -1 && !one.so_error && !two.so_error);
     short_from(1);
     CHECK(notice(4) == 0);
-    late_after(3980);
+    late_after(4000);
+    late_after(60000);
     CHECK(!one.so_error && !two.so_error && late_used);
+    short_from(0);
     late_after(20);
-    CHECK(one.so_error == ENOBUFS && two.so_error == ENOBUFS && !late_used);
-    CHECK(netlink_pending(&one) == -1 && svc_timer_left(&late_timer) == -1);
-    one.so_error = two.so_error = 0;
+    heard(&one, 4, 4);
+    heard(&two, 4, 4);
+    CHECK(!one.so_error && !two.so_error && !late_used && svc_timer_left(&late_timer) == -1);
+    k_memset(&monitor, 0, sizeof(monitor));
+    CHECK(netlink_open(&monitor, NETLINK_KOBJECT_UEVENT) == 0);
+    CHECK(netlink_bind(&monitor, 0, 1) == 0);
+    short_from(1);
     for (n = 5; notice(n) == 0; n++) {
     }
     kept = LATE_BYTES / late_size(100);
     CHECK(n == 5 + kept && one.so_error == ENOBUFS && two.so_error == ENOBUFS);
     netlink_close(&two); /* one that is owed some */
-    short_from(0);
-    late_after(20);
+    late_uevent(&monitor);
+    netlink_close(&monitor);
     heard(&one, 5, n - 1);
     CHECK(!late_used);
     one.so_error = 0;

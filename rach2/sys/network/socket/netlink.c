@@ -846,10 +846,12 @@ int netlink_proto_reply(struct socket *sock, uint32_t portid, const uint8_t *dat
  * tells of a change that is made, often from a timer or a driver's worker, so
  * that nobody can wait for the memory. It is kept here instead, a record and
  * its bytes in the kernel's own room, in the order sent, and a timer gives it
- * (`late_run`). A listener that is owed one gets those after it from here too.
- * All of it is under net_lock.
+ * once there is memory (`late_run`). A listener that is owed one gets those
+ * after it from here too. The room holds about as many as a socket's own queue
+ * may, so that a listener misses one only where it would with memory. All of it
+ * is under net_lock.
  */
-#define LATE_BYTES 32768u
+#define LATE_BYTES NL_NOTIFY_QUEUE_MAX
 
 struct late_notice {
     uint32_t len;
@@ -859,8 +861,7 @@ struct late_notice {
 };
 
 static uint32_t late_room[LATE_BYTES / 4];
-static uint32_t late_used;  /* bytes */
-static uint64_t late_since; /* the tick of the first one kept or the last one given */
+static uint32_t late_used; /* bytes */
 static void late_run(void);
 static struct svc_timer late_timer = NET_TIMER_INIT(late_run);
 
@@ -881,7 +882,6 @@ static uint32_t late_keep(const struct late_notice *n, const uint8_t *data)
         return 0;
     }
     if (late_used == 0) {
-        late_since = tick_count();
         svc_timer_in(&late_timer, MS_TO_TICKS(20));
     }
     *kept = *n;
@@ -904,12 +904,11 @@ static int in_group(const struct netlink_state *st, uint32_t group)
     return g != 0;
 }
 
-/** Give `st` the late notices it is owed until there is no memory for one, and
- * return how many it got. One for which its queue is full it misses. */
-static int late_give(struct netlink_state *st)
+/** Give `st` the late notices it is owed until there is no memory for one. One
+ * for which its queue is full it misses. */
+static void late_give(struct netlink_state *st)
 {
     uint32_t at = st->late - 1;
-    int given = 0;
 
     while (at < late_used) {
         const struct late_notice *n = (const struct late_notice *)(void *)(late_room + at / 4);
@@ -920,31 +919,23 @@ static int late_give(struct netlink_state *st)
                 queue_overrun(st);
             } else if (enqueue_group(st, (const uint8_t *)(n + 1), n->len, n->group) != 0) {
                 break;
-            } else {
-                given++;
             }
         }
         at += late_size(n->len);
     }
     st->late = at < late_used ? at + 1 : 0;
-    return given;
 }
 
 /** The timer of the late notices: give what there is memory for, and try again
- * while something is owed. After four seconds without memory for any, as long
- * as a system call waits, the listener has missed them. */
+ * for as long as something is owed. */
 static void late_run(void)
 {
     struct netlink_state *st;
     int owed = 0;
 
     for (st = states; st; st = st->next) {
-        if (st->late && late_give(st)) {
-            late_since = tick_count();
-        }
-        if (st->late && tick_count() - late_since >= MS_TO_TICKS(4000)) {
-            st->late = 0;
-            queue_overrun(st);
+        if (st->late) {
+            late_give(st);
         }
         owed |= st->late != 0;
     }
@@ -984,6 +975,27 @@ static int notice_give(struct netlink_state *st, const struct late_notice *n, co
     return 0;
 }
 
+/** `group_send`, with net_lock held. */
+static int group_give(int protocol, uint32_t group, const uint8_t *data, uint32_t len)
+{
+    struct netlink_state *st;
+    struct late_notice n;
+    uint32_t place = 0;
+    int rc = 0;
+
+    n.len = len;
+    n.group = group;
+    n.portid = 0;
+    n.protocol = protocol;
+    for (st = states; st; st = st->next) {
+        if (st->protocol == protocol && st->seen && in_group(st, group) &&
+            notice_give(st, &n, data, &place) != 0) {
+            rc = -ENOBUFS;
+        }
+    }
+    return rc;
+}
+
 /**
  * Send a copy of the `len` bytes at `data` to every socket of `protocol` of the
  * first network namespace that is in `group`. One whose queue is full misses
@@ -993,22 +1005,9 @@ static int notice_give(struct netlink_state *st, const struct late_notice *n, co
  */
 static int group_send(int protocol, uint32_t group, const uint8_t *data, uint32_t len)
 {
-    struct netlink_state *st;
-    struct late_notice n;
-    uint32_t flags, place = 0;
-    int rc = 0;
+    uint32_t flags = net_lock();
+    int rc = group_give(protocol, group, data, len);
 
-    n.len = len;
-    n.group = group;
-    n.portid = 0;
-    n.protocol = protocol;
-    flags = net_lock();
-    for (st = states; st; st = st->next) {
-        if (st->protocol == protocol && st->seen && in_group(st, group) &&
-            notice_give(st, &n, data, &place) != 0) {
-            rc = -ENOBUFS;
-        }
-    }
     net_unlock(flags);
     return rc;
 }
@@ -4719,11 +4718,22 @@ uint32_t netlink_last_group(struct socket *sock)
     return group >= 1 && group <= 32 ? GROUP_BIT(group) : 0;
 }
 
-void netlink_uevent(const uint8_t *msg, uint32_t len)
+int netlink_uevent(const uint8_t *msg, uint32_t len, int waits)
 {
-    if (len <= NL_DGRAM_MAX) {
-        (void)group_send(NETLINK_KOBJECT_UEVENT, NL_UEVENT_GROUP_KERNEL, msg, len);
+    uint32_t flags;
+    int rc = 0;
+
+    if (len > NL_DGRAM_MAX) {
+        return 0;
     }
+    flags = net_lock();
+    if (waits && late_size(len) > LATE_BYTES - late_used) {
+        rc = -EAGAIN;
+    } else {
+        (void)group_give(NETLINK_KOBJECT_UEVENT, NL_UEVENT_GROUP_KERNEL, msg, len);
+    }
+    net_unlock(flags);
+    return rc;
 }
 
 void netlink_consume(struct socket *sock)

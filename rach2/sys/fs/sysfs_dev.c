@@ -103,9 +103,13 @@ static wait_queue_t kick_wait;
 static volatile unsigned int kicked;
 static process_t *thread;
 
-/* Held by the pass under way, over the records of the devices published. It
- * is taken inside a description's lock, by a loop device's ioctl, and outside
- * the uevents' mutex. */
+/* The passes kueventd has begun and the number of the last it ended, and the
+ * wait for one (`sysfs_dev_sync`). */
+static volatile unsigned int passes_begun, passes_ended;
+static wait_queue_t pass_wait;
+
+/* Held by the pass under way, over the records of the devices published, and
+ * outside the uevents' mutex. */
 static struct mutex sync_mutex = {0,
                                   -1,
                                   0,
@@ -854,12 +858,33 @@ static void fixed_sync(void)
     }
 }
 
-void sysfs_dev_sync(void)
+/** Make a pass: compare the devices with their records and tell of the
+ * changes. */
+static void pass(void)
 {
     mutex_lock(&sync_mutex);
     chr_sync();
     fixed_sync();
     mutex_unlock(&sync_mutex);
+}
+
+/** Whether the wait for a pass begun after the one numbered `*arg` is over. */
+static int pass_over(void *arg)
+{
+    return (int)(passes_ended - *(const unsigned int *)arg) > 0 || signal_kill_pending();
+}
+
+void sysfs_dev_sync(void)
+{
+    unsigned int before;
+
+    if (!thread) {
+        pass();
+        return;
+    }
+    before = arch_atomic_cmpxchg(&passes_begun, 0, 0); /* read after the caller's change */
+    sysfs_dev_kick();
+    (void)wq_wait_event_killable(&pass_wait, pass_over, &before, "sysfs_dev_sync");
 }
 
 void sysfs_dev_kick(void)
@@ -881,10 +906,15 @@ static int kick_due(void *arg)
  * each pass, so that one during it brings another. */
 static void kueventd_main(void)
 {
+    unsigned int number = 0;
+
     arch_irq_enable();
     for (;;) {
         (void)arch_atomic_xchg(&kicked, 0);
-        sysfs_dev_sync();
+        (void)arch_atomic_xchg(&passes_begun, ++number);
+        pass();
+        (void)arch_atomic_xchg(&passes_ended, number);
+        wq_wake_all(&pass_wait);
         sched_service_point();
         (void)wq_wait_event_idle(&kick_wait, kick_due, NULL);
     }
@@ -899,7 +929,7 @@ void sysfs_dev_start(void)
     if (thread) {
         return;
     }
-    sysfs_dev_sync();
+    pass();
     flags = kirq_save();
     base = kstack_alloc();
     p = base ? alloc_process() : NULL;

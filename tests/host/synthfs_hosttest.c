@@ -225,10 +225,12 @@ int watchdog_hardlockup_available(void)
 }
 
 /** No uevent is sent here. */
-void netlink_uevent(const uint8_t *msg, uint32_t len)
+int netlink_uevent(const uint8_t *msg, uint32_t len, int waits)
 {
     (void)msg;
     (void)len;
+    (void)waits;
+    return 0;
 }
 
 #define CHECK(cond)    \
