@@ -14,9 +14,10 @@
  * `execve`; a working directory inside it is busy too; MNT_DETACH takes a
  * busy mount from view and its last close unmounts it; the refused flags
  * answer EINVAL, a bind of a device ENOTDIR, a rename across EXDEV, a target
- * of 300 bytes takes a mount, and the mount point refuses `rmdir`,
- * `unlink` and `rename` with EBUSY; an unprivileged caller gets EPERM; `..`
- * climbs out of the mount physically; /proc/mounts and /proc/filesystems
+ * of 300 bytes takes a mount, and the mount point refuses `rmdir` and
+ * `rename` with EBUSY and `unlink`, as any directory, with EISDIR; an
+ * unprivileged caller gets EPERM; `..` climbs out of the mount physically;
+ * /proc/mounts and /proc/filesystems
  * say what is mounted; the kernel's record of an unmount counts
  * descriptions, not descriptors; a mount namespace has its own copy of
  * each mount it inherits, which it remounts, unmounts and mounts over alone,
@@ -102,6 +103,7 @@
 #define EEXIST        17
 #define EXDEV         18
 #define ENOTDIR       20
+#define EISDIR        21
 #define EINVAL        22
 #define EROFS         30
 #define ENAMETOOLONG  36
@@ -637,8 +639,8 @@ static void rows_reading(void)
     if (syscall1(SYS_RMDIR, (long)mnt) != -EBUSY) {
         fail("rmdir of the mount point is EBUSY");
     }
-    if (syscall1(SYS_UNLINK, (long)mnt) != -EBUSY) {
-        fail("unlink of the mount point is EBUSY");
+    if (syscall1(SYS_UNLINK, (long)mnt) != -EISDIR) {
+        fail("unlink of the mount point is EISDIR");
     }
     if (syscall2(SYS_RENAME, (long)mnt, (long)at_top("mnt3")) != -EBUSY) {
         fail("rename of the mount point is EBUSY");
