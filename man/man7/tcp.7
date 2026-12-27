@@ -293,6 +293,11 @@ To a peer that reports no ranges the third duplicate acknowledgement in a
 row begins the recovery, which sends again one segment for each partial
 acknowledgement (RFC 6582).
 .Pp
+The congestion window grows by the bytes acknowledged, with no threshold
+until the connection's first loss, as on Linux, and after that by a
+segment for each window of them.
+It grows only while the sender fills it, or in slow start while it is less
+than twice what was in flight.
 A recovery halves the congestion window, and a cut that proves needless is
 taken back, as on Linux: the windows are again what they were before it.
 It is needless when an acknowledgement in the recovery echoes a timestamp
