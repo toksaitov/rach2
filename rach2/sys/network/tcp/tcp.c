@@ -2959,30 +2959,6 @@ static struct tcb *tcp_find(net_addr_t local_ip, uint16_t local_port, net_addr_t
 }
 
 /**
- * Send a segment of one byte, the send ring's at the count `at`, at
- * sequence `seq`, without moving `snd_nxt` or arming a timer. Returns what
- * `tcp_ip_tx` returned.
- */
-static int tcp_send_byte(struct tcb *tcb, uint32_t seq, uint32_t at)
-{
-    uint16_t seg_len = TCP_HDR_SIZE + 1;
-
-    write16be(tcp_tx_buf + 0, tcb->local_port);
-    write16be(tcp_tx_buf + 2, tcb->remote_port);
-    write32be(tcp_tx_buf + 4, seq);
-    write32be(tcp_tx_buf + 8, tcb->rcv_nxt);
-    tcp_tx_buf[12] = (uint8_t)((TCP_HDR_SIZE >> 2) << 4);
-    tcp_tx_buf[13] = TCP_ACK;
-    write16be(tcp_tx_buf + 14, tcp_wnd_field(tcb, TCP_ACK));
-    write16be(tcp_tx_buf + 16, 0);
-    tcp_put_urgent(tcb, seq);
-    tcp_buf_get(&tcb->send, at, tcp_tx_buf + TCP_HDR_SIZE, 1);
-
-    write16be(tcp_tx_buf + 16, tcp_checksum(tcb->local_ip, tcb->remote_ip, tcp_tx_buf, seg_len));
-    return tcp_tcb_tx(tcb, seg_len);
-}
-
-/**
  * Send a zero-window probe as Linux's tcp_xmit_probe_skb does: an
  * acknowledgement with no data at `snd_una` less one, a number the peer has
  * had, which it answers with its window whether or not that window would
@@ -3452,10 +3428,10 @@ static void tcp_keep_times(const struct socket *s, uint32_t *idle, uint32_t *int
  * `ka_since`, and a new default from the next look, as on Linux, whose
  * running timers a write of the file does not move.
  *
- * The probe is one byte at `snd_una` less one, which the peer has had and
- * answers with an acknowledgement of `snd_una` (RFC 1122, 4.2.3.6): the
- * last byte acknowledged, which the empty ring still holds. Each counts in
- * TCPKeepAlive, sent or refused.
+ * The probe is an acknowledgement with no data at `snd_una` less one, as
+ * Linux's tcp_xmit_probe_skb sends it, a number the peer has had, which it
+ * answers with an acknowledgement of `snd_una` (RFC 1122, 4.2.3.6). Each counts
+ * in TCPKeepAlive, sent or refused.
  */
 static void tcp_keepalive(struct tcb *tcb)
 {
@@ -3486,7 +3462,7 @@ static void tcp_keepalive(struct tcb *tcb)
         tcp_giveup(tcb);
         return;
     }
-    (void)tcp_send_byte(tcb, tcb->snd_una - 1u, tcb->send_ack - 1u);
+    (void)tcp_emit_flags(tcb, TCP_ACK, tcb->snd_una - 1u);
     net_mib.tcp_keepalive++;
     if (tcb->ka_probes < 255) {
         tcb->ka_probes++;
@@ -5604,7 +5580,8 @@ static void tcp_buffers_start(struct tcb *tcb)
  * of data (`syn_unacked`), so that an acknowledgement of the SYN and data
  * moves the ring by both, as Linux's retransmission queue keeps the SYN
  * before the data. The ring is empty here, since data is written only
- * once the connection is established (`tcp_send`).
+ * once the connection is established (`tcp_send`). The peer's options are
+ * taken before the call, since the buffers' sizes go by its segments'.
  */
 static void tcp_handshake_done(struct tcb *tcb, uint32_t ack_num, uint32_t window)
 {
@@ -6527,8 +6504,8 @@ static struct tcb *tcp_rx_tcb(struct tcb *tcb, struct tcp_seg *seg)
 
         tcb->irs = seq;
         tcb->rcv_nxt = seq + 1;
-        tcp_handshake_done(tcb, ack_num, window);
         tcp_take_options(tcb, data, hdr_len);
+        tcp_handshake_done(tcb, ack_num, window);
         tcp_send_flags(tcb, TCP_ACK);
         socket_tcp_connected(tcb->sock);
         break;

@@ -223,9 +223,9 @@ A connection with
 set, nothing queued and nothing unacknowledged that has received neither
 an acceptable acknowledgement nor data in order for
 .Dv TCP_KEEPIDLE
-seconds is sent a probe: one byte the peer has had already, at the
-sequence number before the oldest unacknowledged one, which a peer that is
-there answers with an acknowledgement.
+seconds is sent a probe: an acknowledgement with no data, at the sequence
+number before the oldest unacknowledged one, which a peer that is there
+answers with an acknowledgement, as Linux sends it.
 While none is answered another goes each
 .Dv TCP_KEEPINTVL
 seconds, and when
