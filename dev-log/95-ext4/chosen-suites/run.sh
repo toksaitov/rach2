@@ -5,7 +5,8 @@
 # the i386 programs on the x86-64 kernel; a line of `entries` is a step, a
 # word and, to limit the suite, cases of it.
 #
-# Run it at the top of a worktree at COMMIT whose build/ is in memory, with
+# Run it at the top of a worktree at COMMIT whose images and cases under
+# build/ are in memory, with
 # OUT an absolute path on the disk, where only logs go. The manager alone
 # starts it, and -g, the commit the manager gives the go for, must be the
 # tree's. The same start goes on with what a stopped run left: a word that
@@ -58,6 +59,8 @@ step() {
         network | network-ia32) guests=35 files=40 vol=6 ;;
         *) guests=35 files=36 vol=6 ;;
     esac
+    # ROOM=GUESTS:FILES:VOL gives the figures of a run of a few words.
+    [ -z "${ROOM:-}" ] || { guests=${ROOM%%:*} vol=${ROOM##*:} files=${ROOM#*:}; files=${files%:*}; }
 }
 gib() { echo $(($(awk -v k="$1:" '$1 == k { print $2 }' /proc/meminfo) / 1048576)); }
 used() { du -sm build/ 2> /dev/null | awk '{ print int($1 / 1024) }'; }
@@ -97,7 +100,13 @@ head=$(git rev-parse HEAD)
 [ -n "$go" ] || need 'no -g COMMIT: the manager names the commit it gives the go for'
 case $head in "$go"*) ;; *) [ -z "$go" ] || need "the tree is at ${head:0:10}, and the go is for $go" ;; esac
 [ -z "$(git status --porcelain | grep -vx '?? build')" ] || need 'the tree has changes'
-case $(stat -f -c %T build 2> /dev/null) in tmpfs | overlayfs) ;; *) need 'build/ is not in memory' ;; esac
+# Where the disks of the images and of the cases go: each in memory, as a
+# tmpfs or under an overlay whose upper layer is one.
+for t in build/images build/x86_64/images build/tests build/x86_64/tests build/nix; do
+    at=$t
+    until [ -e "$at" ]; do at=$(dirname "$at"); done
+    case $(stat -f -c %T "$at") in tmpfs | overlayfs) ;; *) need "$t is not in memory" ;; esac
+done
 case $(stat -f -c %T /tmp) in tmpfs) ;; *) need '/tmp is not in memory' ;; esac
 { [ -r /dev/kvm ] && [ -w /dev/kvm ]; } || need 'no /dev/kvm'
 [ -f ports/doom/doom1.wad ] || need 'no ports/doom/doom1.wad; copy /etc/rach2/doom1.wad'
@@ -198,9 +207,10 @@ for s in $steps; do
         mkdir -p "$m" && ln -s "$m" "$d/$k"
     done
     say "$s: started at $(now), $(echo "$words" | wc -l) words, guests $guests GiB"
-    : > "$d/log"
-    setsid bash -c 'echo $$ > "$1/watch.pid"; exec tail -n +1 -F "$1/log" 2> /dev/null' sh "$d" |
-        grep --line-buffered -aE ': (failure|incomplete|cancelled): |^run: [a-z0-9_:-]+: (FAIL|INCOMPLETE)|: evidence: |^ci: full: (refused|result: failed)|^run: result: (failed|refused)|^run: starting: ' |
+    # run.out has all that the step prints, the build's lines among them.
+    : > "$d/run.out"
+    setsid bash -c 'echo $$ > "$1/watch.pid"; exec tail -n +1 -F "$1/run.out" 2> /dev/null' sh "$d" |
+        grep --line-buffered -aE ': (failure|incomplete|cancelled): |^run: [a-z0-9_:-]+: (FAIL|INCOMPLETE)|: evidence: |^ci: full: (refused|result: failed)|^run: result: (failed|refused)|^run: starting: |^make(\[[0-9]+\])?: \*\*\* ' |
         while read -r l; do
             grep -qxF "$s $l" "$out/failures" && continue
             case $l in 'run: starting: '*) ;; *) echo "$s $l" >> "$out/failures" ;; esac
@@ -210,7 +220,7 @@ for s in $steps; do
     setsid ${CPUS:+taskset -c "$CPUS"} env ARCH='i686 x86_64' RACH2_WORKERS="${WORKERS:-20}" \
         RACH2_MEMORY_MIB=$((guests * 1024)) RACH2_QEMU_ACCEL=tcg RACH2_MIN_FREE_GIB=2 \
         ETUDE_NATIVE_ENTRY=false SUITES="$(echo $words)" RACH2_RERUN_CASES="$(echo $cases)" \
-        sh tools/ci/run.sh full "$d" > "$d/run.out" 2>&1 &
+        sh tools/ci/run.sh full "$d" >> "$d/run.out" 2>&1 &
     job=$!
     echo "$job" > "$out/running"
     [ ! -e "$out/stopping" ] || kill -TERM -- "-$job" 2> /dev/null
