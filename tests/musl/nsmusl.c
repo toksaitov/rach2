@@ -25,7 +25,9 @@
  * that it alone sees. A directory that only another namespace has a mount on
  * is removed, and that mount leaves its table while a file open on it still
  * reads; a mount point is EBUSY to remove by its name in a second bind of its
- * file system. A map of 340 extents, the most Linux takes, written by
+ * file system; and a mount on a file stays when another namespace removes a
+ * second name of the file. A map of 340 extents, the most Linux takes, written
+ * by
  * root from outside the namespace as newuidmap writes one, is taken, a 341st
  * extent is EINVAL, the map reads back sorted by the first id, and ids map
  * through it both ways.
@@ -132,6 +134,7 @@ enum row {
     R_MNT_GONE,
     R_MNT_GONE_OPEN,
     R_MNT_BESIDE,
+    R_MNT_LINK,
     R_MAP_EXTRA,
     R_MAP_TAKEN,
     R_MAP_SORTED,
@@ -194,6 +197,7 @@ static const char *const assertion_id[ROWS] = {"segment",
                                                "mount-gone-with-name",
                                                "mount-gone-file-reads",
                                                "mount-point-busy-by-bind",
+                                               "mount-kept-by-second-name",
                                                "map-341st-einval",
                                                "map-340-extents",
                                                "map-reads-sorted",
@@ -1182,13 +1186,46 @@ static int mnt_beside(void)
 }
 
 /**
+ * The row of a file with two names: the caller mounts a tmpfs file's bind on
+ * GONE/f, which has the second name GONE/f2; a child with a copy of the
+ * namespace lets go of its copy of the mount and removes f2, which is no mount
+ * point there. The caller's mount stays. Returns 0, or 1 after printing the
+ * failure.
+ */
+static int mnt_link(void)
+{
+    pid_t pid;
+    int fd, status;
+
+    if ((fd = open(GONE "/f", O_CREAT | O_WRONLY, 0644)) < 0 || close(fd) != 0 ||
+        (fd = open(GONE "/src", O_CREAT | O_WRONLY, 0644)) < 0 || close(fd) != 0 ||
+        link(GONE "/f", GONE "/f2") != 0 ||
+        mount(GONE "/src", GONE "/f", NULL, MS_BIND, NULL) != 0) {
+        return fail(R_MNT_LINK, "a file with two names, and a bind on the first");
+    }
+    fflush(stdout);
+    pid = fork();
+    if (pid == 0) {
+        _exit(unshare(CLONE_NEWNS) != 0 || umount(GONE "/f") != 0 || unlink(GONE "/f2") != 0);
+    }
+    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return fail(R_MNT_LINK, "unlink of the second name in another namespace");
+    }
+    if (mounted_at(GONE "/f") != 1) {
+        return fail(R_MNT_LINK, "a mount on a file stays when a second name of the file goes");
+    }
+    return umount(GONE "/f") != 0 ? fail(R_MNT_LINK, "the unmount of the bind") : 0;
+}
+
+/**
  * Check what a change of a name does to a mount on it, in a namespace of the
  * caller's own whose mounts no other receives, on a tmpfs at GONE. A directory
  * that only another namespace has a mount on may be removed, as on Linux; the
  * mount then leaves that namespace's table with the name, and a file open on
  * it still reads. A mount point of the caller's namespace is EBUSY to remove
- * and to rename by its name in a second bind of its file system as well.
- * Returns 0, or 1 after printing the failure.
+ * and to rename by its name in a second bind of its file system as well. A
+ * mount on a file stays when another namespace removes a second name of the
+ * file. Returns 0, or 1 after printing the failure.
  */
 static int mnt_names(void)
 {
@@ -1201,7 +1238,7 @@ static int mnt_names(void)
     if (mount("nsmusl", GONE, "tmpfs", 0, NULL) != 0) {
         rc = fail(R_MNT_GONE_RMDIR, "a tmpfs to work in");
     } else {
-        rc = mnt_gone() || mnt_beside();
+        rc = mnt_gone() || mnt_beside() || mnt_link();
         umount2(GONE, MNT_DETACH);
     }
     rmdir(GONE);
