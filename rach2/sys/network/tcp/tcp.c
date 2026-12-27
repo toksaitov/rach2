@@ -2314,10 +2314,249 @@ static int tcp_resend(struct tcb *tcb, uint32_t seq, uint32_t most)
     tcb->refused_since = 0;
     tcb->ack_owed = 0;
     tcb->retransmits++;
+    tcb->undo_retrans = tcb->undo_retrans < 0 ? 1 : tcb->undo_retrans + 1;
     tcb->bytes_retrans += send_len;
     net_mib.tcp_retrans_segs++;
     net_mib.tcp_syn_retrans += syn;
     return (int)send_len;
+}
+
+/**
+ * Note the windows of `tcb` as a recovery begins, for the undo, as
+ * Linux's tcp_init_undo and tcp_current_ssthresh note them: the congestion
+ * window, and the threshold or three quarters of the window when that is
+ * more. No segment of the recovery was sent again yet.
+ */
+static void tcp_undo_begin(struct tcb *tcb)
+{
+    uint32_t most = tcb->cwnd - (tcb->cwnd >> 2);
+
+    tcb->undo_on = 1;
+    tcb->undo_marker = tcb->snd_una;
+    tcb->undo_retrans = -1;
+    tcb->undo_cwnd = tcb->cwnd;
+    tcb->undo_ssthresh = tcb->ssthresh > most ? tcb->ssthresh : most;
+}
+
+/**
+ * Take back the cut of the windows the last recovery of `tcb` made, as
+ * Linux's tcp_undo_cwnd_reduction does for Reno: each is again what it was
+ * before, unless it is more by now. The losses are judged again by what
+ * was delivered since.
+ */
+static void tcp_undo(struct tcb *tcb)
+{
+    if (tcb->cwnd < tcb->undo_cwnd) {
+        tcb->cwnd = tcb->undo_cwnd;
+    }
+    if (tcb->ssthresh < tcb->undo_ssthresh) {
+        tcb->ssthresh = tcb->undo_ssthresh;
+    }
+    tcb->undo_on = 0;
+    tcb->rack_advanced = 1;
+}
+
+/** The bytes of `tcb` sent again in the recovery under way that the peer
+ * has neither acknowledged nor reported: the holes below `retx_nxt`. */
+static uint32_t tcp_resent_out(const struct tcb *tcb)
+{
+    if (!tcb->recovering || (int32_t)(tcb->retx_nxt - tcb->snd_una) <= 0) {
+        return 0;
+    }
+    return (tcb->retx_nxt - tcb->snd_una) - tcp_sacked_below(tcb, tcb->retx_nxt);
+}
+
+/**
+ * After an acknowledgement of new data was taken on `tcb`, which was in the
+ * recovery `was` before it (0 for none), take back the recovery's cut when
+ * it proves needless: every segment sent again was reported received twice
+ * (`undo_retrans` 0), or the acknowledgement answers a first send
+ * (`ack_original`). One that ends the recovery takes it back as Linux's
+ * tcp_try_undo_recovery does, counted in TCPFullUndo, or TCPLossUndo after
+ * a timeout. One short of the end of a SACK recovery, when it answers a
+ * first send and nothing sent again is still out, ends the recovery with
+ * no loss left judged, as tcp_try_undo_partial does, in TCPPartialUndo;
+ * and one after a timeout ends that recovery, or without SACK its sending
+ * again, as tcp_try_undo_loss does, in TCPLossUndo. A recovery that ends
+ * with nothing taken back uses up one of those the reordering window's
+ * steps last (`reo_persist`).
+ */
+static void tcp_undo_ack(struct tcb *tcb, int was)
+{
+    int may = tcb->undo_on && (tcb->undo_retrans == 0 || tcb->ack_original);
+
+    if (!was) {
+        return;
+    }
+    if (!tcb->recovering) {
+        if (may) {
+            tcp_undo(tcb);
+            if (was == TCP_RECOVER_RTO) {
+                net_mib.tcp_loss_undo++;
+            } else {
+                net_mib.tcp_full_undo++;
+            }
+        } else if (tcb->reo_persist) {
+            tcb->reo_persist--;
+        }
+    } else if (tcb->sack_recovery) {
+        if (tcb->undo_on && tcb->ack_original && tcp_resent_out(tcb) == 0) {
+            tcp_undo(tcb);
+            tcb->recovering = 0;
+            tcb->sack_recovery = 0;
+            tcb->lost_high = tcb->snd_una;
+            net_mib.tcp_partial_undo++;
+        }
+    } else if (tcb->recovering == TCP_RECOVER_RTO && may) {
+        tcp_undo(tcb);
+        net_mib.tcp_loss_undo++;
+        if (tcb->sack_ok) {
+            tcb->recovering = 0;
+        } else {
+            tcb->retx_nxt = tcb->recover; /* nothing more goes again */
+        }
+    }
+}
+
+/**
+ * Find the report of data received twice in the acknowledgement `data`,
+ * whose header is `hdr_len` bytes and which acknowledges `ack`: the first
+ * SACK block when it lies below `ack`, for which this returns 1, or inside
+ * the second, 2, with the block in `*start` and `*end`; 0 when it has none.
+ */
+static int tcp_dsack_find(const uint8_t *data, uint16_t hdr_len, uint32_t ack, uint32_t *start,
+                          uint32_t *end)
+{
+    uint16_t i = TCP_HDR_SIZE;
+
+    while (i < hdr_len && data[i] != TCP_OPT_END && data[i] != TCP_OPT_SACK) {
+        if (data[i] == TCP_OPT_NOP) {
+            i++;
+        } else if (i + 1u >= hdr_len || data[i + 1] < 2) {
+            return 0;
+        } else {
+            i = (uint16_t)(i + data[i + 1]);
+        }
+    }
+    if (i + 1u >= hdr_len || data[i] != TCP_OPT_SACK || data[i + 1] < 10 ||
+        i + data[i + 1] > hdr_len) {
+        return 0;
+    }
+    *start = read32be(data + i + 2);
+    *end = read32be(data + i + 6);
+    if ((int32_t)(*start - ack) < 0) {
+        return 1;
+    }
+    return data[i + 1] >= 18 && (int32_t)(*end - read32be(data + i + 14)) <= 0 &&
+                   (int32_t)(*start - read32be(data + i + 10)) >= 0
+               ? 2
+               : 0;
+}
+
+/**
+ * Take back the cut of the last recovery of `tcb` once the peer has
+ * reported every segment sent again as received twice (`undo_retrans` 0),
+ * as Linux's tcp_try_undo_dsack does, counted in TCPDSACKUndo: outside a
+ * recovery, and in a SACK recovery with no hole left to send, which it
+ * ends. The steps of the reordering window last a recovery more.
+ */
+static void tcp_dsack_undo(struct tcb *tcb)
+{
+    if (!tcb->undo_on || tcb->undo_retrans != 0) {
+        return;
+    }
+    if (tcb->recovering &&
+        (!tcb->sack_recovery ||
+         (tcb->sack_count != 0 && (int32_t)(tcb->retx_nxt - tcp_lost_end(tcb)) < 0))) {
+        return;
+    }
+    tcp_undo(tcb);
+    net_mib.tcp_dsack_undo++;
+    if (tcb->reo_persist < TCP_RACK_RECOVERY_THRESH) {
+        tcb->reo_persist++;
+    }
+    if (tcb->recovering) {
+        tcb->recovering = 0;
+        tcb->sack_recovery = 0;
+        tcb->recover = tcb->snd_una - 1u;
+    }
+}
+
+/**
+ * Take the report of the acknowledgement `data`, whose header is `hdr_len`
+ * bytes and which acknowledges `ack`, that the peer received data twice
+ * (D-SACK, RFC 2883), as Linux's tcp_check_dsack and tcp_dsack_seen take
+ * it: the first SACK block when it lies below `ack`, counted in
+ * TCPDSACKRecv, or inside the second, in TCPDSACKOfoRecv. One longer than
+ * the peer's largest window, or of more segments than were ever sent
+ * again, is passed over. On a path seen to reorder it asks for a step of
+ * the reordering window (`dsack_seen`). One of data acknowledged before,
+ * past where the last recovery began, takes its segments off those sent
+ * again (`undo_retrans`); when none is left the recovery's cut was
+ * needless and is taken back (`tcp_dsack_undo`). Returns 1 for such a
+ * report.
+ */
+static int tcp_dsack_take(struct tcb *tcb, const uint8_t *data, uint16_t hdr_len, uint32_t ack)
+{
+    uint32_t start = 0, end = 0, segs;
+    int which;
+
+    if (!tcb->sack_ok) {
+        return 0;
+    }
+    which = tcp_dsack_find(data, hdr_len, ack, &start, &end);
+    if (which == 0) {
+        return 0;
+    }
+    if (which == 1) {
+        net_mib.tcp_dsack_recv++;
+    } else {
+        net_mib.tcp_dsack_ofo_recv++;
+    }
+    if ((int32_t)(end - start) <= 0 || end - start > tcb->snd_wnd_max) {
+        return 1;
+    }
+    segs = (end - start + tcb->snd_mss - 1u) / tcb->snd_mss;
+    tcb->dsack_dups += segs;
+    if (tcb->dsack_dups > tcb->retransmits) {
+        return 1;
+    }
+    if (tcb->reord_seen) {
+        tcb->dsack_seen = 1;
+    }
+    if (tcb->undo_on && tcb->undo_retrans > 0 && (int32_t)(end - tcb->snd_una) <= 0 &&
+        (int32_t)(end - tcb->undo_marker) > 0) {
+        tcb->undo_retrans =
+            (uint32_t)tcb->undo_retrans > segs ? tcb->undo_retrans - (int32_t)segs : 0;
+        tcp_dsack_undo(tcb);
+    }
+    return 1;
+}
+
+/**
+ * Step the reordering window of `tcb` at an acknowledgement of new data up
+ * to `ack`, as Linux's tcp_rack_update_reo_wnd does: a report of data
+ * received twice (`dsack_seen`) adds a step, once a round trip, since one
+ * that comes before the data sent at the last step is acknowledged counts
+ * for nothing, and the steps then last TCP_RACK_RECOVERY_THRESH recoveries;
+ * with none left the window is one step again.
+ */
+static void tcp_reo_step(struct tcb *tcb, uint32_t ack)
+{
+    if (tcb->reo_adjust_on && (int32_t)(ack - tcb->reo_adjust_end) <= 0) {
+        tcb->dsack_seen = 0;
+    }
+    if (tcb->dsack_seen) {
+        if (tcb->reo_steps < 255) {
+            tcb->reo_steps++;
+        }
+        tcb->dsack_seen = 0;
+        tcb->reo_adjust_on = 1;
+        tcb->reo_adjust_end = tcb->snd_nxt;
+        tcb->reo_persist = TCP_RACK_RECOVERY_THRESH;
+    } else if (!tcb->reo_persist) {
+        tcb->reo_steps = 1;
+    }
 }
 
 /**
@@ -2422,6 +2661,9 @@ static void tcp_enter_rto_recovery(struct tcb *tcb)
     tcp_probe_end_lost(tcb);
     if (new_ss < 2u * tcb->snd_mss)
         new_ss = 2u * tcb->snd_mss;
+    if (!tcb->recovering || (tcb->recovering == TCP_RECOVER_RTO && tcb->rto_backoff <= 1)) {
+        tcp_undo_begin(tcb);
+    }
     tcb->ssthresh = new_ss;
     tcb->cwnd = tcb->snd_mss;
     tcb->sack_count = 0;
@@ -2468,6 +2710,7 @@ static void tcp_enter_fast_recovery(struct tcb *tcb)
     tcp_probe_end_lost(tcb);
     if (new_ss < 2u * tcb->snd_mss)
         new_ss = 2u * tcb->snd_mss;
+    tcp_undo_begin(tcb);
     tcb->ssthresh = new_ss;
     tcb->recovering = TCP_RECOVER_FAST;
     tcb->recover = sent_end;
@@ -5302,7 +5545,8 @@ static void tcp_take_ack(struct tcb *tcb, uint32_t ack_num, uint32_t window)
 {
     uint32_t acked = ack_num - tcb->snd_una;
     uint32_t queued = tcb->send_tail - tcb->send_ack;
-    int was_fast = tcb->recovering == TCP_RECOVER_FAST, was_lost = tcb->recovering != 0;
+    int was = tcb->recovering;
+    int was_fast = was == TCP_RECOVER_FAST, was_lost = was != 0;
 
     if (tcb->rtt_start != 0 && (int32_t)(ack_num - tcb->rtt_seq) >= 0) {
         tcp_rtt_ticks(tcb, TCP_NOW() - (tcb->rtt_start - 1));
@@ -5313,6 +5557,9 @@ static void tcp_take_ack(struct tcb *tcb, uint32_t ack_num, uint32_t window)
     tcp_ack_data(tcb, ack_num);
     tcp_take_wnd(tcb, window);
     tcb->rto_backoff = 0;
+    tcp_undo_ack(tcb, was);
+    tcb->ack_original = 0;
+    tcp_reo_step(tcb, ack_num);
     if (!tcb->recovering) {
         tcb->retx_stamp = 0;
         tcb->retx_ts_on = 0;
@@ -6597,14 +6844,16 @@ static void tcp_rx_ack(struct tcb *tcb, const struct tcp_seg *seg, uint16_t payl
     uint32_t ack_num = read32be(data + 8);
     int advances = (int32_t)(ack_num - tcb->snd_una) > 0 && (int32_t)(ack_num - tcb->snd_nxt) <= 0;
     struct tcp_sack_was was;
-    int news;
+    int news, twice;
 
     tcp_sack_was(tcb, &was);
+    twice = tcp_dsack_take(tcb, data, seg->hdr_len, ack_num);
     news = tcp_sack_take(tcb, data, seg->hdr_len, advances ? ack_num : tcb->snd_una);
     if (advances || news) {
         tcp_rack_delivered(tcb, &was, advances ? ack_num : tcb->snd_una, seg);
     }
     if (advances) {
+        tcb->ack_original = tcb->recovering && tcp_ack_of_original(tcb, seg);
         tcp_take_ack(tcb, ack_num, window);
     } else if (tcp_rack_detect(tcb, 0)) {
         if (ack_num == tcb->snd_una) {
@@ -6612,7 +6861,7 @@ static void tcp_rx_ack(struct tcb *tcb, const struct tcp_seg *seg, uint16_t payl
             tcp_arm_zwp(tcb);
         }
     } else if (ack_num == tcb->snd_una && payload_len == 0 && window == tcb->snd_wnd &&
-               !(flags & (TCP_SYN | TCP_FIN)) && tcb->send_head != tcb->send_ack) {
+               !(flags & (TCP_SYN | TCP_FIN)) && tcb->send_head != tcb->send_ack && !twice) {
         tcp_dup_ack(tcb);
     } else if (ack_num == tcb->snd_una && window != tcb->snd_wnd) {
         tcp_take_wnd(tcb, window);
@@ -7810,6 +8059,7 @@ void tcp_info_get(const struct socket *sock, uint8_t out[TCP_INFO_SIZE])
     info32(out, 192, info_segs(t, t->snd_acked));
     info64(out, 200, t->bytes_sent);
     info64(out, 208, t->bytes_retrans);
+    info32(out, 216, t->dsack_dups);
     info32(out, 220, t->reord_seen);
     info32(out, 228, t->snd_wnd);
     info32(out, 232, t->rcv_wnd);

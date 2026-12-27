@@ -182,6 +182,16 @@ struct net_counts {
     uint32_t tcp_fast_retrans;
     uint32_t tcp_sack_reorder; /* late segments told by a SACK range */
     uint32_t tcp_ts_reorder;   /* and by the timestamp an acknowledgement echoes */
+    /* The cuts of the window taken back: at the end of a recovery, in one
+     * by an acknowledgement of a first send, by reports of data received
+     * twice, and after a timeout; and those reports, of data below the
+     * acknowledgement and past it. */
+    uint32_t tcp_full_undo;
+    uint32_t tcp_partial_undo;
+    uint32_t tcp_dsack_undo;
+    uint32_t tcp_loss_undo;
+    uint32_t tcp_dsack_recv;
+    uint32_t tcp_dsack_ofo_recv;
     uint32_t tcp_timeouts;
     uint32_t tcp_abort_on_data;
     uint32_t tcp_abort_on_close;
