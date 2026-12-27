@@ -839,9 +839,9 @@ static void menu(struct sealed *s)
     char torn[MENU_BYTES];
     struct net_run r;
     char line[160], *text;
-    const char *extent;
-    unsigned long long at = 0;
+    unsigned long long at;
     size_t n;
+    long sector;
     int found;
 
     net_step(&s->u, "menu");
@@ -859,15 +859,12 @@ static void menu(struct sealed *s)
     net_assert(&s->u, "menu-shown", console_has(s, "sealedone"),
                "the staged entry never reached the menu");
     ask(s, "bootctl status", "status", &r);
-    extent = net_find(r.out, "bootctl: boot.cfg: first sector #");
-    if (extent != NULL)
-        at = (s->boot_lba +
-              strtoul(strstr(extent, "first sector ") + strlen("first sector "), NULL, 10)) *
-             512;
+    sector = net_number_after(r.out, "bootctl: boot.cfg: first sector ");
+    at = (s->boot_lba + (unsigned long long)sector) * 512;
     net_run_free(&r);
     stop(s);
 
-    found = at > 0 && disk_io(s, s->disk, 0, at, torn, sizeof(torn)) == 0 &&
+    found = sector >= 0 && disk_io(s, s->disk, 0, at, torn, sizeof(torn)) == 0 &&
             strncmp(torn, MENU_ENTRY, strlen(MENU_ENTRY)) == 0;
     net_assert(&s->u, "menu-on-disk", found, "the staged menu is not in boot.cfg's sectors");
     if (found) {

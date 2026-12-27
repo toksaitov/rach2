@@ -64,18 +64,9 @@ struct menu_case {
     long menu; /* boot.cfg's first sector in its partition once staged, or -1 */
 };
 
-/** Give the first sector that `text`, the output of bootctl status, names for
- * the file `name`, or -1 when it names none. */
-static long first_sector(const char *text, const char *name)
-{
-    char pattern[80];
-    const char *line;
-
-    snprintf(pattern, sizeof(pattern), "bootctl: %s: first sector #", name);
-    line = net_find(text, pattern);
-    return line != NULL ? strtol(strstr(line, "first sector ") + strlen("first sector "), NULL, 10)
-                        : -1;
-}
+/* The first sector that bootctl status names for each of the two files. */
+#define MENU_AT "bootctl: boot.cfg: first sector "
+#define COPY_AT "bootctl: boot.bak: first sector "
 
 /**
  * Give the first place in `text` after `lead` and one quote character where
@@ -231,8 +222,8 @@ static void stage(struct menu_case *s)
     }
     net_assert(&s->u, "staged", net_find(config, "STAGEDOK") != NULL,
                "bootctl config did not take the menu");
-    s->menu = first_sector(status, "boot.cfg");
-    copy = first_sector(status, "boot.bak");
+    s->menu = net_number_after(status, MENU_AT);
+    copy = net_number_after(status, COPY_AT);
     net_assert(&s->u, "copy-kept", s->menu > 0 && copy > 0 && copy != s->menu,
                "bootctl status names sector %ld for boot.cfg and %ld for boot.bak", s->menu, copy);
     net_assert(&s->u, "env-armed", net_find(armed, "ENVA=*candidate") != NULL,
@@ -387,7 +378,7 @@ static void after(struct menu_case *s)
     }
     net_assert(&s->u, "entries-again", ordered, "the menu drawn was %s", seen);
     net_assert(&s->u, "menu-whole",
-               first_sector(status, "boot.cfg") > 0 && net_find(status, "*damaged") == NULL,
+               net_number_after(status, MENU_AT) > 0 && net_find(status, "*damaged") == NULL,
                "bootctl status still finds the menu damaged, or no menu");
     net_assert(&s->u, "copy-same", net_find(mounted, "SAME=2") != NULL,
                "the mounted volume has not the staged menu in both boot.cfg and boot.bak");
