@@ -3120,7 +3120,9 @@ static uint32_t send_chunk(const struct unix_sock *s, const struct unix_sock *p,
  * shutdown that came meanwhile. Each piece has SO_SNDTIMEO whole, read as
  * the piece starts and spent only by its waits, as Linux's
  * unix_stream_sendmsg takes a fresh limit for each skb it allocates
- * (sock_alloc_send_pskb, net/core/sock.c:2867).
+ * (sock_alloc_send_pskb, net/core/sock.c:2867). A stream that can send no
+ * more as the call begins fails with EPIPE and keeps the ECONNRESET of a
+ * peer that closed with bytes unread, for a read or SO_ERROR.
  */
 static int32_t send_conn(struct unix_sock *s, int nonblock, const struct kernel_iovec *iov,
                          uint32_t iovlen, uint32_t total, struct unix_out *out, int flags)
@@ -3137,8 +3139,13 @@ static int32_t send_conn(struct unix_sock *s, int nonblock, const struct kernel_
         rc = -ENOTCONN;
     } else if (s->type == SOCK_SEQPACKET && total > s->sndbuf - 32u) {
         rc = -EMSGSIZE;
+    } else if (s->type == SOCK_STREAM && (s->shut & SHUT_SEND)) {
+        rc = -EPIPE;
     }
     spin_unlock_irqrestore(&s->state_lock, saved);
+    if (rc == -EPIPE) {
+        broken_pipe(flags);
+    }
     if (rc || (s->type == SOCK_STREAM && total == 0)) {
         return rc;
     }

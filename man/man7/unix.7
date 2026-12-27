@@ -110,7 +110,9 @@ and
 if the closing end left data unread, or was never accepted, the other end
 also gets
 .Er ECONNRESET
-once.
+once: from a read, a sequenced-packet send or
+.Dv SO_ERROR ,
+or from a stream send that was under way as the end closed.
 .Xr shutdown 2
 ends the input or output of one end, and the matching direction of the
 other.
