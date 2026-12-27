@@ -744,7 +744,8 @@ struct process {
     void *path_node[PATH_BUFS];              /* starting proc inode, held with its mount */
     uint32_t path_prefix[PATH_BUFS];         /* prefix length plus one, or zero for a mount */
     uint32_t paths_on_mounts;                /* number of non-NULL path_mount entries */
-    uint32_t path_cwd; /* bit i: page i's start is the working directory (`path_buf_set_cwd`) */
+    uint32_t path_cwd;   /* bit i: page i's start is the working directory (`path_buf_set_cwd`) */
+    uint32_t path_alone; /* bit i: page i has the name alone (`path_buf_set_alone`) */
     uint32_t path_bufs_busy;
     /* A kernel buffer the user-copy checks take as user memory while a
      * descriptor-to-descriptor copy runs it through the read and write

@@ -82,6 +82,7 @@ static void path_mount_put(process_t *p, int i)
         vfs_desc_close(mnt, p->path_node[i], NULL);
         p->path_node[i] = NULL;
         p->path_prefix[i] = 0;
+        p->path_alone &= ~(1u << i);
     }
 }
 
@@ -150,6 +151,35 @@ int path_buf_set_dir(char *buf, struct vfs_mount *mnt, void *node, const char *b
         }
         p->paths_on_mounts++;
         return task;
+    }
+    return 0;
+}
+
+int path_buf_set_alone(char *buf)
+{
+    process_t *p = current_proc;
+    int i;
+
+    for (i = 0; p && i < PATH_BUFS; i++) {
+        if (p->path_bufs[i] == buf && p->path_mount[i] && p->path_prefix[i]) {
+            p->path_prefix[i] = 1; /* a prefix of no bytes */
+            p->path_alone |= 1u << i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int path_buf_alone(const char *path)
+{
+    const process_t *p = current_proc;
+    int i;
+
+    for (i = 0; p && p->path_alone && i < PATH_BUFS; i++) {
+        if ((p->path_alone & (1u << i)) &&
+            (path == p->path_bufs[i] || path == p->path_bufs[i] + 1)) {
+            return 1;
+        }
     }
     return 0;
 }

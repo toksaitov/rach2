@@ -27,6 +27,14 @@
  *                  mode, and a held pipe with no end left is empty
  *   node-links     an O_PATH descriptor by the link of an open FIFO, a device
  *                  or a file of /proc has the object's attributes and path
+ *   link-tree      open_tree copies the mount at a held symbolic link, whose
+ *                  link in /proc follows a rename
+ *   detached       a mount on a working directory whose file system was
+ *                  unmounted is ENOENT
+ *   outside-bind   a directory and a file that a rename moved out of the tree
+ *                  their bind mount shows read as /
+ *   long-paths     a relative path is bounded by itself, whatever the length of
+ *                  the path of the directory it starts at
  *
  * The program needs CAP_SYS_ADMIN for its namespace. A mode it checks is not
  * the root's of a mount but the tmpfs's own. The uid 1000 is the NEW of
@@ -57,6 +65,10 @@
 #ifndef SYS_fchmodat2
 #define SYS_fchmodat2 452
 #endif
+#ifndef SYS_open_tree
+#define SYS_open_tree 428
+#endif
+#define TREE_CLONE 1 /* OPEN_TREE_CLONE */
 
 #define FD_KEPT 60 /* the descriptor whose names in /proc the rows use */
 
@@ -473,6 +485,140 @@ static void row_node_links(void)
     close(fd);
 }
 
+/** Check that the link of the descriptor `fd` in /proc/self/fd, or the link
+ * /proc/self/cwd for a negative one, reads `text`. */
+static void link_reads(const char *what, int fd, const char *text)
+{
+    char path[40], got[160];
+    ssize_t n;
+
+    snprintf(path, sizeof(path), fd < 0 ? "/proc/self/cwd" : "/proc/self/fd/%d", fd);
+    n = readlink(path, got, sizeof(got) - 1);
+    got[n > 0 ? n : 0] = '\0';
+    check(what, strcmp(got, text) == 0, n < 0 ? errno : 0);
+}
+
+/** `link-tree`, on the link `ln` of `link-mode`. */
+static void row_link_tree(void)
+{
+    char path[80];
+    int fd, tree;
+
+    report_part("link-tree");
+    fd = open("ln", O_PATH | O_NOFOLLOW);
+    tree = (int)syscall(SYS_open_tree, fd, "", AT_EMPTY_PATH | TREE_CLONE);
+    want("open_tree with a copy at a held link", tree, 0);
+    close(tree);
+    want("rename of a held link", rename("ln", "ln2"), 0);
+    snprintf(path, sizeof(path), "%s/ln2", inside);
+    link_reads("a held link after its rename", fd, path);
+    close(fd);
+}
+
+/** `detached`. */
+static void row_detached(void)
+{
+    report_part("detached");
+    if (mkdir("m", 0755) != 0 || mount("none", "m", "tmpfs", 0, NULL) != 0 || chdir("m") != 0 ||
+        mkdir("sub", 0755) != 0 || umount2(".", MNT_DETACH) != 0) {
+        check("a working directory on an unmounted file system", 0, errno);
+    }
+    want("mount on it", mount("none", ".", "tmpfs", 0, NULL), ENOENT);
+    want("mount below it", mount("none", "sub", "tmpfs", 0, NULL), ENOENT);
+    want("bind on it", mount(inside, ".", NULL, MS_BIND, NULL), ENOENT);
+    want("bind of it", mount(".", inside, NULL, MS_BIND, NULL), EINVAL);
+    want("chdir back", chdir(inside), 0);
+}
+
+/** `outside-bind`. */
+static void row_outside_bind(void)
+{
+    char raw[160];
+    int dir, file;
+
+    report_part("outside-bind");
+    if (mkdir("part", 0755) != 0 || mkdir("part/x", 0755) != 0 || mkdir("part/x/y", 0755) != 0 ||
+        mkdir("view", 0755) != 0 || mount("part", "view", NULL, MS_BIND, NULL) != 0) {
+        check("a bind of a part of the tmpfs", 0, errno);
+    }
+    make_file("part/x/file");
+    want("chdir", chdir("view/x"), 0);
+    dir = open("y", O_RDONLY | O_DIRECTORY);
+    file = open("file", O_RDONLY);
+    snprintf(raw, sizeof(raw), "%s/part/x", inside);
+    {
+        char to[80];
+
+        snprintf(to, sizeof(to), "%s/away", inside);
+        want("rename out of the bind", rename(raw, to), 0);
+    }
+    link_reads("a working directory outside its bind", -1, "/");
+    link_reads("a directory outside its bind", dir, "/");
+    link_reads("a file outside its bind", file, "/");
+    want("getcwd there", syscall(SYS_getcwd, raw, sizeof(raw)), 0);
+    check(raw, strcmp(raw, "(unreachable)/") == 0, 0);
+    close(file);
+    close(dir);
+    want("chdir back", chdir(inside), 0);
+    want("umount", umount2("view", MNT_DETACH), 0);
+}
+
+#define DEEP 21 /* names of 200 bytes below one another: 4221 bytes of path */
+
+/** `long-paths`: the working directory goes DEEP names down, and the last ten
+ * are then one relative path from the eleventh. */
+static void row_long_paths(void)
+{
+    static char rel[4096], up[4096];
+    char name[201], cwd[4096];
+    int at = 0, fd, i;
+
+    report_part("long-paths");
+    want("mkdir", mkdir("deep", 0755), 0);
+    want("chdir", chdir("deep"), 0);
+    memset(name, 'd', 200);
+    name[200] = '\0';
+    for (i = 0; i < DEEP; i++) {
+        if (mkdir(name, 0755) != 0 || chdir(name) != 0) {
+            check("a directory deeper than a path", 0, errno);
+            break;
+        }
+        if (i >= DEEP - 10) {
+            memcpy(rel + at, name, 200);
+            rel[at + 200] = '/';
+            at += 201;
+        }
+    }
+    want("getcwd there", syscall(SYS_getcwd, cwd, sizeof(cwd)), ENAMETOOLONG);
+    make_file("f");
+    want("stat there", access("f", R_OK), 0);
+    for (i = 0; i < 10; i++) {
+        memcpy(up + 3 * i, "../", 4);
+    }
+    want("chdir up", chdir(up), 0);
+    strcpy(rel + at, "f");
+    want("open by a long path", fd = open(rel, O_RDONLY), 0);
+    close(fd);
+    want("open with O_PATH", fd = open(rel, O_PATH), 0);
+    close(fd);
+    strcpy(rel + at, "g");
+    want("creation by a long path", fd = open(rel, O_WRONLY | O_CREAT | O_EXCL, 0644), 0);
+    close(fd);
+    memcpy(up, rel, sizeof(up));
+    up[at] = 'h';
+    want("link by long paths", link(rel, up), 0);
+    want("rename by long paths", rename(up, rel), 0);
+    want("chmod by a long path", chmod(rel, 0600), 0);
+    memset(up, '.', sizeof(up));
+    for (i = 1; i < (int)sizeof(up) - 6; i += 2) {
+        up[i] = '/';
+    }
+    strcpy(up + i - 1, "new");
+    want("creation behind 4 KiB of ./", fd = open(up, O_WRONLY | O_CREAT, 0644), 0);
+    close(fd);
+    want("chdir back", chdir(inside), 0);
+}
+
 /** Leave the tmpfs, which goes with the program's namespace, and remove the
  * directory it was on. */
 static void clean(void)
@@ -515,6 +661,10 @@ int main(int argc, char **argv)
     row_object_links();
     row_pipe_links();
     row_node_links();
+    row_link_tree();
+    row_detached();
+    row_outside_bind();
+    row_long_paths();
     report_finish();
     if (!failed) {
         printf("PATHERRMUSL OK\n");

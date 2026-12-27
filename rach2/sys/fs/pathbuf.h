@@ -50,6 +50,19 @@ void path_buf_set_mount(char *buf, struct vfs_mount *mnt);
  */
 int path_buf_set_dir(char *buf, struct vfs_mount *mnt, void *node, const char *base);
 
+/**
+ * Have the page `buf`, which keeps a directory as its walk's start, name what
+ * is below that directory with no path of the directory in front, for one that
+ * does not fit the page with the name: the text is "/" and the name, and the
+ * walk of it starts at the directory all the same. 1, or 0 with nothing changed
+ * for a page that keeps no directory.
+ */
+int path_buf_set_alone(char *buf);
+
+/** Whether `path`, a path page or its text past the first slash, has a name
+ * alone (`path_buf_set_alone`), which is no path to show or to record. */
+int path_buf_alone(const char *path);
+
 /** `path_buf_set_dir` for the caller's working directory, its pair `at` and its
  * path `cwd`, which the caller holds (`vfs_cwd_hold`), with the page marked as
  * one whose start is the working directory, as a name relative to AT_FDCWD is:

@@ -640,6 +640,19 @@ int path_buf_set_dir(char *buf, struct vfs_mount *mnt, void *node, const char *b
     return mnt && vfs_proc_dir_owner(&ref) != NULL;
 }
 
+/** No row has a path too long for its page. */
+int path_buf_set_alone(char *buf)
+{
+    (void)buf;
+    return 0;
+}
+
+int path_buf_alone(const char *path)
+{
+    (void)path;
+    return 0;
+}
+
 /** The working directory's start, which the model's mounts never cover. */
 int path_buf_set_cwd(char *buf, const struct vfs_ref *at, const char *cwd)
 {

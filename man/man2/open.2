@@ -259,8 +259,8 @@ and
 .Pa protected_regular
 .Pq Xr proc 5 .
 Path resolution follows at most 40 symbolic links.
-The copied path, including any directory prefix, must fit 4096 bytes
-with its terminating null byte.
+The path must fit 4096 bytes with its terminating null byte; the path of the
+directory a relative one starts at is not counted, as on Linux.
 .Pp
 A path that ends in a slash, or whose last component is
 .Pa \&.
@@ -801,8 +801,7 @@ or path resolution would follow more than 40 links.
 .It Bq Er EMFILE
 The process has no free descriptor below its limit.
 .It Bq Er ENAMETOOLONG
-A copied path, directory prefix, component, reconstructed directory
-path, or symbolic-link expansion is too long.
+The path, a component, or a symbolic-link expansion is too long.
 .It Bq Er ENFILE
 The machine has as many open file descriptions as
 .Pa /proc/sys/fs/file-max

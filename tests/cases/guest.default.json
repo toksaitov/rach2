@@ -7873,7 +7873,11 @@
         {"assertion_id": "link-order", "checks": "A link into a removed directory is ENOENT whatever its source, one of a directory to another EPERM, and one over a name that exists EEXIST.", "source": "program"},
         {"assertion_id": "object-links", "checks": "An open of the /proc link of a socket or an eventfd is ENXIO, and an O_PATH descriptor by it has the object's attributes and link text, takes no read or send, and leaves the peer of a closed socket at its end.", "source": "program"},
         {"assertion_id": "pipe-links", "checks": "A pipe has its maker's uid and mode 0600, which fchown and fchmod change and an open of its /proc link is judged by, and one that an O_PATH descriptor alone holds is empty and opens again.", "source": "program"},
-        {"assertion_id": "node-links", "checks": "An O_PATH descriptor by the /proc link of an open FIFO, /dev/null and /proc/uptime has the attributes and the path of the descriptor, a FIFO's those of its file.", "source": "program"}
+        {"assertion_id": "node-links", "checks": "An O_PATH descriptor by the /proc link of an open FIFO, /dev/null and /proc/uptime has the attributes and the path of the descriptor, a FIFO's those of its file.", "source": "program"},
+        {"assertion_id": "link-tree", "checks": "open_tree with a copy at an O_PATH descriptor of a symbolic link succeeds, and the descriptor's link in /proc has the link's new path after a rename.", "source": "program"},
+        {"assertion_id": "detached", "checks": "A mount and a bind on or below a working directory whose file system was unmounted are ENOENT, and a bind of it EINVAL.", "source": "program"},
+        {"assertion_id": "outside-bind", "checks": "A working directory, a directory and a file that a rename moved out of the tree their bind mount shows read as / in /proc, and getcwd gives (unreachable)/.", "source": "program"},
+        {"assertion_id": "long-paths", "checks": "In a directory whose path is longer than 4096 bytes getcwd is ENAMETOOLONG and files are made and found, and open, link, rename and chmod take a relative path that is longer than 4096 bytes only with its directory's path.", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},

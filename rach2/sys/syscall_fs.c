@@ -2529,7 +2529,9 @@ static int path_put_outside(char *path, uint32_t size, int len)
  * The path of the directory the descriptor `entry` is open on into the path
  * page `path`, as `fd_dir_path` gives it with `outside`, and the directory as
  * the start that the page `page`, which may be `path`, keeps for a walk
- * (`path_buf_set_dir`). 0, or `fd_dir_path`'s error.
+ * (`path_buf_set_dir`). 0, or `fd_dir_path`'s error. With -ENAMETOOLONG, for a
+ * directory deeper than a path is long, the page keeps the directory too, for
+ * a name alone (`start_prepend`).
  */
 static int fd_dir_start(fd_entry_t *entry, char *page, char *path, int *outside)
 {
@@ -2539,6 +2541,27 @@ static int fd_dir_start(fd_entry_t *entry, char *page, char *path, int *outside)
         path_buf_set_dir(page, entry->ofd->synth_mnt, entry->ofd->synth_node, path);
     } else if (r == 0 && entry->ofd && entry->ofd->vmnt) {
         path_buf_set_dir(page, entry->ofd->vmnt, entry->ofd->vnode, path);
+    } else if (r == -ENAMETOOLONG && entry->ofd && entry->ofd->vmnt) {
+        path_buf_set_dir(page, entry->ofd->vmnt, entry->ofd->vnode, "/");
+    }
+    return r;
+}
+
+/**
+ * Put `dir`, the path of the directory that the page `buf` keeps as its walk's
+ * start, in front of the name of `len` bytes there, `path_prepend`'s length.
+ * When the two do not fit, or `long_dir` says that `dir` is no path, and the
+ * caller's `named` is 0, since it uses the text for its walk alone, the name
+ * goes behind a slash by itself (`path_buf_set_alone`), as Linux bounds the
+ * path that the caller gave and not the directory's; -ENAMETOOLONG otherwise.
+ */
+static int start_prepend(char *buf, uint32_t size, int len, const char *dir, int long_dir,
+                         int named)
+{
+    int r = long_dir ? -ENAMETOOLONG : path_prepend(buf, size, (uint32_t)len, dir);
+
+    if (r == -ENAMETOOLONG && !named && path_buf_set_alone(buf)) {
+        r = path_prepend(buf, size, (uint32_t)len, "/");
     }
     return r;
 }
@@ -2547,11 +2570,12 @@ static int fd_dir_start(fd_entry_t *entry, char *page, char *path, int *outside)
  * Join the relative path in `pathbuf`, `len` bytes in a page of `size`, to
  * the directory the descriptor `dirfd` is open on, for `copy_path_at`: the
  * new length, or a negative errno, -EBADF for a descriptor that is not
- * open, -ENOMEM with no path page, or `fd_dir_path`'s or `path_prepend`'s.
- * `*outside` says whether the directory is outside the process's root. The
- * page keeps the directory as the walk's start (`fd_dir_start`).
+ * open, -ENOMEM with no path page, or `fd_dir_path`'s or `start_prepend`'s,
+ * which takes `named`. `*outside` says whether the directory is outside the
+ * process's root. The page keeps the directory as the walk's start
+ * (`fd_dir_start`).
  */
-static int join_fd_dir(char *pathbuf, uint32_t size, int len, int dirfd, int *outside)
+static int join_fd_dir(char *pathbuf, uint32_t size, int len, int dirfd, int *outside, int named)
 {
     fd_entry_t *entry = fd_get(current_proc->fds, dirfd);
     char *dirpath;
@@ -2565,8 +2589,8 @@ static int join_fd_dir(char *pathbuf, uint32_t size, int len, int dirfd, int *ou
         return -ENOMEM;
     }
     r = fd_dir_start(entry, pathbuf, dirpath, outside);
-    if (r == 0) {
-        r = path_prepend(pathbuf, size, (uint32_t)len, dirpath);
+    if (r == 0 || r == -ENAMETOOLONG) {
+        r = start_prepend(pathbuf, size, len, dirpath, r != 0, named);
     }
     path_buf_put(dirpath);
     return r;
@@ -2575,8 +2599,9 @@ static int join_fd_dir(char *pathbuf, uint32_t size, int len, int dirfd, int *ou
 /** Join the relative path of `len` bytes at `pathbuf` to the working directory,
  * as it is at one moment (`vfs_cwd_hold`), which is kept in the page as the
  * walk's start (`path_buf_set_cwd`), with `*outside` set when it is outside the
- * process's root. The joined length, or a negative errno. May sleep. */
-static int join_cwd(char *pathbuf, uint32_t size, int len, int *outside)
+ * process's root, and `named` as `start_prepend` takes it. The joined length,
+ * or a negative errno. May sleep. */
+static int join_cwd(char *pathbuf, uint32_t size, int len, int *outside, int named)
 {
     char *cwd = path_buf_get();
     struct vfs_ref at;
@@ -2588,7 +2613,7 @@ static int join_cwd(char *pathbuf, uint32_t size, int len, int *outside)
     vfs_cwd_hold(cwd, &at);
     path_buf_set_cwd(pathbuf, &at, cwd);
     *outside = cwd_outside(cwd);
-    r = path_prepend(pathbuf, size, (uint32_t)len, cwd);
+    r = start_prepend(pathbuf, size, len, cwd, 0, named);
     if (at.mnt) {
         vfs_desc_close(at.mnt, at.node, NULL);
     }
@@ -2597,8 +2622,10 @@ static int join_cwd(char *pathbuf, uint32_t size, int len, int *outside)
 }
 
 /** The part of `copy_path_at` after the copy: the `len` bytes of the path at
- * `pathbuf` made absolute, canonical and joined as that function says. */
-static int join_path_at(char *pathbuf, uint32_t size, int dirfd, int len, int *dir)
+ * `pathbuf` made absolute, canonical and joined as that function says. A caller
+ * that uses the text for its walk alone, with `named` 0, takes a relative path
+ * that does not fit with its directory's too (`start_prepend`). */
+static int join_path_at(char *pathbuf, uint32_t size, int dirfd, int len, int *dir, int named)
 {
     int r = 0, outside = 0;
 
@@ -2609,9 +2636,9 @@ static int join_path_at(char *pathbuf, uint32_t size, int dirfd, int len, int *d
         *dir = path_names_dir(pathbuf, len);
     }
     if (pathbuf[0] != '/' && dirfd == AT_FDCWD) {
-        r = join_cwd(pathbuf, size, len, &outside);
+        r = join_cwd(pathbuf, size, len, &outside, named);
     } else if (pathbuf[0] != '/') {
-        r = join_fd_dir(pathbuf, size, len, dirfd, &outside);
+        r = join_fd_dir(pathbuf, size, len, dirfd, &outside, named);
     }
     if (r < 0) {
         return r;
@@ -2665,7 +2692,7 @@ static int copy_path_at(char *pathbuf, uint32_t size, int dirfd, const char __us
 {
     int len = strncpy_from_user(pathbuf, upath, size);
 
-    return len < 0 ? len : join_path_at(pathbuf, size, dirfd, len, dir);
+    return len < 0 ? len : join_path_at(pathbuf, size, dirfd, len, dir, 1);
 }
 
 /**
@@ -2686,7 +2713,7 @@ static int path_from_text_dir(int dirfd, const char *raw, char **out, int *dir)
         return -ENOMEM;
     }
     k_memcpy(buf, raw, len + 1);
-    rc = join_path_at(buf, VFS_PATH_MAX, dirfd, (int)len, dir);
+    rc = join_path_at(buf, VFS_PATH_MAX, dirfd, (int)len, dir, 0);
     if (rc < 0) {
         path_buf_put(buf);
         return rc;
@@ -2873,9 +2900,9 @@ static int unlocked_dir(int dirfd, const char *raw, struct unlocked_path *up)
 
 /** Put the path of the directory of /proc, /sys or /dev that `up` starts at and
  * `dirfd` is open on in front of the name of `len` bytes in the page `buf`, as
- * `join_fd_dir` does, and the name's offset in `up->rel`: the new length,
- * `path_prepend`'s errno, or CALL_LOCKED for a directory that has none or is
- * outside the process's root. */
+ * `join_fd_dir` does, and the name's offset in `up->rel`: the new length, or
+ * CALL_LOCKED for a directory that has none or is outside the process's root,
+ * and for a path that does not fit with the name. */
 static int path_join_table(int dirfd, char *buf, uint32_t len, struct unlocked_path *up)
 {
     fd_entry_t *e = fd_get(current_proc->fds, dirfd);
@@ -2887,15 +2914,15 @@ static int path_join_table(int dirfd, char *buf, uint32_t len, struct unlocked_p
         rc = path_prepend(buf, VFS_PATH_MAX, len, dir);
     }
     path_buf_put(dir);
-    return rc;
+    return rc < 0 ? CALL_LOCKED : rc;
 }
 
 /**
  * Put the start of the relative path of `len` bytes in the page `buf` in front
  * of it, for `path_from_text_unlocked`: the working directory's path, or "/"
  * for a descriptor's directory, or the path of one of /proc, /sys or /dev, with
- * the directory and the offset of the name into `*up`. The new length,
- * `path_prepend`'s errno, or CALL_LOCKED.
+ * the directory and the offset of the name into `*up`. The new length, or
+ * CALL_LOCKED, for a path that does not fit with the name among others.
  */
 static int path_join_unlocked(int dirfd, char *buf, uint32_t len, struct unlocked_path *up)
 {
@@ -2904,9 +2931,10 @@ static int path_join_unlocked(int dirfd, char *buf, uint32_t len, struct unlocke
 
     if (dirfd != AT_FDCWD) {
         up->rel = 1;
-        return !unlocked_dir(dirfd, buf, up) ? CALL_LOCKED
-               : up->whole                   ? path_join_table(dirfd, buf, len, up)
-                                             : path_prepend(buf, VFS_PATH_MAX, len, "/");
+        rc = !unlocked_dir(dirfd, buf, up) ? CALL_LOCKED
+             : up->whole                   ? path_join_table(dirfd, buf, len, up)
+                                           : path_prepend(buf, VFS_PATH_MAX, len, "/");
+        return rc < 0 ? CALL_LOCKED : rc;
     }
     cwd = buf[0] == '.' && buf[1] == '.' ? NULL : path_buf_get();
     if (cwd && vfs_cwd_take(cwd, &up->start) == 0 && !cwd_outside(cwd)) {
@@ -2914,7 +2942,7 @@ static int path_join_unlocked(int dirfd, char *buf, uint32_t len, struct unlocke
         rc = path_prepend(buf, VFS_PATH_MAX, len, cwd);
     }
     path_buf_put(cwd);
-    return rc;
+    return rc < 0 ? CALL_LOCKED : rc;
 }
 
 /**
@@ -3641,7 +3669,7 @@ static int32_t path_expand_links(char *path)
  * paths of their objects (`path_expand_links`) and without the last "." that
  * `path_put_dot` put back. Its `*lenp` bytes are in `name`, or in a path page
  * left in `*page`, which the caller gives back, NULL for none. NULL without
- * memory.
+ * memory, and for a name whose directory's path did not fit before it.
  */
 static const char *recorded_text(const char *name, uint32_t *lenp, char **page)
 {
@@ -3649,6 +3677,9 @@ static const char *recorded_text(const char *name, uint32_t *lenp, char **page)
     uint32_t len = (uint32_t)k_strlen(name);
 
     *page = NULL;
+    if (path_buf_alone(name)) {
+        return NULL;
+    }
     if (name_has_objects(name) && len + 2 <= VFS_PATH_MAX) {
         full = path_buf_get();
         if (!full) {
@@ -7833,7 +7864,7 @@ static int32_t open_from_user(int dirfd, const char __user *upath, int flags, ui
         path_buf_put(path);
         return open_stands(dirfd, below, rc);
     }
-    rc = absolute ? 0 : join_path_at(path, VFS_PATH_MAX, dirfd, (int)k_strlen(path), &end);
+    rc = absolute ? 0 : join_path_at(path, VFS_PATH_MAX, dirfd, (int)k_strlen(path), &end, 0);
     if (rc >= 0) {
         rc = open_named(path_name(path), flags, mode, end, reserved);
         if (rc >= 0 && !open_is_tmpfile(flags)) {
@@ -11629,7 +11660,9 @@ static int dir_tells_path(const struct vfs_ref *ref)
  * was renamed while it was made. Returns 0 or a negative errno; CALL_AGAIN with
  * nothing changed when a change came between; or CALL_LOCKED for a directory
  * `dir_tells_path` leaves, one outside the process's root and one whose path
- * cannot be had so, as a removed one's.
+ * cannot be had so, as a removed one's. A directory deeper than a path is long
+ * is entered as on Linux, where only getcwd fails, and the record's path is
+ * "/".
  */
 static int32_t chdir_unlocked(const struct vfs_ref *ref, struct walk_seen *seen)
 {
@@ -11637,7 +11670,7 @@ static int32_t chdir_unlocked(const struct vfs_ref *ref, struct walk_seen *seen)
     struct vfs_stamp st;
     struct vfs_stat vst;
     char *path, *root;
-    int32_t rc;
+    int32_t rc, named;
 
     if (!dir_tells_path(ref)) {
         return CALL_LOCKED;
@@ -11652,8 +11685,14 @@ static int32_t chdir_unlocked(const struct vfs_ref *ref, struct walk_seen *seen)
     path = path_buf_get();
     root = path_buf_get();
     rc = CALL_LOCKED;
-    if (path && root && vfs_node_path(ref->mnt, ref->node, path, VFS_PATH_MAX) == 0 &&
-        vfs_root_path(root, VFS_PATH_MAX) == 0 && path_cut_root(path, root) == 0) {
+    named = path && root ? vfs_node_path(ref->mnt, ref->node, path, VFS_PATH_MAX) : -ENOMEM;
+    if (named == 0 && (vfs_root_path(root, VFS_PATH_MAX) != 0 || path_cut_root(path, root) != 0)) {
+        named = -ENOENT;
+    } else if (named == -ENAMETOOLONG) {
+        k_memcpy(path, "/", 2); /* the directory is held, and its path never shown */
+        named = 0;
+    }
+    if (named == 0) {
         vfs_stamp_init(&st, seen->seq, 1);
         st.path = seen;
         to.path = path;
@@ -22493,7 +22532,7 @@ static int32_t core_name(char *path)
 
     do {
         k_memcpy(path, "core", 5);
-        len = join_cwd(path, VFS_PATH_MAX, 4, &outside);
+        len = join_cwd(path, VFS_PATH_MAX, 4, &outside, 0);
     } while (len == -ENOMEM && core_ask_again(&since));
     return len < 0 ? len : canonicalize_abs(path);
 }
@@ -25406,7 +25445,7 @@ static int kernel_path_cwd(char *buf, const char *path, int *end)
     *end = path_names_dir(path, (int)len);
     k_memcpy(buf, path, len + 1u);
     if (buf[0] != '/') {
-        r = join_cwd(buf, VFS_PATH_MAX, (int)len, &outside);
+        r = join_cwd(buf, VFS_PATH_MAX, (int)len, &outside, 1);
         if (r < 0) {
             return r;
         }

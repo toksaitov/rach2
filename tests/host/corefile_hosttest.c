@@ -435,6 +435,19 @@ int path_buf_set_dir(char *buf, struct vfs_mount *mnt, void *node, const char *b
     return mnt && vfs_proc_dir_owner(&ref) != NULL;
 }
 
+/** No row has a path too long for its page. */
+int path_buf_set_alone(char *buf)
+{
+    (void)buf;
+    return 0;
+}
+
+int path_buf_alone(const char *path)
+{
+    (void)path;
+    return 0;
+}
+
 /** No path of the model is a page with a held start. */
 int path_buf_start(const char *path, struct vfs_ref *start, const char **rest)
 {
