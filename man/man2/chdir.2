@@ -179,8 +179,9 @@ and 183 for
 .Fn getcwd .
 The raw
 .Fn getcwd
-call requires a non-null buffer and returns the length including the
-terminating null byte.
+call returns the length including the terminating null byte, and as on
+Linux judges the working directory before the size and the size before the
+buffer.
 For a working directory that no path from the root names it succeeds, as
 on Linux, with
 .Ql (unreachable)
@@ -232,7 +233,10 @@ The raw
 .Fn getcwd
 call also rejects a null buffer.
 .It Er EINVAL
-The output buffer size is zero.
+The C library's
+.Fn getcwd
+was given a buffer and a size of zero, for which the raw call fails with
+.Er ERANGE .
 .It Er EIO
 Path lookup or metadata access fails, including access to a removed device.
 .It Er ELOOP

@@ -12209,13 +12209,13 @@ static int32_t cwd_path(char *path)
  * getcwd(2): copy the working directory's path from the process's root
  * (`cwd_path`), with its NUL, into the user's buffer in argument 0, of the size
  * in argument 1; the path's length with its NUL, as Linux's system call
- * returns, or -EFAULT for a NULL or bad buffer, -EINVAL for a size of 0,
- * -ERANGE for a path that does not fit, -ENAMETOOLONG for one longer than a
- * path may be, -ENOENT for a working directory that was removed, or -ENOMEM
- * when no path page is to be had. The path of a directory outside the root
- * begins with "(unreachable)", as Linux's does, which the C libraries answer
- * with ENOENT. It is made in a path page before the copy out, which may sleep
- * on a fault.
+ * returns, or, in Linux's order, -ENOMEM when no path page is to be had,
+ * -ENOENT for a working directory that was removed, -ENAMETOOLONG for a path
+ * longer than one may be, -ERANGE for one that does not fit, a size of 0 among
+ * them, or -EFAULT for a NULL or bad buffer. The path of a directory outside
+ * the root begins with "(unreachable)", as Linux's does, which the C libraries
+ * answer with ENOENT. It is made in a path page before the copy out, which may
+ * sleep on a fault.
  */
 long sys_getcwd(isr_params_t *params)
 {
@@ -12227,12 +12227,6 @@ long sys_getcwd(isr_params_t *params)
 
     if (!current_proc) {
         return -ESRCH;
-    }
-    if (!buf) {
-        return -EFAULT;
-    }
-    if (size == 0) {
-        return -EINVAL;
     }
     cwd = path_buf_get();
     if (!cwd) {
