@@ -21,6 +21,13 @@
  * processor the sender runs only once the waiter sleeps or a tick takes the
  * waiter off, so there every round may sleep.
  *
+ * `room` goes by no clock. How long a step takes there depends on the
+ * machine and on how much of the send buffer must be free, and a limit on
+ * the delay that is shorter than the step has every round sleep. Its waiter
+ * alone is held back, by a share of `hold`, between none of it and twice as
+ * much, that differs from round to round; `hold` grows after a round that
+ * slept and shrinks after one that did not, so that about half sleep.
+ *
  * The rows:
  *
  *   poll, select   a byte comes; the wait has no time limit
@@ -85,6 +92,11 @@
 #define TURNS       10000
 /* The longest delay, since a busy host's first steps may take milliseconds. */
 #define DELAY_NS    200000
+/* `room`: the least and the greatest `hold`, in turns of `delay`, and the
+ * parts it is shared out in. */
+#define HOLD_LEAST  1024
+#define HOLD_MOST   (1L << 24)
+#define HOLD_PARTS  64
 
 enum {
     ROW_POLL,
@@ -355,12 +367,20 @@ static void byte_sender(struct pair *p)
     }
 }
 
+/** The `hold` of `room`'s next round, after one with `hold` that slept or did
+ * not: half as much again or two thirds, so that one of each cancel out. */
+static long next_hold(long hold, int slept)
+{
+    hold = slept ? hold + hold / 2 : hold - hold / 3;
+    return hold < HOLD_LEAST ? HOLD_LEAST : hold > HOLD_MOST ? HOLD_MOST : hold;
+}
+
 /** The waiter of `room`: fill the connection, and wait until a send has
  * room again. */
 static void room_waiter(struct pair *p)
 {
     static const char block[65536];
-    long r;
+    long r, before, hold = HOLD_LEAST;
 
     for (r = 1; r <= p->rounds; r++) {
         while (send(p->waits, block, sizeof(block), MSG_DONTWAIT) > 0) {
@@ -368,14 +388,17 @@ static void room_waiter(struct pair *p)
         if (errno != EAGAIN) {
             fail(p, "a full connection's send was not EAGAIN");
         }
-        set_off(p, r);
+        before = p->slept;
+        atomic_store(&p->asked, r);
+        delay(hold / HOLD_PARTS * (r * 37 % (2 * HOLD_PARTS)));
         if (ask(p, p->waits, POLLOUT) != POLLOUT) {
             fail(p, "poll reported more than output");
         }
+        hold = next_hold(hold, p->slept != before);
         if (send(p->waits, block, 1, MSG_DONTWAIT) != 1) {
             fail(p, "no room once poll had reported it");
         }
-        finish(p, r);
+        atomic_store(&p->ended, r);
         await(&p->left, r);
     }
 }
@@ -388,7 +411,7 @@ static void room_sender(struct pair *p)
     long r;
 
     for (r = 1; r <= p->rounds; r++) {
-        follow(p, r);
+        await(&p->asked, r);
         while (atomic_load(&p->ended) != r) {
             if (recv(p->sends, sink[p->index], sizeof(sink[0]), MSG_DONTWAIT) <= 0) {
                 sched_yield();
