@@ -799,7 +799,8 @@ static char *shm_path(int32_t key)
  * which needs an address; each is EINVAL. SHM_RDONLY maps it read-only,
  * which mprotect cannot undo, and SHM_EXEC executable; the caller must be
  * allowed to read the segment, and to write it without SHM_RDONLY, else
- * EACCES. -ENOMEM without memory, its name's (`shm_path`) too. A removed
+ * EACCES. -ENOMEM without memory, its name's (`shm_path`) too; -EAGAIN when
+ * mlockall's MCL_FUTURE would lock more than RLIMIT_MEMLOCK lets. A removed
  * segment may still be attached, as on Linux.
  */
 static int32_t shm_at(int32_t id, uintptr_t addr, uint32_t flag, uintptr_t *base)

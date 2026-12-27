@@ -1239,7 +1239,9 @@ struct shmem;
  * 2. It may be read, and written and executed as `access` says; one that
  * may not be written keeps VM_PROT_NOWRITE, so mprotect cannot make it
  * writable. `path`, from the heap, is what /proc/PID/maps names it, and the
- * region takes it. Returns the address, or -errno as mmap does.
+ * region takes it. After mlockall(MCL_FUTURE) it is locked and its pages are in
+ * memory at the return, as a mapping of mmap's is. Returns the address, or
+ * -errno as mmap does.
  */
 long mmap_shm(struct open_file *ofd, uintptr_t addr, uintptr_t len, uint32_t access, int place,
               char *path);

@@ -12,6 +12,9 @@
  * after which its id is EINVAL. A read-only attachment cannot be made
  * writable with mprotect. The direct shmget, shmat and shmdt do the same as
  * ipc's.
+ * After mlockall(MCL_FUTURE) an attachment is counted in VmLck and has its
+ * untouched pages in memory, with MCL_ONFAULT it has none there, and past the
+ * RLIMIT_MEMLOCK of a caller without privilege it is EAGAIN.
  *
  * A set of two semaphores takes SETVAL and GETALL, and IPC_STAT gives its
  * count and the time it changed, each where Linux's struct has it; a
@@ -81,10 +84,12 @@
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ipc.h>
 #include <sys/mman.h>
 #include <sys/msg.h>
+#include <sys/resource.h>
 #include <sys/sem.h>
 #include <sys/shm.h>
 #include <sys/stat.h>
@@ -221,6 +226,89 @@ static int shm_rows(void)
     if (ro == (void *)-1 || mprotect(ro, 4096, PROT_READ | PROT_WRITE) != -1 || errno != EACCES ||
         syscall(SYS_shmdt, ro) != 0 || shmctl(id, IPC_RMID, NULL) != 0) {
         return fail("the direct calls, and a read-only attachment mprotect cannot make writable");
+    }
+    held();
+    return 0;
+}
+
+/** VmLck of /proc/self/status in KiB, or -1 when it cannot be read. Read
+ * with no stdio, whose buffer would be memory that MCL_FUTURE locks. */
+static long locked_kb(void)
+{
+    static char text[4096];
+    int fd = open("/proc/self/status", O_RDONLY);
+    ssize_t n = fd < 0 ? -1 : read(fd, text, sizeof(text) - 1);
+    char *at;
+
+    if (fd >= 0) {
+        close(fd);
+    }
+    if (n <= 0) {
+        return -1;
+    }
+    text[n] = '\0';
+    at = strstr(text, "VmLck:");
+    return at ? strtol(at + 6, NULL, 10) : -1;
+}
+
+#define LOCKED_PAGES 16
+
+/** Attach a new segment of LOCKED_PAGES pages that nothing has touched, and
+ * give how many of them are in memory, or -1 when the attachment fails or
+ * does not add its pages to VmLck. The segment goes with the attachment. */
+static int locked_attach(void)
+{
+    unsigned char vec[LOCKED_PAGES];
+    long page = sysconf(_SC_PAGESIZE), before = locked_kb();
+    int i, in = 0, id = shmget(IPC_PRIVATE, (size_t)page * LOCKED_PAGES, IPC_CREAT | 0600);
+    char *p = id < 0 ? (void *)-1 : shmat(id, NULL, 0);
+
+    if (id >= 0) {
+        shmctl(id, IPC_RMID, NULL);
+    }
+    if (p == (void *)-1 || locked_kb() != before + page * LOCKED_PAGES / 1024 ||
+        mincore(p, (size_t)page * LOCKED_PAGES, vec) != 0) {
+        return -1;
+    }
+    for (i = 0; i < LOCKED_PAGES; i++) {
+        in += vec[i] & 1;
+    }
+    return shmdt(p) == 0 ? in : -1;
+}
+
+/**
+ * Check in a child that an attachment made after mlockall(MCL_FUTURE) is
+ * locked and has its pages in memory, that with MCL_ONFAULT it is locked and
+ * has none, and that a caller without privilege whose RLIMIT_MEMLOCK it would
+ * pass gets EAGAIN and attaches nothing. Returns 0, or 1 once the failure is
+ * reported.
+ */
+static int locked_rows(void)
+{
+    struct rlimit one = {(rlim_t)sysconf(_SC_PAGESIZE), (rlim_t)sysconf(_SC_PAGESIZE)};
+    struct shmid_ds ds;
+    int id = shmget(IPC_PRIVATE, 8192, IPC_CREAT | 0666), status;
+    pid_t child = fork();
+
+    if (child == 0) {
+        if (mlockall(MCL_FUTURE) != 0 || locked_attach() != LOCKED_PAGES) {
+            _exit(1);
+        }
+        if (mlockall(MCL_FUTURE | MCL_ONFAULT) != 0 || locked_attach() != 0) {
+            _exit(2);
+        }
+        if (setrlimit(RLIMIT_MEMLOCK, &one) != 0 || (geteuid() == 0 && setuid(65534) != 0)) {
+            _exit(3);
+        }
+        errno = 0;
+        _exit(shmat(id, NULL, 0) == (void *)-1 && errno == EAGAIN ? 0 : 4);
+    }
+    status = child_status(child);
+    if (id < 0 || shmctl(id, IPC_STAT, &ds) != 0 || ds.shm_nattch != 0 ||
+        shmctl(id, IPC_RMID, NULL) != 0 || status != 0) {
+        errno = status;
+        return fail("an attachment under MCL_FUTURE: locked and in memory, on fault not in "
+                    "memory, EAGAIN past RLIMIT_MEMLOCK (errno is the check)");
     }
     held();
     return 0;
@@ -1000,8 +1088,9 @@ static void plan_rows(const char *const *ids, unsigned n)
  */
 static void plan(void)
 {
-    static const char *const shm[] = {"shm-child", "shm-proc", "shm-removed-kept",
-                                      "shm-last-detach", "shm-direct-readonly"};
+    static const char *const shm[] = {"shm-child",           "shm-proc",
+                                      "shm-removed-kept",    "shm-last-detach",
+                                      "shm-direct-readonly", "shm-locked"};
     static const char *const sem[] = {"sem-values", "sem-stat", "sem-nowait"};
     static const char *const sem_msg[] = {
         "sem-timeout",       "sem-waiter-blocks", "sem-waiter-undo", "sem-removal-blocks",
@@ -1048,8 +1137,8 @@ int main(int argc, char **argv)
 {
     probe_args(argc, argv);
     plan();
-    if (mq_mount() || shm_rows() || sem_rows() || msg_rows() || cut_rows() || mq_rows() ||
-        mq_files()) {
+    if (mq_mount() || shm_rows() || locked_rows() || sem_rows() || msg_rows() || cut_rows() ||
+        mq_rows() || mq_files()) {
         return 1;
     }
 #if defined(__x86_64__)

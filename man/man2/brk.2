@@ -851,9 +851,10 @@ then fail as that page says.
 call 152, locks every region with
 .Dv MCL_CURRENT ,
 each region made later, by
-.Fn mmap
+.Fn mmap ,
+.Fn brk
 or
-.Fn brk ,
+.Xr shmat 2 ,
 with
 .Dv MCL_FUTURE ,
 and with
