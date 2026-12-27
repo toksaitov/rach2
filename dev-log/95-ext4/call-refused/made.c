@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/ipc.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -43,12 +44,13 @@ static int bad, done;
 
 static void names(const char *d, int links, int nodes)
 {
-    char a[200], b[200], c[200], e[200];
+    char a[200], b[200], c[200], e[200], ev[4096];
     struct sockaddr_un sa;
-    int i, fd, s;
+    int i, fd, s, told = inotify_init1(IN_NONBLOCK);
 
     where = d;
-    bad = done = 0;
+    bad = done = i = 0;
+    T(inotify_add_watch(told, d, IN_ATTRIB));
     for (i = 0; i < 40; i++) {
         snprintf(a, sizeof a, "%s/made-a-%d", d, i);
         snprintf(b, sizeof b, "%s/made-b-%d", d, i);
@@ -88,6 +90,10 @@ static void names(const char *d, int links, int nodes)
         }
         if (nodes) {
             T(mkfifo(a, 0600));
+            T(fd = open(a, O_RDWR | O_NONBLOCK));
+            T(write(fd, "x", 1));
+            T(read(fd, ev, 1) == 1 && ev[0] == 'x' ? 0 : -1);
+            close(fd);
             T(unlink(a));
             T(s = socket(AF_UNIX, SOCK_STREAM, 0));
             memset(&sa, 0, sizeof sa);
@@ -98,9 +104,18 @@ static void names(const char *d, int links, int nodes)
             close(s);
             T(unlink(a));
         }
+        T(fd = open(b, O_RDWR));
+        T(s = open(a, O_CREAT | O_EXCL | O_RDWR, 0600));
+        T(copy_file_range(fd, NULL, s, NULL, 1, 0));
+        close(fd);
+        close(s);
+        T(unlink(a));
+        T(chmod(b, 0444));
+        T(read(told, ev, sizeof ev)); /* the change, which its directory hears of */
         T(rmdir(c));
         T(unlink(b));
     }
+    close(told);
     printf("made: %s: %d of %d calls failed\n", d, bad, done);
 }
 
@@ -287,6 +302,11 @@ static void serve(int fd)
         case 27:
             memset(r.d, 0, 16);
             out = 16;
+            break;
+        case 15:
+            n = nd[q.node].size > (long)*(uint64_t *)(q.d + 8) ? 1 : 0;
+            r.d[0] = 'x';
+            out = n;
             break;
         case 16:
             n = w[4];
