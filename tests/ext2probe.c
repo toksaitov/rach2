@@ -8,9 +8,9 @@
  * followed and one of forty-one refused, `O_NOFOLLOW`, `O_CREAT|O_EXCL` on a
  * dangling link, `lstat` against `stat`, `readlink`, a dangling link, and
  * the flags of fstatat and utimensat; the hard-link rows a read-only volume
- * can answer, the count in `stat` and `EPERM` for a directory, with EROFS,
- * EXDEV and the KRFFS root's EPERM for the links it cannot make; and the
- * links of /proc.
+ * can answer, the count in `stat` and EROFS for a new link, of a directory
+ * too, with EXDEV and the KRFFS root's EPERM for the links it cannot make; and
+ * the links of /proc.
  *
  * `ext2probe xattr` runs all twelve attribute calls on a writable fixture,
  * checks remount and final links, and checks KRFFS and tmpfs defaults.
@@ -320,8 +320,8 @@ static void links_rows(void)
     if (stat_nlink("/e2/hello.txt") != 2 || stat_nlink("/e2/hello.link") != 2) {
         fail("a hard link's count is two on both names");
     }
-    if (syscall2(SYS_LINK, (long)"/e2/sub", (long)"/e2/sub2") != -EPERM) {
-        fail("a directory cannot be hard-linked");
+    if (syscall2(SYS_LINK, (long)"/e2/sub", (long)"/e2/sub2") != -EROFS) {
+        fail("a hard link of a directory on a read-only mount answers EROFS before EPERM");
     }
     if (syscall2(SYS_LINK, (long)"/e2/hello.txt", (long)"/e2/another") != -EROFS) {
         fail("a hard link on a read-only mount answers EROFS");
@@ -878,9 +878,10 @@ static void warm_rows(void)
  * Each mutator that makes a name, then each that takes one away, with the
  * name's answer in the cache before it: creat, mkdir, symlink, mknod, link
  * and rename onto a name the cache had as missing find it; unlink, rmdir
- * and rename away from a name the cache had find it gone. A removed file and
- * a removed directory with a negative entry in it give back their inodes,
- * and a file a rename replaces gives back its own.
+ * and rename away from a name the cache had find it gone. A link of a
+ * directory is EPERM and makes no name. A removed file and a removed directory
+ * with a negative entry in it give back their inodes, and a file a rename
+ * replaces gives back its own.
  */
 static void mutator_rows(void)
 {
@@ -905,6 +906,11 @@ static void mutator_rows(void)
     expect_cached("/e2/nc/m-link", ENOENT, "a missing name is cached before link");
     expect_ok(syscall2(SYS_LINK, (long)"/e2/nc/m-creat", (long)"/e2/nc/m-link"), "link");
     expect_stat("/e2/nc/m-link", 0, "link makes a name the cache had as missing");
+
+    if (syscall2(SYS_LINK, (long)"/e2/nc/m-dir", (long)"/e2/nc/m-none") != -EPERM) {
+        fail("a directory cannot be hard-linked");
+    }
+    expect_stat("/e2/nc/m-none", ENOENT, "the refused link of a directory makes no name");
 
     expect_cached("/e2/nc/m-to", ENOENT, "a missing name is cached before a rename onto it");
     expect_cached("/e2/nc/m-link", 0, "a name is cached before a rename away from it");
