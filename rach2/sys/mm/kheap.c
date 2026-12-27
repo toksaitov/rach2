@@ -77,8 +77,7 @@ static uint32_t run_bits;      /* set where a reserve run is taken or open */
  * its pages the ordinary region's until all of them are free again. */
 static uint32_t open_bits;
 /* The spill: the pages from `heap_pages` to `spill_end`, which serve what
- * the region has no run for. `spill_end` is `heap_pages` where the layout has
- * no addresses past the region. Every page of it below `spill_free` is taken,
+ * the region has no run for. Every page of it below `spill_free` is taken,
  * and those below `spill_tables` have their page tables, which are made as the
  * spill is first used that far and stay. */
 static uint32_t spill_end;
@@ -88,10 +87,8 @@ static uint32_t spill_held; /* the pages of `pages_held` that are the spill's */
 static struct class_page *class_room[KHEAP_CLASSES];
 /* What a search answers when it finds no page. */
 #define NO_PAGE 0xFFFFFFFFu
-/* The map of the region's pages and the spill's, set where a page is mapped:
- * `floor_bits` in the image for a region of KHEAP_FLOOR with no spill, the
- * region's own first pages for more. */
-static uint32_t floor_bits[KHEAP_FLOOR / PAGE_SIZE / 32];
+/* The map of the region's pages and the spill's, set where a page is mapped,
+ * in the region's own first pages. */
 static uint32_t *page_bits;
 /* The two ends of the ordinary region's search: every page below `low_free`
  * is taken, and so is every page above `high_free` up to the reserve. The
@@ -568,7 +565,7 @@ static uint32_t spill_pages(uint32_t region)
  * the heap again. */
 void kheap_init(size_t bytes)
 {
-    uint32_t i, map_pages = 0;
+    uint32_t i, map_pages;
 
     heap_pages = (uint32_t)(bytes / PAGE_SIZE);
     spill_end = heap_pages + spill_pages(heap_pages);
@@ -579,18 +576,15 @@ void kheap_init(size_t bytes)
     if (premap_kernel_window(KVA_HEAP, bytes) != 0) {
         k_panic("kheap: no memory for the region's page tables");
     }
-    page_bits = floor_bits;
-    if (spill_end > KHEAP_FLOOR / PAGE_SIZE) {
-        map_pages = (spill_end / 8u + PAGE_SIZE - 1) / PAGE_SIZE;
-        page_bits = (uint32_t *)KVA_HEAP;
-        for (i = 0; i < map_pages; i++) {
-            uintptr_t phys = alloc_frame();
+    map_pages = (spill_end / 8u + PAGE_SIZE - 1) / PAGE_SIZE;
+    page_bits = (uint32_t *)KVA_HEAP;
+    for (i = 0; i < map_pages; i++) {
+        uintptr_t phys = alloc_frame();
 
-            if (phys == 0) {
-                k_panic("kheap: no frame for the map of the region's pages");
-            }
-            map_kernel_frame(KVA_HEAP + (uintptr_t)i * PAGE_SIZE, phys, 1);
+        if (phys == 0) {
+            k_panic("kheap: no frame for the map of the region's pages");
         }
+        map_kernel_frame(KVA_HEAP + (uintptr_t)i * PAGE_SIZE, phys, 1);
     }
     k_memset(page_bits, 0, spill_end / 8u);
     k_memset(class_room, 0, sizeof(class_room));
@@ -626,6 +620,11 @@ void kheap_init(size_t bytes)
 uint32_t kheap_region_pages(void)
 {
     return heap_pages;
+}
+
+uint32_t kheap_most_pages(void)
+{
+    return spill_end;
 }
 
 int kheap_refused(int clear)
@@ -972,13 +971,18 @@ static uint32_t take_pages(uint32_t count)
     return page;
 }
 
-/** The free pages of the region, those of the reserve's closed runs not among
- * them, by the map. `heap_lock` is held. */
-static uint32_t region_free(void)
+/** The free pages of the region and the spill, those of the reserve's closed
+ * runs not among them. The map is read as far as the spill was ever used,
+ * since every page past that is free. `heap_lock` is held. */
+static uint32_t pages_free(void)
 {
-    uint32_t i, bits, n = 0;
+    uint32_t i, bits, n = spill_end - spill_tables;
 
-    for (i = 0; i < heap_pages / 32u; i++) {
+    for (i = 0; i < spill_tables / 32u; i++) {
+        if (page_bits[i] == 0) {
+            n += 32u;
+            continue;
+        }
         for (bits = ~page_bits[i]; bits != 0; bits &= bits - 1u) {
             n++;
         }
@@ -992,7 +996,7 @@ int kheap_finds(uint32_t count, uint32_t *room)
     int found;
 
     (void)kept_drain();
-    *room = region_free();
+    *room = pages_free();
     found = find_any(count) != NO_PAGE || (count >= KHEAP_RUN_LEAST && count <= KHEAP_RUN_PAGES &&
                                            run_bits != (1u << KHEAP_RUNS) - 1u);
     spin_unlock_irqrestore(&heap_lock, flags);
@@ -1010,7 +1014,7 @@ int kheap_open_run(void)
             last = r;
         }
     }
-    if (closed <= KHEAP_RUNS_KEPT || region_free() < KHEAP_RUN_PAGES) {
+    if (closed <= KHEAP_RUNS_KEPT || pages_free() < KHEAP_RUN_PAGES) {
         spin_unlock_irqrestore(&heap_lock, flags);
         return 0;
     }

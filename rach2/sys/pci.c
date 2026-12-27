@@ -198,14 +198,13 @@ static void pci_read_device_info(uint8_t bus, uint8_t device, uint8_t function, 
  * and the size of each BAR and of its ROM, which the walk finds as Linux's
  * enumeration does (`pci_list_size`); what may change after the walk (the
  * BARs' addresses, the interrupt line, a bridge's bus numbers) is read
- * again when a search returns it. The first search is
- * the page cache's window probe, early in the boot and before a second
- * processor runs, so the walk needs no lock. After it a function is added
- * or removed only for a hot plug (`pci_slot_add`, `pci_slot_remove`),
- * under `pci_rescan_mutex` and, for the change itself, `pci_list_lock`. A
- * search copies the entry it finds under the second and reads the
- * function's registers after it. What compares a function with all the
- * others (`pci_resource_claimable`, `pci_assign_bars`) takes the entries
+ * again when a search returns it. `pci_init` makes the walk, early in the
+ * boot and before a second processor runs, so it needs no lock. After it a
+ * function is added or removed only for a hot plug (`pci_slot_add`,
+ * `pci_slot_remove`), under `pci_rescan_mutex` and, for the change itself,
+ * `pci_list_lock`. A search copies the entry it finds under the second and
+ * reads the function's registers after it. What compares a function with all
+ * the others (`pci_resource_claimable`, `pci_assign_bars`) takes the entries
  * one by one (`pci_list_at`) while its caller has the first.
  *
  * A single-function device may answer for all eight function numbers as
@@ -512,6 +511,12 @@ static int pci_list_count(void)
         pci_list_build();
     }
     return pci_list_len;
+}
+
+/** The count walks the buses while there is no list. */
+void pci_init(void)
+{
+    (void)pci_list_count();
 }
 
 /** Copy the list's entry `i` into `*p`: false past the end. */

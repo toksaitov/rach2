@@ -6,7 +6,8 @@
  * sync. The fault path polls and never sleeps, so it runs with interrupts
  * off. A disk root's file system reaches the pages by copies instead
  * (`pc_copy_out`, `pc_copy_in`), which sleep for the disk where they may and
- * map nothing.
+ * map nothing, so it needs no window, and i686 has one only for a boot module
+ * read through it (`mmu_layout`, mm/paging.h).
  *
  * The cache has a spinlock of its own, which no call here is made with and
  * which is let go for each read, write and flush of the backing. A caller may
@@ -20,6 +21,11 @@
 
 /* Base of the demand-paged window, the architecture's KVA_PCWIN. */
 #define PCWIN_BASE KVA_PCWIN
+
+/* Policy: the largest backing, and so the largest KRFFS root on a disk, 512
+ * MiB, sized for the machine that boots from its own disk, not for a test
+ * image. */
+#define PC_BACKING_MOST 0x20000000u
 
 /* Policy: the most resident pages any machine's cache has, in PAGE_SIZE
  * frames. A machine's own bound is the caches' target, a quarter of its
@@ -58,8 +64,8 @@ typedef int (*pc_write_fn)(uint32_t disk_off, const void *pages, uint32_t count)
 typedef int (*pc_flush_fn)(void);
 
 /**
- * Size the window against the lowest device memory BAR inside it, make its
- * page tables in the kernel's directory, and make the cache's own tables for
+ * Make the page tables of the window, as large as the layout has it
+ * (KVA_PCWIN_SIZE), in the kernel's directory, and the cache's own tables for
  * as many pages as the machine's cache may hold: the caches' target
  * (`mem_cache_target`), but half of the DMA pool at most, and 1 to PC_SLOTS.
  * No frame is taken for a page here. The boot calls it once, after
@@ -93,9 +99,10 @@ uint32_t pc_changes(void);
  * previous backing has dirty pages or unflushed writes calls `pc_sync`
  * first. The cache must have no I/O in flight. `flush` may be
  * NULL, for a backing whose writes need none. NULL functions and a size of
- * 0 take the backing away. `fs_size` is clamped to `pc_window_size()` and
+ * 0 take the backing away. `fs_size` is clamped to PC_BACKING_MOST and
  * rounded up to a whole page; a window fault at or past that bound is a
- * wild pointer the fault handler panics on. A failure held for
+ * wild pointer the fault handler panics on. A file system that reads the
+ * backing by address must fit the window (`pc_window_size`). A failure held for
  * `pc_on_failure`, a previous backing's, is dropped.
  */
 void pc_set_backing(pc_read_fn read, pc_write_fn write, pc_flush_fn flush, uint32_t fs_size);
@@ -214,7 +221,7 @@ void pc_wait_release(uint32_t seen);
  * turn for pins which others keep taking ends too. */
 int pc_wait_release_until(uint32_t seen, uint64_t until);
 
-/** The window's span in bytes, which its page tables cover. */
+/** The window's bytes, which its page tables cover: 0 when there is none. */
 uint32_t pc_window_size(void);
 
 /**

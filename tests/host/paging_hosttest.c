@@ -43,6 +43,11 @@
  * window that ends exactly at the top given its table; and a window at
  * address 0, given its table.
  *
+ * Four rows size the layout as the boot does (`mmu_layout`): with no module the
+ * heap ends where the MMIO region starts, 888 MiB up; a module takes whole page
+ * tables' spans under it, and no more than 64 MiB; and under `rach2.fswindow`
+ * the page-cache window lies between the two.
+ *
  * Five rows hold the temporary mappings to their contract on i686: a
  * released slot stays mapped and no caller is given it again until a sweep,
  * which comes only when no slot is free and unmaps every released slot with
@@ -856,6 +861,25 @@ static void mmio_rows(void)
     check(test_dir.logical_page_tables[TABLE_OF(KVA_MMIO)]->pages[0] == 0 &&
               map_mmio(0xFEE00000u, 0x10u) == KVA_MMIO,
           "an unmapped page is cleared, and the next region takes it again");
+}
+
+/** The regions that the boot sizes, each case from the last one's. */
+static void layout_rows(void)
+{
+    mmu_layout(0, 0);
+    check(KVA_MODULES == KVA_MMIO && KVA_HEAP_SIZE == 888u << 20 && KVA_PCWIN_SIZE == 0,
+          "with no module the heap has every address below the MMIO region");
+    mmu_layout((47u << 20) + PAGE_SIZE, 0);
+    check(KVA_MODULES == KVA_MMIO - (48u << 20) && KVA_HEAP_SIZE == 840u << 20,
+          "a module takes whole page tables' spans below the MMIO region");
+    mmu_layout(65u << 20, 0);
+    check(KVA_MODULES == KVA_MMIO - KVA_MODULES_SIZE,
+          "modules past the region's most take that much, for the boot to refuse");
+    mmu_layout(4u << 20, 1);
+    check(KVA_PCWIN_SIZE == 64u << 20 && KVA_MODULES + (4u << 20) == KVA_PCWIN &&
+              KVA_PCWIN + KVA_PCWIN_SIZE == KVA_MMIO && KVA_HEAP_SIZE == 820u << 20,
+          "and the page-cache window lies between the modules and the MMIO region");
+    mmu_layout(0, 0);
 }
 
 /**
@@ -1926,6 +1950,7 @@ int main(void)
     _heap_ready = 1;
 
     mmio_rows();
+    layout_rows();
     window_rows();
     temp_rows();
     temp_hold_rows();

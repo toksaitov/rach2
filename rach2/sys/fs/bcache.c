@@ -232,8 +232,7 @@ static uint64_t stat_ready;
  * buffer is a page of the kernel heap, whose region is an eighth of memory
  * and never less than 256 MiB (kheap.h), so the cache also stops at half
  * the region's pages. The memory share, an eighth of memory too, would take
- * the whole region, and on i686 with more than 2 GiB more than it, leaving
- * fork with no page for a stack. */
+ * the whole region. */
 static uint32_t bcache_limit(void)
 {
     size_t share = limit_set ? limit_set : mem_cache_target() / 2u;

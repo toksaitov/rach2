@@ -29,7 +29,7 @@
         {"name": "etude-disk", "node": "images/etude-disk.disk", "per_architecture": true}
       ],
       "timing": [],
-      "native": {"plan": "none", "class": "boot", "reason": "the page cache's window it tests exists only for a KRFFS root that rach2.fsdisk mounts from the boot disk"}
+      "native": {"plan": "none", "class": "boot", "reason": "the page cache it tests serves only a KRFFS root that rach2.fsdisk mounts from the boot disk"}
     }
   ]
 }

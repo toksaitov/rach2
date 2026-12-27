@@ -170,6 +170,11 @@ bool pci_find_device(uint8_t class_code, uint8_t subclass, pci_device_t *out);
 bool pci_find_device_skip(uint8_t class_code, uint8_t subclass, pci_device_t *skip_dev,
                           pci_device_t *out);
 
+/** Walk the buses and list the machine's functions, which every search below
+ * reads. The boot calls it once the heap is up, before any driver starts a
+ * device and before a second processor runs. */
+void pci_init(void);
+
 /** Find the first device by vendor and device ID; true and fills `out` on a
  * match. */
 bool pci_find_device_by_id(uint16_t vendor_id, uint16_t device_id, pci_device_t *out);

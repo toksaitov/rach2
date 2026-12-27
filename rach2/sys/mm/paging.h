@@ -180,6 +180,16 @@ void mmu_kernel_unlarge(uintptr_t va, pte_t saved);
 #endif
 
 /**
+ * Size the regions of the kernel's layout that the boot decides, before
+ * `init_paging`: `modules` bytes of whole pages for the boot modules, and the
+ * page-cache window when `window` says that a file system is to be read
+ * through it. On i686, whose kernel has a gigabyte of addresses, the heap has
+ * what they leave; on x86-64 every region has its size already. Each
+ * architecture's mmu.c defines it.
+ */
+void mmu_layout(size_t modules, int window);
+
+/**
  * Make the kernel's page tables that every directory shares, a step of
  * `init_paging`, marking each frame carved for them used
  * (`frame_take_boot`). On i686 that is the kernel's directory, with the

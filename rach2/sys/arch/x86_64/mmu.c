@@ -342,6 +342,13 @@ void mmu_init(void)
     boot_tables(KVA_MODULES, KVA_MODULES_SIZE);
 }
 
+/** Every region has PML4 entries of its own, and so addresses to spare. */
+void mmu_layout(size_t modules, int window)
+{
+    (void)modules;
+    (void)window;
+}
+
 /**
  * Translate through the kernel's PML4, which `mmu_frame_table` loaded
  * already, so this loads it once more. The loader already turned paging,

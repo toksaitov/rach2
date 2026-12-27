@@ -29,8 +29,7 @@ struct writeback_own;
 /* The device completes a transfer by polling and may be used with interrupts
  * off. ATA always has it, and AHCI and NVMe until `ahci_start` and
  * `nvme_start` move them to their interrupts; a device that sleeps its caller
- * does not, and the page-cache window refuses such a device as a backing
- * store. */
+ * does not, and a KRFFS root is not mounted from such a device. */
 #define BLOCK_FAULT_SAFE    0x1u
 /* Set by the buffer cache when a write to the device failed; cleared when
  * the cache drops the device at unmount. */

@@ -86,9 +86,9 @@ typedef struct cpu_regs cpu_regs_t;
 
 /* A kernel stack: twice Linux's 8 KiB (THREAD_SIZE,
  * arch/x86/include/asm/page_32_types.h), which has a stack of its own for
- * interrupts; the frames are half as wide as x86-64's, and the heap is
- * 256 MiB on every machine. loader.s reserves the boot stack by its own copy
- * of the size. */
+ * interrupts; the frames are half as wide as x86-64's, and the heap has less
+ * than a gigabyte of addresses. loader.s reserves the boot stack by its own
+ * copy of the size. */
 #define KERNEL_STACK_SIZE 0x4000
 
 /*
@@ -160,26 +160,30 @@ typedef uint32_t pte_t;
  * The kernel's virtual layout above user space, in the gigabyte from
  * `USER_ADDR_MAX`. Every page table for it exists at boot and is shared by
  * every page directory, so a mapping made in it after the first fork is
- * seen by every process. The regions:
+ * seen by every process. The regions, of which the boot sizes the first
+ * three (`mmu_layout`), so that the heap has what no other region needs:
  *
- *   0xC0000000  256 MiB  the heap (mm/kheap.c), grown a frame at a time
- *   0xD0000000  512 MiB  the page-cache window (mm/pagecache.h)
- *   0xF0000000  128 MiB  MMIO, a controller's BAR mapped wherever it is
- *   0xF8000000    4 MiB  temporary mappings, one page each, for the paths
+ *   0xC0000000  888 MiB  the heap (mm/kheap.c), grown a frame at a time, less
+ *                        the two below; Linux's i386 kernel has 896 MiB for
+ *                        its own (MAXMEM, asm/pgtable_32_areas.h), its image
+ *                        and its page structures among them
+ *   KVA_MODULES          the boot modules, mapped wherever the loader put
+ *                        them, as large as they are and 64 MiB at the most:
+ *                        up to the MMIO region, or to the window
+ *   0xF3800000   64 MiB  the page-cache window (mm/pagecache.h), only under
+ *                        `rach2.fswindow`, which reads a module through it
+ *   0xF7800000  128 MiB  MMIO, a controller's BAR mapped wherever it is
+ *   0xFF800000    4 MiB  temporary mappings, one page each, for the paths
  *                        that touch a user frame by its physical address
- *   0xF8400000   64 MiB  the boot modules, mapped wherever the loader put
- *                        them
- *   0xFC400000   ...     unused
+ *   0xFFC00000    4 MiB  never mapped, so that a small negative offset from
+ *                        a NULL pointer faults
  */
 #define KVA_BASE         0xC0000000u
 #define KVA_HEAP         0xC0000000u
-#define KVA_HEAP_SIZE    0x10000000u
-/* The page-cache window starts a quarter of the way up the layout, not at
- * USER_ADDR_MAX: the window ends at the lowest device memory BAR above its
- * base (mm/pagecache.c), and firmware such as the Lenovo's places BARs from
- * 0xC0500000, which would leave a window of five megabytes. */
-#define KVA_PCWIN        0xD0000000u
-#define KVA_MMIO         0xF0000000u
+#define KVA_HEAP_SIZE    (kva_modules - KVA_HEAP)
+#define KVA_PCWIN        0xF3800000u
+#define KVA_PCWIN_SIZE   kva_pcwin_size
+#define KVA_MMIO         0xF7800000u
 #define KVA_MMIO_SIZE    0x08000000u
 /* Whether a window of the MMIO region maps its aligned spans of a leaf
  * table's reach with one large page each (mm/paging.c): not here, since
@@ -191,13 +195,18 @@ typedef uint32_t pte_t;
  * not with 32-bit paging, as Linux has no transparent huge pages on i386
  * without PAE (HAVE_ARCH_TRANSPARENT_HUGEPAGE needs X86_64 or X86_PAE). */
 #define MMU_HUGE         0
-#define KVA_TEMP         0xF8000000u
+#define KVA_TEMP         0xFF800000u
 /* Policy: the region's 4 MiB of temporary mappings, one page each: the
  * pools `kmap_temp` and `kmap_hold` give out, the second three slots of four,
  * and last a slot for each of NR_CPUS processors (`kmap_cpu`). */
 #define KVA_TEMP_SLOTS   1024u
-#define KVA_MODULES      0xF8400000u
+#define KVA_MODULES      kva_modules
 #define KVA_MODULES_SIZE 0x04000000u
+/* The module region's base, at which the heap's addresses end, and the
+ * window's bytes, 64 MiB or 0: set once, by `mmu_layout` (mmu.c), before the
+ * heap starts. */
+extern uintptr_t kva_modules;
+extern uintptr_t kva_pcwin_size;
 
 /* The page fault's vector, and what its error code says (Intel SDM Vol.
  * 3A, 4.7): a write, and an access from user mode. */

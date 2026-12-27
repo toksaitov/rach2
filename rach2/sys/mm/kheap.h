@@ -6,15 +6,17 @@
  * there, so its pages are contiguous in virtual memory and scattered in
  * physical memory. The region is sized at boot from the memory the frame
  * allocator manages (`kheap_size_for`): an eighth of it, 256 MiB at the
- * least, and at most what the architecture's layout gives the region,
- * KVA_HEAP_SIZE. On i686 that is 256 MiB, and the heap always has it; on
- * x86-64 it is the 512 GiB of the region's PML4 entry, and QEMU's machine
- * of 8 GiB has a region of 1020 MiB. The region is the share of memory by
- * which the caches and tables that live in the heap are sized, and no bound of
- * the heap where the layout has addresses to spare: past it lies the spill,
- * with a page for each frame of memory, which serves what the region has no
- * run for, so that on x86-64 a request fails only for want of frames, as on
- * Linux, whose kernel maps all of memory. i686 has no spill.
+ * least, and at most what the architecture's layout gives the heap,
+ * KVA_HEAP_SIZE. On i686 that is up to 888 MiB, less what the boot modules
+ * take; on x86-64 it is the 512 GiB of the heap's PML4 entry, and QEMU's
+ * machine of 8 GiB has a region of 1020 MiB. The region is the share of memory
+ * by which the caches and tables that live in the heap are sized, and no bound
+ * of the heap: past it lies the spill, with a page for each frame of memory as
+ * far as the layout reaches, which serves what the region has no run for. On
+ * x86-64 a request so fails only for want of frames, as on Linux, whose kernel
+ * maps all of memory. On i686 the heap's addresses can run out first where
+ * the machine has more memory than they reach, as the low memory of Linux's
+ * i386 kernel can (ZONE_NORMAL).
  *
  * An object of at most 2048 bytes comes from a page carved into blocks of
  * one size class, 16 to 2048 bytes by doubling, with a free list in each page
@@ -53,9 +55,8 @@
 #include "../lib/kdef.h"
 #include "../lib/kint.h"
 
-/* The least region the heap is given, i686's whole region, and the grain
- * of its size, a whole number of leaf page tables' spans on i686 and on
- * x86-64. */
+/* The least region the heap is given, and the grain of its size and of the
+ * spill's, a whole number of leaf page tables' spans on i686 and on x86-64. */
 #define KHEAP_FLOOR 0x10000000u
 #define KHEAP_GRAIN 0x400000u
 
@@ -72,17 +73,19 @@ size_t kheap_size_for(uint64_t managed, uint64_t most);
  * KHEAP_GRAIN, making the region's page tables (`premap_kernel_window`),
  * and give it the spill, as many pages as the frame allocator manages
  * (`frame_total_count`) as far as KVA_HEAP_SIZE reaches, whose page tables
- * are made as it is used. The map of the pages is in the image for a region
- * of KHEAP_FLOOR with no spill, and for more in the region's own first pages,
- * a frame for each 128 MiB of the two, taken now. `init_paging` calls it
- * once, after `mmu_heap_ready`; it panics when a table or a frame of the map
- * cannot be had.
+ * are made as it is used. The map of the pages is in the region's own first
+ * pages, a frame for each 128 MiB of the two, taken now. `init_paging` calls
+ * it once, after `mmu_heap_ready`; it panics when a table or a frame of the
+ * map cannot be had.
  */
 void kheap_init(size_t bytes);
 
 /** The pages of the region `kheap_init` was given, the spill's not among
  * them. */
 uint32_t kheap_region_pages(void);
+
+/** The pages of addresses the heap has, the region's and the spill's. */
+uint32_t kheap_most_pages(void);
 
 /* The shares of the region the buffer cache, whose buffers are the heap's
  * pages, leaves to the rest: it makes no buffer while less than one page in
@@ -106,8 +109,9 @@ int kheap_refused(int clear);
  * Whether the heap has a run of `count` free pages, once what it keeps for
  * later requests is given back, for a caller that waits for the run it was
  * refused (`mem_heap_refused`): 1 when it has. `*room` is the count of the
- * region's free pages, wherever they lie, the reserve's not among them. Reads
- * the region's map with the heap's lock held, any context.
+ * heap's free pages, wherever they lie, the spill's among them and the
+ * reserve's not. Reads the map, as far as the spill was ever used, with the
+ * heap's lock held, any context.
  */
 int kheap_finds(uint32_t count, uint32_t *room);
 

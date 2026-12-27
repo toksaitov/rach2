@@ -899,8 +899,8 @@ static struct unix_msg *msg_in_frames(uint32_t len)
  * record, which one copy fills. Once less than one page in UNIX_HEAP_SHARE of
  * the heap's region is free, or the heap has no run for it, that of a message
  * past UNIX_BLOCK goes into frames, a page to a copy, so that what waits on
- * sockets takes memory and leaves the heap's addresses, of which i686 has 256
- * MiB whatever its memory, to the rest of the kernel. With no spinlock held.
+ * sockets takes memory and leaves the heap's addresses, of which i686 has less
+ * than a gigabyte, to the rest of the kernel. With no spinlock held.
  * May sleep.
  */
 static struct unix_msg *msg_alloc(uint32_t len)

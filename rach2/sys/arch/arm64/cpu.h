@@ -102,6 +102,7 @@ void mmio_write32(uintptr_t a, uint32_t v);
 #define KVA_HEAP         KVA_BASE
 #define KVA_HEAP_SIZE    0x10000000u
 #define KVA_PCWIN        (KVA_BASE + 0x10000000u)
+#define KVA_PCWIN_SIZE   0x20000000u
 #define KVA_MMIO         (KVA_BASE + 0x30000000u)
 #define KVA_MMIO_SIZE    0x08000000u
 #define KVA_TEMP         (KVA_BASE + 0x38000000u)

@@ -201,12 +201,40 @@ static void guard_boot_stack(void)
     unmap_kernel_frame((uintptr_t)stack_guard);
 }
 
+/** The bytes of the pages that hold the module `mod`, 0 for an empty one,
+ * and the first page's physical address in `*first`. */
+static uintptr_t module_span(const module_info_t *mod, uintptr_t *first)
+{
+    *first = mod->phys & ~(uintptr_t)(PAGE_SIZE - 1);
+    if (mod->size == 0) {
+        return 0;
+    }
+    return ((mod->phys + mod->size + PAGE_SIZE - 1) & ~(uintptr_t)(PAGE_SIZE - 1)) - *first;
+}
+
+/** Size the kernel's layout for this boot (`mmu_layout`): a region for the
+ * modules' pages, and the page cache's window when the first is to be mounted
+ * through it. No module of the few reaches 4 GiB (`modlayout_check`), and a
+ * sum past a size_t is taken for the largest. */
+static void size_layout(void)
+{
+    size_t bytes = 0;
+    uintptr_t first, span;
+    uint32_t m;
+
+    for (m = 0; m < module_count; m++) {
+        span = module_span(&module_table[m], &first);
+        bytes = span > (size_t)-1 - bytes ? (size_t)-1 : bytes + span;
+    }
+    mmu_layout(bytes, module_count > 0 && kcmdline_has("rach2.fswindow"));
+}
+
 /**
  * Map every boot module into the module region of the kernel's layout,
  * page by page from wherever the loader put it, and point its record at
- * the mapping; the physical address stays in `phys`. The region is 64 MiB,
- * a bound of this layout, and a set of modules that does not fit stops the
- * boot by name rather than reading a module in part.
+ * the mapping; the physical address stays in `phys`. The region is 64 MiB at
+ * the most, a bound of this layout, and a set of modules that does not fit
+ * stops the boot by name rather than reading a module in part.
  */
 static void map_modules(void)
 {
@@ -215,23 +243,32 @@ static void map_modules(void)
 
     for (m = 0; m < module_count; m++) {
         module_info_t *mod = &module_table[m];
-        uintptr_t first = mod->phys & ~(uintptr_t)(PAGE_SIZE - 1);
-        uintptr_t last = (mod->phys + mod->size + PAGE_SIZE - 1) & ~(uintptr_t)(PAGE_SIZE - 1);
-        uintptr_t off;
+        uintptr_t first, off, span = module_span(mod, &first);
 
-        if (mod->size == 0) {
+        if (span == 0) {
             continue;
         }
-        if (last - first > KVA_MODULES + KVA_MODULES_SIZE - next) {
+        if (span > KVA_MODULES + KVA_MODULES_SIZE - next) {
             k_panic("modules: more than the 64 MiB module region holds");
         }
-        for (off = 0; off < last - first; off += PAGE_SIZE) {
+        for (off = 0; off < span; off += PAGE_SIZE) {
             map_kernel_frame(next + off, first + off, 1);
         }
         mod->start = next + (mod->phys - first);
         mod->end = mod->start + mod->size;
-        next += last - first;
+        next += span;
     }
+}
+
+/** Turn on the kernel's paging over the memory of `map`, in a layout sized for
+ * this boot, with the boot modules mapped in it and a guard below the boot
+ * stack. */
+static void start_paging(struct frame_map *map)
+{
+    size_layout();
+    init_paging(map);
+    guard_boot_stack();
+    map_modules();
 }
 
 /**
@@ -3227,10 +3264,10 @@ static int krffs_root_mark_and_reap(void)
  * A malformed partition is turned away before the mount, so that a bad table
  * fails here instead of faulting past the disk or the window later: it must
  * not be empty, must be a whole number of pages, since the cache moves a page
- * at a time, must lie within the disk, and must fit the window, which also
- * keeps its size in bytes within 32 bits. The device must be fault-safe
- * (`BLOCK_FAULT_SAFE`): the window faults with interrupts off and polls the
- * device there, so a device that completes later cannot back it.
+ * at a time, must lie within the disk, and must be no larger than the page
+ * cache backs, which also keeps its size in bytes within 32 bits. The device
+ * must be fault-safe (`BLOCK_FAULT_SAFE`): a caller that may not sleep polls
+ * it, so a device that completes later cannot back the root.
  *
  * The root's dirty bit is read, a set one reported, and then set and written
  * through (`pc_sync`) with any backward links repaired by
@@ -3276,8 +3313,9 @@ static int krffs_root_mount(block_device_t *disk, uint32_t start_lba, uint32_t s
         klog(KLOG_WARN, "krffs", "partition runs past the disk");
         return -1;
     }
-    if (sector_count > pc_window_size() / BLOCK_SECTOR_SIZE) {
-        klog(KLOG_WARN, "krffs", "partition %d sectors exceeds the window", sector_count);
+    if (sector_count > PC_BACKING_MOST / BLOCK_SECTOR_SIZE) {
+        klog(KLOG_WARN, "krffs", "partition %d sectors exceeds the cache's %d", sector_count,
+             PC_BACKING_MOST / BLOCK_SECTOR_SIZE);
         return -1;
     }
     part_bytes = sector_count * BLOCK_SECTOR_SIZE;
@@ -5301,9 +5339,7 @@ void kernel_main(const struct boot_info *boot)
         }
         platform_memory_reserve(&map);
         ramoops_reserve(&map, boot);
-        init_paging(&map);
-        guard_boot_stack();
-        map_modules();
+        start_paging(&map);
         klog(KLOG_INFO, "memory",
              "usable %lu KiB, unreachable %lu KiB, reserved %lu KiB, managed %lu KiB",
              (unsigned long)(map.usable_bytes / 1024),
@@ -5321,6 +5357,7 @@ void kernel_main(const struct boot_info *boot)
     klog(KLOG_DEBUG, "boot", "paging: ready");
     ramoops_init();
 
+    pci_init();
     init_pagecache();
     klog(KLOG_DEBUG, "boot", "page cache: ready");
     init_filecache();

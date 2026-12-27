@@ -36,10 +36,10 @@ PART_OFFSET=$((PART_LBA * SECTOR))
 PART_SIZE=$((PART_MB * 1048576))
 DISK_SIZE=$((DISK_MB * 1048576))
 
-# The kernel maps a KRFFS partition through its page-cache window, which is
-# at most 512 MiB (PC_WINDOW_CAP in rach2/sys/mm/pagecache.c); a larger
-# partition cannot be mounted from disk.
-WINDOW_MB=512
+# The kernel's page cache backs a KRFFS partition of 512 MiB at the most
+# (PC_BACKING_MOST in rach2/sys/mm/pagecache.h); a larger one cannot be
+# mounted from disk.
+MOST_MB=512
 
 if [ -z "$MANIFEST" ] || [ -z "$OUT" ]; then
     echo "usage: mkdisk.sh <manifest> <output.disk> [disk_mb] [partition_mb]" >&2
@@ -56,8 +56,8 @@ if [ $((PART_OFFSET + PART_SIZE)) -gt "$DISK_SIZE" ]; then
     echo "mkdisk: a ${PART_MB} MiB partition at 1 MiB does not fit a ${DISK_MB} MiB disk" >&2
     exit 1
 fi
-if [ "$PART_MB" -gt "$WINDOW_MB" ]; then
-    echo "mkdisk: a ${PART_MB} MiB partition exceeds the ${WINDOW_MB} MiB mount window" >&2
+if [ "$PART_MB" -gt "$MOST_MB" ]; then
+    echo "mkdisk: a ${PART_MB} MiB partition exceeds the ${MOST_MB} MiB the kernel mounts" >&2
     exit 1
 fi
 

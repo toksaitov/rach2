@@ -233,8 +233,7 @@ extern pte_t mmu_nx;
  *   0xFFFFC08000000000  128 MiB  MMIO, a controller's BAR mapped wherever
  *                                it is
  *   0xFFFFC18000000000   64 MiB  the boot modules
- *   0xFFFFC20000000000  512 MiB  the page-cache window (mm/pagecache.h), at
- *                                most
+ *   0xFFFFC20000000000  512 MiB  the page-cache window (mm/pagecache.h)
  *   0xFFFFFFFF80000000    2 GiB  the kernel image, at its physical address
  *                                plus this base (-mcmodel=kernel)
  */
@@ -248,6 +247,7 @@ extern pte_t mmu_nx;
 #define KVA_MODULES      0xFFFFC18000000000UL
 #define KVA_MODULES_SIZE 0x04000000UL
 #define KVA_PCWIN        0xFFFFC20000000000UL
+#define KVA_PCWIN_SIZE   0x20000000UL
 #define KVA_IMAGE        0xFFFFFFFF80000000UL
 
 /* Physical memory from the kernel (arch.h): an address of the direct map,

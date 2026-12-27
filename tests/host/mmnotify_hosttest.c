@@ -155,8 +155,14 @@ uint32_t bcache_heap_spare(void)
     return heap.buffers;
 }
 
-/** i686's 256 MiB, on both architectures. */
+/** A small machine's 256 MiB, on both architectures. */
 uint32_t kheap_region_pages(void)
+{
+    return 65536u;
+}
+
+/** The region's, with no page past it. */
+uint32_t kheap_most_pages(void)
 {
     return 65536u;
 }

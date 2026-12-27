@@ -65,9 +65,8 @@
 #define LRU_RESCUE 16u
 
 /* The share of the heap's region the shadow table may take at most: a
- * sixteenth. On x86-64, whose region is an eighth of memory, two slots for
- * each frame always fit, a 256th of memory; on i686 the table takes at most
- * 16 MiB of the region's 256 MiB. */
+ * sixteenth. The region is an eighth of memory, or more, so that two slots
+ * for each frame always fit, a 256th of memory. */
 #define LRU_SHADOWS_SHARE 16u
 
 /* The bits below the clock in a shadow's value (LRU_SHADOW_*, lru.h). */

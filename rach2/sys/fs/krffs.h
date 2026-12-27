@@ -959,7 +959,8 @@ uint64_t krffs_calculate_djb_hash(const uint8_t *str);
 int init_krffs(void *ramdisk_base, uint32_t ramdisk_size);
 
 /**
- * Mount the disk boot root at `base`, a page-cache window of `size` bytes.
+ * Mount the disk boot root of `size` bytes, whose bytes are named by their
+ * addresses from `base` on, which need not be mapped: `backend` reaches them.
  * As `init_krffs`, but a dirty image with a valid forward chain can have
  * its backward links repaired before publication. The caller writes them
  * back when marking the mount dirty. `sector_bytes` is what the disk

@@ -95,6 +95,22 @@ static page_dir_t *alloc_page_dir(void)
     return dir;
 }
 
+/* What the layout has with no module and no window (cpu.h). */
+uintptr_t kva_modules = KVA_MMIO;
+uintptr_t kva_pcwin_size;
+
+/** The modules end where the window starts, or the MMIO region when there is
+ * no window, and start at a page table's span, so that the heap ends at one.
+ * More than the region's most is left to `map_modules` to refuse. */
+void mmu_layout(size_t modules, int window)
+{
+    size_t size = modules < KVA_MODULES_SIZE ? modules : KVA_MODULES_SIZE;
+
+    kva_pcwin_size = window ? KVA_MMIO - KVA_PCWIN : 0;
+    size = (size + MMU_TABLE_SPAN - 1) & ~(size_t)(MMU_TABLE_SPAN - 1);
+    kva_modules = KVA_MMIO - kva_pcwin_size - size;
+}
+
 /** A physical address without PAE is 32 bits: the kernel reaches the first
  * 4 GiB and nothing above. */
 uint64_t mmu_phys_reach(void)

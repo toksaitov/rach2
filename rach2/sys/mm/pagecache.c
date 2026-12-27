@@ -102,19 +102,12 @@ static unsigned long vm_dirty_bytes;
 #include "../lib/kstring.h"
 #include "../lib/spinlock.h"
 #include "../panic.h"
-#include "../pci.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
 #include "../proc/smp.h"
 #include "../timer.h"
 
-#define PC_PAGE_SIZE  PAGE_SIZE
-
-/* The window's size when no device memory BAR lies inside it: 512 MiB, the
- * window's whole region in the kernel's layout (cpu.h), and the ceiling on a
- * mounted disk file system, sized for the machine that boots from its own
- * disk, not for a test image. */
-#define PC_WINDOW_CAP 0x20000000u
+#define PC_PAGE_SIZE PAGE_SIZE
 
 /** Map the frame at `phys` at the window address `va`, writable when
  * `writable` says (`map_kernel_frame`). */
@@ -263,7 +256,7 @@ static uint32_t pc_tombs; /* PC_HASH_DELETED entries in the hash */
 
 static uint32_t pc_capacity;    /* live slots; the test may shrink this */
 static uint32_t pc_clock;       /* clock hand over [0, pc_capacity) */
-static uint32_t pc_window_span; /* pre-mapped window bytes */
+static uint32_t pc_window_span; /* the window's bytes, whose tables are made; may be 0 */
 static uint32_t pc_fs_size;     /* backed size; 0 means no backing */
 
 static pc_read_fn pc_read;
@@ -1349,10 +1342,10 @@ void pc_on_failure(void (*failed)(int rc))
     }
 }
 
-/** The size is clamped to the window before it is rounded up to a page, so
- * that the rounding cannot overflow; the window's span is page-aligned, so
- * the rounded size never passes it. The window maps whole pages, so the
- * file system's last partial page is a full page there. */
+/** The size is clamped to PC_BACKING_MOST, a whole number of pages, before it
+ * is rounded up to a page, so that the rounding cannot overflow. The window
+ * maps whole pages, so the file system's last partial page is a full page
+ * there. */
 void pc_set_backing(pc_read_fn read, pc_write_fn write, pc_flush_fn flush, uint32_t fs_size)
 {
     uint32_t i, flags = pc_platform_lock();
@@ -1375,8 +1368,8 @@ void pc_set_backing(pc_read_fn read, pc_write_fn write, pc_flush_fn flush, uint3
     pc_flush = flush;
     pc_flush_pending = 0;
     pc_unclaimed = 0;
-    if (fs_size > pc_window_span) {
-        fs_size = pc_window_span;
+    if (fs_size > PC_BACKING_MOST) {
+        fs_size = PC_BACKING_MOST;
     }
     pc_fs_size = (fs_size + (PC_PAGE_SIZE - 1u)) & ~(PC_PAGE_SIZE - 1u);
     pc_platform_unlock(flags);
@@ -1491,53 +1484,6 @@ void *pc_test_page(uint32_t disk_off)
 
 #else
 
-/**
- * Sizes the window from PCWIN_BASE to the lowest device memory BAR whose
- * physical address lies in it, capped at PC_WINDOW_CAP.
- *
- * Reads every function the drivers' searches find (`pci_nth`, bus 0 and
- * each bus behind a bridge), so a BAR behind a bridge counts too. A
- * BAR's physical address and the window's virtual ones do not meet:
- * `map_mmio` maps a BAR into the kernel's MMIO region, whatever its physical
- * address. The comparison is made in 64 bits, a 64-bit BAR's high dword
- * included, so it means the same on either architecture; on x86-64 the
- * window lies above any physical address and is always the cap.
- *
- * The limit is rounded down to a page: a BAR's base need only be 16-byte
- * aligned, but the window's span must be page-aligned, so that a file
- * system's size rounded up to a page never passes it.
- */
-static uint32_t pc_probe_window_size(void)
-{
-    uint64_t limit = (uint64_t)PCWIN_BASE + PC_WINDOW_CAP;
-    pci_device_t d;
-    int i;
-
-    for (i = 0; pci_nth(i, &d); ++i) {
-        uint8_t bari;
-        for (bari = 0; bari < 6; ++bari) {
-            uint32_t bar = d.bar[bari];
-            uint64_t base;
-            if (!pci_bar_is_memory(bar)) {
-                continue;
-            }
-            base = pci_bar_address(bar);
-            if (pci_bar_is_64bit(bar)) {
-                /* The high dword is the next BAR slot; the last has none. */
-                base |= bari < 5 ? (uint64_t)d.bar[bari + 1] << 32 : 0;
-                ++bari;
-            }
-            if (base >= PCWIN_BASE && base < limit) {
-                limit = base;
-            }
-        }
-    }
-
-    limit &= ~(uint64_t)(PC_PAGE_SIZE - 1u);
-
-    return (uint32_t)(limit - PCWIN_BASE);
-}
-
 /** The pages that a table of `bytes` takes. */
 #define PC_TABLE_PAGES(bytes) ((uint32_t)(((bytes) + PC_PAGE_SIZE - 1u) / PC_PAGE_SIZE))
 
@@ -1554,7 +1500,7 @@ void init_pagecache(void)
 {
     uint32_t i, slots = pc_slots_for(mem_cache_target(), frame_window_total_count());
 
-    pc_window_span = pc_probe_window_size();
+    pc_window_span = (uint32_t)KVA_PCWIN_SIZE;
 
     if (premap_kernel_window(PCWIN_BASE, pc_window_span) != 0) {
         k_panic("pagecache: window pre-map failed");

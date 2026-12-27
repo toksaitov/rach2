@@ -3063,7 +3063,7 @@ static int64_t oom_badness(const process_t *p, size_t total)
  * far as its space tells: the page tables and the directory, a stack with its
  * guard and a record for each thread, and the regions. What its descriptors
  * hold is not counted, as Linux's badness does not count it either. The
- * adjustment weighs as in `oom_badness`, by the heap's region in place of
+ * adjustment weighs as in `oom_badness`, by the heap's addresses in place of
  * memory. The caller holds the record's lock. */
 static int64_t oom_heap_pages(const process_t *p)
 {
@@ -3072,7 +3072,7 @@ static int64_t oom_heap_pages(const process_t *p)
 
     pages += (unsigned long)mm->users * (KERNEL_STACK_SIZE / PAGE_SIZE + 2u);
     pages += (unsigned long)mm->vm.cap * sizeof(vma_t) / PAGE_SIZE;
-    return (int64_t)pages + (int64_t)p->tg->oom_score_adj * (int64_t)(kheap_region_pages() / 1000u);
+    return (int64_t)pages + (int64_t)p->tg->oom_score_adj * (int64_t)(kheap_most_pages() / 1000u);
 }
 
 unsigned long mem_oom_score(const struct process *p)

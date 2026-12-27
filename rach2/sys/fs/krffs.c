@@ -58,10 +58,10 @@ static void _krffs_strncpy(char *dest, const char *src, uint32_t n)
 /*
  * The memory backend: the image is mapped and one memcpy reaches it.
  *
- * The boot root is mounted this way, whether it is a Multiboot module in
- * place or a module or a disk partition the page-cache window maps. The
- * window is demand-paged, so a copy through it can take a page fault, which
- * the page cache serves; the backend itself never reports a failure.
+ * A boot root in memory is mounted this way, a Multiboot module in place or
+ * one the page-cache window maps. The window is demand-paged, so a copy
+ * through it can take a page fault, which the page cache serves; the backend
+ * itself never reports a failure.
  */
 
 /** Copy `size` bytes at `offset` of the image at `ctx` into `buffer`; 0. */
