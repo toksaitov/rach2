@@ -689,8 +689,9 @@ static int opened(void)
 
 /** On the instance `fd`, the directory "p/s" is read until its end, and once
  * into memory too small for an entry, which each tell it and "p" of a read;
- * then it is removed, and a read of it, now ENOENT, tells nobody, and its watch
- * ends with its close. Returns 0, or 1 once the failure is reported. */
+ * then it is removed, and a read of it, now ENOENT, tells nobody, an open of it
+ * by its descriptor's link in /proc is told to both, and its watch ends with
+ * its last close. Returns 0, or 1 once the failure is reported. */
 static int read_directory(int fd)
 {
     static const struct want reads[] = {
@@ -698,12 +699,17 @@ static int read_directory(int fd)
         {1, IN_ACCESS | IN_ISDIR, "s"}, {2, IN_ACCESS | IN_ISDIR, ""},
         {1, IN_ACCESS | IN_ISDIR, "s"}, {2, IN_ACCESS | IN_ISDIR, ""},
         {1, IN_ACCESS | IN_ISDIR, "s"}, {2, IN_ACCESS | IN_ISDIR, ""}};
-    static const struct want removed[] = {{1, IN_DELETE | IN_ISDIR, "s"}};
+    static const struct want removed[] = {{1, IN_DELETE | IN_ISDIR, "s"},
+                                          {1, IN_OPEN | IN_ISDIR, "s"},
+                                          {2, IN_OPEN | IN_ISDIR, ""},
+                                          {1, IN_CLOSE_NOWRITE | IN_ISDIR, "s"},
+                                          {2, IN_CLOSE_NOWRITE | IN_ISDIR, ""}};
     static const struct want closed[] = {{1, IN_CLOSE_NOWRITE | IN_ISDIR, "s"},
                                          {2, IN_CLOSE_NOWRITE | IN_ISDIR, ""},
                                          {2, IN_DELETE_SELF, ""},
                                          {2, IN_IGNORED, ""}};
     char buf[512] __attribute__((aligned(8)));
+    char link[32];
     int d;
 
     if (mkdir(at("p/s"), 0755) != 0 || inotify_add_watch(fd, at("p"), IN_ALL_EVENTS) != 1 ||
@@ -717,8 +723,9 @@ static int read_directory(int fd)
     if (expect(fd, reads, COUNT(reads), READ_DIRECTORY)) {
         return 1;
     }
+    snprintf(link, sizeof link, "/proc/self/fd/%d", d);
     if (rmdir(at("p/s")) != 0 || syscall(SYS_getdents64, d, buf, sizeof buf) != -1 ||
-        errno != ENOENT) {
+        errno != ENOENT || close(open(link, O_RDONLY | O_DIRECTORY)) != 0) {
         return fail(REMOVED_DIRECTORY);
     }
     if (expect(fd, removed, COUNT(removed), REMOVED_DIRECTORY)) {

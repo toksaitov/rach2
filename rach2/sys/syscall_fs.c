@@ -4058,12 +4058,13 @@ static int32_t held_file_ref(const struct open_file *held, struct vfs_ref *ref);
 /**
  * Open again the file or directory that the description `src` is open on, as an
  * open(2) of it by name with `flags` would, and with the same checks, but found
- * by its node, so that a file that has lost its name opens too. The caller
- * holds `src`. As open(2) does, the descriptor is reserved first, so that no
- * truncation is done for an open that then finds no slot; and a FIFO, a socket
- * or a device file is opened as `open_special` opens one, for a description
- * made by O_PATH. The description is a new one. Returns the new descriptor, or
- * a negative errno: -ENOENT for a mount being unmounted, or the open's.
+ * by its node, so that a file that has lost its name opens too, with the record
+ * of the entry that `src` has, for inotify. The caller holds `src`. As open(2)
+ * does, the descriptor is reserved first, so that no truncation is done for an
+ * open that then finds no slot; and a FIFO, a socket or a device file is opened
+ * as `open_special` opens one, for a description made by O_PATH. The
+ * description is a new one. Returns the new descriptor, or a negative errno:
+ * -ENOENT for a mount being unmounted, or the open's.
  */
 static int32_t proc_fd_reopen(const struct open_file *src, int flags)
 {
@@ -4089,6 +4090,7 @@ static int32_t proc_fd_reopen(const struct open_file *src, int flags)
         return rc;
     }
     fd_slot(current_proc->fds, fd)->ofd->name = vfs_name_ref(src->name);
+    fd_slot(current_proc->fds, fd)->ofd->place = vfs_name_ref(src->place);
     rc = open_install(&ref, fd, opened_name(src, &page), flags, NULL);
     path_buf_put(page);
     return rc;
