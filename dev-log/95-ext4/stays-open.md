@@ -1,6 +1,6 @@
 # What stays open with ext4's release
 
-The release takes the branch as it is at `e875e6c844` or later; the installed version is `c6294dd20f`. Four faults stay with no reason that holds, and they come first. Work on them is under way (#7227, #7229). The 36 lines after them stay for a reason, which each gives. The third table has the 226 faults that the release repairs. The tests that did not run are at the end. A line names the first commit of its repair. The others are in [the plan](plan.md#faults-of-the-installed-system), and the faults of other projects in [upstream.md](upstream.md).
+The release takes the branch as it is at `dc562ac4de` or later; the installed version is `c6294dd20f`. The 37 lines of the first table stay for a reason, which each gives. The second table has the places in Linux, and the lines that came between `e875e6c844` and `dc562ac4de`. The third has 229 faults that the release repairs; those repaired between the same two commits are not all in it. The tests that did not run are at the end. A line names the first commit of its repair. The others are in [the plan](plan.md#faults-of-the-installed-system), and the faults of other projects in [upstream.md](upstream.md).
 
 How to read the tables:
 
@@ -11,17 +11,6 @@ How to read the tables:
 
 This is a list of faults and of the differences from Linux that a user could meet. What each part of the system leaves out by design is in the Limits section of its Readme.
 
-## What stays with no reason that holds
-
-Our code could do otherwise in each of these. The last column says how.
-
-| What a user would see | Are files at risk | Does the installed version have it | What could be done |
-|---|---|---|---|
-| One write of a file's data that the disk refuses makes a FAT32, exFAT or KRFFS volume read-only until it is unmounted, where Linux goes on | Yes, what every other program had not yet written there | Yes, by reading | ext2, ext3 and ext4 lose that file's bytes alone since `003c4a8074`. The cache does the same for every type that asks for it (`bcache_refusals`), and these three do not. The reason the VFS's Readme gives, that a disk which refuses writes is not one to go on writing, was found not to hold for ext4: one passing error of a sound stick is enough |
-| On ext2, a loss of power inside the one write that renames a file within a block of a directory can leave neither name, on a disk that writes 512 bytes at a time | Yes, the name; `e2fsck` puts the file into `lost+found` | Yes, by reading | The driver could write the block after each of the two changes, as Linux's ext2 does. ext3 and ext4 have both changes in the journal |
-| A mount of ext2, ext3 or ext4 is still refused when memory is short at the moment it asks for its first small record | No, a second try succeeds | Yes, by reading | Every later request of the mount is made again since `ee1fa2a7ae`, and this one could be |
-| A message of the log on an ext2 volume of more than 8 TiB that is damaged can name a block by a wrong number | No, only the message | Yes, by reading | One message of `ext2_batch.c` was left out of `2d16ca476a` |
-
 ## What stays, and why
 
 | What a user would see | Are files at risk | Does the installed version have it | Why it stays |
@@ -31,6 +20,7 @@ Our code could do otherwise in each of these. The last column says how.
 | `e2fsck`, run by a person on the file of an image that is mounted to write, is undone in part by that mount | Yes | Yes, by reading | The same on Linux. The mount cannot know of it; unmount first |
 | A SATA disk that does not say how often it was powered on, or does not count a very short dip of its power, can lose its cache in one, and the next `fsync` is answered as done | Yes, what was just saved | Yes, on every SATA disk | Nothing else tells a dip of the power from an error of the link, and to take every such error for a loss would fail an `fsync` with nothing lost. Linux takes no disk to have lost anything. The start's log names a disk that does not say |
 | On ext2, after a loss of power, a new name can lead to a file whose bytes are not on the disk, when the program did not ask for them to be saved | Yes, that file | Yes, by reading | The same on Linux's ext2, which has no order between files. ext3 and ext4 have it. `git` asks since `c4ac925c91` |
+| On ext2, a loss of power inside the one write that renames a file within a block of a directory can leave neither name, on a disk that writes 512 bytes at a time | Yes, the name; `e2fsck` puts the file into `lost+found` | Yes, by reading | The same on Linux's ext2, which asks for no order between the two names. A repair, `ac50cd498b`, was compared with Linux and taken back in `2abafe56c8`. ext3 and ext4 have both changes in the journal |
 | After a loss of power, a file that was being written has only what was on the disk some seconds before | Yes, the last seconds of a file nobody synced | Yes, by reading | The same on Linux, with the same times. `fsync` is the promise |
 | A request to a USB stick that meets one passing error is not sent again, where Linux tries again | Yes, what was not yet written, when it was a write that the volume itself needs | Yes, by reading | On purpose: the lost answer may have said that the card was changed, and the next write would go to the new card. The program hears of the error |
 | When a SATA disk itself fails to write out its cache, it is not asked again, where Linux asks, and the volume becomes read-only | Yes, what was not yet written | Yes, by reading | On purpose: a disk may drop what it could not write and answer the second request well, with the data gone. The program hears of the error |
@@ -50,10 +40,10 @@ Our code could do otherwise in each of these. The last column says how.
 | On ext3 an `fsync` beside a large copy takes up to a tenth of a second | No | No, it has no journal | The same on Linux, whose longest waits are ten times ours. ext3 cannot mark a block as not yet written |
 | On a full ext4 volume, a write into reserved space past the end of a file, or a hole punched there, can find no room | No, the program hears of the error | No, it has no ext4 | The same on Linux |
 | A core file in `/dev/shm` ends at 16 TiB; the log says so | No, only the core file | Yes, there nothing says so | No larger file fits there |
-| `git add` of 1,000 files takes some 6 seconds on ext4 in place of a tenth of one | No | No, it can lose the work instead (first table) | On purpose: `git` waits until the disk has each piece of work. One line of `/etc/gitconfig` turns it off |
+| `git add` of 1,000 files takes some 6 seconds on ext4 in place of a tenth of one | No | No, it can lose the work instead (third table) | On purpose: `git` waits until the disk has each piece of work. One line of `/etc/gitconfig` turns it off |
 | A program that watches a file is not told when somebody tries in vain to run it while it is open for writing | No | Yes, by reading | The refusal comes before the kernel holds the file |
 | A program that watches a file or a directory of a process in `/proc` can hear, once that process has ended, of a later process with the same number | No | No, it is told nothing there | The files of a process are known by its number alone, and Linux makes them anew for each process. A number comes again only after all the others |
-| A process that is ending is listed in its group a moment longer than on Linux | No | No, it hides it too early (first table) | On purpose: a group that reads empty can be removed |
+| A process that is ending is listed in its group a moment longer than on Linux | No | No, it hides it too early (third table) | On purpose: a group that reads empty can be removed |
 | On the 32-bit kernel a process can be ended, or a request refused, with memory free, once the kernel's own 256 MiB are used up | No, only what the program had not saved | No, its kernel is the 64-bit one | The layout of the addresses of a 32-bit machine. Linux has such a limit too, up to 896 MiB |
 | On the 32-bit kernel a user has at most 2,048 threads, and many small processes of root can end larger ones | No, only what a program had not saved | No, its kernel is the 64-bit one | On purpose, for the limit above: no user can end another's programs. Root is not held to it |
 | In a group with a hard limit on its memory (`memory.max`, a container with `-m`) that has no room in swap, several threads with fewer than two pages of files each can lose their process at the limit | No, only what the program had not saved | Yes, there with far more pages left | One step of a program can need two pages at once. Linux ended its programs with more pages left, in the same test |
@@ -67,10 +57,56 @@ Four differences more show in no program's result. A write into a file in memory
 
 [upstream.md](upstream.md) has 22 faults of other projects. Three of them no user of Rach2 meets: two of Linux's own driver for ext3 and ext4, and one of QEMU that only our tests of a loss of power met. No fault of another project has been reported yet; a report needs the owner's yes.
 
+## What Linux does
+
+Read at `dc562ac4de`, with the files and lines of Linux 6.18.67. The last column says whether the installed version, `c6294dd20f`, has the line too. A line marked "new" is in no other table here: it came up between `e875e6c844` and `dc562ac4de`. Where Linux does better, the third column ends with the change that would bring us there.
+
+| What a user would see | Place in Linux | What Linux does | Installed version |
+|---|---|---|---|
+| After a loss of power, a file that was being written has only what was on the disk some seconds before | `mm/page-writeback.c:103, 110`; `include/linux/jbd2.h:48` | The same, with the same times: 5, 30 and 5 seconds | Yes |
+| On ext2, a new name can lead to a file whose bytes are not on the disk | `fs/ext2/dir.c:84` | The same: the directory's block goes with no regard to the file's | Yes |
+| On ext2, a loss of power in a rename can leave neither name | `fs/ext2/namei.c:377, 391` | The same: no order between the two names | Yes |
+| When a disk refuses a write of the volume's own tables, FAT32 and exFAT become read-only (new) | - | Goes on. Ours stops on purpose: a volume whose tables are in doubt gets worse with each write | Yes, there for a write of any file |
+| A piece cut out of a very large ext4 file, or put in, can be done in part after a loss of power | `fs/ext4/extents.c:2724, 5280` | The same: the work takes several steps of the journal | No |
+| On a damaged ext4 volume with blocks of 1 KiB, two files that share a block are not always told apart | `fs/ext4/extents.c:579-585` | Less: it judges the block for the first file alone | No |
+| When programs that nobody may end hold all of the memory, other calls wait without an end, and one that waits for the disk hears no signal (new) | `mm/oom_kill.c:1181` | Stops the whole machine | Yes |
+| On a full ext4 volume, a write into reserved space can find no room | `fs/ext4/extents.c:3657, 3790` | The same | No |
+| An open that makes a file can fail after four seconds without memory and leave the file, empty (new) | `fs/namei.c:3930-3978` | Makes the file first and opens it afterwards too | Yes, there at once |
+| A close on a FUSE volume can report an error after four seconds without memory; the file is closed (new) | `fs/fuse/dev.c:692` | Waits without an end. The change: a request that each volume keeps for it | Yes, there at once |
+| `mlockall` can succeed with some of the memory not there yet, when memory is short (new) | `mm/mlock.c:770` | The same answer | Yes |
+| `MAP_POPULATE` and `MCL_FUTURE` leave memory to be filled at its first use, when memory is short (new) | `mm/util.c:586` | Reports no missing part either, but waits for memory first. The change: the wait that `mlock` has | Yes |
+| A disk image in use can go a little past the memory limit of its container (new) | `drivers/block/loop.c:1916`; `mm/memcontrol.c:2398` | Ends a program or fails the write, which can stop the volume in the image. Ours goes past on purpose | No, there the write fails and the volume becomes read-only |
+| Programs that write to an image on a volume that is itself in an image wait while no memory is free. The lower image has to lie in memory: over a disk, the second attachment fails with `ELOOP` (new) | `drivers/block/loop.c:1952` | A thread of the image's own does the writes and never waits for a volume. The change: such a thread | An older wait of the same kind |
+| A large datagram between two programs of one machine can be lost when no memory is free (new) | `net/ipv4/udp.c:1739` | Hands over the sender's copy; at a full queue it drops the datagram, as ours does. The change: to hand over the copy | Yes |
+| When a connection is broken off and no memory is free, the other side may not be told at once (new) | `net/ipv4/tcp_output.c:3792` | The same | Yes |
+| A packet through a bridge can be lost when no memory is free (new) | `net/bridge/br_forward.c:125, 276` | The same | Yes |
+| A packet to a TAP or TUN device can be lost when no memory is free (new) | `drivers/net/tun.c:1083` | Queues the packet itself and needs no copy. The change: the same | Yes |
+| Two programs that both send before they read stop at some 2 MiB under way (new) | - | Stops at some 8 MiB. The change: buffers of a connection that grow | Yes |
+| A program that watches the network's settings can hear of a change 20 ms late when memory is short, and after four seconds that it missed one (new) | - | Queues the notice before the call answers. The change: to take the notice's memory before the change is made | No, there the notice is lost at once, and the program is told |
+| A step of the Wi-Fi driver that finds no memory fails at once (new) | - | Waits. The change: a wait in the driver's own thread | Yes, there for every request |
+| A USB device plugged in while no memory is free for four seconds stays out until it is plugged in again (new) | - | Waits longer. The change: another try when memory is back | Yes, there at once |
+| The notice of a new device can be lost after four seconds without memory (new) | `lib/kobject_uevent.c:127, 260` | Loses it too when it is refused memory, but waits longer. The change: to keep the notice | Yes, there at once |
+| An answer of a USB device can be lost when very many wait and no memory is free (new) | `drivers/usb/core/hcd.c:1755` | Puts the request itself into the list. The change: the same | Yes |
+| A console added to a running virtual machine stays away when no memory is free (new) | `drivers/char/virtio_console.c:883, 1336` | Waits for memory. The change: the same wait, in the driver's own thread | Yes |
+| FAT32 and exFAT cannot go from read-only to writable, or back, while mounted (new) | `fs/fat/inode.c:809`; `fs/exfat/super.c:751` | Does it. The change: a step that stops the writers, writes all out and sets the mark on the disk | Yes |
+| On ext3, an `fsync` beside a large copy takes up to a tenth of a second | `fs/ext4/super.c:4410`; `fs/ext4/inode.c:848` | Takes longer, for the same reason | No |
+| A watcher is not told of a vain try to run a file that is open for writing | `fs/exec.c:799` | Tells of it: the refusal comes after the open. The change: the same order | Yes |
+| A watcher in `/proc` can hear of a later process with the same number, for a file opened before anybody watched | - | Makes the files anew for each process. The change: to note the process at every open | No, it is told nothing there |
+| A watcher of a directory is not told what is done in a directory below it that was removed as a program opened it with no memory free (new) | - | Keeps the name with each open directory. The change: to note the name at every open | Yes, whenever the directory was opened before anybody watched |
+| An ending process is listed in its group a moment longer | `kernel/cgroup/cgroup.c:5095` | Hides it, though the group still counts it. Ours lists it on purpose | No, it hides it too early |
+| `mountinfo` shows the old path of a bind mount below a directory renamed while no memory was free, until the next rename (new) | `fs/proc_namespace.c:118, 151` | Works out the path at each read. The change: the same | Yes, there for good |
+| After `umount -l` in one of two containers that share a tree, the other loses one mount more when it had put a mount of its own on top, which then shows one directory higher (new) | `fs/pnode.c:609-625` | Keeps the mount below. The change: that rule | Yes |
+| A container's `memory.swap.high` is missing, `memory.zswap.writeback` does nothing, and at most a fifth of its limit is kept compressed (new) | - | Has all three. Each needs a change of its own | No, it does not swap for such a limit |
+| `open_by_handle_at` reaches no file outside the caller's own root (new) | `fs/fhandle.c:308` | Allows it to a caller with the capability. Ours is stricter on purpose | Yes |
+| The clock of a virtual machine inside a virtual machine can run back by half a microsecond | `arch/x86/kvm/x86.c:2259, 2789` | The same: both look once, at the start | Yes |
+
 ## Repaired in this release
 
 | What a user would see | Are files at risk | Does the installed version have it | The repair |
 |---|---|---|---|
+| One write of a file's data that the disk refuses makes a FAT32, exFAT or KRFFS volume read-only until it is unmounted, where Linux goes on | Yes, what every other program had not yet written there | Yes, by reading | Repaired in `e2ce1e2bda`, KRFFS in `1e48c4eb9e`: that file's bytes alone are lost, and the program that saves it is told. A refused write of the volume's own tables still makes FAT32 and exFAT read-only; see [What Linux does](#what-linux-does) |
+| A mount of ext2, ext3 or ext4 is still refused when memory is short at the moment it asks for its first small record | No, a second try succeeds | Yes, by reading | Repaired in `7f17b242e5` and `789b661b4e`: the mount waits for memory and asks again |
+| A message of the log on an ext2 volume of more than 8 TiB that is damaged can name a block by a wrong number | No, only the message | Yes, by reading | Repaired in `2a5153716e`: the message names the block |
 | After the card in a USB reader was changed, data meant for the old card was written over the new one's | Yes, the new card's | Yes, by reading | Repaired in `fc1cfed813`: a changed card takes no more writes and comes as a new disk |
 | `fsync` said that data was safe though the USB stick had lost it | Yes, what was just saved | Yes, by reading | Repaired in `59849e1ed5`: the program gets the error, and the stick comes as a new disk |
 | The first `fsync` on a USB stick that refuses to say whether it is write-protected counted as done though the stick had not done it | Yes, what was just saved | Yes, by reading | Repaired in `8cd88e4fe9`: a flush counts as done only by its own answer |
