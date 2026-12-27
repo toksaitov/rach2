@@ -269,14 +269,29 @@ off; with nothing in flight it holds them at most 200 milliseconds, or
 the retransmission timeout when that is longer.
 Neither holds the data before a FIN.
 .Pp
-A segment lost is sent again at the third duplicate acknowledgement, or
-once the peer's selective acknowledgements report more than two segments
-held past it, without waiting for the retransmission timeout.
-When the peer reported which ranges it holds, as SACK lets a peer that
-agreed to it in the handshake, the recovery sends again only the holes
-below the highest of them, as the congestion window leaves room, and new
-data after them (RFC 6675); without them it sends again one segment for
-each partial acknowledgement (RFC 6582).
+A segment lost is sent again without waiting for the retransmission
+timeout.
+To a peer that reports which ranges it holds, as SACK lets a peer that
+agreed to it in the handshake, a segment is lost by its time, as on Linux
+(RFC 8985): once a segment sent after it was delivered, and the round trip
+and the reordering window have passed since its own send.
+The window is nothing while the path was never seen to reorder and the
+peer holds three segments past the hole, which is the rule of the three
+duplicate acknowledgements.
+A hole that is acknowledged without having been sent again, or whose
+acknowledgement echoes the timestamp of its first send, says that the
+path reorders; from then on a segment may come late by a quarter of the
+least round trip, the smoothed round trip at most, and a timer takes it
+for lost when that has passed.
+The distance in segments that a late one was seen to come, 3 at first and
+300 at most, is the connection's reordering, which
+.Dv TCP_INFO
+reports with the count of the late segments seen.
+The recovery sends again only the holes judged lost, as the congestion
+window leaves room, and new data after them (RFC 6675).
+To a peer that reports no ranges the third duplicate acknowledgement in a
+row begins the recovery, which sends again one segment for each partial
+acknowledgement (RFC 6582).
 A timeout forgets the ranges, since the peer may drop what it reported,
 and sends again from the oldest unacknowledged byte.
 .Ss Urgent data
@@ -552,8 +567,8 @@ acknowledgement's, the segment sizes, the segments in flight, reported
 held and judged lost, the times since data last went and came and since
 the last acknowledgement, the path MTU, the round trip and its variance,
 the slow start threshold and the congestion window in segments, the
-segments and bytes sent, sent again, acknowledged and received, and the
-timeouts.
+reordering, the segments and bytes sent, sent again, acknowledged and
+received, the late segments seen, and the timeouts.
 A listener gives its queue and its backlog in place of the segments in
 flight.
 What the stack does not keep, the pacing rate among it, reads 0.
@@ -603,7 +618,8 @@ line the segments dropped, whole or in part, for want of memory, RcvPruned;
 the segments of data received again whole, DelayedACKLost; the
 recoveries begun by duplicate acknowledgements without SACK ranges,
 TCPRenoRecovery, and with them, TCPSackRecovery, and the segments they
-sent again, TCPFastRetrans; the retransmission timeouts, TCPTimeouts; the connections ended by data no
+sent again, TCPFastRetrans; the late segments that a SACK range told,
+TCPSACKReorder, and an echoed timestamp, TCPTSReorder; the retransmission timeouts, TCPTimeouts; the connections ended by data no
 program will read, TCPAbortOnData, those a close with data unread ended,
 TCPAbortOnClose, and those a timeout ended, TCPAbortOnTimeout; the connections that skipped
 .Dv TIME_WAIT
@@ -674,5 +690,5 @@ acknowledgement, as when its local address is gone.
 RFC 9293, the protocol; RFC 896 and RFC 1122, section 4.2.3.4, Nagle's
 algorithm; RFC 1122, section 4.2.3.6, keepalive; RFC 2018, selective
 acknowledgement; RFC 5681, congestion control; RFC 6582, NewReno; RFC
-6675, loss recovery with SACK; RFC 4821, packetization layer path MTU
+6675, loss recovery with SACK; RFC 8985, loss by time; RFC 4821, packetization layer path MTU
 discovery; RFC 5482, the user timeout; RFC 6093, urgent data.
