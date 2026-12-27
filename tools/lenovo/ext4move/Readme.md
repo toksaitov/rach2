@@ -92,8 +92,10 @@ The rehearsal of `/data` at its full size and with the LENOVO's bytes in use, on
 | 9, the second whole check | 28 | the inodes; the root image 0.1 s of it |
 | 9, the normal start | 10 | the system |
 | **All nine** | **4,522** | |
+| the way back | 1,434 | the volume whole on the partition after 639 s: the bytes in use read in OLD, 26, and there, 235, the 1,387 of 7,284 pieces that differed sent, 156, and all read back, 222. The free blocks after it: the bytes in use once more, the length twice, and 390 pieces |
 
-* **Every step ended as it should.** The new volume in its partition is clean and has the old one's list. Our kernel sees in it every name that Linux does. Its system starts from the image and from the partition, with `/` and `/data` as ext4, and leaves both volumes clean, by recovery's `e2fsck` and by Linux's.
+* **Every step ended as it should.** The new volume in its partition is clean and has the old one's list. Our kernel sees in it every name that Linux does. Its system starts from the image and from the partition, with `/` and `/data` as ext4, and leaves both volumes clean, by recovery's `e2fsck` and by Linux's. The way back leaves the partition with the sum of `out`, and the old system starts from it by the same steps.
+* **`back` sends only the pieces that differ,** which here were few, since the large files of both volumes are zeros. On a real volume nearly all differ, and the sending takes as long as that of `in`.
 * **The 20 stops and the upgrade** passed on the same day with the same programs on a volume of 6 GiB, and at the full length on 25 December, on d360c7a642 with 12.6 GiB in use.
 * **What the real move adds** is the external disk, which each step from 2 to 7 reads or writes, the Mac's emulation of our kernel, and the LENOVO's network. The small run from the Mac read the external disk at 307 MiB/s, took 2.7 times this PC's time for the names of `list` and `new`, and 3.7 times its emulation for `ours`. By these the LENOVO's `/data` takes three to three and a half hours.
 * **99 GiB of the bytes are zeros** in files of 64 MiB, which take no memory. A sum, a cipher and a copy take as long over them as over others; the compression of `copy` does not. By itself it took 5,250 MiB/s of zeros, 810 of programs and 460 of random bytes.

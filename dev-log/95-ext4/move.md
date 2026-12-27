@@ -92,6 +92,7 @@ OLD is the first copy of the old volume and COPY the second; ROOT and NEW are th
 * **Stops it later:** a lost network or a cut. **The partition is no volume from the first write to the last,** and nothing takes it for one. The machine starts recovery by itself, and the same command goes on.
 * **Way back, from the first write on:** `volmove back OLD`; or from the second copy `volmove uncopy COPY IMAGE` and `volmove back -u IMAGE`. The partition then has the old volume. After `back OLD` it has every byte it had.
 * **Time:** `in` 1,502 s (R): 156 for the three files, 261 for the partition, 854 for the sending of 117 GiB at 142 MiB/s, 232 for the reading back. `e2fsck -fn` 30 s. L: 6 minutes for OLD, 2 for COPY and 7 for NEW, 5 to 9 for the partition, 24 for the sending if an upload is as fast as the download that P measured, 4 to 9 for the reading back.
+* **Time of the way back:** `back OLD` 1,434 s, of them 639 until the partition was the old volume again, and the rest for the free blocks (R). It sent only the 1,387 of 7,284 pieces that differed, since R's large files are zeros in both volumes. L: all pieces differ, so 37 to 44 minutes until the volume is whole, and 18 to 30 more for the free blocks, which `-u` leaves out.
 
 ### 8. The trial start
 
@@ -127,7 +128,7 @@ The lock is freed when the system has passed its checks.
 | 8 and 9 | 3 | 5 |
 | **All** | **173** | **216** |
 
-* **Until step 7 the partition is only read.** The time in which it is no volume is that of the sending and the reading back, some half an hour.
+* **Until step 7 the partition is only read.** The time in which it is no volume is that of the sending and the reading back, some half an hour. From there the way back takes 37 to 44 minutes until the old volume is whole, and then the trial and the normal start.
 * **What can change it most** is the speed of an upload into recovery, [point 4](#what-is-still-missing), and the speed of the external disk.
 
 ## Partition 3
