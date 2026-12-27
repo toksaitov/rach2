@@ -4357,7 +4357,10 @@ static void joined_late_rows(void)
  * peer that acknowledges ten segments at once opens it as one that acknowledges
  * each: by the bytes in slow start, up to the threshold, by a segment for a
  * window of them after it, and by a segment at most while a timeout's recovery
- * lasts.
+ * lasts. A window that the sender does not fill grows in slow start only
+ * while it is less than twice what was in flight, and after the threshold
+ * not at all, as Linux's tcp_is_cwnd_limited says, and a new connection has
+ * no threshold.
  */
 static void window_growth_rows(void)
 {
@@ -4369,6 +4372,14 @@ static void window_growth_rows(void)
 
     reset_all();
     conn = open_conn(&sock, 131, &peer_seq, &lport);
+    CHECK("a new connection has no slow-start threshold", conn->ssthresh == TCP_SSTHRESH_NONE);
+    conn->cwnd = 10u * TCP_MSS;
+    (void)tcp_send(&sock, bytes, 3 * TCP_MSS, TCP_SEND_PLAIN);
+    rx(131, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
+    CHECK("a window of ten segments does not grow for three sent", conn->cwnd == 10u * TCP_MSS);
+    (void)tcp_send(&sock, bytes, 6 * TCP_MSS, TCP_SEND_PLAIN);
+    rx(131, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
+    CHECK("and grows for six, being less than twice as many", conn->cwnd == 16u * TCP_MSS);
     conn->cwnd = 10u * TCP_MSS;
     CHECK("growth: ten segments go out",
           tcp_send(&sock, bytes, 10 * TCP_MSS, TCP_SEND_PLAIN) == 10 * TCP_MSS &&
@@ -4377,12 +4388,15 @@ static void window_growth_rows(void)
     CHECK("slow start grows by the bytes one acknowledgement covers", conn->cwnd == 20u * TCP_MSS);
 
     conn->ssthresh = 22u * TCP_MSS;
-    (void)tcp_send(&sock, bytes, 10 * TCP_MSS, TCP_SEND_PLAIN);
+    (void)tcp_send(&sock, bytes, 20 * TCP_MSS, TCP_SEND_PLAIN);
     rx(131, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
     CHECK("up to the threshold", conn->cwnd == 22u * TCP_MSS);
     (void)tcp_send(&sock, bytes, 11 * TCP_MSS, TCP_SEND_PLAIN);
     rx(131, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
-    CHECK("and then by half a segment for half a window", conn->cwnd == 22u * TCP_MSS + 730u);
+    CHECK("past which half a window sent grows it no more", conn->cwnd == 22u * TCP_MSS);
+    (void)tcp_send(&sock, bytes, 22 * TCP_MSS, TCP_SEND_PLAIN);
+    rx(131, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
+    CHECK("and a whole one by a segment", conn->cwnd == 23u * TCP_MSS);
 
     (void)tcp_send(&sock, bytes, 10 * TCP_MSS, TCP_SEND_PLAIN);
     (void)ticks_until_sent(2 * TCP_RTO_MAX);
