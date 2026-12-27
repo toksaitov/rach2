@@ -369,6 +369,17 @@ int mem_call_wait(uint64_t *since)
     return !dying;
 }
 
+/* The waits of transfers that one loop device makes on another, and after how
+   many of them the four seconds are over. */
+static int held_waits, held_most;
+
+/** The wait of a transfer whose caller holds a lock that kswapd takes. */
+int mem_held_wait(uint64_t *since)
+{
+    (void)since;
+    return held_waits++ < held_most;
+}
+
 /** No memory group of the model is at a limit. */
 int mem_limit_room(void)
 {
@@ -663,6 +674,7 @@ static void reset(void)
     mount_syncs = data_syncs = 0;
     write_refused = write_waits = 0;
     refusals = sync_refusals = unmarked = memory_waits = dying = turns = 0;
+    held_waits = held_most = 0;
     piece = 0;
     behind = NULL;
     waiting = in_read = in_sync = in_farewell = in_wait = NULL;
@@ -1017,6 +1029,41 @@ static void memory_end_row(void)
     check(loop_detach(0) == 0 && !opened && !refs, "memory's end: the attachment detaches whole");
 }
 
+/** Of two loop devices, one on the other, the lower one's transfer under one of
+ * the upper gives up once the four seconds are over, and so does reclaim's own
+ * on the upper; reclaim's on a device that stands on no other goes on. */
+static void memory_nested_row(void)
+{
+    static uint8_t out[4096];
+    static block_device_t under;
+    block_device_t *loop = memory_loop("memory, nested: the image attaches");
+
+    thread.device_io = 1;
+    held_most = 3;
+    refusals = 2;
+    check(loop->write(loop, 0, 8, out) == 0 && held_waits == 2 && memory_waits == 0,
+          "memory, nested: a write under another device's goes on within the time");
+    refusals = 100;
+    check(loop->write(loop, 0, 8, out) == -EIO && held_waits == 4 && thread.device_io == 1,
+          "memory, nested: and fails after it");
+    refusals = 0;
+    thread.device_io = 0;
+    thread.reclaiming = 1;
+    held_waits = 0;
+    refusals = 5;
+    check(loop->write(loop, 0, 8, out) == 0 && held_waits == 0 && turns == 5,
+          "memory, nested: reclaim's write to a device on no other goes on");
+    under.flags = BLOCK_CALLER_SYNC;
+    loop->backing = &under;
+    refusals = 100;
+    check(loop->write(loop, 0, 8, out) == -EIO && held_waits == 4 && turns == 5,
+          "memory, nested: and to one on another fails after the time");
+    refusals = 0;
+    thread.reclaiming = 0;
+    loop->backing = NULL;
+    check(loop_detach(0) == 0 && !opened && !refs, "memory, nested: the attachment detaches whole");
+}
+
 /** A device over a file whose syncs have come to fail, as those of a volume
  * that stopped at an error do for good, is detached all the same, and lets go
  * of the file. */
@@ -1353,6 +1400,7 @@ int main(void)
     sync_mount_row();
     memory_row();
     memory_end_row();
+    memory_nested_row();
     failed_file_row();
     held_gone_row();
     held_detach_row();

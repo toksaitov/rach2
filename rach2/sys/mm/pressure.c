@@ -4092,6 +4092,30 @@ int mem_ask_again(uint64_t *since)
     return current_proc && !current_proc->call_refused && ask_turn(since);
 }
 
+/** The clock starts before the look at the group's limit, so that no answer of
+ * the group outlasts it. A run that the heap refused is asked of the heap, and
+ * a frame of the caches (`mem_balance`), since `mem_call_wait` leaves the
+ * frames below the reserve to kswapd, which may stand at the caller's lock. */
+int mem_held_wait(uint64_t *since)
+{
+    process_t *p = current_proc;
+
+    if (ask_over(since)) {
+        return 0;
+    }
+    if (!p->reclaiming && !p->swapoff && !call_wait_ended()) {
+        if (mem_limit_room()) {
+            return 1;
+        }
+        if (p->heap_refused != 0) {
+            (void)refused_reclaim(0);
+        }
+        mem_balance();
+    }
+    mem_reclaim_turn();
+    return 1;
+}
+
 int mem_core_wait(uint64_t *since)
 {
     const process_t *p = current_proc;

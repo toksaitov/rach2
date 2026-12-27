@@ -246,6 +246,13 @@ int mem_call_wait(uint64_t *since)
     return 0;
 }
 
+/** `mem_call_wait`. */
+int mem_held_wait(uint64_t *since)
+{
+    (void)since;
+    return 0;
+}
+
 /** No file of the model passes through to another. */
 int fuse_backing_behind(const struct vfs_mount **mnt, void **handle)
 {

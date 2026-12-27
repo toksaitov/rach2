@@ -211,6 +211,16 @@ int mem_core_wait(uint64_t *since);
  */
 int mem_work_wait(uint64_t *since);
 
+/**
+ * Whether a request that was refused memory asks again while its caller holds a
+ * lock that kswapd takes, or is kswapd: 1 once the caller has reclaimed for
+ * itself and slept a tick, 0 when four seconds have passed since the first
+ * wait, whose tick is kept in `*since`, 0 before it. A thread that is
+ * reclaiming already, one that is ending and one reading pages back for swapoff
+ * only sleep. With interrupts on and no spinlock held. May sleep.
+ */
+int mem_held_wait(uint64_t *since);
+
 /** Have the group of the calling process, a call of which was just refused a
  * page for the file cache, give pages back when it is at its memory.max: 1
  * when it has room now, and the caller asks again, 0 when it is not at its
