@@ -298,6 +298,11 @@ until the connection's first loss, as on Linux, and after that by a
 segment for each window of them.
 It grows only while the sender fills it, or in slow start while it is less
 than twice what was in flight.
+A slow start ends before anything is lost, with the window as the
+threshold, when the acknowledgements of one round of data come in a train
+longer than half the least round trip, or when the round trip has grown by
+an eighth, 4 ms at least and 16 at most, as the HyStart of Linux's default
+congestion control ends it.
 A recovery halves the congestion window, and a cut that proves needless is
 taken back, as on Linux: the windows are again what they were before it.
 It is needless when an acknowledgement in the recovery echoes a timestamp
