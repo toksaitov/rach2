@@ -1376,6 +1376,8 @@ and ListenDrops, those and the requests dropped for want of memory;
 TCPRenoRecovery and TCPSackRecovery, the recoveries begun by duplicate
 acknowledgements without the peer's SACK ranges and with them, and
 TCPFastRetrans, the segments they sent again;
+TCPSACKReorder and TCPTSReorder, the segments seen to come late, told by a
+SACK range and by the timestamp an acknowledgement echoes;
 TCPTimeouts, the retransmission timeouts; TCPAbortOnData, the
 connections ended by data no program will read, past the peer's FIN or
 after this side's close; TCPAbortOnClose, those a close with data unread
