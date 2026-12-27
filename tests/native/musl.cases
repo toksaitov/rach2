@@ -110,6 +110,8 @@ case musl/smptlbmusl alone -- musl/smptlbmusl
 case musl/tcpreadymusl alone -- musl/tcpreadymusl
 # It sets the machine's bound on TCP's memory for some seconds.
 case musl/tcpgrowmusl alone -- musl/tcpgrowmusl
+# It sets the machine's somaxconn and tcp_abort_on_overflow for some seconds.
+case musl/listenfullmusl alone -- musl/listenfullmusl
 case musl/urgmusl -- musl/urgmusl
 case musl/sigiomusl -- musl/sigiomusl
 case musl/threadscaling ids:1000 alone -- musl/threadscaling

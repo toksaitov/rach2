@@ -2155,7 +2155,7 @@ static int32_t stream_connect(struct socket *sock, net_addr_t ip, uint16_t port,
 static int accept_ready(void *arg)
 {
     struct socket *sock = (struct socket *)arg;
-    return !sock->listening || sock->accept_head != sock->accept_tail;
+    return !sock->listening || sock->accept_count != 0;
 }
 
 /**
@@ -2359,15 +2359,15 @@ static int32_t do_connect(fd_entry_t *entry, uintptr_t sa_ptr, int addrlen)
                           entry->ofd && (entry->ofd->status_flags & OFD_NONBLOCK));
 }
 
-/** listen(2): mark a stream socket passive and open its LISTEN TCB. Returns
- * 0, -EOPNOTSUPP for a socket that is not a stream, -EINVAL for one already
- * listening or connected, or the error of `tcp_listen`. */
+/** listen(2): mark a stream socket passive and open its LISTEN TCB, with a
+ * queue of `backlog` connections and one, or give a listener's queue that
+ * bound, as Linux's __inet_listen_sk does. Returns 0, -EOPNOTSUPP for a socket
+ * that is not a stream, -EINVAL for one connected, or the error of
+ * `tcp_listen`. */
 static int32_t do_listen(fd_entry_t *entry, int backlog)
 {
     struct socket *sock;
     int rc = -EINVAL;
-
-    (void)backlog; /* a fixed-size accept queue is used */
 
     if (!entry || entry->type != FD_TYPE_SOCKET || !entry->sock) {
         return not_a_socket(entry);
@@ -2377,11 +2377,13 @@ static int32_t do_listen(fd_entry_t *entry, int backlog)
         return -EOPNOTSUPP;
     }
     socket_lock(sock);
-    if (!sock->tcb && !sock->listening) { /* another block would leak the one it has */
+    if (sock->listening) {
+        rc = 0;
+    } else if (!sock->tcb) { /* another block would leak the one it has */
         rc = tcp_listen(sock, sock->local_port);
-        if (rc == 0) {
-            socket_listen(sock);
-        }
+    }
+    if (rc == 0) {
+        socket_listen(sock, backlog);
     }
     socket_unlock(sock);
     return rc;
@@ -2446,7 +2448,7 @@ static int32_t do_accept(fd_entry_t *entry, uintptr_t sa_ptr, uintptr_t salen_pt
             return -EINVAL;
         }
         if (entry->ofd && (entry->ofd->status_flags & OFD_NONBLOCK) &&
-            listen_sock->accept_head == listen_sock->accept_tail) {
+            listen_sock->accept_count == 0) {
             return -EAGAIN;
         }
         rc = socket_wait(listen_sock, accept_ready, listen_sock, deadline);
@@ -5992,6 +5994,13 @@ static int32_t do_sendmsg(fd_entry_t *entry, uintptr_t msg_ptr, int flags)
     return rc;
 }
 
+/** The backlog a listen given `backlog` sets: at most `net_somaxconn`, which a
+ * negative one gets too, as in Linux's __sys_listen_socket. */
+static int listen_backlog(int backlog)
+{
+    return (uint32_t)backlog > (uint32_t)net_somaxconn ? net_somaxconn : backlog;
+}
+
 /** The calls on an AF_UNIX socket, which ipc/unix.c answers; -EOPNOTSUPP
  * for a sub-call it does not have. */
 static int32_t unix_call(int call, fd_entry_t *e, const unsigned long *args)
@@ -6002,7 +6011,7 @@ static int32_t unix_call(int call, fd_entry_t *e, const unsigned long *args)
     case SC_CONNECT:
         return unix_connect(e, args[1], (uint32_t)args[2]);
     case SC_LISTEN:
-        return unix_listen(e, (int)args[1]);
+        return unix_listen(e, listen_backlog((int)args[1]));
     case SC_ACCEPT:
         return unix_accept(e, args[1], args[2], 0);
     case SC_ACCEPT4:
@@ -6376,7 +6385,7 @@ static int32_t socket_run(int call, fd_entry_t *e, const unsigned long *args)
     case SC_CONNECT:
         return do_connect(e, args[1], (int)args[2]);
     case SC_LISTEN:
-        return do_listen(e, (int)args[1]);
+        return do_listen(e, listen_backlog((int)args[1]));
     case SC_ACCEPT:
         return do_accept(e, args[1], args[2], 0);
     case SC_ACCEPT4:

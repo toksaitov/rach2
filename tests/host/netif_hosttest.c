@@ -533,9 +533,10 @@ void socket_number(struct socket *s)
 }
 
 /** Fail the row: no row makes a listener by the call. */
-void socket_listen(struct socket *s)
+void socket_listen(struct socket *s, int backlog)
 {
     (void)s;
+    (void)backlog;
     CHECK(0, "no row listens");
 }
 
@@ -544,11 +545,25 @@ struct socket *socket_tcp_dequeue(struct socket *s)
 {
     struct socket *conn = NULL;
 
-    if (s->listening && s->accept_head != s->accept_tail) {
-        conn = s->accept_queue[s->accept_head];
-        s->accept_head = (s->accept_head + 1) & (SOCK_ACCEPT_BACKLOG - 1);
+    if (s->listening && s->accept_first) {
+        conn = s->accept_first;
+        s->accept_first = conn->accept_next;
+        s->accept_count--;
     }
     return conn;
+}
+
+/** Queue `conn` last on the listener `s`, as `socket_tcp_accept` does. */
+static void queue_conn(struct socket *s, struct socket *conn)
+{
+    conn->accept_next = NULL;
+    if (s->accept_first) {
+        s->accept_last->accept_next = conn;
+    } else {
+        s->accept_first = conn;
+    }
+    s->accept_last = conn;
+    s->accept_count++;
 }
 
 /** A socket's wait with no time limit: `wq_wait_event`, as socket.c's. */
@@ -1081,8 +1096,7 @@ static void accept_flags(void)
     sock.listening = 1;
     alloc_to = 4;
     for (i = 0; i < 2; i++) {
-        sock.accept_queue[sock.accept_tail] = &conn[i];
-        sock.accept_tail = (sock.accept_tail + 1) & (SOCK_ACCEPT_BACKLOG - 1);
+        queue_conn(&sock, &conn[i]);
     }
     made_description.status_flags = 0;
     CHECK(do_accept(&entry, 0, 0, SOCK_CLOEXEC | SOCK_NONBLOCK) == 4 && table[4].sock == &conn[0],
@@ -1102,17 +1116,15 @@ static void accept_flags(void)
 static void accept_refused(void)
 {
     static struct socket conn;
-    int head = sock.accept_head;
 
     sock.type = SOCK_STREAM;
     sock.listening = 1;
-    sock.accept_queue[sock.accept_tail] = &conn;
-    sock.accept_tail = (sock.accept_tail + 1) & (SOCK_ACCEPT_BACKLOG - 1);
+    queue_conn(&sock, &conn);
     alloc_to = -ENOMEM;
-    CHECK(do_accept(&entry, 0, 0, 0) == -ENOMEM && sock.accept_head == head,
+    CHECK(do_accept(&entry, 0, 0, 0) == -ENOMEM && sock.accept_first == &conn,
           "an accept the heap has no room for is ENOMEM and leaves the connection queued");
     alloc_to = -1;
-    sock.accept_head = sock.accept_tail;
+    (void)socket_tcp_dequeue(&sock);
 }
 
 /** A recvfrom given an address and no length pointer is EFAULT, as on
@@ -1205,8 +1217,7 @@ static void accept_reserved(void)
     sock.type = SOCK_STREAM;
     sock.listening = 1;
     alloc_to = 4;
-    sock.accept_queue[sock.accept_tail] = &conn;
-    sock.accept_tail = (sock.accept_tail + 1) & (SOCK_ACCEPT_BACKLOG - 1);
+    queue_conn(&sock, &conn);
     SC_WLE32(user + 8, 16);
     copy_sleep = close_four;
     CHECK(do_accept(&entry, 32, 8, 0) == 4,

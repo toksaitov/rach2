@@ -60,8 +60,6 @@
 /* Policy: the sockets on queues past which a send of descriptors has the
  * circles searched for, Linux's UNIX_INFLIGHT_TRIGGER_GC. */
 #define UNIX_CARRIED_MOST 16000u
-/* Policy: the connections a listener queues at most, Linux's somaxconn. */
-#define UNIX_SOMAXCONN    4096
 /* A socket time limit that waits not at all, which negative seconds set. */
 #define UNIX_TIMEO_NOW    (~(uint64_t)0)
 
@@ -2021,9 +2019,6 @@ int32_t unix_listen(fd_entry_t *e, int backlog)
     if (s->state == US_CONNECTED || !s->bound) {
         rc = -EINVAL;
     } else {
-        if (backlog < 0 || backlog > UNIX_SOMAXCONN) {
-            backlog = UNIX_SOMAXCONN;
-        }
         s->backlog = backlog;
         s->state = US_LISTENING;
         old = s->peerid;

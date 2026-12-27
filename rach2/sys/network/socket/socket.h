@@ -49,12 +49,11 @@
 #define SOCK_RCVBUF_DEFAULT 212992
 #define SOCK_RCVBUF_MAX     212992
 #define SOCK_RCVBUF_MIN     2304
-/* Policy: a listener holds fifteen accepted connections not yet taken by
- * `accept`, a ring of sixteen in the socket record with one place left
- * empty to tell full from empty; a power of two, since the ring's indexes
- * wrap by a mask. A SYN that arrives with the ring full is answered with a
- * reset before anything is allocated for it. */
-#define SOCK_ACCEPT_BACKLOG 16
+/* The largest backlog a listener, a local one too, gets from `listen`: Linux's
+ * net.core.somaxconn, 4096 unless written through
+ * /proc/sys/net/core/somaxconn. A listener made before a write keeps its own.
+ */
+extern int net_somaxconn;
 
 /* What a receive or a stream send that does not wait returns when it would
  * have to wait: EAGAIN, negated. */
@@ -412,17 +411,20 @@ typedef struct socket {
      * been detached from it (tcp.h). */
     struct tcb *tcb;
 
-    /* A listener's connections not yet accepted: a ring with `accept_head`
-     * the oldest and `accept_tail` the next free place, empty when the two
-     * are equal. `accept_lock` guards the ring, `listening`, which only the
-     * call that has the socket changes, and each store of `ready`. It is
+    /* A listener's connections not yet accepted, the oldest first, linked by
+     * `accept_next`, with their count, and `backlog`, from `listen`, the count
+     * past which the queue is full. `accept_lock` guards the queue,
+     * `listening`, which only the call that has the socket changes, and each
+     * store of `ready`; `backlog` and the count are read without it. It is
      * Linux's rskq_lock: a connection whose handshake ends has its own lock and
      * may not take its listener's, and `accept` need not wait for a call that
      * has the listener. It comes after a socket's lock, and nothing is taken
      * under it. */
     struct spinlock accept_lock;
-    struct socket *accept_queue[SOCK_ACCEPT_BACKLOG];
-    int accept_head, accept_tail;
+    struct socket *accept_first, *accept_last;
+    struct socket *accept_next; /* of a connection in a listener's queue */
+    volatile int accept_count;
+    volatile int backlog;
     volatile int listening;
 
     /* The halves shut by shutdown(2), as Linux's sk_shutdown. On a stream
@@ -841,12 +843,15 @@ struct sock_dgram *socket_dgram_take(struct socket *sock, int peek);
  * otherwise. Each ignores a NULL socket, and a send returns -1 for one.
  */
 
-/** Whether the accept queue of `listen_sock` has no room for a connection. A
- * look with no lock, good for the moment: `socket_tcp_accept` judges again. */
+/** Whether the accept queue of `listen_sock` holds more than its backlog, so
+ * one connection more than that, as Linux's sk_acceptq_is_full has it. A look
+ * with no lock, good for the moment. */
 int socket_accept_full(const struct socket *listen_sock);
 
-/** Have the stream `sock`, whose block is in LISTEN, take connections. */
-void socket_listen(struct socket *sock);
+/** Have the stream `sock`, whose block is in LISTEN, take connections, with
+ * the queue full once more than `backlog` wait. A listener's queue only gets
+ * the new bound, and keeps what is past it. */
+void socket_listen(struct socket *sock, int backlog);
 
 /** Stop the listener `sock`: it takes no more connections, its block goes
  * with the handshakes it began (`tcp_close`), and each connection not yet
@@ -855,8 +860,8 @@ void socket_unlisten(struct socket *sock);
 
 /** Queue the established connection `conn_sock`, which the caller has and holds
  * past this, on the listener `listen_sock`, whose record the caller holds, and
- * wake its waiters. With the queue full the connection is closed instead, and
- * reset when the listener has stopped since the SYN. */
+ * wake its waiters. The connection is reset when the listener has stopped since
+ * the SYN. */
 void socket_tcp_accept(struct socket *listen_sock, struct socket *conn_sock);
 
 /** Take the oldest connection off the accept queue of `listen_sock`, with the

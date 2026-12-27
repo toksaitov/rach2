@@ -662,16 +662,18 @@ static __inline__ uint32_t tcp_mark_from(const struct tcb *tcb, uint32_t at)
 /*
  * The /proc/sys/net/ipv4 settings: tcp_keepalive_time and
  * tcp_keepalive_intvl in seconds, of either sign, a time of 0 or less
- * being due at once, as on Linux; tcp_keepalive_probes, tcp_retries2 and
- * tcp_mtu_probing, from 0 to 255; each read by each connection when it
- * needs it, so that a write applies to the connections open as well as to
- * new ones.
+ * being due at once, as on Linux; tcp_keepalive_probes, tcp_retries2,
+ * tcp_mtu_probing and tcp_abort_on_overflow, 0 unless written, which has a last
+ * ACK at a full accept queue answered with a reset, from 0 to 255; each read by
+ * each connection when it needs it, so that a write applies to the connections
+ * open as well as to new ones.
  */
 extern int tcp_keepalive_time;
 extern int tcp_keepalive_intvl;
 extern int tcp_keepalive_probes;
 extern int tcp_retries2;
 extern int tcp_mtu_probing;
+extern int tcp_abort_on_overflow;
 /* 1 to hold acknowledgements as Linux does (`tcp_delack_hold`) and to
  * announce a reopened window by Linux's rule (`tcp_window_update`), 0 to
  * acknowledge every segment at once; 1 to acknowledge a batch of frames
