@@ -2407,6 +2407,48 @@ static int dir_node_path(struct vfs_mount *mnt, void *node, char *out, uint32_t 
 }
 
 /**
+ * The path that stands for the directory of `ofd` once no name leads to it,
+ * into `out` of `cap` bytes: for one that was removed, its last name in the
+ * directory it was in, as that is named now (`place`); and the path it was
+ * opened by where the caller's root has no such name, and for one moved out of
+ * the tree its bind shows. A walk from the descriptor starts at the directory
+ * itself, so the path only shows its name and leads the `..` of a removed
+ * working directory (`removed_cwd_parents`), always from the caller's root. 0,
+ * -ENAMETOOLONG, -ENOENT without a path, -ENOMEM, or -EIO.
+ */
+static int dir_last_path(const struct open_file *ofd, char *out, uint32_t cap)
+{
+    char leaf[VFS_NAME_MAX + 1];
+    struct vfs_ref dir;
+    uint64_t ino;
+    int rc = -ENOENT;
+
+    if (ofd->place && vfs_name_deleted(ofd->place) &&
+        vfs_name_entry(ofd->place, ofd->vmnt, &ino, leaf) == 0) {
+        vfs_name_dir(ofd->place, &dir);
+        rc = dir_node_path(dir.mnt, dir.node, out, cap);
+        vfs_desc_close(dir.mnt, dir.node, NULL);
+        rc = rc == 0 ? path_in_root(out) : rc;
+    }
+    if (rc == 0) {
+        uint32_t at = out[1] == '\0' ? 0 : (uint32_t)k_strlen(out);
+        uint32_t len = (uint32_t)k_strlen(leaf);
+
+        if (at + 1 + len + 1 > cap) {
+            return -ENAMETOOLONG;
+        }
+        out[at] = '/';
+        k_memcpy(out + at + 1, leaf, len + 1);
+    } else if (rc == -ENOENT) {
+        rc = fd_opened_path(ofd, out, cap);
+        if (rc == 0) {
+            (void)canonicalize_abs(out);
+        }
+    }
+    return rc;
+}
+
+/**
  * The absolute path of the directory a descriptor is open on, into `out` of
  * `cap` bytes: what its `*at` calls resolve relative names against, and what
  * `fchdir` makes the working directory.
@@ -2414,13 +2456,15 @@ static int dir_node_path(struct vfs_mount *mnt, void *node, char *out, uint32_t 
  * A synthetic directory's path is rebuilt from its kind and pid. A directory of
  * a mounted type is named by the type, so the descriptor follows a rename of
  * it, behind the path of the directory the mount covers; a type without a
- * `path` operation keeps the path the directory was opened by. A path from the
- * root of the mount table becomes the one the calling process has from its own
- * root (`path_in_root`). A directory outside that root keeps its path from the
- * root of the mount table, with `*outside` set, when `outside` is not NULL.
+ * `path` operation keeps the path the directory was opened by, and a directory
+ * that no name leads to any more has its last one (`dir_last_path`). A path
+ * from the root of the mount table becomes the one the calling process has from
+ * its own root (`path_in_root`). A directory outside that root keeps its path
+ * from the root of the mount table, with `*outside` set, when `outside` is not
+ * NULL.
  * Returns 0, -ENOTDIR for a descriptor on anything but a directory, -EIO for
  * one whose path cannot be read, -ENOENT for one outside the process's root
- * without `outside` or one that was removed, or -ENAMETOOLONG.
+ * without `outside`, -ENOMEM or -ENAMETOOLONG.
  */
 static int fd_dir_path(fd_entry_t *entry, char *out, uint32_t cap, int *outside)
 {
@@ -2435,7 +2479,9 @@ static int fd_dir_path(fd_entry_t *entry, char *out, uint32_t cap, int *outside)
     }
     if (vm->type->ops->path) {
         r = dir_node_path(vm, entry->ofd->vnode, out, cap);
-        return r != 0 ? r : path_in_root_at(out, outside);
+        return r == -ENOENT ? dir_last_path(entry->ofd, out, cap)
+               : r != 0     ? r
+                            : path_in_root_at(out, outside);
     }
     return fd_opened_path(entry->ofd, out, cap) == 0 ? 0 : -ENAMETOOLONG;
 }
@@ -2936,7 +2982,7 @@ static int path_join_unlocked(int dirfd, char *buf, uint32_t len, struct unlocke
  * `copy_path_at`'s; or CALL_LOCKED with nothing taken, for what the second try
  * walks, a relative path that begins with "..", which a removed directory
  * answers, but for one below a directory of those three, one that names a
- * descriptor's directory itself, whose removal the second try finds, a
+ * descriptor's directory itself, whose path the second try makes, a
  * descriptor `unlocked_dir` leaves, or a working directory outside the
  * process's root or on a type a cached walk does not stand on.
  */
@@ -11870,8 +11916,8 @@ static int32_t fchdir_again(fd_entry_t *entry)
  *
  * The working directory's path is the one the descriptor's `*at` calls
  * resolve against (`fd_dir_path`), so it follows a directory a type can name
- * after a rename; a descriptor on anything but a directory is -ENOTDIR, and
- * one on a directory removed since is -ENOENT. A synthetic
+ * after a rename, and one removed since is entered too, as on Linux; a
+ * descriptor on anything but a directory is -ENOTDIR. A synthetic
  * directory is named by its kind, as `do_chdir` names it, in whatever root
  * the caller has, since a root chroot gave it has /dev, /proc or /sys by a
  * bind, which the path from the root of the mount table does not pass

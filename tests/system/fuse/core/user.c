@@ -211,7 +211,9 @@ static void do_lookup(int fd, const struct fuse_in *in, size_t bytes)
     entry(fd, in, rel);
 }
 
-/** GETATTR of a node from its backing file. */
+/** GETATTR of a node from its backing file. A directory named "kept" is
+ * answered for once it is removed too, with no links, as by a daemon that has
+ * it open. */
 static void do_getattr(int fd, const struct fuse_in *in, size_t bytes)
 {
     struct fuse_attr_out out;
@@ -220,6 +222,11 @@ static void do_getattr(int fd, const struct fuse_in *in, size_t bytes)
     (void)bytes;
     memset(&out, 0, sizeof(out));
     rc = attrs(node_path(in), &out.attr);
+    if (rc == -ENOENT && strcmp(node_path(in), "kept") == 0) {
+        out.attr.ino = in->nodeid;
+        out.attr.mode = S_IFDIR | 0755;
+        rc = 0;
+    }
     answer(fd, in, rc, &out, sizeof(out));
 }
 
@@ -778,6 +785,23 @@ static void client_names(void)
             "remove the names");
 }
 
+/** Remove a directory that is open, which the daemon still answers for, and
+ * reach it by "." relative to its descriptor and as the working directory. */
+static void removed_dot(void)
+{
+    struct stat st;
+    int d, again;
+
+    require(mkdir(POINT "/kept", 0755) == 0, "make the directory to remove");
+    d = open(POINT "/kept", O_RDONLY | O_DIRECTORY);
+    require(d >= 0 && rmdir(POINT "/kept") == 0, "remove an open directory");
+    again = openat(d, ".", O_RDONLY | O_DIRECTORY);
+    require(again >= 0 && fstat(again, &st) == 0 && st.st_nlink == 0 && close(again) == 0,
+            "open the removed directory by its descriptor");
+    require(fchdir(d) == 0 && stat(".", &st) == 0 && chdir("/") == 0, "enter it");
+    require(close(d) == 0, "close it");
+}
+
 /** Make a file named `name` with one byte in it. */
 static void make_file(const char *name)
 {
@@ -865,6 +889,7 @@ static void client_checks(int policy)
     int fd;
 
     client_names();
+    removed_dot();
     client_watches();
     require(statfs(POINT, &fs) == 0 && fs.f_type == FUSE_SUPER_MAGIC, "statfs");
     make_file(POINT "/open");

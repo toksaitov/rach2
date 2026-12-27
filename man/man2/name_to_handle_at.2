@@ -126,10 +126,6 @@ A
 .Pa ..
 from a directory that its mount does not show is
 .Er ENOENT .
-.Xr fchdir 2
-to such a directory, and a new file in it, are
-.Er ENOENT
-too, where Linux allows them.
 On ext2, ext3 and ext4 a removed file that something still holds open is
 found as well; on tmpfs it is
 .Er ESTALE ,
