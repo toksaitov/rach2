@@ -132,6 +132,12 @@ enum fuse_wait {
 int fuse_conn_wait(struct fuse_conn *fc, struct wait_queue *wq, int (*cond)(void *argument),
                    void *argument, enum fuse_wait how, const char *name);
 
+/** A blank request with room for `len` bytes of input, for an `args->ahead` of
+ * a later moment that may not want for memory, or NULL; and its end when it
+ * was never sent, NULL among them. */
+struct fuse_request *fuse_request_ahead(uint32_t len);
+void fuse_request_drop(struct fuse_request *r);
+
 struct fuse_args {
     const void *in;
     uint32_t len;
@@ -145,6 +151,12 @@ struct fuse_args {
     void *out;
     uint32_t min, max; /* success reply body size */
     int out_user;      /* copy out in the client's address space */
+    /* The request itself, had before (`fuse_request_ahead`) with room for
+     * `len` and `data_len`, so that sending it asks for no memory; NULL for
+     * one from the heap. For a request with no reply body, whose wait no signal
+     * but SIGKILL ends. It is the connection's once it is queued; when the
+     * sender returns an error it is still the caller's. */
+    struct fuse_request *ahead;
     enum fuse_wait wait;
 };
 
@@ -178,9 +190,9 @@ int fuse_send(struct fuse_conn *fc, uint32_t op, uint64_t node, const void *in, 
  * `done` is not NULL, and frees it. Neither INIT nor room under the
  * connection's limit is waited for, since the caller may be the daemon
  * itself, dropping the last reference to a client's file, and a RELEASE or
- * RELEASEDIR is queued however many requests are, and waits for its memory,
- * four seconds at most. 0; or -ENOTCONN or the connection's error before INIT's
- * answer and after the end, or -ENOMEM, with `done` not called.
+ * RELEASEDIR is queued however many requests are. 0; or -ENOTCONN or the
+ * connection's error before INIT's answer and after the end, or -ENOMEM
+ * without `args->ahead`, with `done` not called.
  */
 int fuse_send_background(struct fuse_conn *fc, uint32_t op, uint64_t node,
                          const struct fuse_args *args, void (*done)(void *argument),
@@ -192,12 +204,23 @@ int fuse_send_background(struct fuse_conn *fc, uint32_t op, uint64_t node,
 int fuse_send_as(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fuse_args *args,
                  uint64_t unique);
 
-/** Return a daemon's lookup holds, batching with queued forgets at 7.16,
- * however many requests are queued: 0, the connection's error, or -ENOMEM once
- * it has waited for memory in vain. */
-int fuse_forget(struct fuse_conn *fc, uint64_t node, uint64_t count);
+/* What one FORGET needs of memory, had before the daemon is asked for the entry
+ * whose lookups it gives back, as Linux has it with the inode: from the heap,
+ * and a node's (`fuse_node.forget`) until it is sent. */
+struct fuse_forget {
+    struct fuse_forget *next; /* the connection's list of those yet to be taken */
+    uint64_t node, count;
+    uint64_t unique; /* its turn among the requests, and its message's identity */
+};
 
-/** The count of requests the transport has yet to finish. */
+/** Give the daemon back `count` lookups of `node`, in a message with other
+ * forgets from protocol 7.16 on, however many requests are queued. It asks for
+ * no memory: `f` is the connection's from here, and is freed at once when the
+ * connection has ended or `count` is 0. */
+void fuse_forget(struct fuse_conn *fc, struct fuse_forget *f, uint64_t node, uint64_t count);
+
+/** The count of requests the transport has yet to finish, forgets not among
+ * them, as in Linux. */
 uint32_t fuse_conn_waiting(const struct fuse_conn *fc);
 
 /** Read or set the per-connection limit or congestion threshold. */

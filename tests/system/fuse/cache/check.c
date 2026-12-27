@@ -986,6 +986,7 @@ static void check_reused(void)
     require(close(fd) == -1 && errno == EIO, "the close of the second file");
     inval_entry(FUSE_ROOT, 0, "reused");
     settle();
+    settle(); /* the FORGET that the answer to the last RELEASE queued */
     require(sh->lookups[NODE_R] == sh->forgets[NODE_R], "FORGET gives back each file's references");
     dprintf(1, "fuse cache: a node number given again passed\n");
 }

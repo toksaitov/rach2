@@ -74,6 +74,18 @@ struct fuse_request {
 #define FUSE_SPARE_IN    128u
 #define FUSE_SPARE_REPLY 128u
 
+/* The most forgets one message carries, from protocol 7.16 on. */
+#define FUSE_FORGET_BATCH 16u
+
+/* The body of a BATCH_FORGET. That of a FORGET, whose header names the node,
+ * is the count of lookups alone. */
+struct fuse_forget_body {
+    uint32_t count, padding;
+    struct {
+        uint64_t node, count;
+    } items[FUSE_FORGET_BATCH];
+};
+
 struct fuse_conn {
     struct rcu_head rcu; /* first, for the free after a grace period */
     /* What is below but `refs` and `devices`, and everything the file system
@@ -102,10 +114,20 @@ struct fuse_conn {
      * at INIT's reply when the daemon does not take FUSE_WRITEBACK_CACHE. */
     struct fuse_request *spare;
     int spare_busy;
+    /* The forgets the transport has yet to take, in the order they came, and
+     * the one message they are put into as it takes them, so that none needs
+     * memory (`take_forgets`). The message has a reference while the transport
+     * is at it, and the forgets wait for it then. `forgets_due` is what they
+     * add to `readable`: 1 when there are some and the message is free. */
+    struct fuse_forget *forgets;
+    struct fuse_forget **forgets_tail;
+    struct fuse_request *forgetting;
+    uint32_t forgets_due;
     int init_retried;
     uint32_t count;
-    /* The queued requests that a read of the device would get, for a poll
-     * and a reader's wait, which take no lock (`request_set`). */
+    /* The queued requests that a read of the device would get, and one for
+     * the forgets it would, for a poll and a reader's wait, which take no
+     * lock (`request_set`, `forgets_set`). */
     volatile uint32_t readable;
     uint32_t limit, congestion;
     uint64_t unique;
@@ -258,21 +280,26 @@ static int ring_send(struct fuse_conn *fc, struct fuse_request *r)
     return qid != 0;
 }
 
-/** Offer the queued request `r` to the daemon, new or with more in it: by the
- * ring, when `ring` allows it and the connection's can carry it, or else on the
- * device, whose reader is woken, or whose worker is told. Until then neither
- * may take it, so that a poll of the device, which takes no lock, never finds
- * a request that goes to the ring. */
+/** Wake the device's reader, or tell the transport's worker, of new work. */
+static void device_wake(struct fuse_conn *fc)
+{
+    wq_wake(&fc->device, WQ_DATA);
+    if (fc->kick) {
+        fc->kick(fc->argument);
+    }
+}
+
+/** Offer the queued request `r` to the daemon: by the ring, when `ring` allows
+ * it and the connection's can carry it, or else on the device (`device_wake`).
+ * Until then neither may take it, so that a poll of the device, which takes no
+ * lock, never finds a request that goes to the ring. */
 static void offer(struct fuse_conn *fc, struct fuse_request *r, int ring)
 {
     if (ring && (fc->flags2 & FUSE_OVER_IO_URING) && ring_send(fc, r)) {
         return;
     }
     request_set(fc, r, FUSE_QUEUED, 0);
-    wq_wake(&fc->device, WQ_DATA);
-    if (fc->kick) {
-        fc->kick(fc->argument);
-    }
+    device_wake(fc);
 }
 
 /** Put the request `r`, zeroed but for its reply's room, with its wire body
@@ -313,43 +340,28 @@ static void queue_request(struct fuse_conn *fc, struct fuse_request *r, uint32_t
 }
 
 /** Whether the request `op` is queued whatever the queue's length: one that
- * gives the daemon back a handle or a lookup, of which there are no more
- * than the kernel held, and which nobody would send again. */
+ * gives the daemon back a handle, of which there are no more than the kernel
+ * held, and which nobody would send again. */
 static int gives_back(uint32_t op)
 {
-    return op == FUSE_FORGET || op == FUSE_BATCH_FORGET || op == FUSE_RELEASE ||
-           op == FUSE_RELEASEDIR;
+    return op == FUSE_RELEASE || op == FUSE_RELEASEDIR;
 }
 
-/** `size` zeroed bytes for the request `op`, or NULL. One whose loss nobody
- * makes good, those that give back and the DESTROY that has a volume written
- * back before its unmount returns, waits for reclaim here when it is refused
- * them (`refusal_wait_work`), in a program that is ending too, with the
- * connection's lock, as Linux has the memory of these at the open or the lookup
- * or forces it (`args->force`). The marks of the call stay as they were, for it
- * goes on. */
-static struct fuse_request *request_new(uint32_t op, size_t size)
+struct fuse_request *fuse_request_ahead(uint32_t len)
 {
-    struct fuse_request *r;
-    struct call_marks was;
-    uint64_t since = 0;
+    return kzalloc(sizeof(struct fuse_request) + len);
+}
 
-    call_marks_keep(&was);
-    r = kzalloc(size);
-    if (r || !(gives_back(op) || op == FUSE_DESTROY)) {
-        return r;
-    }
-    while (!r && refusal_wait_work(&since)) {
-        r = kzalloc(size);
-    }
-    call_marks_put(&was);
-    return r;
+void fuse_request_drop(struct fuse_request *r)
+{
+    kfree(r);
 }
 
 /** Allocate a request, with the room for its INTERRUPT when a signal is to
- * have one sent (`signals`), and queue it (`queue_request`): the request, or
- * NULL for one too long, a full queue or no memory, with `args->fill` not
- * called. */
+ * have one sent (`signals`), or take the one its caller had before
+ * (`args->ahead`), which is sent none, and queue it (`queue_request`): the
+ * request, or NULL for one too long, a full queue or no memory, with
+ * `args->fill` not called. */
 static struct fuse_request *enqueue(struct fuse_conn *fc, uint32_t op, uint64_t node,
                                     const struct fuse_args *args, int signals)
 {
@@ -361,8 +373,12 @@ static struct fuse_request *enqueue(struct fuse_conn *fc, uint32_t op, uint64_t 
         args->data_len > FUSE_MESSAGE_MAX - sizeof(r->in) - args->len) {
         return NULL;
     }
+    if (args->ahead) {
+        queue_request(fc, args->ahead, op, node, args);
+        return args->ahead;
+    }
     size = (sizeof(*r) + args->len + args->data_len + 7u) & ~(size_t)7u;
-    r = request_new(op, size + (signals ? FUSE_INTERRUPT_BYTES : 0));
+    r = kzalloc(size + (signals ? FUSE_INTERRUPT_BYTES : 0));
     if (!r) {
         return NULL;
     }
@@ -380,14 +396,18 @@ static struct fuse_request *enqueue(struct fuse_conn *fc, uint32_t op, uint64_t 
     return r;
 }
 
-/** Give the connection its spare request: 1, or 0 with no memory for it. */
+/** Give the connection its spare request and its message of forgets: 1, or 0
+ * with no memory for them. */
 static int spare_make(struct fuse_conn *fc)
 {
     if (!fc->spare) {
         fc->spare =
             kmalloc(sizeof(*fc->spare) + FUSE_SPARE_IN + FUSE_SPARE_DATA + FUSE_SPARE_REPLY);
     }
-    return fc->spare != NULL;
+    if (!fc->forgetting) {
+        fc->forgetting = kzalloc(sizeof(*fc->forgetting) + sizeof(struct fuse_forget_body));
+    }
+    return fc->spare != NULL && fc->forgetting != NULL;
 }
 
 /** Whether the spare request is free or the connection has ended. */
@@ -448,6 +468,28 @@ static void complete(struct fuse_conn *fc, struct fuse_request *r, int result)
     wq_wake_all(&fc->clients);
 }
 
+/** Keep the count of what a device read may take (`readable`) after a change of
+ * the forgets or of the message that carries them. */
+static void forgets_set(struct fuse_conn *fc)
+{
+    uint32_t due = fc->forgets && !fc->forgetting->refs;
+
+    fc->readable += due - fc->forgets_due;
+    fc->forgets_due = due;
+}
+
+/** Take the first forget off the list, which has one. */
+static struct fuse_forget *forget_first(struct fuse_conn *fc)
+{
+    struct fuse_forget *f = fc->forgets;
+
+    fc->forgets = f->next;
+    if (!fc->forgets) {
+        fc->forgets_tail = &fc->forgets;
+    }
+    return f;
+}
+
 /** End negotiation and all outstanding requests, waking every waiter. A
  * request under way ends with ECONNABORTED and a later one with `error`, as
  * Linux's `fuse_abort_conn` ends its lists and `fuse_get_req` refuses a
@@ -464,6 +506,10 @@ static void abort_with(struct fuse_conn *fc, int error)
     while (fc->first) {
         complete(fc, fc->first, -ECONNABORTED);
     }
+    while (fc->forgets) {
+        kfree(forget_first(fc));
+    }
+    forgets_set(fc);
     if (fc->flags2 & FUSE_OVER_IO_URING) {
         fuse_uring_abort(fc);
     }
@@ -486,6 +532,7 @@ struct fuse_conn *fuse_conn_new(void (*kick)(void *), void *argument)
         fc->congestion = 3 * FUSE_REQUEST_LIMIT / 4;
         fc->userns = &init_userns;
         fc->tail = &fc->first;
+        fc->forgets_tail = &fc->forgets;
         fc->kick = kick;
         fc->argument = argument;
         if (current_proc) {
@@ -528,6 +575,7 @@ void fuse_conn_put(struct fuse_conn *fc)
     if (ref_put(&fc->refs)) {
         fuse_backing_table_free(fc->backing);
         kfree(fc->spare);
+        kfree(fc->forgetting);
         wq_wake_free(&fc->device);
         if (fc->userns) {
             ns_put(&fc->userns->c);
@@ -604,6 +652,61 @@ int fuse_conn_readable(struct fuse_conn *fc)
     return fc->readable != 0;
 }
 
+/** Whether the next message is one of forgets: they are due, and the first came
+ * before every request a device read may take. A reply to a RETRIEVE has the
+ * daemon's own number in place of its turn (`fuse_send_as`), and may go on
+ * either side of them. */
+static int forgets_next(const struct fuse_conn *fc)
+{
+    const struct fuse_request *r = first_queued(fc);
+
+    return fc->forgets_due && (!r || fc->forgets->unique < r->in.unique);
+}
+
+/** Put the first forgets, as many as one message of at most `room` bytes
+ * carries, into the connection's message for them, a BATCH_FORGET, or before
+ * protocol 7.16 a FORGET of one, as Linux's `fuse_read_forget` does: its
+ * length, or -EMSGSIZE, with the first forget dropped, when `room` has none. */
+static int take_forgets(struct fuse_conn *fc, uint32_t room, const struct fuse_in **message,
+                        struct fuse_request **request)
+{
+    struct fuse_request *r = fc->forgetting;
+    struct fuse_forget_body *body = (void *)(&r->in + 1);
+    uint32_t item = fc->minor < 16 ? 0 : (uint32_t)sizeof(body->items[0]);
+    uint32_t most = item ? FUSE_FORGET_BATCH : 1u;
+    struct fuse_forget *f;
+
+    k_memset(r, 0, sizeof(*r) + sizeof(*body));
+    r->in.len = sizeof(r->in) + 8u;
+    if (room < r->in.len + item) {
+        kfree(forget_first(fc));
+        forgets_set(fc);
+        return -EMSGSIZE;
+    }
+    r->in.opcode = item ? FUSE_BATCH_FORGET : FUSE_FORGET;
+    r->in.unique = fc->forgets->unique;
+    while (fc->forgets && most-- && room - r->in.len >= item) {
+        f = forget_first(fc);
+        if (item) {
+            body->items[body->count].node = f->node;
+            body->items[body->count].count = f->count;
+            body->count++;
+        } else {
+            r->in.nodeid = f->node;
+            k_memcpy(body, &f->count, sizeof(f->count));
+        }
+        r->in.len += item;
+        kfree(f);
+    }
+    r->state = FUSE_DELIVERING;
+    r->noreply = 1;
+    r->refs = 1;
+    forgets_set(fc);
+    *message = &r->in;
+    *request = r;
+    return (int)r->in.len;
+}
+
 /** `fuse_dequeue` with the connection's lock held. */
 static int dequeue(struct fuse_conn *fc, uint32_t room, const struct fuse_in **message,
                    struct fuse_request **request)
@@ -613,6 +716,9 @@ static int dequeue(struct fuse_conn *fc, uint32_t room, const struct fuse_in **m
 
     if (rc <= 0) {
         return rc < 0 ? rc : -EAGAIN;
+    }
+    if (forgets_next(fc)) {
+        return take_forgets(fc, room, message, request);
     }
     r = first_queued(fc);
     if (room < r->in.len) {
@@ -677,6 +783,15 @@ static void has_request(struct fuse_conn *fc, struct fuse_request *r)
 void fuse_delivered(struct fuse_conn *fc, struct fuse_request *r, int error)
 {
     fuse_conn_enter(fc);
+    if (r == fc->forgetting) {
+        r->refs = 0;
+        forgets_set(fc);
+        if (fc->forgets_due) {
+            device_wake(fc);
+        }
+        fuse_conn_leave(fc);
+        return;
+    }
     if (r->state == FUSE_DELIVERING) {
         if (error && r->in.opcode == FUSE_INIT) {
             abort_with(fc, -EPROTO);
@@ -1394,71 +1509,23 @@ int fuse_send(struct fuse_conn *fc, uint32_t op, uint64_t node, const void *in, 
     return fuse_send_as(fc, op, node, &args, 0);
 }
 
-#define FUSE_FORGET_BATCH 16u
-
-struct fuse_forget_body {
-    uint32_t count, padding;
-    struct {
-        uint64_t node, count;
-    } items[FUSE_FORGET_BATCH];
-};
-
-/** Find the latest queued batch that can take one more forget. */
-static struct fuse_request *queued_forget(const struct fuse_conn *fc)
+void fuse_forget(struct fuse_conn *fc, struct fuse_forget *f, uint64_t node, uint64_t count)
 {
-    struct fuse_request *r, *batch = NULL;
-
-    for (r = fc->first; r; r = r->next) {
-        if (r->state == FUSE_QUEUED && r->in.opcode == FUSE_BATCH_FORGET &&
-            r->in.len < sizeof(r->in) + sizeof(struct fuse_forget_body)) {
-            batch = r;
-        }
-    }
-    return batch;
-}
-
-/** `fuse_forget` with the connection's lock held. */
-static int forget(struct fuse_conn *fc, uint64_t node, uint64_t count)
-{
-    struct fuse_forget_body *body;
-    struct fuse_args args = {0};
-    struct fuse_request *r;
-    uint32_t i;
-
-    if (fc->state != FUSE_READY || fc->minor < 16) {
-        return fuse_send(fc, FUSE_FORGET, node, &count, sizeof(count));
-    }
-    r = queued_forget(fc);
-    if (!r) {
-        struct fuse_forget_body space;
-
-        k_memset(&space, 0, sizeof(space));
-        args.in = &space;
-        args.len = sizeof(space);
-        r = enqueue(fc, FUSE_BATCH_FORGET, 0, &args, 0);
-        if (!r) {
-            return -ENOMEM;
-        }
-        r->noreply = 1;
-        r->in.len = sizeof(r->in) + 8u;
-    }
-    body = (void *)(&r->in + 1);
-    i = body->count++;
-    body->items[i].node = node;
-    body->items[i].count = count;
-    r->in.len += sizeof(body->items[0]);
-    offer(fc, r, 0);
-    return 0;
-}
-
-int fuse_forget(struct fuse_conn *fc, uint64_t node, uint64_t count)
-{
-    int rc;
-
     fuse_conn_enter(fc);
-    rc = forget(fc, node, count);
+    if (fc->state != FUSE_READY || !count) {
+        fuse_conn_leave(fc);
+        kfree(f);
+        return;
+    }
+    f->next = NULL;
+    f->node = node;
+    f->count = count;
+    f->unique = ++fc->unique;
+    *fc->forgets_tail = f;
+    fc->forgets_tail = &f->next;
+    forgets_set(fc);
+    device_wake(fc);
     fuse_conn_leave(fc);
-    return rc;
 }
 
 uint32_t fuse_conn_waiting(const struct fuse_conn *fc)

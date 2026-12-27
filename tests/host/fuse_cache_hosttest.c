@@ -396,15 +396,22 @@ int fuse_call(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fus
     }
 }
 
-/** Queue a READ, whose answer is the file as it is now. */
+/** Queue a READ, whose answer is the file as it is now, or the DESTROY of an
+ * unmount. */
 int fuse_submit(struct fuse_conn *fc, uint32_t op, uint64_t node, const struct fuse_args *args,
                 struct fuse_request **request)
 {
     const struct fuse_io_in *in = args->in;
     struct fuse_request *r = kzalloc(sizeof(*r));
-    uint64_t at = in->offset - served_from;
+    uint64_t at = in ? in->offset - served_from : 0;
 
     (void)fc;
+    if (op == FUSE_DESTROY) {
+        CHECK(args->ahead != NULL, "a DESTROY whose memory came with the mount");
+        kfree(r);
+        *request = args->ahead;
+        return 0;
+    }
     CHECK(op == FUSE_READ && node == FILE_ID, "a request other than a READ of the file");
     if (!r) {
         return -ENOMEM;
@@ -432,12 +439,27 @@ int fuse_finish(struct fuse_conn *fc, struct fuse_request *request, const struct
     return len;
 }
 
-/** The daemon counts what comes back of its file. */
-int fuse_forget(struct fuse_conn *fc, uint64_t node, uint64_t count)
+/** The daemon counts what comes back of its file, by a record that every node
+ * has had since it began. */
+void fuse_forget(struct fuse_conn *fc, struct fuse_forget *f, uint64_t node, uint64_t count)
 {
     (void)fc;
+    CHECK(f != NULL, "a FORGET whose memory came with the node");
+    kfree(f);
     forgotten += node == FILE_ID ? count : 0;
-    return 0;
+}
+
+/** A request had before it is sent. */
+struct fuse_request *fuse_request_ahead(uint32_t len)
+{
+    (void)len;
+    return kzalloc(sizeof(struct fuse_request));
+}
+
+/** One that was not sent. */
+void fuse_request_drop(struct fuse_request *r)
+{
+    kfree(r);
 }
 
 /** No row asks for the daemon's own pages. */
@@ -556,12 +578,24 @@ void fuse_made_drop(struct fuse_node *n)
 }
 
 /** No handle is released so. */
-void fuse_release_unheld(struct fuse_fs *of, uint64_t id, uint64_t fh, uint32_t flags)
+void fuse_release_unheld(struct fuse_fs *of, uint64_t id, struct fuse_file *f)
 {
     (void)of;
     (void)id;
-    (void)fh;
-    (void)flags;
+    kfree(f);
+}
+
+/** A handle, whose release no row sends. */
+struct fuse_file *fuse_file_new(int release)
+{
+    (void)release;
+    return kzalloc(sizeof(struct fuse_file));
+}
+
+/** Its end. */
+void fuse_file_free(struct fuse_file *f)
+{
+    kfree(f);
 }
 
 /** A write past the pages, which a row reaches only without memory. */

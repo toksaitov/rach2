@@ -13,7 +13,8 @@ It has a numbered directory for each mounted FUSE connection.
 The directory and its files belong to the mount owner.
 .Bl -tag -width congestion_threshold
 .It Pa waiting
-The number of requests queued or held by the transport.
+The number of requests queued or held by the transport,
+not counting those that give lookups back.
 .It Pa abort
 Any nonempty write ends the connection and wakes its waiters.
 .It Pa max_background

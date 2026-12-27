@@ -29,7 +29,12 @@ struct fuse_dir {
     uint32_t next;        /* where the next record to give begins */
     uint64_t next_offset; /* the daemon's offset of that record */
     int bad;              /* a malformed record follows the `len` bytes */
-    int plus;             /* the records are READDIRPLUS's */
+    /* What gives back the lookups of READDIRPLUS's entries that get no node,
+     * one for each entry a read may bring (`forgets_make`). The lock of the
+     * open description keeps a second read out meanwhile. */
+    struct fuse_forget *forgets;
+    uint32_t forget_count;
+    int plus; /* the records are READDIRPLUS's */
 };
 
 uint32_t fuse_handle_flags(int flags)
@@ -37,6 +42,25 @@ uint32_t fuse_handle_flags(int flags)
     uint32_t bits = (uint32_t)flags & ~(FUSE_OPEN_PATH_FLAGS | FUSE_O_TRUNC);
 
     return (bits & FUSE_O_TMPFILE) == FUSE_O_TMPFILE ? bits & ~FUSE_O_TMPFILE : bits;
+}
+
+struct fuse_file *fuse_file_new(int release)
+{
+    struct fuse_file *f = kzalloc(sizeof(*f));
+
+    if (f && release && !(f->release = fuse_request_ahead(sizeof(struct fuse_release_in)))) {
+        kfree(f);
+        return NULL;
+    }
+    return f;
+}
+
+void fuse_file_free(struct fuse_file *f)
+{
+    if (f) {
+        fuse_request_drop(f->release);
+        kfree(f);
+    }
 }
 
 /** The handle CREATE opened on `n` for this open with `flags`, which is the
@@ -107,6 +131,8 @@ static int open_send(struct fuse_file *f, struct fuse_node *n, int flags)
     if (rc == -ENOSYS) {
         *none = 1;
         f->no_release = 1;
+        fuse_request_drop(f->release);
+        f->release = NULL;
         rc = 0;
     }
     f->node = n;
@@ -132,7 +158,8 @@ static int open_send(struct fuse_file *f, struct fuse_node *n, int flags)
  *
  * A regular file takes its I/O mode (`fuse_file_io_open`), as Linux's
  * `fuse_finish_open` does; an open that the mode refuses is -EIO, and its
- * handle is released without a wait. With the writeback cache, the handle
+ * handle is released without a wait. The memory of the handle's RELEASE comes
+ * before the OPEN (`fuse_file_new`). With the writeback cache, the handle
  * starts at the errors an fsync has told, and one that may write joins the
  * node's writers (`fuse_wb_open`). Such a node has its attributes before that,
  * since the size is the kernel's from the first write on.
@@ -153,19 +180,18 @@ int fuse_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
     f = dir ? NULL : made_take(n, flags);
     made = f != NULL;
     if (!made) {
-        f = kzalloc(sizeof(*f));
+        f = fuse_file_new(dir ? !n->fs->no_opendir : !n->fs->no_open);
         if (!f) {
             return -ENOMEM;
         }
         rc = open_send(f, n, flags);
         if (rc != 0) {
-            kfree(f);
+            fuse_file_free(f);
             return rc;
         }
     }
     if (!dir && fuse_file_io_open(f) != 0) {
-        fuse_release_unheld(n->fs, n->id, f->fh, f->flags);
-        kfree(f);
+        fuse_release_unheld(n->fs, n->id, f);
         return -EIO;
     }
     if (!dir) {
@@ -187,6 +213,35 @@ static void release_done(void *node)
     fuse_put(NULL, node);
 }
 
+/** Send the RELEASE or RELEASEDIR `op` of `f`, a handle of the node `id`, in
+ * the request it has for that: 0, or a negative errno with none sent, for a
+ * handle that needs none and after the connection's end. The end of the request
+ * calls `done` with `argument`; for `done` NULL the daemon's answer is
+ * refused. */
+static int release_send(struct fuse_conn *fc, struct fuse_file *f, uint32_t op, uint64_t id,
+                        void (*done)(void *argument), void *argument)
+{
+    struct fuse_args args = {0};
+    struct fuse_release_in in;
+    int rc;
+
+    if (!f->release) {
+        return -ENOENT;
+    }
+    k_memset(&in, 0, sizeof(in));
+    in.fh = f->fh;
+    in.flags = f->flags;
+    args.in = &in;
+    args.len = sizeof(in);
+    args.ahead = f->release;
+    rc = done ? fuse_send_background(fc, op, id, &args, done, argument)
+              : fuse_send_as(fc, op, id, &args, 0);
+    if (rc == 0) {
+        f->release = NULL;
+    }
+    return rc;
+}
+
 /**
  * Release the handle `handle` with RELEASE, or RELEASEDIR for a directory,
  * sent in the background (`fuse_send_background`), as Linux's
@@ -203,23 +258,15 @@ void fuse_release(struct vfs_mount *mnt, void *handle)
 {
     struct fuse_file *f = handle;
     struct fuse_node *n = f->node;
-    struct fuse_args args = {0};
-    struct fuse_release_in in;
     uint32_t op = n->type == FUSE_MODE_DIR ? FUSE_RELEASEDIR : FUSE_RELEASE;
 
     fuse_wb_release(f);
     fuse_file_io_release(f);
-    k_memset(&in, 0, sizeof(in));
-    in.fh = f->fh;
-    in.flags = f->flags;
-    args.in = &in;
-    args.len = sizeof(in);
-    if (f->no_release ||
-        fuse_send_background(n->fs->conn, op, n->id, &args, release_done, n) != 0) {
+    if (release_send(n->fs->conn, f, op, n->id, release_done, n) != 0) {
         fuse_put(mnt, n);
     }
     fuse_dir_free(f);
-    kfree(f);
+    fuse_file_free(f);
 }
 
 void fuse_made_keep(struct fuse_node *n, struct fuse_file *f, int flags,
@@ -238,20 +285,15 @@ void fuse_made_keep(struct fuse_node *n, struct fuse_file *f, int flags,
 void fuse_made_drop(struct fuse_node *n)
 {
     if (n->made) {
-        fuse_release_unheld(n->fs, n->id, n->made->fh, n->made->flags);
-        kfree(n->made);
+        fuse_release_unheld(n->fs, n->id, n->made);
         n->made = NULL;
     }
 }
 
-void fuse_release_unheld(struct fuse_fs *fs, uint64_t id, uint64_t fh, uint32_t flags)
+void fuse_release_unheld(struct fuse_fs *fs, uint64_t id, struct fuse_file *f)
 {
-    struct fuse_release_in in;
-
-    k_memset(&in, 0, sizeof(in));
-    in.fh = fh;
-    in.flags = flags;
-    fuse_send(fs->conn, FUSE_RELEASE, id, &in, sizeof(in));
+    (void)release_send(fs->conn, f, FUSE_RELEASE, id, NULL, NULL);
+    fuse_file_free(f);
 }
 
 /** Fill the part of a read or write request that names its open handle. */
@@ -689,7 +731,13 @@ int fuse_fallocate(struct vfs_mount *mnt, void *handle, uint32_t mode, uint64_t 
 
 void fuse_dir_free(struct fuse_file *f)
 {
+    struct fuse_forget *forget;
+
     if (f->dir) {
+        while ((forget = f->dir->forgets) != NULL) {
+            f->dir->forgets = forget->next;
+            kfree(forget);
+        }
         kfree(f->dir->offsets);
         kfree(f->dir->buf);
         kfree(f->dir);
@@ -785,16 +833,59 @@ static int dot_record(const char *name, uint32_t len)
     return name[0] == '.' && (len == 1 || (len == 2 && name[1] == '.'));
 }
 
+/* The most entries one READDIRPLUS brings: each is an entry, a dirent and a
+ * name of one byte at least, and ends on eight bytes. */
+#define FUSE_DIR_ENTRIES \
+    (FUSE_DIR_BUFFER /   \
+     ((sizeof(struct fuse_entry_out) + sizeof(struct fuse_dirent) + 1u + 7u) & ~(size_t)7u))
+
+/** Have a FORGET ready for each entry the next READDIRPLUS may bring, so that
+ * one which gets no node for want of memory gives its lookup back, as Linux
+ * forces that request's memory (`fuse_force_forget`): 0 or -ENOMEM. */
+static int forgets_make(struct fuse_dir *dir)
+{
+    struct fuse_forget *f;
+
+    while (dir->forget_count < FUSE_DIR_ENTRIES) {
+        f = kzalloc(sizeof(*f));
+        if (!f) {
+            return -ENOMEM;
+        }
+        f->next = dir->forgets;
+        dir->forgets = f;
+        dir->forget_count++;
+    }
+    return 0;
+}
+
+/** `fuse_take_entry` of an entry of READDIRPLUS in the directory open as `f`,
+ * with what `room` lacks from the heap, and its FORGET, when the heap has none,
+ * from those kept for that (`forgets_make`). */
+static int plus_take(struct fuse_file *f, const char *name, const struct fuse_entry_out *entry,
+                     uint64_t version, struct fuse_room *room, void **child)
+{
+    struct fuse_dir *dir = f->dir;
+
+    if (fuse_room_make(room) != 0 && !room->forget) {
+        room->forget = dir->forgets;
+        dir->forgets = room->forget->next;
+        dir->forget_count--;
+    }
+    return fuse_take_entry(f->node, name, entry, version, room, child);
+}
+
 /**
  * Take each entry of READDIRPLUS's records into the node's cache of names,
  * with a lookup reference each, as Linux's `fuse_direntplus_link` does: a
- * node of 0, "." and ".." take none. A request sent at attribute count
- * `version` and name count `epoch` gave them.
+ * node of 0, "." and ".." take none. An entry with no memory for its node is
+ * left out of the cache, and its lookup goes back. A request sent at attribute
+ * count `version` and name count `epoch` gave them.
  */
 static void plus_entries(struct vfs_mount *mnt, struct fuse_file *f, uint64_t version,
                          uint32_t epoch)
 {
     struct fuse_dir *dir = f->dir;
+    struct fuse_room room = {NULL, NULL};
     struct fuse_entry_out entry;
     struct fuse_dirent de;
     char name[VFS_NAME_MAX + 1];
@@ -812,7 +903,7 @@ static void plus_entries(struct vfs_mount *mnt, struct fuse_file *f, uint64_t ve
         k_memcpy(name, dir->buf + at + record_head(1) + sizeof(de), de.namelen);
         name[de.namelen] = '\0';
         if (entry.nodeid && !dot_record(name, de.namelen) &&
-            fuse_take_entry(f->node, name, &entry, version, NULL, &child) == 0) {
+            plus_take(f, name, &entry, version, &room, &child) == 0) {
             fuse_name_keep(f->node, name, child,
                            fuse_expiry(entry.entry_valid, entry.entry_valid_nsec), epoch);
             fuse_put(mnt, child);
@@ -820,6 +911,7 @@ static void plus_entries(struct vfs_mount *mnt, struct fuse_file *f, uint64_t ve
         offset = de.offset;
         at += (uint32_t)len;
     }
+    fuse_room_free(&room);
 }
 
 /**
@@ -844,6 +936,9 @@ static int dir_fill(struct vfs_mount *mnt, struct fuse_file *f, uint64_t offset)
     int rc, locked, len;
 
     if (!dir->buf && !(dir->buf = kmalloc(FUSE_DIR_BUFFER))) {
+        return -ENOMEM;
+    }
+    if (plus && forgets_make(dir) != 0) {
         return -ENOMEM;
     }
     if (plus) {

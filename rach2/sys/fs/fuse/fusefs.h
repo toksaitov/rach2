@@ -46,8 +46,9 @@ struct fuse_fs {
     uint32_t uid, gid; /* mount owner, in the first user namespace */
     int allow_other;
     int default_permissions;
-    int sync_fs; /* the transport asks for SYNCFS, as virtiofs does */
-    int destroy; /* DESTROY ends the mount, as Linux sends it for fuseblk */
+    int sync_fs;                     /* the transport asks for SYNCFS, as virtiofs does */
+    int destroy;                     /* DESTROY ends the mount, as Linux sends it for fuseblk */
+    struct fuse_request *destroying; /* that DESTROY, had at the mount, or NULL */
     /* Set once the daemon has answered ENOSYS to the request, which Linux
      * then never sends again: an open or a directory's open needs no
      * handle, and its release is not sent; a flush or a sync succeeds; a
@@ -118,7 +119,8 @@ struct fuse_node {
     struct fuse_node *next; /* the bucket of `fs->nodes` */
     struct fuse_node **link;
     uint64_t id, generation;
-    uint64_t lookups; /* reference count held at the daemon */
+    uint64_t lookups;           /* reference count held at the daemon */
+    struct fuse_forget *forget; /* what gives them back at the node's end */
     /* Holds in this kernel, which change without the lock, but for the last
      * one's end, under it, so that a node of the table is always held. */
     volatile unsigned int refs;
@@ -182,12 +184,22 @@ struct fuse_node {
     char name[VFS_NAME_MAX + 1];
 };
 
+/* The memory of a node the daemon may name, had before it is asked: the blank
+ * node, and its FORGET, which an entry that gets no node needs as well. */
+struct fuse_room {
+    struct fuse_node *node;
+    struct fuse_forget *forget;
+};
+
 struct fuse_file {
     struct fuse_node *node;
     uint64_t fh;
     uint32_t flags, daemon_flags;
     int no_release; /* opened without a request, so released without one */
     int cut;        /* OPEN cut the file, and the open has yet to take it */
+    /* The RELEASE or RELEASEDIR of the handle, had before OPEN is sent, so that
+     * a close never wants for memory; NULL without one to send. */
+    struct fuse_request *release;
     struct fuse_dir *dir;
     uint64_t next_read; /* where a sequential read goes on, for readahead */
     int32_t backing_id; /* OPEN's or CREATE's, with FUSE_OPEN_PASSTHROUGH */
@@ -265,21 +277,26 @@ void fuse_walk_attrs(void *node, struct vfs_stat *st);
  * first answer. */
 int fuse_known_ino(const void *node, uint64_t *ino);
 
+/** Fill what `room` lacks from the heap: 0, or -ENOMEM with what there was
+ * left in it. Then free what is left of it. */
+int fuse_room_make(struct fuse_room *room);
+void fuse_room_free(struct fuse_room *room);
+
 /**
  * Turn an entry the daemon gave, of LOOKUP, a creation or READDIRPLUS, for
  * `name` in `dir`, into one live node held in `*node`, with one lookup
  * reference more, and take its attributes, of a request sent at attribute
  * count `version`. A node of that identity with another type or generation is
  * another file's: it is `stale` from then on, and the entry has a new node, as
- * in Linux's `fuse_iget`. A creation gives in `*room` the blank node, from the
- * heap, that it took before its request; it is NULL afterwards when the entry
- * needed it, and otherwise the caller's to free. With `room` NULL the node is
- * asked for here. 0; -ENOENT for node 0; -EIO for attributes out of range or a
- * root that is no directory, and -ENOMEM, only with `room` NULL, either with
- * the reference returned by FORGET.
+ * in Linux's `fuse_iget`. `room` has the memory for the node and the FORGET,
+ * had before the request (`fuse_room_make`); what the entry took of it is NULL
+ * afterwards, and the rest is still the caller's. 0; -ENOENT for node 0; -EIO
+ * for attributes out of range or a root that is no directory, and -ENOMEM for a
+ * new node that `room` has none for, either with the reference returned by
+ * FORGET.
  */
 int fuse_take_entry(struct fuse_node *dir, const char *name, const struct fuse_entry_out *out,
-                    uint64_t version, struct fuse_node **room, void **node);
+                    uint64_t version, struct fuse_room *room, void **node);
 
 /** Look up a component, holding the returned node for the caller. */
 int fuse_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node);
@@ -403,11 +420,15 @@ void fuse_made_drop(struct fuse_node *n);
  * and the caller's next try with O_EXCL would find it. */
 int fuse_making(const struct fuse_node *n);
 
-/** Send RELEASE of the handle `fh` of the node `id`, opened with the open
- * flags `flags`, which no file holds, without waiting: a daemon's reply to
- * it is refused with ENOENT, which libfuse takes for an interrupted
- * request. */
-void fuse_release_unheld(struct fuse_fs *fs, uint64_t id, uint64_t fh, uint32_t flags);
+/** A blank record of an open handle, with the memory of its RELEASE when one
+ * will be sent (`release`), or NULL; and its end, for NULL nothing. */
+struct fuse_file *fuse_file_new(int release);
+void fuse_file_free(struct fuse_file *f);
+
+/** Send RELEASE of the handle `f` of the node `id`, which no file holds,
+ * without waiting, and free its record: a daemon's reply to it is refused with
+ * ENOENT, which libfuse takes for an interrupted request. */
+void fuse_release_unheld(struct fuse_fs *fs, uint64_t id, struct fuse_file *f);
 
 /** The node held by an open handle. */
 void *fuse_handle_node(void *handle);

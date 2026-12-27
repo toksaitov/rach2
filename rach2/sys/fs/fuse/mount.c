@@ -287,7 +287,9 @@ static int fuse_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags
     if (!rc) {
         rc = assign_owner(fs, &o);
     }
-    if (!rc && !(mnt->root = fuse_root(fs))) {
+    fs->destroy = dev != NULL;
+    if (!rc && (!(mnt->root = fuse_root(fs)) ||
+                (fs->destroy && !(fs->destroying = fuse_request_ahead(0))))) {
         rc = -ENOMEM;
     }
     if (!rc) {
@@ -300,6 +302,7 @@ static int fuse_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags
         fuse_control_remove(fs->ctl);
         fuse_put(mnt, mnt->root);
         mnt->root = NULL;
+        fuse_request_drop(fs->destroying);
         fuse_conn_put(fs->conn);
         kfree(fs);
         return rc;
@@ -308,7 +311,6 @@ static int fuse_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags
         mnt->flags |= VFS_MS_NODEV | VFS_MS_NOSUID;
     }
     fs->max_read = o.max_read && o.max_read < FUSE_IO_MAX ? o.max_read : FUSE_IO_MAX;
-    fs->destroy = dev != NULL;
     mnt->priv = fs;
     mnt->show_options = show_options;
     mnt->nodev_sync = VFS_NODEV_SYNCFS;
@@ -339,8 +341,10 @@ int fuse_mount_conn(struct vfs_mount *mnt, struct fuse_conn *fc)
     fs->sync_fs = 1;
     fs->destroy = 1;
     fs->max_read = FUSE_IO_MAX;
-    mnt->root = fuse_root(fs);
+    fs->destroying = fuse_request_ahead(0);
+    mnt->root = fs->destroying ? fuse_root(fs) : NULL;
     if (!mnt->root) {
+        fuse_request_drop(fs->destroying);
         fuse_conn_abort(fc);
         kfree(fs);
         return -ENOMEM;
@@ -354,6 +358,7 @@ int fuse_mount_conn(struct vfs_mount *mnt, struct fuse_conn *fc)
         fuse_conn_abort(fc);
         fuse_put(mnt, mnt->root);
         mnt->root = NULL;
+        fuse_request_drop(fs->destroying);
         fuse_conn_put(fc);
         kfree(fs);
         return rc;
@@ -386,7 +391,8 @@ static void fs_free(struct rcu_head *head)
  * FORGET, and the connection's notifications stop reaching the mount. A
  * fuseblk mount then sends DESTROY and waits for its answer, as Linux's
  * `fuse_send_destroy` does, so that a daemon such as ntfs-3g has written
- * its volume back before the unmount returns. Only SIGKILL ends that wait.
+ * its volume back before the unmount returns. Only SIGKILL ends that wait. The
+ * request is the one the mount had made, so that none of this asks for memory.
  * The nodes kept for their failures go with the names, and again after the
  * connection's end, which ends each RELEASE still out and with it perhaps the
  * last hold of another such node (`fuse_put`).
@@ -398,15 +404,20 @@ static void fuse_unmount(struct vfs_mount *mnt)
 {
     struct fuse_fs *fs = mnt->priv;
     struct fuse_args args = {0};
+    struct fuse_request *r;
 
     fuse_conn_set_notify(fs->conn, NULL, NULL);
     fuse_conn_enter(fs->conn);
     fuse_names_drop(fs);
     fuse_kept_drop(fs);
     fuse_conn_leave(fs->conn);
-    if (fs->destroy && fuse_conn_minor(fs->conn) != 0) {
-        args.wait = FUSE_WAIT_KILL;
-        fuse_call(fs->conn, FUSE_DESTROY, 0, &args);
+    args.wait = FUSE_WAIT_KILL;
+    args.ahead = fs->destroying;
+    if (fs->destroy && fuse_conn_minor(fs->conn) != 0 &&
+        fuse_submit(fs->conn, FUSE_DESTROY, 0, &args, &r) == 0) {
+        (void)fuse_finish(fs->conn, r, &args);
+    } else {
+        fuse_request_drop(fs->destroying);
     }
     fuse_conn_abort(fs->conn);
     fuse_conn_enter(fs->conn);

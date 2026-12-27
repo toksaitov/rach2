@@ -5,13 +5,15 @@
  * its own, and fuse a FUSE file system that a child serves from memory. An
  * overlay has no exchange of names and no O_TMPFILE, so two calls of each round
  * fail there. The FUSE one also counts the lookups and handles that the kernel
- * never gave back, forty programs that end with files open among their owners.
+ * never gave back, forty programs that end with files open among their owners,
+ * and forty lists of a directory by READDIRPLUS, each entry a lookup.
  *
  * An init mounts /proc, /sys and /dev and runs it, on a kernel that refuses
  * each request for memory once (loop a's trial kernel of #7242). */
 #define _GNU_SOURCE
 #include <sys/wait.h>
 #include <signal.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <mqueue.h>
@@ -216,6 +218,7 @@ static void serve(int fd)
             memset(r.d, 0, 64);
             ((uint32_t *)r.d)[0] = 7;
             ((uint32_t *)r.d)[1] = 31;
+            ((uint32_t *)r.d)[3] = 1u << 13; /* FUSE_DO_READDIRPLUS */
             ((uint32_t *)r.d)[5] = 4096;
             out = 64;
             break;
@@ -335,6 +338,23 @@ static void serve(int fd)
         case 29:
             owed[1]--;
             break;
+        case 44: /* READDIRPLUS: an entry, then a dirent, for each name */
+            for (i = *(uint64_t *)(q.d + 8); i < 64; i++) {
+                char *at = r.d + out;
+                uint32_t len = strlen(en[i].name);
+                if (!en[i].used || en[i].dir != q.node)
+                    continue;
+                if (out + 128 + 24 + ((len + 7) & ~7u) > w[4])
+                    break;
+                memset(at, 0, 128 + 24 + ((len + 7) & ~7u));
+                entry(at, en[i].in);
+                *(uint64_t *)(at + 128) = en[i].in;
+                *(uint64_t *)(at + 136) = i + 1;
+                *(uint32_t *)(at + 144) = len;
+                memcpy(at + 152, en[i].name, len);
+                out += 128 + 24 + ((len + 7) & ~7u);
+            }
+            break;
         case 25:
             break;
         default:
@@ -371,6 +391,34 @@ static void ended(const char *d)
     unlink(f);
 }
 
+/* List forty files forty times: every name is there each time. */
+static void listed(const char *d)
+{
+    char f[64];
+    struct dirent *e;
+    int i, n, wrong = 0;
+    DIR *dir;
+
+    for (i = 0; i < 40; i++) {
+        snprintf(f, sizeof(f), "%s/listed-%d", d, i);
+        close(open(f, O_CREAT | O_WRONLY, 0644));
+    }
+    for (i = 0; i < 40; i++) {
+        n = 0;
+        dir = opendir(d);
+        while (dir && (e = readdir(dir)))
+            n += !strncmp(e->d_name, "listed-", 7);
+        if (dir)
+            closedir(dir);
+        wrong += n != 40;
+    }
+    for (i = 0; i < 40; i++) {
+        snprintf(f, sizeof(f), "%s/listed-%d", d, i);
+        unlink(f);
+    }
+    printf("made: %s: %d of 40 lists wrong\n", d, wrong);
+}
+
 static void fuse(void)
 {
     char o[100];
@@ -390,6 +438,7 @@ static void fuse(void)
     close(fd);
     names("/fu", 2, 1);
     ended("/fu");
+    listed("/fu");
     usleep(300000); /* the last ones are sent with nobody waiting */
     printf("made: /fu: never given back: %ld lookups, %ld handles\n", owed[0], owed[1]);
     umount2("/fu", MNT_DETACH);
