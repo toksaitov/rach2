@@ -1153,16 +1153,16 @@ static void closed(long n)
 
 /** Run git in the repository of `commits` with the arguments `a`, `b` and `c`,
  * and wait until it has ended well. Git has its own defaults, or with
- * `cut.shipped` the configuration that our systems give it, which check.py
- * puts beside it. */
+ * `cut.synced` the configuration that check.py puts beside it, which has it
+ * sync each object. */
 static void git(const char *a, const char *b, const char *c)
 {
     char *const env[] = {"HOME=/",
                          "PATH=" GIT_TOOL,
                          "GIT_EXEC_PATH=" GIT_TOOL,
                          "LD_LIBRARY_PATH=" GIT_TOOL,
-                         strstr(cmdline, "cut.shipped") ? "GIT_CONFIG_SYSTEM=" GIT_TOOL "/gitconfig"
-                                                        : "GIT_CONFIG_NOSYSTEM=1",
+                         strstr(cmdline, "cut.synced") ? "GIT_CONFIG_SYSTEM=" GIT_TOOL "/gitconfig"
+                                                       : "GIT_CONFIG_NOSYSTEM=1",
                          "GIT_AUTHOR_NAME=cut",
                          "GIT_AUTHOR_EMAIL=cut@localhost",
                          "GIT_COMMITTER_NAME=cut",

@@ -2100,7 +2100,7 @@ $(IMAGES_DIR)/cgroup2-reclaim.disk: $(MKMBR)
 # left memory, commits of the host's git, which syncs nothing, each followed by
 # nothing, by another program's fdatasync, by a sync or by the write-back,
 # whose branch must name a whole commit at every cut, and commits that make a
-# packed branch's name anew and get a tag, by git as our systems configure it,
+# packed branch's name anew and get a tag, by git with core.fsync=committed,
 # whose names must lead to whole objects too, synced files linked into
 # a new copy of a runtime as Steam's container does, whose names are then
 # removed or renamed out of it beside another process's syncs, names of synced
