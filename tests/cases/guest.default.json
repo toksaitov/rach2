@@ -7920,6 +7920,7 @@
         {"assertion_id": "pipe-notdir", "checks": "A pipe used as a directory through its link is ENOTDIR.", "source": "program"},
         {"assertion_id": "closed-enoent", "checks": "The link of a closed descriptor is ENOENT.", "source": "program"},
         {"assertion_id": "dev-through", "checks": "A descriptor of /dev reaches its devices through its link.", "source": "program"},
+        {"assertion_id": "fd-own-device", "checks": "The st_dev of a pipe and of a socket is neither the root's nor the tmpfs's nor the other's.", "source": "program"},
         {"assertion_id": "cwd-root-other", "checks": "/proc/PID/cwd and /proc/PID/root of a child are reached, and `..` after cwd climbs.", "source": "program"},
         {"assertion_id": "cwd-root-self", "checks": "The caller's own cwd and root links are reached in the same way.", "source": "program"},
         {"assertion_id": "fd-other-root", "checks": "Root reaches a uid 1000 child's open directory through /proc/PID/fd/N.", "source": "program"},
