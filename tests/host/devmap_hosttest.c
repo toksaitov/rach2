@@ -1238,7 +1238,7 @@ static void shared_access_rows(void)
           "a second kernel store validates and marks the already writable page again");
     mark_error = -ENOMEM;
     byte++;
-    check(paging_access(&mm_a, VA_FILE + 7, &byte, 1, 1) == -EIO && shared_marks == 3 &&
+    check(paging_access(&mm_a, VA_FILE + 7, &byte, 1, 1) == -ENOMEM && shared_marks == 3 &&
               shared_copies == 2 && shared_bytes[7] == byte - 1,
           "a refused mark fails the kernel write without copying any bytes");
     mark_error = 0;
