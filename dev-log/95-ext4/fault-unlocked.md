@@ -98,7 +98,7 @@ A file that grows needs no mark: a page under way has no stores of a mapping, an
 | **A cut inside the page** | Marked. The second read has zeros behind the new end |
 | **A hole or zeros** | Marked, and read again |
 | **A write(2)** of the page | Marked, and read again. Half of the write's bytes cannot stay |
-| **Reclaim** | It finds the file's lock free and takes the file's other pages. The page under way is in no table, and its frame has one owner. A page that has joined and is not mapped yet is left alone, since the fault's reference shows (`dshare_alone`) |
+| **Reclaim** | It finds the file's lock free and takes the file's other pages. The page under way is in no table, and its frame has one owner. A page that has joined and is not mapped yet is left alone, since the fault's reference shows (`disk_may_take`) |
 | **Write-back and reclaim of the same page** | The one case where a mark saves data that no system call changed. A second fault, which may not wait, reads the page under the lock. Its program stores into it, the pass writes the store to the file, and reclaim takes the page. The first read still has the bytes from before the store. Without the pass's mark they would join the table, and the next store beside them would write them over the file's |
 | **A second fault** | It waits for the first one's read and finds the page. If it may not wait, it reads for itself under the lock. The first then finds that page and gives its own frame back |
 | **A read that fails** | Its error goes to its own fault. Nothing is left in the table or on the list. Whoever waited reads once for itself, as Linux reads once more |
@@ -125,7 +125,7 @@ A file that grows needs no mark: a page under way has no stores of a mapping, an
 
 **Short memory.** The window takes frames down to 32 below the min watermark, like the run before it. With the read's rule, the high watermark, it got no frame as long as kswapd worked, which is all the time for a file larger than memory.
 
-**The file's lock.** Reclaim only tries the lock, since it may not sleep there. Several readers hold it most of the time, each for a moment, and a page that reclaim leaves for that goes back to the young end of its list. It then stays as a hole in what the next pass has to read. Reclaim now waits up to 20 us for the lock (`dshare_try`), and after a wait in vain not again until it has found the lock free at once. A page it takes also leaves the file cache in the same step (`disk_give`), where the frame came back only when the cache's own list came to it.
+**The file's lock.** Reclaim only tries the lock, since it may not sleep there. Several readers hold it most of the time, each for a moment, and a page that reclaim leaves for that goes back to the young end of its list. It then stays as a hole in what the next pass has to read. Reclaim now waits up to 20 us for the lock (`dshare_try`), and after a wait in vain not again until it has found the lock free at once. A page it takes also leaves the file cache in the same step (`disk_give`), where the frame came back only when the cache's own list came to it. #7280 took the wait and the try away: [reclaim needs no lock of the file](#no-lock-of-the-whole-file).
 
 **The flushes.** With four readers and little memory, 60 to 80% of all four processors went into `smp_tlb_shootdown_spaces` on a busy host. Each batch of 32 pages that a processor reclaims ends with a flush on the others, and one lock covered each flush from the request to the last answer. Linux has no such lock. Each processor now counts the full flushes asked of it and those it has answered. A sender adds one, sends an interrupt only when no answer is outstanding, and waits for its own number. One flush answers all who asked before it.
 
@@ -160,7 +160,7 @@ No page was wrong in any run.
 
 The host's other work decides much. These runs are from times when a guest's processors waited for one of the host's in at most 7% of their time. With half of the time lost so, four readers get 50,000 pages with the old kernel, 50,000 to 59,000 with the window ahead alone, 65,000 to 83,000 with the flush's repair too, and Linux 148,000. The figures of #7192 below are from such times.
 
-What is left between us and Linux with four readers and little memory is in two places, by samples of the processors: reclaim's wait for the file's lock, some 14%, and the other program's memory, which goes to the compressed swap and comes back, some 15%.
+What is left between us and Linux with four readers and little memory is in two places, by samples of the processors: reclaim's wait for the file's lock, some 14%, and the other program's memory, which goes to the compressed swap and comes back, some 15%. #7280 removed the first.
 
 ### A file that a mapping stores into
 
@@ -179,7 +179,7 @@ What a window under way must not do is bring back bytes from before a store. Eac
 | **Two faults of the mark, a failed read** | Nothing of them depends on who stores |
 | **Reclaim** of a page read ahead | It takes a clean page out of the table and the cache in one step (`disk_give`) and leaves a dirty one to the write-back |
 | **The last mapping's end, an unmount** | The last mapping writes its dirty pages back first. The cache keeps the pages that no write dropped |
-| **An overlay's upper file**, which has a record of its own beside that of the file behind it | Both tables take the cache's frame, so a store through one is seen through the other. Each table keeps its own marks of what to write, and reclaim leaves a frame that another table has (`dshare_alone`) |
+| **An overlay's upper file**, which has a record of its own beside that of the file behind it | Both tables take the cache's frame, so a store through one is seen through the other. Each table keeps its own marks of what to write, and reclaim leaves a frame that another table has (`disk_may_take`) |
 
 ### A disk that turns
 
@@ -231,6 +231,50 @@ On i686 one reader of the disk with a head has 24,900 and 25,200, where it had 2
 
 **What goes wrong under such a read** is forced by [run.py](usb-ahead/run.py), on ext2 with two readers, on a kernel with [force.patch](usb-ahead/force.patch) and a disk with [disk.patch](usb-ahead/disk.patch), while other reads wait behind it: the data stage stalls; it fails, and the class's reset runs; the disk falls silent past the transfer's time; the disk refuses the read; the stick is pulled; it is pulled while its volume is unmounted. Each read started ended once. The pages of a failed one were let go, and the fault that came to one read it again, so that after all but a pull no page was refused or wrong. After a pull the reader gets SIGBUS, the unmount ends, and the next stick is read whole. The first five passed on both architectures as an earlier draft of the program ran them, and all six on x86-64 as kept. A stall, a failure and a pull passed too with every frame above 4 GiB and a controller held to 32 bits. Two controls fail as they must: a kernel that leaves the failed read's completion out stands still, and one without the repair of `block_device_holds`, in which the end of the failed read is held for 0.4 s, takes the disk down before that end has returned.
 
+### No lock of the whole file
+
+#7280. Several readers of one large file still met at its lock. A fault let it go for the read from the disk alone, and took it for everything else, so that one reader at a time looked for its page, asked for its window and put its pages into the table, and reclaim waited up to 20 us for the lock before it took a page.
+
+**Measured first,** on the milestone before the change, 75ec6c571a: four readers of 640 MB in 384 MB, each in a quarter of its own. 27% of all processor time was reclaim that spun for the lock (`dshare_try`) and some 5% faults that waited for it. A trial in which faults shared the lock and reclaim took none, not safe beside a write or a cut, moved the median of four rounds from 261,000 pages a second to 569,000, where Linux had 670,000. With the whole file in memory the lock took 1%.
+
+**What needs the lock now:**
+
+| Step | Lock of the file | Linux |
+|---|---|---|
+| A fault finds its page in memory | none: the table's own spin lock, in one hold with a reference on the frame (`shmem_lend_run`) | none, `filemap_get_folio`, `mm/filemap.c:3485` |
+| A fault brings pages in | shared with any other fault (`vfs_node_share`) | the invalidate lock, shared, 3513 |
+| The file system finds the blocks | ext2's and ext4's own lock of the file, shared too | `i_data_sem`, shared, `fs/ext4/inode.c:784` |
+| A write, a cut, a hole, a write-back | alone | the inode's lock and each folio's |
+| A fault marks a page as stored to | shared | the folio's lock |
+| Reclaim takes a page out | none: the table's lock (`shmem_take`) | the folio's lock and the mapping's own, `__remove_mapping`, `mm/vmscan.c:725` |
+
+**The three rules that take its place:**
+
+* **A page stays while someone has it.** Whoever finds a page in the table takes a reference on its frame in the same hold. Reclaim takes a page out only when nobody but the table, the file cache and itself has one and no store has marked it, and it looks at both in the hold that takes the page (`disk_may_take`), as Linux freezes the folio's count. So the write-back, a write(2), a growth of the file and a read(2) take a reference for as long as they are at the page's bytes, where the file's lock kept reclaim away.
+* **A cut sets the size first.** Without the lock a fault takes a page only up to the size that the table has. A cut sets that size, then takes the entries of all programs away and counts them (`zaps`), then takes the pages out of the table. A fault that found its page before the size was set sees the count moved and begins again.
+* **One read for each page still.** Two faults that share the lock look whether a page is being read and note their own read in one hold of the record's innermost lock (`disk_read_begin`). The pages join the table before the note goes, so that whoever waited finds them.
+
+A fault that may not sleep, or whose thread has a file's lock already, takes the lock alone as before.
+
+**In ext2 and ext4** the read of a file into frames shares the driver's own lock of the file, so what it notes in the file's node had to bear that. The run of blocks that ext4 keeps from its last look is read and set by a count of its turns: a look during another's change does not use it. The place of a run of blocks is asked for once, where it was once for each block.
+
+**In figures,** pages a second, the kernels one after another on a virtio disk in the host's memory, ext4, 4 processors, x86-64 unless it says another, on 2026-12-27. Each entry is the median, with the lowest and the highest round. "Before" is 75ec6c571a. Linux 6.18.67 has 22 MB more and a window of 128 KiB like ours.
+
+| Guest | Before | #7280 | Linux |
+|---|---|---|---|
+| four readers of one file, 384 MB, 5 rounds | 522,000 (500,000 to 527,000) | 873,000 (396,000 to 889,000) | 995,000 (822,000 to 1,032,000) |
+| the same through a writable descriptor, 3 | 344,000 (196,000 to 493,000) | 717,000 (362,000 to 854,000) | 857,000 (448,000 to 990,000) |
+| the same, i686, 3 | 468,000 (431,000 to 478,000) | 726,000 (667,000 to 769,000) | |
+| beside 200 MB in use, 512 MB, 3 | 529,000 (463,000 to 543,000) | 771,000 (761,000 to 797,000) | 717,000 (676,000 to 784,000) |
+| one reader, 128 MB, 2 processors, 3 | 334,000 (330,000 to 336,000) | 335,000 (334,000 to 340,000) | 436,000 (429,000 to 457,000) |
+| the same four with read(2), 384 MB, 3 | 1,914,000 (1,774,000 to 1,953,000) | 1,779,000 (1,180,000 to 1,909,000) | 1,822,000 (1,268,000 to 1,858,000) |
+
+The host's other work moves each figure by a third and more, so only kernels of one row compare. In the profile of four readers no wait for a lock of the file is left. Reclaim's own work, the flushes of other processors' translations, 10%, and the wait for the disk are what remains.
+
+**A stick** has another cause, which stays. One reader there got 23,600 pages a second at most, 22,700 before, and Linux 25,400 with its own window of 1 MiB. Linux with our 128 KiB got 22,700. A stick has no head to move, and a long window of its slow bytes holds up what else is read from it ([above](#a-disk-that-turns)).
+
+**The proof** is in [readers](readers/). `beside.c` has six readers of a file larger than the memory beside a process that writes, punches holes, cuts the file and lets it grow, and holds each word they find to its page and its generation. `force.py` makes the three short moments long, and takes the guard of one away: the count of turns, the reference, the size. With each guard gone a reader finds bytes that are old or another page's. With all three, and the moments as long, none did in 29 million looks on both architectures.
+
 ### Stores, a power cut and a refused write
 
 The manager asked for more than the speed, since the bytes of such a file now lie in one place where they lay in two.
@@ -243,13 +287,13 @@ The manager asked for more than the speed, since the bytes of such a file now li
 
 * A stick keeps a window of 128 KiB, and one and four readers get 76% to 90% of Linux's rate there.
 * On AHCI a machine of less than some 300 MiB has a shorter request, and so a shorter window, 856 KiB with 128 MiB, since its polled buffer bounds the request.
-* A write-back pass keeps the file's lock while it writes.
+* A write-back pass keeps the file's lock while it writes. A fault of a page in memory needs no lock and goes on beside it, one that has to read waits for the pass to rest.
 
 ## The rows of the host test
 
 `tests/host/filemap_hosttest.c`, `--unlocked-only` for these alone. The stand-in for the file system's read runs the other party in the middle of the read, so each race is forced:
 
-* the read is made with the lock free, and reclaim's try takes it then;
+* the read is made with the file's lock free;
 * a write of the page, a write of another page (no second read), a cut before it, a cut inside it, a cut with growth after it, a hole;
 * the page brought meanwhile by a fault that may not wait;
 * the same page stored to, written back and taken by reclaim meanwhile;
@@ -261,7 +305,9 @@ The manager asked for more than the speed, since the bytes of such a file now li
 
 For the run the model has a file of 48 pages with a frame and a count of references for each: the run's bounds, too few frames, a page of it written, cut off, brought by another or failed, the fault's own among them, a call that starts only some pages or none, answers that come after the call, the end of the file, and a file stored into. `mmnotify_hosttest` has the rows of the buffer cache's part.
 
-For the next window: `filemap_hosttest` has the pages and the mark of each kind of window, what starts one ahead and what does not, and reclaim's wait for the lock; `filecache_hosttest` has the mark's life in the cache, the reads over holes, a window ahead whose pages a write drops, and the frames a fault's window may take; `smp_hosttest` has the flush: no lock held, one interrupt and one flush for two who ask, a flush asked during another's answer, the counts' wrap, and a processor that goes offline.
+For #7280: `filemap_hosttest` has a lookup beside a cut that has set the size and not yet taken its page, two faults that share the lock and one page, a run whose page another begins to read while the frames are taken, and reclaim beside a fault, a write-back, a write(2), a growth and a read that each have a page of it; `tmpfs_hosttest` the taking of a page by its condition in one hold; `ext2_hosttest`, `--file-share-only` for these alone, and `ext4_extents_hosttest` the reads that share a file's lock and the kept run that a second reader sets meanwhile.
+
+For the next window: `filemap_hosttest` has the pages and the mark of each kind of window, what starts one ahead and what does not; `filecache_hosttest` has the mark's life in the cache, the reads over holes, a window ahead whose pages a write drops, and the frames a fault's window may take; `smp_hosttest` has the flush: no lock held, one interrupt and one flush for two who ask, a flush asked during another's answer, the counts' wrap, and a processor that goes offline.
 
 For #7205: `filemap_hosttest` has the windows of a disk that asks for 40 pages, round a fault, ahead, over a page past the 32nd and in order, and the runs and windows of a file stored into; `filecache_hosttest` a window of 80 pages, what it reads with no heap for its arrays and with memory short, and how long the disk and the memory let a window be; `block_hosttest`, `msc_hosttest`, `virtio_blk_hosttest` and `devfs_hosttest` which disk turns and what `BLKRAGET` says; `ext4_groups_hosttest` the pages in front of a block of pointers.
 
@@ -410,8 +456,21 @@ For [a file that a mapping stores into](#a-file-that-a-mapping-stores-into) and 
 | the LENOVO's settings with 1 GiB of swap, and with 32 MB beside programs that fit, both architectures, 1 and 4 processors, with c4f1af5315 | nothing ended in 8 guests, no page wrong |
 | one, four and eight readers at the LENOVO's settings, in a group and in the root group, `mapbigmusl` and `wsetmusl` on both architectures with `e2fsck` after each, with c4f1af5315 | nothing ended, 53,100 to 132,000 pages a second, no page wrong |
 
+For #7280, on 2026-12-27:
+
+| What | Result |
+|---|---|
+| 30 host tests that build the changed files, on both architectures; 14 copies of `filemap.c` with one step taken out, two of `ext4_extents.c` and two of ext2's read | pass; each copy fails a row |
+| `maprace`, `mapbigmusl` and `wsetmusl` on ext2 and on ext4, both architectures, `e2fsck` after the last two | pass |
+| `beside.c` on ext2 and ext4, both architectures, and with the moments forced | pass; the three kernels without a guard fail |
+| `hold.c` on ext2, ext4 and an overlay, both architectures | pass |
+| a refused store in four ways and in a hole, before and after | the same answers; after `munmap` of a store in a hole read(2) finds the store or zeros by chance, before as after |
+| `stallkillmusl`, both architectures | pass |
+| four guests of a runaway at once beside busy loops, both architectures | only the runaway ended, after 8 to 10 s; no sleep longer than 0.3 s |
+| the kernel that checks the order of locks: `maprace`, `beside.c`, `hold.c`, `mapbigmusl`, `wsetmusl` | on, no report |
+
 ## What is left to run
 
-1. **Races in guests:** faults of a file's pages against `write`, `ftruncate`, `fallocate`, `msync` and reclaim on the same pages, with the disk held back, on ext2, ext4 and an overlay's upper file, each page checked for bytes that are old or not the file's. Then `ext2cut`'s mapped load. The races with writes, stores and `msync` have run so since (#7205, [hold.c](stores/hold.c)), and those with cuts in `maprace`, which has no overlay.
+1. **Races in guests:** faults of a file's pages against `write`, `ftruncate`, `fallocate`, `msync` and reclaim on the same pages, with the disk held back, on ext2, ext4 and an overlay's upper file, each page checked for bytes that are old or not the file's. Then `ext2cut`'s mapped load. The races with writes, stores and `msync` have run so since (#7205, [hold.c](stores/hold.c)), those with cuts in `maprace`, and those with `fallocate`, cuts and reclaim on a file larger than the memory in [beside.c](readers/beside.c) (#7280); the last two have no overlay.
 2. **Suites:** the cases named on #7171 for the same lines, `machine.mempressure`, `machine.memory`, `machine.large` and `host.ext2cut`, and `pagecachemusl`, `mapiomusl`, `pagekeepmusl`, `privatefilemusl`, `swapmusl` and `callsmusl`.
 3. **On the LENOVO:** the reader of a mapping larger than memory beside a program in use, before and after.
