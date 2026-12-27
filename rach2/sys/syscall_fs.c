@@ -7542,7 +7542,7 @@ static int32_t open_cached_path(char *path, struct unlocked_path *up, int flags)
     struct vfs_stat st;
     const struct vfs_type *type;
     int directory = (flags & O_DIRECTORY) != 0;
-    int walk = (flags & O_NOFOLLOW) ? VFS_WALK_NOFOLLOW : 0;
+    int walk = (flags & O_NOFOLLOW) ? VFS_WALK_NOFOLLOW | VFS_WALK_LINK : 0;
     int is_dir, rc, fd;
 
     if (!fd_can_alloc(current_proc->fds)) {
@@ -13769,8 +13769,8 @@ static int32_t open_path(const char *name, int flags)
     if (!fd_can_alloc(current_proc->fds)) {
         return -EMFILE;
     }
-    rc = vfs_resolve_entry(name, (flags & O_NOFOLLOW) ? VFS_WALK_NOFOLLOW : 0, &ref, NULL, &entry,
-                           NULL);
+    rc = vfs_resolve_entry(name, (flags & O_NOFOLLOW) ? VFS_WALK_NOFOLLOW | VFS_WALK_LINK : 0, &ref,
+                           NULL, &entry, NULL);
     if (rc != 0) {
         vfs_name_put(entry);
         return rc;
