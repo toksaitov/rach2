@@ -113,11 +113,13 @@ and with
 .Dv O_NOFOLLOW ,
 so that a symbolic link opens only with
 .Dv O_PATH .
-The file is found by its inode on the mount, below the mount's root,
-and opened by its present path, from the caller's root, with
+The file is found by its inode on the mount, below the mount's root, or
+below the caller's own root when that is a directory of the mount, and
+opened by its present path, from the caller's root, with
 .Xr open 2 Ns 's
 checks; a file renamed since the handle was made is found under its new
-name.
+name, and one with no name below the caller's root is
+.Er ESTALE .
 The file the open's walk reaches must be on the same file system and
 have the handle's inode and generation.
 That is checked before the file is opened: a FIFO, a device or a

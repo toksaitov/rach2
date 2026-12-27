@@ -12,7 +12,7 @@
  *                 is nobody else, and nobody may be ended; with self there is
  *                 nobody else, and the writer is ended
  *   c.low=TYPE    the type of /dev/disk1, the volume of the image files; or
- *                 tmpfs, or overlay, one on that volume as ext4
+ *                 tmpfs, or overlay, one on that volume as ext4 or ext2
  *   c.time=N      rounds of the writes in each image, 2 unless given
  *
  * /dev/disk0 is an ext2 volume with an image up.TYPE for each inner type and
@@ -236,6 +236,9 @@ static int below(unsigned long flags)
         return mount("tmpfs", "/tmp/low", low, flags, "size=90m");
     }
     rc = mount("/dev/disk1", over ? "/tmp/layers" : "/tmp/low", over ? "ext4" : low, flags, NULL);
+    if (rc != 0 && over) { /* a kernel with no ext4, or a volume that is ext2 */
+        rc = mount("/dev/disk1", "/tmp/layers", "ext2", flags, NULL);
+    }
     if (rc == 0 && over && !(flags & MS_REMOUNT)) {
         mkdir("/tmp/layers/l", 0755);
         mkdir("/tmp/layers/u", 0755);

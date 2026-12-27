@@ -1,11 +1,12 @@
 #!/bin/sh
 # loop.sh OUT TAG BITS LOW WORDS: one guest with loop.c as its init on the kernel
 # OUT/k/TAG.BITS, the image files on a volume of the type LOW; WORDS go on the
-# kernel's line, the load last, as c.load=burst. It prints the program's lines, any
-# panic and how
-# many writes and flushes of the loop device failed, and leaves the console in
-# OUT/r/loop-TAG-BITS-LOW-LOAD.log and what the trial kernel wrote in .inj. MEM is
-# the memory in MiB, 256 unless set, and LIMIT the seconds the guest may take.
+# kernel's line, the load last, as c.load=burst. It prints the program's lines,
+# any panic and how many writes and flushes of the loop device failed, and
+# leaves the console in OUT/r/loop-TAG-BITS-LOW-LOAD.log and what the trial
+# kernel wrote in .inj. MEM is the memory in MiB, 256 unless set, and LIMIT the
+# seconds the guest may take. OVER is the type of the volume under an overlay,
+# ext4 unless set.
 # With LOW `build` and a built tree as TAG it makes the root and the volumes.
 set -eu
 S=$(cd "$(dirname "$0")" && pwd)
@@ -58,7 +59,7 @@ case $3 in
 esac
 trap 'rm -f "$o.disk"' EXIT
 case $4 in
-tmpfs | overlay) disk=ext4 ;;
+tmpfs | overlay) disk=${OVER:-ext4} ;;
 *) disk=$4 ;;
 esac
 cp --sparse=always "$R/low.$disk" "$o.disk"

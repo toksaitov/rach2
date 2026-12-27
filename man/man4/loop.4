@@ -190,6 +190,15 @@ attached next: an attach to that device and a detach of it fail with
 .Er EBUSY
 meanwhile.
 .Pp
+A read or a write of the device does not fail for want of memory: it waits
+until the kernel has taken some back, as on Linux.
+In a memory group at its
+.Pa memory.max
+that has nothing to give back, it goes past the limit, where Linux ends a
+process of the group, or fails the write with
+.Er EIO
+when none may be ended.
+.Pp
 .Pa /proc/loop
 has one line per occupied device, giving the device, its size in bytes,
 whether it accepts writes, its write and sync counts, and the first 63
@@ -220,7 +229,8 @@ not of whole sectors, or a transfer of a node opened with
 .Dv O_DIRECT
 is off the sector.
 .It Er ELOOP
-The file is on a volume whose device does not begin its sectors on
+The file, or for a file of an overlay that of its layer, is on a volume
+whose device does not begin its sectors on
 sectors of the medium, as a loop device over a file in a KRFFS image may
 not; it is a file of KRFFS on a loop device, which a relocation can move
 off the phase the device below it was given;
