@@ -38,7 +38,7 @@ static void booted(struct net_case *u, struct net_boot *b)
     net_secret(u, "demo-password", password, sizeof(password));
     if (net_step(u, "boot") == ETUDE_OK)
         net_boot(b, u, "desktop", 1, NULL);
-    net_seen(b, "ext2: root: /dev/disk0p1");
+    net_seen(b, "ext4: root: /dev/disk0p1");
     if (net_login(b, "root", password, "# ") == ETUDE_OK && etude_guest_open(b->m) != ETUDE_OK)
         net_fail(u, "the desktop guest command channel did not open");
 }

@@ -93,11 +93,15 @@ static void unserve(struct agent_case *s, const char *assertion, int refused)
     free(text);
 }
 
-/** Boot the same private disk, and witness its root and init's server. */
+/** Boot the same private disk, and witness its root and init's server. The
+ * disk of fakeapi has the machine's root, of the type GNU_ROOT_TYPE names, and
+ * that of the agents' suites a root of its own, which is ext2. */
 static void boot(struct agent_case *s, unsigned number)
 {
+    int fake = strncmp(etude_case_id(s->u.c), "machine.fakeapi.", 16) == 0;
+
     net_boot(&s->b, &s->u, "gnu", number, NULL);
-    net_wait(&s->b, "ext2: root: /dev/disk0p1");
+    net_wait(&s->b, fake ? "ext4: root: /dev/disk0p1" : "ext2: root: /dev/disk0p1");
     net_wait(&s->b, "init: sshd: started as pid");
     if (net_ok(&s->u)) {
         char port[16];
