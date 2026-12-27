@@ -69,9 +69,9 @@ struct fuse_request {
 #define FUSE_INTERRUPT_BYTES (sizeof(struct fuse_request) + sizeof(uint64_t))
 
 /* The room of a connection's spare request: the input of any request a
- * write-back sends, a GETATTR's and a READ's, a page of data, and the reply,
- * which that of all but a READ fits. A request with no data has the page for
- * its reply too. */
+ * write-back sends, a GETATTR's, a READ's and a FLUSH's, a page of data, and
+ * the reply, which that of all but a READ fits. A request with no data has the
+ * page for its reply too. */
 #define FUSE_SPARE_IN    128u
 #define FUSE_SPARE_REPLY 128u
 

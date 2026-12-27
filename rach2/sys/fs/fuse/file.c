@@ -555,7 +555,10 @@ int fuse_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_
  * and times written back and an error of any write-back since the last
  * report answered, before FLUSH, which FOPEN_NOFLUSH then does not stop,
  * as Linux's `fuse_flush`. The times' failure is a write-back's. The close of a
- * file that is `stale` is -EIO and sends nothing, its dirty pages lost. */
+ * file that is `stale` is -EIO and sends nothing, its dirty pages lost. FLUSH
+ * asks for no memory (`spare`), since the descriptor has gone by now and the
+ * close cannot run again, where Linux's `__fuse_simple_request` has its
+ * allocation never fail. */
 int fuse_flush(struct vfs_mount *mnt, void *handle, const void *owner)
 {
     struct fuse_file *f = handle;
@@ -588,6 +591,7 @@ int fuse_flush(struct vfs_mount *mnt, void *handle, const void *owner)
     in[0] = f->fh;
     args.in = in;
     args.len = sizeof(in);
+    args.spare = 1;
     rc = fuse_call(f->node->fs->conn, FUSE_FLUSH, f->node->id, &args);
     if (rc == -ENOSYS) {
         f->node->fs->no_flush = 1;
