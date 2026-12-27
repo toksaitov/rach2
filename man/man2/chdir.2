@@ -178,7 +178,10 @@ buffer.
 For a working directory that no path from the root names it succeeds, as
 on Linux, with
 .Ql (unreachable)
-before the path from the top of the tree of mounts the directory is in;
+before the path from the top of the tree of mounts the directory is in, or
+before
+.Pa /
+for one that a rename moved out of the tree its bind mount shows;
 the C library answers a path that does not begin with a slash with
 .Er ENOENT .
 .Sh RETURN VALUES

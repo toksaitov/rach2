@@ -48,8 +48,8 @@ static int front_cut(char *path, const char *front)
  * namespace lock on a type that has no lock for each file. A directory of
  * /dev, /proc or /sys is named by its table, but for the root of its mount, of
  * which each open has a node of its own. DPATH_OUTSIDE for a directory that
- * has left the tree its bind shows, whose path is then the one within the file
- * system. `out` is a path page. */
+ * has left the tree its bind shows, whose path is then "/", as Linux's
+ * `prepend_path` gives it. `out` is a path page. */
 static int held_path(const struct vfs_ref *at, char *out)
 {
     struct vfs_mount *mnt = at->mnt, *base = mnt->bind_of;
@@ -74,7 +74,10 @@ static int held_path(const struct vfs_ref *at, char *out)
     rc = vfs_node_path(mnt, node, out, VFS_PATH_MAX);
     if (rc == -ENOENT && base && base->type->ops->path && !vfs_dir_removed(mnt, node)) {
         rc = base->type->ops->path(base, node, out, VFS_PATH_MAX);
-        rc = rc == 0 ? DPATH_OUTSIDE : rc;
+        if (rc == 0) {
+            k_memcpy(out, "/", 2);
+            rc = DPATH_OUTSIDE;
+        }
     }
     if (locked) {
         vfs_ns_unlock(mnt);

@@ -369,13 +369,14 @@ static int name_still_present(const struct vfs_ref *parent, const char *leaf, vo
  * Return the lookup or walk error, or 0 with the path and deleted flag. A
  * program that serves the file system is not asked whether the entry is still
  * there, since it may never answer: the record is taken as it is, as Linux's
- * d_path takes a dentry. */
+ * d_path takes a dentry. A parent that has left the tree its bind shows has the
+ * path it has within the file system, and the answer is VFS_NAME_OUTSIDE. */
 static int name_path_once(struct vfs_name *name, void *node, char *out, uint32_t cap, int *deleted)
 {
     struct vfs_ref parent;
     char entry[VFS_NAME_MAX + 1];
     uint32_t n, leaf;
-    int rc;
+    int outside = 0, rc;
 
     *deleted = name_read(name, &parent, entry);
     rc = *deleted || vfs_served(parent.mnt) ? 0 : name_still_present(&parent, entry, node);
@@ -383,6 +384,7 @@ static int name_path_once(struct vfs_name *name, void *node, char *out, uint32_t
         rc = vfs_node_path(parent.mnt, parent.node, out, cap);
         if (rc == -ENOENT && parent.mnt->bind_of) {
             rc = vfs_node_path(name_base(parent.mnt), parent.node, out, cap);
+            outside = rc == 0;
         }
     }
     vfs_ref_put(&parent);
@@ -399,7 +401,7 @@ static int name_path_once(struct vfs_name *name, void *node, char *out, uint32_t
     }
     out[n++] = '/';
     k_memcpy(out + n, entry, leaf + 1);
-    return 0;
+    return outside ? VFS_NAME_OUTSIDE : 0;
 }
 
 /** Share the base mount's lock before taking any inode lock the reverse

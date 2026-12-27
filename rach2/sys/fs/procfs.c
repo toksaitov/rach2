@@ -1494,6 +1494,11 @@ static char *exe_file_path(struct open_file *file, int *deleted, int *err)
         *deleted = vfs_name_deleted(file->name);
         path = kmalloc(VFS_PATH_MAX);
         rc = path ? vfs_name_path(file->name, file->vnode, path, VFS_PATH_MAX, deleted) : -ENOMEM;
+        if (rc == VFS_NAME_OUTSIDE) {
+            k_memcpy(path, "/", 2);
+            seen = 1;
+            rc = 0;
+        }
         if (lock_mount) {
             vfs_ns_unlock(file->vmnt);
         }
@@ -1975,6 +1980,7 @@ static int mount_fd_path(const fd_entry_t *fd, const struct vfs_ref *ref, char *
         if (locked) {
             vfs_ns_unlock(mnt);
         }
+        rc = rc == VFS_NAME_OUTSIDE ? 0 : rc;
         return rc == 0 && deleted && !source ? -ENOENT : rc;
     } else {
         return vfs_node_path(mnt, ref->node, path, cap);

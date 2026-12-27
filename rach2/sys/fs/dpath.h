@@ -13,8 +13,8 @@ struct vfs_ref;
 
 /* The answer for a place outside the caller's root: the path is the one from
  * the top of the tree of mounts the place is in, as for a directory of a mount
- * that a lazy unmount took, or, for a directory that has left the tree its bind
- * shows, from the root of the file system. getcwd(2) puts "(unreachable)" in
+ * that a lazy unmount took, or "/" for a directory that has left the tree its
+ * bind shows. getcwd(2) puts "(unreachable)" in
  * front of it, and the links of /proc show it as it is. */
 #define DPATH_OUTSIDE 1
 

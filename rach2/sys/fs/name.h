@@ -65,7 +65,10 @@ int vfs_name_is(const struct vfs_name *name, const struct vfs_ref *dir, const ch
 /* Read the selected entry's path. On a file-locked mount, enter without inode
  * or namespace locks. A change during a sleeping walk restarts it with changes
  * excluded. Other types need the namespace lock. A deleted entry keeps its own
- * leaf. Return 0 or a negative errno. */
+ * leaf. Return 0, a negative errno, or VFS_NAME_OUTSIDE with the path within
+ * the file system for a file that has left the tree its bind shows, which has
+ * the path "/" for whoever looks at it. */
+#define VFS_NAME_OUTSIDE 1
 int vfs_name_path(struct vfs_name *name, void *node, char *out, uint32_t cap, int *deleted);
 
 /** Whether `a` and `b` record one entry, which has been removed: the same name
