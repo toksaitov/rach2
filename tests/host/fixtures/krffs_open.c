@@ -1415,14 +1415,11 @@ static int32_t open_mouse(int flags)
     return -EIO;
 }
 
-struct handle_want;
-
 /** Reject an unexpected O_PATH open. */
-static int32_t open_path(const char *name, int flags, const struct handle_want *want)
+static int32_t open_path(const char *name, int flags)
 {
     (void)name;
     (void)flags;
-    (void)want;
     check(0, "unexpected O_PATH open");
     return -EIO;
 }
@@ -1555,17 +1552,7 @@ static int open_dir_placed(struct open_file *ofd, const char *name, const struct
     return 0;
 }
 
-static int32_t handle_check(struct vfs_ref *ref, const struct handle_want *want);
-
 #include "syscall_open.inc"
-
-/** No row opens a file by its handle: an open with no `want` passes, and
- * one with a `want` is refused. */
-static int32_t handle_check(struct vfs_ref *ref, const struct handle_want *want)
-{
-    (void)ref;
-    return want ? -ESTALE : 0;
-}
 
 /** Put `m` where a walk looks for it, as the kernel's mount does: in its
  * parent's list of children, and on the chain of its parent and the node it
@@ -1604,24 +1591,23 @@ static void path_opens(void)
     mount_table[0] = &mount;
     mount.state = VFS_ACTIVE;
     mount.ns.holder = -1;
-    fd = do_open("created", 2 | O_CREAT | O_EXCL, 0644, NULL);
+    fd = do_open("created", 2 | O_CREAT | O_EXCL, 0644);
     check(fd >= 0 && mount.ns.depth == 0 && vfs_mount_visits(&mount) == 0,
           "creating open registers and releases lock");
     if (fd >= 0) {
         fd_free(writer.fds, fd);
     }
-    check(do_open("created", O_CREAT | O_EXCL, 0644, NULL) == -EEXIST && mount.ns.depth == 0,
+    check(do_open("created", O_CREAT | O_EXCL, 0644) == -EEXIST && mount.ns.depth == 0,
           "exclusive open error releases lock");
-    check(do_open("created", O_DIRECTORY, 0, NULL) == -ENOTDIR && mount.ns.depth == 0,
+    check(do_open("created", O_DIRECTORY, 0) == -ENOTDIR && mount.ns.depth == 0,
           "directory open error releases lock");
-    check(do_open("absent", 0, 0, NULL) == -ENOENT && mount.ns.depth == 0,
-          "missing path releases lock");
-    check(do_open("created/child", 0, 0, NULL) == -ENOTDIR && mount.ns.depth == 0,
+    check(do_open("absent", 0, 0) == -ENOENT && mount.ns.depth == 0, "missing path releases lock");
+    check(do_open("created/child", 0, 0) == -ENOTDIR && mount.ns.depth == 0,
           "non-directory prefix releases lock");
     mount.flags |= VFS_MS_RDONLY;
-    check(do_open("created", 2, 0, NULL) == -EROFS && mount.ns.depth == 0,
+    check(do_open("created", 2, 0) == -EROFS && mount.ns.depth == 0,
           "read-only open error releases lock");
-    check(do_open("absent", O_CREAT, 0644, NULL) == -EROFS && mount.ns.depth == 0,
+    check(do_open("absent", O_CREAT, 0644) == -EROFS && mount.ns.depth == 0,
           "read-only creation error releases lock");
     mount.flags = 0;
     vfs_ns_lock(&mount);

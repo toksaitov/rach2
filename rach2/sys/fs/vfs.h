@@ -644,6 +644,15 @@ struct vfs_ops {
      * has not been told of, for a type that keeps those with the file, and tell
      * it: 0, or -errno. */
     int (*data_error)(struct vfs_mount *mnt, void *handle);
+    /* Find the file whose inode has the number `ino` and the generation `gen`,
+     * those of `getattr`, for a handle (`vfs_by_number`): 0 with it held in
+     * `*node`, and when a name of it is at hand the directory, held, in `*dir`
+     * with the name in `leaf`, else NULL in `*dir`; -ESTALE for one that is not
+     * there; or -ENOMEM. A number that names no file is no damage, and nothing
+     * is reported of it. The mount is entered. May sleep. NULL for a type of
+     * which another file may take the identity, whose handles open nothing. */
+    int (*by_number)(struct vfs_mount *mnt, uint64_t ino, uint32_t gen, void **node, void **dir,
+                     char *leaf);
 };
 
 /* `lookup_name`'s answer for a node whose name the name cache may not keep. */
@@ -3018,6 +3027,22 @@ int vfs_dir_entry(struct vfs_mount *mnt, void *node, uint64_t *dir_ino, char *le
  * not be told as it should; or -1 without memory. NULL in `*out` but for 0. May
  * sleep. */
 int vfs_dir_name(struct vfs_mount *mnt, void *node, struct vfs_name **out);
+
+/** Whether a handle opens a file of `mnt` by its number (`vfs_by_number`). */
+int vfs_has_numbers(const struct vfs_mount *mnt);
+
+/**
+ * Find the file of the file system of `mnt`, which the caller has entered, that
+ * has the inode number `ino` and the generation `gen`, whether `mnt` shows it
+ * or not, as Linux's `fh_to_dentry` does: into `*ref`, on `mnt`, held, with a
+ * record (name.h) of a name of it in `*name` when one is at hand, else NULL
+ * there, as for a directory, which has no need of one. The record is that of an
+ * entry the file had after the call began. 0; -ESTALE for a file that is gone,
+ * or that a rename moved during the search, which the caller makes again when a
+ * name has changed; or -ENOMEM. May sleep.
+ */
+int vfs_by_number(struct vfs_mount *mnt, uint64_t ino, uint32_t gen, struct vfs_ref *ref,
+                  struct vfs_name **name);
 
 /**
  * The path of the caller's root from the root of the mount table, into `out` of

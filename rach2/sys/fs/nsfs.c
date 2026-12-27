@@ -218,6 +218,7 @@ static const struct vfs_ops nsfs_ops = {
     0, /* known_ino */
     0, /* write_range */
     0, /* data_error */
+    0, /* by_number */
 };
 
 const struct vfs_type vfs_nsfs_type = {"nsfs", nsfs_mount, &nsfs_ops,       1, 0,

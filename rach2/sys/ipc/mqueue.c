@@ -1917,6 +1917,7 @@ static const struct vfs_ops mqfs_ops = {
     0, /* known_ino */
     0, /* write_range */
     0, /* data_error */
+    0, /* by_number */
 };
 
 const struct vfs_type vfs_mqueue_type = {"mqueue", mqfs_mount, &mqfs_ops,       1,           0,

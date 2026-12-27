@@ -267,11 +267,14 @@ static const struct row rows[] = {
     {"a handle of an unlinked ext2 file whose inode a new file took is ESTALE", "handle-ext2",
      STATFS_MAGIC_EXT2},
     {"open_by_handle_at with O_RDONLY|O_TRUNC empties the file", "handle-ext2", STATFS_MAGIC_EXT2},
-    {"open_by_handle_at of a file a FIFO replaced after its walk is ESTALE and opens no FIFO",
+    {"open_by_handle_at of a file a FIFO replaced after its search opens the file and no FIFO",
      "handle-ext2", STATFS_MAGIC_EXT2},
-    {"open_by_handle_at opens a file below a caller's own root on the mount, and gives ESTALE for "
-     "one outside it",
-     "handle-ext2", STATFS_MAGIC_EXT2},
+    {"open_by_handle_at opens a file and a directory outside the caller's own root", "handle-ext2",
+     STATFS_MAGIC_EXT2},
+    {"open_by_handle_at opens a file that a bind of another directory does not show", "handle-ext2",
+     STATFS_MAGIC_EXT2},
+    {"a .. of a directory that a handle opened outside its bind is ENOENT", "handle-ext2",
+     STATFS_MAGIC_EXT2},
     {"remove the files of the handle rows", "handle-ext2", STATFS_MAGIC_EXT2},
     {"a file of a KRFFS root has a handle only with AT_HANDLE_FID, which opens nothing",
      "handle-krffs", STATFS_MAGIC_KRFFS},
@@ -1113,6 +1116,10 @@ static void handle_undo(void)
     syscall1(SYS_UNLINK, (long)"/vp/h/g");
     syscall1(SYS_UNLINK, (long)"/vp/h/p");
     syscall1(SYS_UNLINK, (long)"/vp/h/a");
+    syscall1(SYS_UNLINK, (long)"/vp/h/b");
+    syscall2(SYS_UMOUNT2, (long)"/vp/h/m", MNT_DETACH);
+    syscall1(SYS_RMDIR, (long)"/vp/h/m");
+    syscall1(SYS_RMDIR, (long)"/vp/h/x");
     syscall1(SYS_UNLINK, (long)"/vp/h/r/in");
     syscall1(SYS_RMDIR, (long)"/vp/h/r");
     syscall1(SYS_RMDIR, (long)"/vp/h");
@@ -1159,20 +1166,19 @@ static void handle_reuse(unsigned ino, const char *why)
 }
 
 /**
- * A FIFO renamed over a handle's file after open_by_handle_at's walk found
+ * A FIFO renamed over a handle's file after open_by_handle_at's search found
  * the file is never opened: the walk gate stops the child's O_RDONLY|O_TRUNC
- * open of /vp/h/g by the handle `hg` where the open has its walk's answer
- * (`handoff`), the parent renames the FIFO /vp/h/p over /vp/h/g and lets it
- * go, and the open, whose truncation finds the tree changed and walks
- * again, answers ESTALE for the FIFO before it opens it. A child that
- * opened the FIFO would wait there for a writer, which the parent's
- * nonblocking open for writing would then find, where it otherwise gets
- * ENXIO.
+ * open of /vp/h/g, of the inode `ino`, by the handle `hg` where the call has
+ * the search's answer (`handoff`), the parent renames the FIFO /vp/h/p over
+ * /vp/h/g and lets it go, and the call opens the file it found, which has no
+ * name by then. A child that opened the FIFO would wait there for a writer,
+ * which the parent's nonblocking open for writing would then find, where it
+ * otherwise gets ENXIO.
  */
-static void handle_fifo_row(struct fhandle *hg)
+static void handle_fifo_row(struct fhandle *hg, unsigned ino)
 {
-    const char *why = "open_by_handle_at of a file a FIFO replaced after its walk is ESTALE "
-                      "and opens no FIFO";
+    const char *why = "open_by_handle_at of a file a FIFO replaced after its search opens the file "
+                      "and no FIFO";
     char byte = 0;
     long fd;
     int pid, st;
@@ -1187,7 +1193,7 @@ static void handle_fifo_row(struct fhandle *hg)
             sys_exit(100);
         }
         fd = syscall3(SYS_OPEN_BY_HANDLE_AT, AT_FDCWD, (long)hg, O_RDONLY | O_TRUNC);
-        sys_exit(fd == -ESTALE ? 0 : fd >= 0 ? 1 : 2);
+        sys_exit(fd < 0 ? 2 : syscall2(SYS_FSTAT, fd, (long)stbuf) || st_field(KSTAT_INO) != ino);
     }
     if (pid < 0) {
         fail(why);
@@ -1229,44 +1235,88 @@ static void handle_fifo_row(struct fhandle *hg)
     shared_pipe[0] = shared_pipe[1] = -1;
 }
 
+/** Whether the handle `h` opens with `flags` through a descriptor of the mount
+ * `mount_fd`, a file that begins with the byte `first`, or a directory that has
+ * such a file `name` when `name` is not 0. */
+static int handle_opens(int mount_fd, const struct fhandle *h, int flags, const char *name,
+                        char first)
+{
+    char byte = 0;
+    long fd = syscall3(SYS_OPEN_BY_HANDLE_AT, mount_fd, (long)h, flags);
+
+    if (fd >= 0 && name) {
+        fd = syscall4(SYS_OPENAT, fd, (long)name, O_RDONLY, 0);
+    }
+    return fd >= 0 && syscall3(SYS_READ, fd, (long)&byte, 1) == 1 && byte == first;
+}
+
 /**
- * A caller whose own root is a directory of the mount, below the mount's root,
- * opens by its handle a file below that directory, whatever other name the file
- * has outside it, and has ESTALE for a file outside it: a child in /vp/h/r
- * opens /vp/h/r/in, which is /vp/h/a too, and not /vp/h.
+ * A caller with CAP_DAC_READ_SEARCH opens by its handle a file wherever it is
+ * on the mount, as on Linux: a child whose root is /vp/h/r opens /vp/h/r/in,
+ * /vp/h/b, which has no name below that root, and /vp/h, and finds b there.
  */
 static void handle_root_row(void)
 {
-    const char *why = "open_by_handle_at opens a file below a caller's own root on the mount, and "
-                      "gives ESTALE for one outside it";
-    struct fhandle in, out;
-    char byte;
-    long fd;
+    const char *why = "open_by_handle_at opens a file and a directory outside the caller's own "
+                      "root";
+    struct fhandle in, out, dir;
     int pid, st;
 
     if (syscall2(SYS_MKDIR, (long)"/vp/h/r", 0755) != 0) {
         fail(why);
     }
     shared_file("/vp/h/r/in", "in", 2, why);
+    shared_file("/vp/h/b", "out", 3, why);
     if (syscall2(SYS_LINK, (long)"/vp/h/r/in", (long)"/vp/h/a") != 0) {
         fail(why);
     }
     handle_of("/vp/h/a", &in, why);
-    handle_of("/vp/h", &out, why);
+    handle_of("/vp/h/b", &out, why);
+    handle_of("/vp/h", &dir, why);
     pid = syscall5(SYS_CLONE, SIGCHLD, 0, 0, 0, 0);
     if (pid == 0) {
         if (syscall1(SYS_CHROOT, (long)"/vp/h/r") != 0 || syscall1(SYS_CHDIR, (long)"/") != 0) {
             sys_exit(100);
         }
-        fd = syscall3(SYS_OPEN_BY_HANDLE_AT, AT_FDCWD, (long)&in, O_RDONLY);
-        if (fd < 0 || syscall3(SYS_READ, fd, (long)&byte, 1) != 1 || byte != 'i') {
-            sys_exit(1);
-        }
-        fd = syscall3(SYS_OPEN_BY_HANDLE_AT, AT_FDCWD, (long)&out, O_RDONLY);
-        sys_exit(fd == -ESTALE ? 0 : 2);
+        sys_exit(!handle_opens(AT_FDCWD, &in, O_RDONLY, 0, 'i') ||
+                 !handle_opens(AT_FDCWD, &out, O_RDONLY, 0, 'o') ||
+                 !handle_opens(AT_FDCWD, &dir, O_RDONLY | O_DIRECTORY, "b", 'o'));
     }
     if (pid < 0 || syscall4(SYS_WAIT4, pid, (long)&st, 0, 0) != pid || st != 0) {
         fail(why);
+    }
+}
+
+/**
+ * The files of `handle_root_row` seen through /vp/h/m, a bind of /vp/h/r: a
+ * handle opens /vp/h/b, which the bind does not show, and the directory
+ * /vp/h/x, which it does not show either, has no `..` through it, as Linux's
+ * `path_connected` has it.
+ */
+static void handle_bind_rows(void)
+{
+    const char *shown = "open_by_handle_at opens a file that a bind of another directory does not "
+                        "show";
+    const char *up = "a .. of a directory that a handle opened outside its bind is ENOENT";
+    struct fhandle out, dir;
+    long fd, outside;
+
+    handle_of("/vp/h/b", &out, shown);
+    if (syscall2(SYS_MKDIR, (long)"/vp/h/x", 0755) != 0 ||
+        syscall2(SYS_MKDIR, (long)"/vp/h/m", 0755) != 0 ||
+        syscall5(SYS_MOUNT, (long)"/vp/h/r", (long)"/vp/h/m", 0, MS_BIND, 0) != 0) {
+        fail(shown);
+    }
+    handle_of("/vp/h/x", &dir, up);
+    fd = syscall3(SYS_OPEN, (long)"/vp/h/m", O_RDONLY | O_DIRECTORY, 0);
+    if (fd < 0 || !handle_opens((int)fd, &out, O_RDONLY, 0, 'o')) {
+        fail(shown);
+    }
+    outside = syscall3(SYS_OPEN_BY_HANDLE_AT, fd, (long)&dir, O_RDONLY | O_DIRECTORY);
+    if (outside < 0 || syscall4(SYS_OPENAT, outside, (long)"../b", O_RDONLY, 0) != -ENOENT ||
+        syscall4(SYS_OPENAT, outside, (long)"..", O_RDONLY, 0) != -ENOENT ||
+        syscall1(SYS_CLOSE, outside) != 0 || syscall1(SYS_CLOSE, fd) != 0) {
+        fail(up);
     }
 }
 
@@ -1301,8 +1351,9 @@ static void handle_krffs_row(void)
  * takes its inode (`handle_reuse`), is ESTALE, while the new file's own
  * handle opens it; an O_RDONLY|O_TRUNC open by that handle empties it, as
  * open(2) would; a FIFO renamed over it during the open is never opened
- * (`handle_fifo_row`); and a caller with a root of its own reaches what is
- * below that (`handle_root_row`). A KRFFS root has `handle_krffs_row` instead.
+ * (`handle_fifo_row`); and a handle reaches what is outside the caller's root
+ * (`handle_root_row`) or outside a bind (`handle_bind_rows`). A KRFFS root has
+ * `handle_krffs_row` instead.
  */
 static void handle_rows(unsigned magic)
 {
@@ -1346,8 +1397,9 @@ static void handle_rows(unsigned magic)
     if (gate_wfd < 0 || gate_rfd < 0) {
         fail("read the walk gate");
     }
-    handle_fifo_row(&hg);
+    handle_fifo_row(&hg, ino);
     handle_root_row();
+    handle_bind_rows();
     handle_undo();
     if (xstat("/vp/h") != -ENOENT) {
         fail("remove the files of the handle rows");

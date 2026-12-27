@@ -1284,6 +1284,8 @@ int ext2_nodes_same(struct ext2_mount *em);
 int ext2_stale(struct ext2_mount *em, uint32_t ino);
 struct ext2_node *ext2_node_for(struct ext2_mount *em, uint32_t ino, int *rc);
 struct ext2_node *ext2_node_try(struct ext2_mount *em, uint32_t ino, int *rc);
+int ext2_by_number(struct vfs_mount *mnt, uint64_t ino, uint32_t gen, void **node, void **dir,
+                   char *leaf);
 void ext2_put(struct vfs_mount *mnt, void *node);
 void ext2_node_relist(struct ext2_mount *em, struct ext2_node *n);
 struct ext2_time ext2_time_fit(const struct ext2_node *n, uint32_t extra_end, int64_t sec,
