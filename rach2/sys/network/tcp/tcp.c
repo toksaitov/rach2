@@ -2430,8 +2430,9 @@ uint32_t tcp_send_room(const struct tcb *tcb)
 /**
  * Have blocks for the `n` bytes a send puts at the end of the send ring of
  * `tcb`, and return how many of them have one. When memory is refused the rest
- * waits, as in Linux's sk_stream_wait_memory: the ring's room is what its
- * blocks hold until an acknowledgement or the tick `mem_due`.
+ * waits, as in Linux's sk_stream_wait_memory: the buffer is made smaller
+ * (`tcp_snd_moderate`), and its room is what its blocks hold until an
+ * acknowledgement or the tick `mem_due`.
  */
 static uint32_t tcp_send_back(struct tcb *tcb, uint32_t n)
 {
@@ -2444,6 +2445,7 @@ static uint32_t tcp_send_back(struct tcb *tcb, uint32_t n)
     if (most < n) {
         uint32_t flags = net_enter();
 
+        tcp_snd_moderate(tcb, queued + most);
         tcb->mem_due = tcp_due(tcb, TCP_MEM_TICKS);
         socket_publish(tcb->sock);
         net_unlock(flags);

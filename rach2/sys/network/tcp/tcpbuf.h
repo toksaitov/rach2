@@ -139,4 +139,10 @@ void tcp_rcv_hole(struct tcb *tcb);
  * much or the congestion window is what holds the data. */
 void tcp_snd_adjust(struct tcb *tcb, int full);
 
+/** Have the send buffer of `tcb`, which holds `queued` bytes and was refused
+ * memory for more, hold half of them at most from now on, Linux's
+ * sk_stream_moderate_sndbuf, so that the socket has no room until the peer has
+ * acknowledged some, unless a program set its size. */
+void tcp_snd_moderate(struct tcb *tcb, uint32_t queued);
+
 #endif /* _TCPBUF_H_ */

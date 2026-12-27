@@ -63,12 +63,18 @@ static void mem_tighten(void)
     }
 }
 
+/** End that time when the connections hold `held` pages, few enough. */
+static void mem_ease(unsigned int held)
+{
+    if (mem_tight && held <= tcp_mem[0]) {
+        mem_tight = 0;
+    }
+}
+
 /** Give the pages of a block back to the bound. */
 static void mem_give(void)
 {
-    if (word_add(&mem_held, 0u - TCP_BLOCK_PAGES) < tcp_mem[0] && mem_tight) {
-        mem_tight = 0;
-    }
+    mem_ease(word_add(&mem_held, 0u - TCP_BLOCK_PAGES));
 }
 
 /**
@@ -83,9 +89,7 @@ static int mem_take(const struct tcp_buf *b)
     unsigned int held = word_add(&mem_held, TCP_BLOCK_PAGES);
 
     if (held <= tcp_mem[0]) {
-        if (mem_tight) {
-            mem_tight = 0;
-        }
+        mem_ease(held);
         return 1;
     }
     if (held > tcp_mem[1]) {
@@ -280,7 +284,9 @@ void tcp_buf_get(const struct tcp_buf *b, uint32_t at, uint8_t *dst, uint32_t n)
 
 /** A block let go of is the spare when there is none, so that a stream that
  * goes on asks the heap for nothing; while the connections hold much only the
- * last block is. */
+ * last block is. Whether they still do is asked after, as Linux asks when
+ * memory is given back, since a connection that keeps to its one block takes no
+ * other to ask at. */
 void tcp_buf_drop(struct tcp_buf *b, uint32_t from, uint32_t to)
 {
     uint32_t block = BLOCK_OF(from);
@@ -294,6 +300,9 @@ void tcp_buf_drop(struct tcp_buf *b, uint32_t from, uint32_t to)
         } else if (p) {
             block_free(b, p);
         }
+    }
+    if (from != to) {
+        mem_ease(mem_held);
     }
 }
 
@@ -489,6 +498,16 @@ void tcp_rcv_adjust(struct tcb *tcb)
 void tcp_rcv_hole(struct tcb *tcb)
 {
     rcvbuf_grow(tcb, tcb->rcvq_space);
+}
+
+void tcp_snd_moderate(struct tcb *tcb, uint32_t queued)
+{
+    struct socket *s = tcb->sk;
+    uint32_t bytes = queued / 2u < SOCK_SNDBUF_MIN ? SOCK_SNDBUF_MIN : queued / 2u;
+
+    if (!(s->sockflags & SOCK_F_SNDBUF) && bytes < (uint32_t)s->sndbuf) {
+        s->sndbuf = (int)bytes;
+    }
 }
 
 void tcp_snd_adjust(struct tcb *tcb, int full)

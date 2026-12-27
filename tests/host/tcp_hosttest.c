@@ -2,7 +2,7 @@
  * tcp_hosttest.c: the TCP state machine, driven segment by segment.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
- * host-deps: rach2/sys/network/tcp/rcvwnd.c
+ * host-deps: rach2/sys/network/tcp/rcvwnd.c rach2/sys/network/tcp/tcpbuf.c
  * host-deps: rach2/sys/network/socket/address.c rach2/sys/network/ip6/addr6.c
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: tests/host/compat/pressure_host.c
@@ -32,6 +32,7 @@
 extern int printf(const char *fmt, ...);
 extern void *malloc(unsigned long n);
 extern unsigned long kheap_host_largest; /* kheap_host.c: the largest kmalloc granted */
+extern long kheap_host_pages_left;       /* and the page requests granted, or -1 */
 
 /* The kernel headers define the fixed-width types themselves. */
 #include "../../rach2/sys/lib/kerrno.h"
@@ -237,6 +238,8 @@ struct socket *socket_alloc(int type)
     }
     s = &sock_pool[sock_pooled++];
     k_memset(s, 0, sizeof(*s));
+    s->rcvbuf = tcp_rmem[1];
+    s->sndbuf = tcp_wmem[1];
     s->type = type;
     s->refcount = 1;
     return s;
@@ -550,7 +553,7 @@ static struct tcb *open_conn(struct socket *sock, uint16_t port, uint32_t *peer_
     struct tcb *conn;
     uint32_t iss;
 
-    k_memset(sock, 0, sizeof(*sock));
+    sock_clear(sock);
     n_segs = 0;
     CHECK("a connection can be opened", tcp_connect(sock, net_addr4(PEER), port) == 0);
     conn = sock->tcb;
@@ -611,7 +614,7 @@ static void test_send_checks(void)
         struct socket empty;
 
         irq_enabled = enabled;
-        k_memset(&empty, 0, sizeof(empty));
+        sock_clear(&empty);
         CHECK("send rejects a missing socket", tcp_send(NULL, &byte, 1, TCP_SEND_PLAIN) == -1);
         CHECK("missing socket restores interrupt state", irq_enabled == enabled);
         CHECK("send rejects a missing connection",
@@ -625,7 +628,7 @@ static void test_send_checks(void)
         conn->state = TCP_ESTABLISHED;
         CHECK("send accepts zero bytes", tcp_send(&sock, &byte, 0, TCP_SEND_PLAIN) == 0);
         CHECK("zero length restores interrupt state", irq_enabled == enabled);
-        conn->send_tail = conn->send_ack + TCP_RING_SIZE;
+        conn->send_tail = conn->send_ack + (uint32_t)sock.sndbuf;
         CHECK("send returns zero for a full ring", tcp_send(&sock, &byte, 1, TCP_SEND_PLAIN) == 0);
         CHECK("full ring restores interrupt state", irq_enabled == enabled);
         conn->send_tail = conn->send_ack;
@@ -773,7 +776,7 @@ static void peer_mss_row(void)
     unsigned j, oversize = 0;
 
     reset_all();
-    k_memset(&sock, 0, sizeof(sock));
+    sock_clear(&sock);
     CHECK("a connection to a peer of a smaller MSS can be opened",
           tcp_connect(&sock, net_addr4(PEER), 87) == 0);
     iss = read32be(segs[0].data + 4);
@@ -808,7 +811,7 @@ static void path_mtu_row(void)
     static uint8_t bytes[4000];
 
     reset_all();
-    k_memset(&sock, 0, sizeof(sock));
+    sock_clear(&sock);
     CHECK("a connection for the path MTU can be opened",
           tcp_connect(&sock, net_addr4(PEER), 89) == 0);
     iss = read32be(segs[0].data + 4);
@@ -855,11 +858,11 @@ static void window_scale_rows(void)
 
     for (scale = 7; scale >= -1; scale -= 8) {
         reset_all();
-        k_memset(&sock, 0, sizeof(sock));
+        sock_clear(&sock);
         CHECK("a connection that scales its window can be opened",
               tcp_connect(&sock, net_addr4(PEER), 88) == 0);
-        CHECK("and its SYN offers the scale its 512 KiB ring needs",
-              segs[0].len == 32 && segs[0].data[25] == 3 && segs[0].data[27] == 4 &&
+        CHECK("and its SYN offers the scale of the 32 MiB its receive buffer may grow to",
+              segs[0].len == 32 && segs[0].data[25] == 3 && segs[0].data[27] == 10 &&
                   read16be(segs[0].data + 14) == 65535);
         iss = read32be(segs[0].data + 4);
         lport = read16be(segs[0].data + 0);
@@ -879,8 +882,8 @@ static void window_scale_rows(void)
         rx((uint16_t)88, lport, 3001, iss + 1, (uint8_t)(F_ACK | F_PSH), 1000, "data", 4);
         CHECK("and the acknowledgement offers the ring, which the stub delivery leaves empty, at "
               "this side's scale, or 65535",
-              n_segs >= 1 && read16be(segs[n_segs - 1].data + 14) ==
-                                 (scale > 0 ? TCP_RECV_RING_LARGE >> 4 : 65535u));
+              n_segs >= 1 &&
+                  read16be(segs[n_segs - 1].data + 14) == (scale > 0 ? 65536u >> 10 : 65535u));
     }
 }
 
@@ -958,7 +961,7 @@ static void sack_rows(void)
 
     for (sacking = 1; sacking >= 0; sacking--) {
         reset_all();
-        k_memset(&sock, 0, sizeof(sock));
+        sock_clear(&sock);
         CHECK("a connection to try selective acknowledgements can be opened",
               tcp_connect(&sock, net_addr4(PEER), 89) == 0);
         CHECK("and its SYN permits them", sent_option(segs[0].data, segs[0].len, 4) != 0);
@@ -1013,7 +1016,7 @@ static void sack_rows(void)
 
     for (sacking = 1; sacking >= 0; sacking--) {
         reset_all();
-        k_memset(&lsock, 0, sizeof(lsock));
+        sock_clear(&lsock);
         CHECK("a listener for selective acknowledgements", tcp_listen(&lsock, 90) == 0);
         peer_sack = sacking;
         rx(5555, 90, 7000, 0, F_SYN, 65535, (const char *)0, 0);
@@ -1399,7 +1402,7 @@ static void ephemeral_rows(void)
     CHECK("and with every odd port held takes an even one",
           port >= 32768u && port <= 60999u && (port & 1u) == 0u);
 
-    k_memset(&sock, 0, sizeof(sock));
+    sock_clear(&sock);
     CHECK("a connection can still be opened", tcp_connect(&sock, net_addr4(PEER), 80) == 0);
     conn = sock.tcb;
     CHECK("from an even port of the range",
@@ -1411,7 +1414,7 @@ static void ephemeral_rows(void)
 
     hold_ports(60996, 60998, 0, 1);
     aim_connect(from, 80, 60996);
-    k_memset(&sock, 0, sizeof(sock));
+    sock_clear(&sock);
     CHECK("a connection whose search starts at 60996 with 60996 and 60998 held wraps to 32768",
           tcp_connect(&sock, net_addr4(PEER), 80) == 0 && sock.tcb &&
               sock.tcb->local_port == 32768u);
@@ -1420,13 +1423,13 @@ static void ephemeral_rows(void)
 
     hold_ports(RANGE_LOW, RANGE_HIGH, 2, 1);
     hold_ports(32771, 32771, 2, 0);
-    k_memset(&sock, 0, sizeof(sock));
+    sock_clear(&sock);
     CHECK("with every even port held a connection takes the one odd port free",
           tcp_connect(&sock, net_addr4(PEER), 80) == 0 && sock.tcb &&
               sock.tcb->local_port == 32771u);
     tcp_close(&sock);
     hold_ports(32771, 32771, 2, 1);
-    k_memset(&other, 0, sizeof(other));
+    sock_clear(&other);
     CHECK("with every port held a connection is EADDRNOTAVAIL and a bind gets none",
           tcp_connect(&other, net_addr4(PEER), 80) == -EADDRNOTAVAIL && other.tcb == 0 &&
               tcp_free_port() == 0);
@@ -1464,7 +1467,7 @@ static void range_rows(void)
         ok &= port == 40001u || port == 40003u;
     }
     CHECK("in the range 40000 to 40003 a bind takes 40001 or 40003", ok);
-    k_memset(&sock, 0, sizeof(sock));
+    sock_clear(&sock);
     CHECK("and a connection 40000 or 40002",
           tcp_connect(&sock, net_addr4(PEER), 80) == 0 && sock.tcb &&
               (sock.tcb->local_port == 40000u || sock.tcb->local_port == 40002u));
@@ -1487,12 +1490,12 @@ static void range_rows(void)
 
     net_port_range = NET_PORT_RANGE_DEFAULT;
     stream_conflict_calls = 0;
-    k_memset(&sock, 0, sizeof(sock));
+    sock_clear(&sock);
     CHECK("a listen on an ephemeral port searches no socket for a conflict",
           tcp_listen(&sock, 0) == 0 && stream_conflict_calls == 0);
     tcp_close(&sock);
     hold_ports(8080, 8080, 2, 1);
-    k_memset(&sock, 0, sizeof(sock));
+    sock_clear(&sock);
     CHECK("one on a port a bound socket holds does",
           tcp_listen(&sock, 8080) == 0 && stream_conflict_calls == 1);
     tcp_close(&sock);
@@ -1511,7 +1514,7 @@ static void range_rows(void)
     CHECK("a bind starting at 40003 can reach the only free port, 40004",
           i < 32 && tcp_free_port() == 40004u);
     aim_connect(from, 80, 40002);
-    k_memset(&sock, 0, sizeof(sock));
+    sock_clear(&sock);
     CHECK("a connection starting at 40002 can also take 40004",
           tcp_connect(&sock, net_addr4(PEER), 80) == 0 && sock.tcb &&
               sock.tcb->local_port == 40004u);
@@ -1538,17 +1541,17 @@ static void time_wait_rows(void)
     tw = time_wait_conn(&sock, 82, &peer_seq, &lport);
     CHECK("an active close the peer answers leaves the block in TIME_WAIT, in the run",
           tw->state == TCP_TIME_WAIT && tw->sock == 0 && tw->tw_listed && tw_first == tw &&
-              tw_count == 1 && tw->send_buf == 0 && tw->recv_buf == 0 &&
+              tw_count == 1 && tw->send.blocks == 0 && tw->recv.blocks == 0 &&
               tw->timewait_until == (uint32_t)kernel_ticks + TCP_MS(60000));
     start = (uint32_t)kernel_ticks;
 
     aim_connect(tw->local_ip, 82, lport);
-    k_memset(&next, 0, sizeof(next));
+    sock_clear(&next);
     CHECK("the next connection to the peer passes over the TIME_WAIT block's port",
           tcp_connect(&next, net_addr4(PEER), 82) == 0 && next.tcb &&
               next.tcb->local_port == lport + 2u && tcbs == next.tcb && tcb_last == tw);
     aim_connect(tw->local_ip, 83, lport);
-    k_memset(&shared, 0, sizeof(shared));
+    sock_clear(&shared);
     CHECK("a connection to another port of the peer shares it, as on Linux",
           tcp_connect(&shared, net_addr4(PEER), 83) == 0 && shared.tcb &&
               shared.tcb->local_port == lport && port_auto[lport] == 2);
@@ -1634,7 +1637,7 @@ static void time_wait_reuse_rows(void)
     sock_pooled = 0;
     tw = time_wait_conn(&sock, 88, &peer_seq, &lport);
     old_nxt = tw->snd_nxt;
-    k_memset(&lsock, 0, sizeof(lsock));
+    sock_clear(&lsock);
     CHECK("a listener can be opened on the TIME_WAIT block's port", tcp_listen(&lsock, lport) == 0);
     n_segs = 0;
     rx(88, lport, peer_seq + 100000u, 0, F_SYN, 65535, (const char *)0, 0);
@@ -1650,7 +1653,7 @@ static void time_wait_reuse_rows(void)
     reset_all();
     sock_pooled = 0;
     tw = time_wait_conn(&sock, 88, &peer_seq, &lport);
-    k_memset(&lsock, 0, sizeof(lsock));
+    sock_clear(&lsock);
     (void)tcp_listen(&lsock, lport);
     n_segs = 0;
     skipped = net_mib.tcp_ack_skipped_time_wait;
@@ -2004,7 +2007,7 @@ static void keepalive_timer_rows(void)
     static uint8_t bytes[100];
 
     reset_all();
-    k_memset(&sock, 0, sizeof(sock));
+    sock_clear(&sock);
     keep_alive(&sock);
     CHECK("a socket with SO_KEEPALIVE connects", tcp_connect(&sock, net_addr4(PEER), 145) == 0);
     conn = sock.tcb;
@@ -2084,9 +2087,9 @@ static void keepalive_rows(void)
     svc_timers_pass();
     CHECK("the first probe goes after TCP_KEEPIDLE",
           tick_until_sent(0, 3 * TICK_HZ) == 2 * TICK_HZ && n_segs == 1);
-    CHECK("one old byte at snd_una less one", segs[0].len == TCP_HDR_SIZE + 1 &&
-                                                  read32be(segs[0].data + 4) == conn->snd_una - 1 &&
-                                                  segs[0].data[13] == F_ACK);
+    CHECK("an acknowledgement at snd_una less one",
+          segs[0].len == TCP_HDR_SIZE && read32be(segs[0].data + 4) == conn->snd_una - 1 &&
+              segs[0].data[13] == F_ACK);
     rx(97, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
     CHECK("an answer clears the count", conn->ka_probes == 0);
     n_segs = 0;
@@ -2744,7 +2747,7 @@ static void old_ack_bound_rows(void)
     static uint8_t bytes[1000];
 
     reset_all();
-    k_memset(&sock, 0, sizeof(sock));
+    sock_clear(&sock);
     CHECK("old acknowledgements: a connection can be opened",
           tcp_connect(&sock, net_addr4(PEER), 119) == 0);
     conn = sock.tcb;
@@ -2788,7 +2791,7 @@ static void old_ack_bound_rows(void)
           conn->rcv_nxt == peer_seq + 4u);
 
     reset_all();
-    k_memset(&lsock, 0, sizeof(lsock));
+    sock_clear(&lsock);
     CHECK("a listener for a passive connection", tcp_listen(&lsock, 121) == 0);
     rx(6000, 121, 7000, 0, F_SYN, 65535, (const char *)0, 0);
     conn = tcbs;
@@ -2920,10 +2923,68 @@ static void overlap_fin_rows(void)
 }
 
 /**
+ * Check what an open sizes a send buffer by, the segments the peer's SYN lets
+ * it send, and a send that is refused memory: it queues what the block it has
+ * takes, then nothing, and its buffer is made smaller, so that there is no room
+ * at the tick `mem_due`, which wakes the sender, before an acknowledgement.
+ */
+static void short_memory_rows(void)
+{
+    static uint8_t bytes[40000];
+    struct socket sock;
+    struct tcb *conn;
+    uint32_t peer_seq = 35500, first, asked;
+    uint16_t lport;
+
+    reset_all();
+    peer_mss = 536;
+    conn = open_conn(&sock, 125, &peer_seq, &lport);
+    peer_mss = TCP_MSS;
+    CHECK("segments of 536 bytes start a send buffer at 46080", sock.sndbuf == 46080);
+    conn = open_conn(&sock, 126, &peer_seq, &lport);
+    CHECK("and those of 1460 at 87040", sock.sndbuf == 87040 && tcp_send_room(conn) == 87040u);
+
+    first = TCP_BLOCK - (conn->send_tail & (TCP_BLOCK - 1u));
+    kheap_host_pages_left = 0;
+    CHECK("short memory: a send queues what its block takes",
+          (uint32_t)tcp_send(&sock, bytes, 40000, TCP_SEND_PLAIN) == first);
+    CHECK("and there is no room for more", conn->mem_due != 0 && tcp_send_room(conn) == 0 &&
+                                               tcp_send(&sock, bytes, 40000, TCP_SEND_PLAIN) == 0);
+    kheap_host_pages_left = -1;
+    asked = (uint32_t)kernel_ticks;
+    cb_writable = 0;
+    while (cb_writable == 0 && kernel_ticks - asked < TICK_HZ) {
+        kernel_ticks++;
+        svc_timers_pass();
+    }
+    CHECK("until a fiftieth of a second later, when the sender is woken",
+          cb_writable == 1 && kernel_ticks - asked == TCP_MEM_TICKS && conn->mem_due == 0);
+    CHECK("with a buffer of half of what it holds, and so no room",
+          (uint32_t)sock.sndbuf == first / 2u && tcp_send_room(conn) == 0);
+    while (conn->send_ack != conn->send_tail) {
+        rx(126, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
+    }
+    CHECK("the acknowledgements of it all end the shortage and grow the buffer back",
+          !tcp_mem_tight() && sock.sndbuf >= 87040 && tcp_send_room(conn) == (uint32_t)sock.sndbuf);
+    CHECK("and the rest is queued", tcp_send(&sock, bytes, 40000, TCP_SEND_PLAIN) == 40000);
+
+    kheap_host_pages_left = 0;
+    CHECK("refused again it waits", tcp_send(&sock, bytes, 40000, TCP_SEND_PLAIN) < 40000 &&
+                                        conn->mem_due != 0 && tcp_send_room(conn) == 0);
+    cb_writable = 0;
+    rx(126, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
+    CHECK("and an acknowledgement wakes the sender before the tick",
+          cb_writable == 1 && conn->mem_due == 0);
+    kheap_host_pages_left = -1;
+    reset_all();
+    CHECK("the blocks of both are given back", tcp_mem_pages() == 0);
+}
+
+/**
  * Run the rows of what a connection refuses and what it takes from a
  * segment it lets on: refused_ack_rows, keepalive_refused_rows,
- * resent_rows, sent_history_rows, sent_refused_rows, old_ack_bound_rows
- * and overlap_fin_rows.
+ * resent_rows, sent_history_rows, sent_refused_rows, old_ack_bound_rows,
+ * overlap_fin_rows and short_memory_rows.
  */
 static void judged_segment_rows(void)
 {
@@ -2934,6 +2995,7 @@ static void judged_segment_rows(void)
     sent_refused_rows();
     old_ack_bound_rows();
     overlap_fin_rows();
+    short_memory_rows();
 }
 
 /**
@@ -2958,7 +3020,7 @@ static void closed_window_rx_rows(void)
     peer_wscale = 7;
     conn = open_conn(&sock, 108, &peer_seq, &lport);
     peer_wscale = -1;
-    conn->recv_tail = conn->recv_head + conn->recv_size - ((1u << conn->rcv_wscale) - 1u);
+    conn->recv_tail = conn->recv_head + tcp_rcv_space(conn);
     conn->rcv_adv = conn->rcv_nxt; /* the window offered is full */
     nxt = conn->rcv_nxt;
     got = delivered_bytes;
@@ -3234,7 +3296,6 @@ static void blackhole_rows(void)
  *
  * Returns the number of failed checks, at most 255.
  */
-extern uint32_t host_free_frames; /* pressure_host.c: the free frame count */
 
 /* The payload of a full segment from the peer. */
 static char full_seg[TCP_MSS];
@@ -3629,11 +3690,8 @@ static void window_update_rows(void)
     for (off = 0; off <= 1; off++) {
         reset_all();
         tcp_delack = !off;
-        host_free_frames = TCP_BIG_RING_FRAMES;
         conn = open_conn(&sock, (uint16_t)(123 + off), &peer_seq, &lport);
-        host_free_frames = 1u << 20;
-        CHECK("window update: the connection has a ring of 64 KiB",
-              conn->recv_size == TCP_RECV_RING_SMALL);
+        CHECK("window update: the connection has a ring of 64 KiB", tcp_rcv_space(conn) == 65536u);
         rx_unread(conn, (uint16_t)(123 + off), lport, &peer_seq, 10);
         n_segs = 0;
         read_bytes(&sock, conn, 10u * TCP_MSS);
@@ -3648,9 +3706,7 @@ static void window_update_rows(void)
 
     reset_all();
     tcp_delack = 1;
-    host_free_frames = TCP_BIG_RING_FRAMES;
     conn = open_conn(&sock, 125, &peer_seq, &lport);
-    host_free_frames = 1u << 20;
     rx_unread(conn, 125, lport, &peer_seq, 30);
     CHECK("with 30 segments unread the peer has less than half the ring",
           conn->delack_due == 0 && conn->rcv_adv - conn->rcv_nxt == 65536u - 30u * TCP_MSS &&
@@ -3764,6 +3820,8 @@ static void batch_rows(void)
     peer_wscale = 7;
     conn = open_conn(&sock, 126, &peer_seq, &lport);
     peer_wscale = -1;
+    sock.rcvbuf = 1 << 20;
+    tcp_rcv_extend(conn);
     CHECK("batch: the connection scales a window larger than 64 KiB",
           conn->rcv_wscale != 0 && tcp_rcv_window(conn) > 2u * TCP_BATCH_ACK_MAX);
     spend_quick(conn, 126, lport, &peer_seq);
@@ -3862,9 +3920,7 @@ static void quick_space_rows(void)
 
     reset_all();
     tcp_delack = 1;
-    host_free_frames = TCP_BIG_RING_FRAMES;
     conn = open_conn(&sock, 130, &peer_seq, &lport);
-    host_free_frames = 1u << 20;
     rx_unread(conn, 130, lport, &peer_seq, 30);
     kernel_ticks += conn->rto + 1u;
     n_segs = 0;
@@ -4081,7 +4137,7 @@ int main(void)
         uint16_t lport;
 
         reset_all();
-        k_memset(&sock, 0, sizeof(sock));
+        sock_clear(&sock);
         CHECK("a connection can be opened", tcp_connect(&sock, net_addr4(PEER), 80) == 0);
         conn = sock.tcb;
         CHECK("and it took a control block", conn != 0);
@@ -4141,7 +4197,7 @@ int main(void)
         unsigned rounds = 0, sent_bytes = 0, j, oversize = 0;
 
         reset_all();
-        k_memset(&sock, 0, sizeof(sock));
+        sock_clear(&sock);
         for (j = 0; j < sizeof(big); j++) {
             big[j] = (uint8_t)j;
         }
@@ -4205,7 +4261,7 @@ int main(void)
             }
             CHECK("the stream's bytes cross the ring's end in order",
                   seen > 0 && wrong == 0 && conn->send_head == conn->send_tail);
-            CHECK("and the ring's indexes are past its size", conn->send_tail > TCP_RING_SIZE);
+            CHECK("and the ring's indexes are past its size", conn->send_tail > 4u * TCP_BLOCK);
             for (j = 0; j < STREAM_MAX; j++) {
                 uint8_t want = big[j < sizeof(big) ? j : j - sizeof(big)];
 
@@ -4707,7 +4763,7 @@ int main(void)
         unsigned tries;
 
         reset_all();
-        k_memset(&sock, 0, sizeof(sock));
+        sock_clear(&sock);
         CHECK("a second connection can be opened", tcp_connect(&sock, net_addr4(PEER), 81) == 0);
         conn = sock.tcb;
         n_segs = 0;
