@@ -157,12 +157,12 @@ static void gone_free(struct fuse_gone **at)
     }
 }
 
-/** End the node `n`, whose last hold has gone, under the lock: its parent,
- * whose hold is the caller's from here, or NULL. The watches of a file with no
- * name left end, unless its number is another file's by now. */
+/** End the node `n`, whose last hold has gone, under the lock: its parent, or
+ * the one it had, whose hold is the caller's from here, or NULL. The watches of
+ * a file with no name left end, unless its number is another file's by now. */
 static struct fuse_node *node_end(struct fuse_node *n)
 {
-    struct fuse_node *parent = n->parent;
+    struct fuse_node *parent = n->parent ? n->parent : n->up;
 
     if (n->removed && !n->stale && n->fs->mnt) {
         inotify_gone(n->fs->mnt, n->attr.ino);
@@ -360,6 +360,13 @@ void fuse_gone_back(struct fuse_node *n, uint64_t dir, const char *name)
     }
 }
 
+int fuse_dir_removed(const void *dir)
+{
+    const struct fuse_node *n = dir;
+
+    return n->type == FUSE_MODE_DIR && *(const volatile int *)&n->removed;
+}
+
 void fuse_kept_drop(struct fuse_fs *fs)
 {
     while (fs->kept) {
@@ -398,7 +405,7 @@ static int set_parent(struct vfs_mount *mnt, struct fuse_node *node, struct fuse
     struct fuse_node *p, *old = node->parent;
     int moves = old && parent && old != parent;
 
-    for (p = parent; p; p = p->parent) {
+    for (p = parent; p; p = p->parent ? p->parent : p->up) {
         if (p == node) {
             return -EIO;
         }
@@ -409,6 +416,8 @@ static int set_parent(struct vfs_mount *mnt, struct fuse_node *node, struct fuse
     if (parent) {
         fuse_hold(mnt, parent);
         k_strncpy(node->name, name, sizeof(node->name));
+        old = old ? old : node->up;
+        node->up = NULL;
     }
     node->parent = parent;
     if (moves) {
@@ -416,6 +425,19 @@ static int set_parent(struct vfs_mount *mnt, struct fuse_node *node, struct fuse
     }
     fuse_put(mnt, old);
     return 0;
+}
+
+/** Take the held directory `n`, whose name a removal or a rename has taken, out
+ * of the tree. Its `..` stays the directory it was in. */
+static void dir_unplace(struct fuse_node *n)
+{
+    struct fuse_node *up = n->parent;
+
+    if (up) {
+        fuse_hold(NULL, up);
+        set_parent(NULL, n, NULL, NULL);
+        n->up = up;
+    }
 }
 
 /** Whether the daemon's attributes have a type and numbers in range, for use in
@@ -525,15 +547,16 @@ int fuse_take_entry(struct fuse_node *dir, const char *name, const struct fuse_e
 }
 
 /**
- * Send a name operation, whose input `args` gives, that returns a newly
- * held entry, and keep the name in the cache for as long as the daemon
- * says; a LOOKUP of a node 0 is the name's absence, kept so too, and
- * -ENOENT. A reply of a daemon before 7.9 ends early and leaves the rest of
- * the entry 0. A name operation other than LOOKUP has dropped the name
- * before it is sent, so that the change it counts lets the answer in. The room
- * of the node and of its FORGET comes before the request, so that no want of
- * memory follows what the daemon has made or counted: the call would run again
- * and find a new file there.
+ * Send a name operation, whose input `args` gives, that returns a newly held
+ * entry, and keep the name in the cache for as long as the daemon says; a
+ * LOOKUP of a node 0 is the name's absence, kept so too, and -ENOENT. A reply
+ * of a daemon before 7.9 ends early and leaves the rest of the entry 0. A name
+ * operation other than LOOKUP has dropped the name before it is sent, so that
+ * the change it counts lets the answer in. The room of the node and of its
+ * FORGET comes before the request, so that no want of memory follows what the
+ * daemon has made or counted: the call would run again and find a new file
+ * there. In a removed directory (`fuse_dir_removed`) nothing is sent, and the
+ * answer is -ENOENT.
  */
 static int entry_call(struct vfs_mount *mnt, struct fuse_node *dir, uint32_t op,
                       const struct fuse_args *args, const char *name, void **node)
@@ -548,7 +571,7 @@ static int entry_call(struct vfs_mount *mnt, struct fuse_node *dir, uint32_t op,
     int rc = fuse_node_permission(dir);
 
     if (rc == 0) {
-        rc = fuse_conn_ready(fc);
+        rc = dir->removed ? -ENOENT : fuse_conn_ready(fc);
     }
     if (rc != 0) {
         return rc;
@@ -597,8 +620,9 @@ static int entry_call(struct vfs_mount *mnt, struct fuse_node *dir, uint32_t op,
  * "." is the directory itself, and ".." its held parent, or the root for
  * the root, as Linux's walk takes the dentry's parent and never asks the
  * daemon: a daemon of the low-level API, such as an AppImage's runtime,
- * has no entry "..", and answers ENOENT. Only a directory removed while
- * held, which has no parent here, asks the daemon for "..".
+ * has no entry "..", and answers ENOENT. That of a directory removed while
+ * held is the one it was in (`up`). Only one that has had no parent here asks
+ * the daemon for "..".
  */
 int fuse_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node)
 {
@@ -611,7 +635,7 @@ int fuse_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node)
         : name[1] == '\0'    ? d
         : d->parent          ? d->parent
         : d->id == FUSE_ROOT ? d
-                             : NULL;
+                             : d->up;
     if (n) {
         rc = fuse_node_permission(d);
         if (rc == 0) {
@@ -1100,8 +1124,8 @@ static int create_open(struct fuse_node *d, const char *name, uint32_t mode, int
     void *made;
     int rc = fuse_room_make(&room);
 
-    if (rc != 0 || !f) {
-        rc = -ENOMEM;
+    if (rc != 0 || !f || (name && d->removed)) {
+        rc = rc != 0 || !f ? -ENOMEM : -ENOENT;
         goto out;
     }
     k_memset(&in, 0, sizeof(in));
@@ -1396,8 +1420,8 @@ static int remove_name(struct vfs_mount *mnt, struct fuse_node *dir, const char 
     struct fuse_gone *gone;
     int rc = fuse_node_permission(dir);
 
-    if (rc != 0) {
-        return rc;
+    if (rc != 0 || dir->removed) {
+        return rc != 0 ? rc : -ENOENT;
     }
     victim = op == FUSE_RMDIR ? named(dir, name) : named_or_asked(mnt, dir, name);
     fuse_name_drop(dir, name);
@@ -1414,7 +1438,7 @@ static int remove_name(struct vfs_mount *mnt, struct fuse_node *dir, const char 
         if (n) {
             fuse_hold(mnt, n);
             fuse_names_drop_dir(n);
-            set_parent(mnt, n, NULL, NULL);
+            dir_unplace(n);
             if (n != victim) {
                 fuse_name_gone(n);
             }
@@ -1452,7 +1476,7 @@ static void rename_paths(struct fuse_node *old, const char *from, struct fuse_no
         over = NULL;
     }
     if (over && !(flags & VFS_RENAME_EXCHANGE)) {
-        set_parent(NULL, over, NULL, NULL);
+        dir_unplace(over);
     }
     if (moved) {
         set_parent(NULL, moved, newdir, to);
@@ -1564,8 +1588,8 @@ int fuse_rename_flags(struct vfs_mount *mnt, void *old, const char *from, void *
     if (rc == 0) {
         rc = fuse_node_permission(target);
     }
-    if (rc != 0) {
-        return rc;
+    if (rc != 0 || d->removed || target->removed) {
+        return rc != 0 ? rc : -ENOENT;
     }
     rc = fuse_conn_ready(d->fs->conn);
     if (rc != 0 || (flags && fuse_conn_minor(d->fs->conn) < 23)) {

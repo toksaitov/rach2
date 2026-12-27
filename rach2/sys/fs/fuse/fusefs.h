@@ -126,6 +126,9 @@ struct fuse_node {
     volatile unsigned int refs;
     uint32_t type;
     struct fuse_node *parent; /* held, and set only for a named directory */
+    /* The directory a removed one was in, held for its `..`, while `parent` is
+     * NULL: the two together lead up to the root or end, in no loop. */
+    struct fuse_node *up;
     /* The thread whose open made the file and has yet to open it, by its
      * record's `serial`, or 0 (`fuse_making`), and the handle CREATE or TMPFILE
      * opened for it, NULL after MKNOD. */
@@ -276,6 +279,12 @@ void fuse_walk_attrs(void *node, struct vfs_stat *st);
  * lock and without a request (`known_ino` of vfs_ops): 0, or -1 before the
  * first answer. */
 int fuse_known_ino(const void *node, uint64_t *ino);
+
+/** Whether the held directory `dir` has lost its name, by a removal made here
+ * or told by the daemon (`dir_removed` of vfs_ops): nothing is looked up, made
+ * or listed in it any more, and the daemon, which may no longer know it, is not
+ * asked to, as in Linux, where S_DEAD marks it. */
+int fuse_dir_removed(const void *dir);
 
 /** Fill what `room` lacks from the heap: 0, or -ENOMEM with what there was
  * left in it. Then free what is left of it. */

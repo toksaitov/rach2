@@ -1016,8 +1016,8 @@ int fuse_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor, struct v
     uint64_t offset = 0;
     int rc, len;
 
-    if (f->node->stale) {
-        return -EIO;
+    if (f->node->stale || f->node->removed) {
+        return f->node->stale ? -EIO : -ENOENT;
     }
     if (!dir) {
         dir = kzalloc(sizeof(*dir));

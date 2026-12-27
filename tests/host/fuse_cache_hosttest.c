@@ -19,14 +19,16 @@
  * address sanitizer sees any later use of it.
  *
  * A directory held by nothing but a name kept in it outlives neither its
- * removal nor an invalidation of that name. The walks are told of a directory
- * that has another parent, by a rename, an exchange or a LOOKUP that finds it
- * where the daemon has moved it, one answered before the rename has returned
- * too. A write of part of a page that is
- * not kept takes the page's other bytes from a READ, and reads again when the
- * page has changed meanwhile: cut by a truncation, written and sent by another
- * writer, or invalidated by the daemon. A change of another page costs no
- * second READ. A write-back the daemon refuses is told once by the fsync of
+ * removal nor an invalidation of that name. One that is removed while it is
+ * held keeps the directory it was in for its "..", which no answer of the
+ * daemon can then put below it, and is empty and takes no name, with nothing
+ * asked. The walks are told of a directory that has another parent, by a
+ * rename, an exchange or a LOOKUP that finds it where the daemon has moved it,
+ * one answered before the rename has returned too. A write of part of a page
+ * that is not kept takes the page's other bytes from a READ, and reads again
+ * when the page has changed meanwhile: cut by a truncation, written and sent by
+ * another writer, or invalidated by the daemon. A change of another page costs
+ * no second READ. A write-back the daemon refuses is told once by the fsync of
  * each open handle, whatever inode number the daemon gives meanwhile, by that
  * of the next open when none has told it, also once nothing else holds the
  * file, and by the close. A file with no name left is not kept for that: one
@@ -35,14 +37,14 @@
  * file out, or one whose RELEASE is still out at the unmount stay behind. When
  * the daemon does so with a file or a directory still in use, the entry has a
  * node of its own, and each use of the old one is EIO and asks the daemon
- * nothing. A
- * LOOKUP that the last close of its file overtakes leaves the file no older
- * size, nor one that another LOOKUP overtakes too any older attributes, and no
- * GETATTR that the daemon took before a chmod or a link brings back those of
- * before, nor does one answered while the chmod or the link is out, whatever
- * else is counted meanwhile. No signal ends the GETATTR of an open that has
- * just made its file, by CREATE or by MKNOD. A read past the last page that an
- * index names keeps none of those bytes as pages of the file's start.
+ * nothing. A LOOKUP that the last close of its file overtakes leaves the file
+ * no older size, nor one that another LOOKUP overtakes too any older
+ * attributes, and no GETATTR that the daemon took before a chmod or a link
+ * brings back those of before, nor does one answered while the chmod or the
+ * link is out, whatever else is counted meanwhile. No signal ends the GETATTR
+ * of an open that has just made its file, by CREATE or by MKNOD. A read past
+ * the last page that an index names keeps none of those bytes as pages of the
+ * file's start.
  */
 #include "fs/fuse/control.h"
 #include "fs/fuse/device.h"
@@ -927,6 +929,38 @@ static void moved_directory(void)
     CHECK(root->refs == before, "each hold of a parent, once");
 }
 
+/** A directory removed while it is held keeps its `..`, which it holds, and a
+ * lookup, a creation, a removal and a rename in it are ENOENT, though the
+ * daemon would answer each. That `..` is found below a directory that was in
+ * the removed one by no LOOKUP. */
+static void removed_and_held(void)
+{
+    unsigned int before = root->refs, made = creations;
+    struct fuse_node *to = look_up(root, "to", TWO_ID, 0);
+    struct fuse_node *sub = look_up(to, "sub", SUB_ID, 0);
+    struct fuse_node *in = look_up(sub, "in", DIR_ID, 0);
+    void *found = NULL;
+
+    CHECK(!fuse_dir_removed(sub) && fuse_rmdir(&mnt, to, "sub") == 0, "a removal of a held one");
+    CHECK(fuse_dir_removed(sub) && parent_is(sub, to), "a removed directory's parent");
+    serve_entry(DIR_ID, 0);
+    CHECK(fuse_lookup(&mnt, sub, "in", &found) == -ENOENT, "a lookup in a removed directory");
+    CHECK(fuse_mkdir(&mnt, sub, "x", 0755) == -ENOENT && creations == made,
+          "a directory made in a removed one");
+    CHECK(fuse_rmdir(&mnt, sub, "in") == -ENOENT, "a removal in a removed directory");
+    renames = 0;
+    CHECK(fuse_rename(&mnt, sub, "in", root, "out") == -ENOENT &&
+              fuse_rename(&mnt, root, "to", sub, "to") == -ENOENT && renames == 0,
+          "a rename from and to a removed directory");
+    serve_entry(TWO_ID, 0);
+    CHECK(fuse_lookup(&mnt, in, "up", &found) == -EIO, "a directory below itself");
+    fuse_put(&mnt, in);
+    fuse_put(&mnt, to);
+    CHECK(fuse_node_find(&fs, TWO_ID) == to, "the parent a removed directory holds");
+    fuse_put(&mnt, sub);
+    CHECK(!fuse_node_find(&fs, TWO_ID) && root->refs == before, "and gives back once");
+}
+
 /* The directory a rename of `met_directory` moves "sub" to, and the one it
  * moves it from. */
 static struct fuse_node *met_to, *met_from;
@@ -957,7 +991,8 @@ static int rename_met(struct fuse_node *from, struct fuse_node *to, uint32_t fla
 
 /** A LOOKUP answered after the daemon has renamed a directory, and before the
  * rename has returned, finds it at its new place: it stays there, two exchanged
- * ones keep each other's, and one that was replaced has none. */
+ * ones keep each other's, and one that was replaced has the last it had for its
+ * `..` alone. */
 static void met_directory(void)
 {
     unsigned int before = root->refs;
@@ -971,7 +1006,8 @@ static void met_directory(void)
     CHECK(rename_met(to, root, VFS_RENAME_EXCHANGE, meet_both) == 0 && sub->parent == root &&
               other->parent == to,
           "exchanged directories found before the exchange returned");
-    CHECK(rename_met(root, to, 0, meet_moved) == 0 && sub->parent == to && !other->parent,
+    CHECK(rename_met(root, to, 0, meet_moved) == 0 && sub->parent == to && !other->parent &&
+              parent_is(other, to),
           "a directory replaced by one found before the rename returned");
     fuse_put(&mnt, other);
     fuse_put(&mnt, sub);
@@ -1906,6 +1942,7 @@ int main(void)
     removed_directory();
     invalidated_name();
     moved_directory();
+    removed_and_held();
     met_directory();
     left_name();
 

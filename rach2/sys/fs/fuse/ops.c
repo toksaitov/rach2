@@ -397,6 +397,7 @@ void fuse_ops_fill(struct vfs_ops *ops)
     ops->sync = op_sync;
     ops->xattr = op_xattr;
     ops->known_ino = fuse_known_ino;
+    ops->dir_removed = fuse_dir_removed;
     ops->write_range = op_write_range;
     ops->data_error = op_data_error;
 }
