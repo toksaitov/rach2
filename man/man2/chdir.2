@@ -93,12 +93,8 @@ fails with
 and
 .Ql ..
 leads to the directory it was last in, wherever a rename has put that
-since, from the working directory as from a descriptor.
-Once that directory is removed as well,
-.Ql ..
-fails with
-.Er ENOENT
-on ext2, ext3 and ext4, where Linux still gives it.
+since and also once that one is removed as well, from the working
+directory as from a descriptor.
 A descriptor on anything but a directory returns
 .Er ENOTDIR .
 Entering takes search permission on the directory, as
