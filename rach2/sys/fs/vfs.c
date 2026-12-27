@@ -13344,7 +13344,7 @@ static int detach_locked(struct vfs_mount *m, int how, uint32_t *nr, struct vfs_
     klog(KLOG_INFO, "vfs", "detached: %s", log_name(m));
     *nr = ++unmount_number;
     detach_mark(m, root, !m->parent, *nr);
-    *off = vfs_umount_take();
+    *off = vfs_umount_take(m);
     return 0;
 }
 
@@ -13858,7 +13858,7 @@ static struct vfs_mount *unmount_hide(struct vfs_mount *m, uint32_t nr)
     if (nr) {
         volume_note(m, nr);
         vfs_umount_mark(m);
-        return vfs_umount_take();
+        return vfs_umount_take(m);
     }
     if (!vfs_mount_unseen(m)) {
         vfs_mount_unsee(m);
