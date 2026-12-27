@@ -136,8 +136,9 @@ segment with ACK was built with, one IP refused among them, is raised to
 them; Linux's
 .Fn tcp_select_window
 rounds such a floor up to the window scale's unit.
-Every scaled window is sent rounded down to that unit, so that the edge
-can move back by less than one unit.
+Every other scaled window is rounded up to that unit, as Linux's is, where the
+receive buffer has places for it, and such a floor down, so that the edge can
+move back by less than one unit.
 In TIME_WAIT an acknowledgement offers the window saved, selected before
 or on entering it, even after a read and when the first acknowledgement of
 the FIN was not sent.
@@ -149,20 +150,82 @@ a sixteenth of the largest window, is at least twice what the peer has, as
 Linux's
 .Fn tcp_cleanup_rbuf
 announces it.
-.Ss Sending
-A write is queued in the connection's send ring of 65536 bytes, or half
-of
+.Ss Buffers
+A connection has a send buffer and a receive buffer, which take memory as
+bytes come, 16 KiB at a time, and give it back as they go.
+Their sizes grow by Linux's rules, and
+.Xr getsockopt 2
+reads them as
 .Dv SO_SNDBUF
-once that is set, as Linux counts its queue against the doubled value,
+and
+.Dv SO_RCVBUF .
+.Pp
+The send buffer is the second value of
+.Pa /proc/sys/net/ipv4/tcp_wmem ,
+16384, until the handshake ends, and then room for twenty of the
+connection's segments, each with what Linux takes to keep it: 87040 bytes
+on an Ethernet and 2626560 over the loopback.
+When an acknowledgement finds it more than two thirds full and the congestion
+window does not hold its data back, it grows to twice the segments the
+congestion window sends, at most the third value of
+.Pa tcp_wmem .
+.Pp
+The receive buffer is the second value of
+.Pa tcp_rmem ,
+131072, of which half is the window offered.
+When a program reads more in one round trip than in any before, the window
+becomes twice that, more by as much again as the rate has grown, and by the
+bytes held past a hole, up to half of the third value of
+.Pa tcp_rmem .
+A round trip is the time in which the peer sends one window of data.
+A 0 in
+.Pa tcp_moderate_rcvbuf
+keeps the receive buffers of all connections from growing.
+.Pp
+A size that a program set with
+.Xr setsockopt 2
+does not grow: half of
+.Dv SO_SNDBUF
+is then the most bytes queued, and half of
+.Dv SO_RCVBUF
+the largest window.
+.Pp
+The buffers of all connections together take at most the third value of
+.Pa tcp_mem ,
+in pages.
+Past its second value, until they take no more than the first again, a
+connection that has more than its share of the third gets no more memory, no
+send buffer grows, and a window is four segments at most; so it is too from a
+moment when the kernel has no memory to give until a buffer gives some back.
+Every connection keeps 16 KiB for each direction, so that it goes on, if
+slowly.
+A send refused memory waits for an acknowledgement, and its buffer, unless a
+program set it, becomes half of what is queued.
+Data received for which there is no memory is dropped, counted in RcvPruned,
+and the peer sends it again.
+.Pp
+The third values follow from the machine's memory, or on i686 from the
+kernel heap's when that is less, as on Linux: the bytes of
+.Pa tcp_wmem
+and
+.Pa tcp_rmem
+are a 128th of it, at most 4 MiB and 32 MiB, and the pages of
+.Pa tcp_mem
+3/64, 1/16 and 3/32 of it.
+.Xr proc 5
+says what a write to these files takes.
+.Ss Sending
+A write is queued in the connection's send buffer
 and leaves as the peer's window and the congestion window allow.
-A blocking write longer than the room in the ring waits as the peer
+A blocking write longer than the room in the buffer waits as the peer
 acknowledges, and returns once its last byte is queued
 .Pq Xr send 2 .
 Two programs that write to each other at the same moment, each in one
-blocking write longer than its ring and the peer's receive ring together
-hold, therefore both wait and neither reads, as on Linux, where the
-buffers grow and hold more: about 2.6 megabytes each way over the
-loopback, against 575 kilobytes here, or 128 with the small receive ring.
+blocking write longer than its send buffer and the peer's receive buffer
+together hold, therefore both wait and neither reads, as on Linux: over the
+loopback that is some 2.6 megabytes each way, or the third value of
+.Pa tcp_wmem
+where that is less.
 Such a program sets
 .Dv O_NONBLOCK .
 A segment shorter than a full one waits while an earlier short one is
@@ -407,8 +470,9 @@ turns keepalive on with a nonzero integer and off with 0;
 .Dv SO_SNDBUF
 and
 .Dv SO_RCVBUF
-bound the bytes queued and the window offered by half their values, as
-Linux counts them;
+set the sizes of the buffers, which then grow no more, as
+.Sx Buffers
+says;
 .Dv SO_SNDTIMEO
 and
 .Dv SO_RCVTIMEO
@@ -506,7 +570,8 @@ Every other option of the level fails with
 .Pa /proc/net/netstat
 counts in its
 .Ql TcpExt:
-line the segments of data received again whole, DelayedACKLost; the
+line the segments dropped, whole or in part, for want of memory, RcvPruned;
+the segments of data received again whole, DelayedACKLost; the
 recoveries begun by duplicate acknowledgements without SACK ranges,
 TCPRenoRecovery, and with them, TCPSackRecovery, and the segments they
 sent again, TCPFastRetrans; the retransmission timeouts, TCPTimeouts; the connections ended by data no
@@ -521,8 +586,9 @@ segment outside the window, TCPACKSkippedSeq, those to a connection in
 .Dv TIME_WAIT ,
 TCPACKSkippedTimeWait, and the challenges held back,
 TCPACKSkippedChallenge; the keepalive probes sent,
-TCPKeepAlive; and the probes of a larger segment lost and taken,
-TCPMTUPFail and TCPMTUPSuccess.
+TCPKeepAlive; the probes of a larger segment lost and taken,
+TCPMTUPFail and TCPMTUPSuccess; and the times the buffers of all connections
+came to hold much, TCPMemoryPressures.
 .Pa /proc/net/snmp
 counts the segments and the connections ended; see
 .Xr proc 5 .

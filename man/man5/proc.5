@@ -1315,7 +1315,9 @@ every socket of every family;
 .Ql TCP: inuse orphan tw alloc mem ,
 the connections in a state other than CLOSED and TIME_WAIT, those of them
 with no socket left, those in TIME_WAIT, every one not in TIME_WAIT, and the
-pages their control blocks and receive rings take;
+pages the connections' buffers take, which
+.Pa /proc/sys/net/ipv4/tcp_mem
+bounds;
 .Ql UDP: inuse mem ,
 the UDP sockets and the pages of datagrams waiting to be read;
 .Ql UDPLITE: inuse ,
@@ -1362,7 +1364,9 @@ Of the
 counters Linux has, a line of names and a line of values for those this
 kernel keeps, in Linux's order, which
 .Xr nstat 8
-reads by name: DelayedACKLost, the segments of data received again whole;
+reads by name: RcvPruned, the segments of a TCP connection dropped, whole or
+in part, for want of memory; DelayedACKLost, the segments of data received
+again whole;
 TCPRenoRecovery and TCPSackRecovery, the recoveries begun by duplicate
 acknowledgements without the peer's SACK ranges and with them, and
 TCPFastRetrans, the segments they sent again;
@@ -1379,8 +1383,10 @@ TCPACKSkippedSynRecv, TCPACKSkippedSeq, TCPACKSkippedTimeWait and
 TCPACKSkippedChallenge, the answers of a handshake not yet ended, those to
 segments outside the window, those to a connection in TIME_WAIT and the
 challenges the rate limit held back;
-TCPKeepAlive, the keepalive probes sent; and TCPMTUPFail and
-TCPMTUPSuccess, the probes of a larger segment lost and taken, as
+TCPKeepAlive, the keepalive probes sent; TCPMTUPFail and
+TCPMTUPSuccess, the probes of a larger segment lost and taken; and
+TCPMemoryPressures, the times the connections' buffers came to hold much
+memory, as
 .Xr tcp 7
 describes them.
 Of the
@@ -1800,6 +1806,23 @@ from 0 to 255, and
 as 2, are the settings of
 .Xr tcp 7 ,
 which a privileged caller's write sets for every connection at once.
+.Pa net/ipv4/tcp_wmem
+and
+.Pa net/ipv4/tcp_rmem ,
+the least, the first and the most bytes of a connection's send and receive
+buffers, and
+.Pa net/ipv4/tcp_mem ,
+the pages at which the buffers of all connections stop being many, are many,
+and take no more, are three numbers each with a tab between two, set at boot
+from the machine's memory as Linux sets them; and
+.Pa net/ipv4/tcp_moderate_rcvbuf ,
+1, from 0 to 255, has no receive buffer grow at 0.
+.Xr tcp 7
+says how the buffers grow within them.
+A privileged caller's write of up to three numbers sets the first ones, each
+stored as it is read, as Linux stores them; those of the first two files are
+from 1 to 2147483647.
+A new first value is for sockets made after, and the others hold at once.
 .Pa net/ipv4/ip_local_port_range ,
 32768 and 60999 with a tab between, is the ephemeral range of TCP and UDP:
 a privileged caller's write of two ports, each from 1 to 65535, sets its
@@ -2054,6 +2077,7 @@ takes a minus, and a file of an unsigned long, read by
 .Pa fs/inotify/max_user_watches ,
 .Pa kernel/hung_task_timeout_secs ,
 .Pa kernel/hung_task_check_interval_secs ,
+.Pa net/ipv4/tcp_mem ,
 .Pa user/max_mnt_namespaces ,
 .Pa user/max_user_namespaces ,
 .Pa vm/dirty_background_bytes
@@ -2069,6 +2093,7 @@ or
 .Pa fs/nr_open ,
 .Pa fs/pipe-max-size ,
 .Pa net/ipv4/tcp_keepalive_probes ,
+.Pa net/ipv4/tcp_moderate_rcvbuf ,
 .Pa net/ipv4/tcp_mtu_probing ,
 .Pa net/ipv4/tcp_retries2
 and

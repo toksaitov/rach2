@@ -174,13 +174,19 @@ Set or get the socket's buffers as Linux keeps them: the value, at most
 receive buffer.
 The receive buffer bounds the bytes a datagram socket's queue may hold,
 a datagram that arrives with it spent being dropped, and a netlink
-socket's queued notifications; once set it bounds a TCP connection's
-window by half its value.
-The send buffer, once set, bounds the bytes a TCP connection queues by
-half its value; a datagram socket's send leaves at once, and its buffer
+socket's queued notifications; a TCP connection's window is at most half its
+value.
+The send buffer bounds the bytes a TCP connection queues, by half its value
+once set; a datagram socket's send leaves at once, and its buffer
 is kept and read back.
-The receive buffer reads 212992 until set; the send buffer 212992 on a
-datagram socket and 16384 on a stream.
+Both read 212992 until set, and on a TCP socket the second values of
+.Pa /proc/sys/net/ipv4/tcp_rmem
+and
+.Pa tcp_wmem ,
+131072 and 16384, and then the sizes to which a connection's buffers have
+grown
+.Pq Xr tcp 7 ;
+a size set stays.
 .It Dv SO_SNDBUFFORCE , SO_RCVBUFFORCE
 Set the buffers past the bound of 212992, a negative value taken as 0.
 They need

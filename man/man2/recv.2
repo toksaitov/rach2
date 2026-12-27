@@ -259,7 +259,7 @@ The bytes are taken one receive buffer of the connection at a time, as
 Linux's tcp_recvmsg takes the buffers of its receive queue: each segment
 that arrived in order is one, and so are the bytes a filled hole releases
 at once; a new one joins the last only when the kernel's table of them
-would take more memory than the connection's receive ring, as Linux joins
+would take more memory than the connection's receive buffer, as Linux joins
 its buffers once their overhead passes the receive buffer.
 A receive holds the socket's receive lock while it brings in a
 destination, and gives it up only to wait for data, as Linux's
