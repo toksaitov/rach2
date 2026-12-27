@@ -183,7 +183,7 @@ The release is described in its header. `release.sh M SHA` tests SHA, a commit o
 
 `-o` leaves out the Mac and Windows, for a release or `-p`, whatever the machines file names; the owner decides when a release may skip them. The machines file's line `release full wsl` gives every start `-o`, and stays there until the owner says the Mac and Windows run their full suites again.
 
-The machines file's line `lenovo kept DIR` names the local copies of the native cases' kept files, checked against the released commit's `tests/native/kept.sha256` in the preflight and copied by its `tests/native/keptcopy.sh` before the GNU root's update; an absent setting or script is logged and leaves out the copy.
+The machines file's line `lenovo kept DIR` names the local copies of the native cases' kept files, which the released commit's `tests/native/keptcopy.sh` copies before the GNU root's update; an absent setting or script is logged and leaves out the copy. The preflight, before the build, refuses a release when a file of the commit's `tests/native/kept.sha256` or `tests/graphics/ref/lenovo-video/data.sha256` is absent there or has another digest, and when `games/crysis.load` is to run and `kept.sha256` names no save for it.
 
 The machines file's line `lenovo beside DIGEST` has the release leave the Lenovo's demo alone, the older GNU root on partition 3 whose kernel, of that SHA-256, is in the fallback slot: it installs the new system from recovery, leaves the GNU root, its install and its native cases out and says so in its record, its last line and the new system's `/etc/rach2/release`, and after a failure leaves the machine in recovery with the demo as its next start, as the header says.
 

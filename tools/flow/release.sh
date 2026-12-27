@@ -224,7 +224,8 @@
 #   committed release and names SHA.
 # * keptcopy: before the GNU root's update, put back the native cases' kept
 #   files from `lenovo kept` with the tested tree's keptcopy.sh. The preflight
-#   checks the local copies against that tree's kept.sha256; a failed copy
+#   checks the local copies against that tree's lists, and that kept.sha256
+#   names the save of games/crysis.load when that case will run; a failed copy
 #   stops the release before the recovery or install steps.
 # * recovery: the Lenovo boots its recovery system from its recovery
 #   partition; the recovery kernel and image on that partition are replaced
@@ -3650,26 +3651,46 @@ config_slot()
         fail "$1" "the slot bootctl config writes: $cs_got; an entry left there starts in place of the trial, and bootctl config with a file of one comment removes it"
 }
 
-# kept_preflight: read the digest list from the commit to be released and
-# check the local directory and each file in the list before the build.
+# kept_preflight: check, before the build, that the local directory has each
+# file that keptcopy.sh of the commit to be released copies, with its digest:
+# those of kept.sha256 and the clips of data.sha256. When the native cases run
+# on the GNU root and games/crysis.load is among them, kept.sha256 must also
+# name the save that the case loads, since without it the case fails on the
+# trial boot, hours later.
 kept_preflight()
 {
     git -C "$repo" cat-file -e "$sha:tests/native/keptcopy.sh" 2> /dev/null || return 0
     kept_dir=$(setting lenovo kept)
     [ -n "$kept_dir" ] || return 0
     [ -d "$kept_dir" ] || fail preflight "the lenovo kept directory $kept_dir is absent"
-    kp_sums=$(git -C "$repo" show "$sha:tests/native/kept.sha256") ||
+    kp_kept=$(git -C "$repo" show "$sha:tests/native/kept.sha256") ||
         fail preflight "the tested tree has no tests/native/kept.sha256"
-    kp_sums=$(printf '%s\n' "$kp_sums" | sed -n 's/^\([0-9a-f]\{64\}\)  \(.*\)$/\1 \2/p')
-    [ -n "$kp_sums" ] || fail preflight "tests/native/kept.sha256 names no file"
+    kp_clips=$(git -C "$repo" show "$sha:tests/graphics/ref/lenovo-video/data.sha256") ||
+        fail preflight "the tested tree has no tests/graphics/ref/lenovo-video/data.sha256"
+    kp_kept=$(printf '%s\n' "$kp_kept" | sed -n 's/^\([0-9a-f]\{64\}\)  \(.*\)$/\1 \2/p')
+    [ -n "$kp_kept" ] || fail preflight "tests/native/kept.sha256 names no file"
+    kp_clips=$(printf '%s\n' "$kp_clips" | sed -n 's|^\([0-9a-f]\{64\}\)  \(.*\)$|\1 native/video/clips/\2|p')
+    [ -n "$kp_clips" ] || fail preflight "tests/graphics/ref/lenovo-video/data.sha256 names no file"
     while read -r kp_want kp_name; do
         [ -f "$kept_dir/$kp_name" ] || fail preflight "the kept file $kp_name is absent from $kept_dir"
         kp_got=$(shasum -a 256 "$kept_dir/$kp_name") ||
             fail preflight "the kept file $kp_name could not be read"
         [ "${kp_got%% *}" = "$kp_want" ] || fail preflight "the kept file $kp_name has the wrong SHA-256"
     done <<EOF
-$kp_sums
+$kp_kept
+$kp_clips
 EOF
+    if [ -n "$beside$installonly" ] || done_ lenovo; then
+        return 0
+    fi
+    case " $(sed -n 's/^again lenovo //p' "$state/record") " in
+        '  '|*' games/crysis.load '*) ;;
+        *) return 0 ;;
+    esac
+    kp_save=$(git -C "$repo" show "$sha:tests/native/gpu.cases" |
+        sed -n 's|.* native/crysis\.sh load \([^ ]*\) .*|\1|p')
+    [ -z "$kp_save" ] || printf '%s\n' "$kp_kept" | cut -d ' ' -f 2 | grep -qxF "native/crysis/$kp_save" ||
+        fail preflight "tests/native/kept.sha256 names no native/crysis/$kp_save, the save that games/crysis.load loads; tests/native/Readme.md says how to make it"
 }
 
 # preflight: refuse a machine that answers as another machine, wait for one

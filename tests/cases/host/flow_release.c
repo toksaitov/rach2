@@ -780,6 +780,27 @@ static int git_ancestor(int argc, char **argv)
         return 1;
     return 0;
 }
+/**
+ * Answer git's `cat-file -e SHA:PATH` and `show SHA:PATH` for the files of
+ * the released tree that the native cases' kept files need, from the
+ * directory RELEASE_TEST_KEPT, under PATH's last name. Return 1, as for a
+ * file that the tree has not, without that directory or file, and for any
+ * other command.
+ */
+static int kept_mock(int argc, char **argv)
+{
+    char path[4200], *text;
+    const char *name = argv[argc - 1], *last = strrchr(name, '/');
+    if (!*ev("RELEASE_TEST_KEPT") || strncmp(name, H ":tests/", 47) || !last)
+        return 1;
+    snprintf(path, sizeof(path), "%s%s", ev("RELEASE_TEST_KEPT"), last);
+    if ((text = fx_read(path)) == NULL)
+        return 1;
+    if (!strcmp(argv[1], "show"))
+        fputs(text, stdout);
+    free(text);
+    return 0;
+}
 static int git_mock(int argc, char **argv)
 {
     /* The tree's own .git, whose parent holds build/flow, the state; a read
@@ -822,7 +843,7 @@ static int git_mock(int argc, char **argv)
         }
         return 0;
     }
-    return 1;
+    return kept_mock(argc, argv);
 }
 /**
  * Stop the release while a Windows part runs, as RELEASE_TEST_HOLD says:
@@ -1002,6 +1023,7 @@ struct release_row {
     const char *config; /* what the slot of bootctl config holds, or NULL, empty */
     const char *arp;    /* the machine's /proc/net/arp, or NULL for the cable alone */
     const char *route;  /* its /proc/net/route, or NULL for the cable alone */
+    const char *kept;   /* the released tree's lists of kept files, or NULL */
     const char *screen; /* "dark" fails the trial, "no-login" fails the final check */
     const char *detach; /* the Mac's run waits until the release has ended */
     const char *again;  /* the machine of -a, or NULL for a release */
@@ -1140,6 +1162,7 @@ static void run(struct release *r, const struct release_row *spec)
     spec_env("RELEASE_TEST_OPEN", spec->open);
     spec_env("RELEASE_TEST_SLOTS", spec->slots);
     spec_env("RELEASE_TEST_CONFIG", spec->config);
+    spec_env("RELEASE_TEST_KEPT", spec->kept);
     spec_env("RELEASE_TEST_SCREEN", spec->screen);
     spec_env("RELEASE_TEST_DETACH", spec->detach);
     if (spec->native) {
@@ -4226,12 +4249,97 @@ static int station_rows(struct release *r)
     }
     return ok;
 }
+/** Put the file NAME of the fixture's kept files, which holds TEXT, and its
+ * line of the list LIST, `DIGEST  LISTED`, after what LIST has. */
+static int kept_file(struct release *r, const char *name, const char *text, char *list,
+                     const char *listed)
+{
+    struct sha256 s;
+    unsigned char digest[32];
+    char hex[65];
+    sha256_init(&s);
+    sha256_update(&s, (const unsigned char *)text, strlen(text));
+    sha256_final(&s, digest);
+    sha256_hex(digest, hex);
+    sprintf(list + strlen(list), "%s  %s\n", hex, listed);
+    return flow_put(r->f, name, text);
+}
+/**
+ * The preflight asks for every file that the released tree's keptcopy.sh
+ * copies to the Lenovo, the clips among them, and for the save that the
+ * tree's games/crysis.load loads while that case is to run, before the build
+ * and before anything is written on the machine.
+ */
+static int kept_rows(struct release *r)
+{
+#define CRYSIS_SAVE "native/crysis/default_accept_s2.CRYSISJMSF"
+    struct fixture *f = r->f;
+    char kept[1000] = "# kept\n", clips[1000] = "# clips\n", machines[6000], text[3000],
+         lists[4200], head[2000];
+    struct release_row row = {.record = head, .git = "yes", .machines = machines};
+    int ok = 1;
+    snprintf(machines, sizeof(machines), LENOVO "lenovo kept %s\n", flow_path(f, "kept"));
+    /* The record of a release that has not touched the machine yet. */
+    snprintf(head, sizeof(head), "%.*s", (int)(strstr(r->head, "touched ") - r->head), r->head);
+    snprintf(lists, sizeof(lists), "%s", flow_path(f, "lists"));
+    if (!kept_file(r, "kept/kept", "kept\n", kept, "kept") ||
+        !kept_file(r, "kept/native/video/clips/a.mp4", "a clip\n", clips, "a.mp4") ||
+        !flow_put(f, "lists/keptcopy.sh", "# keptcopy fixture\n") ||
+        !flow_put(f, "lists/kept.sha256", kept) || !flow_put(f, "lists/data.sha256", clips) ||
+        !flow_copy(f, "tests/native/gpu.cases", "lists/gpu.cases"))
+        return check(r, 0, "the kept files' fixture could not be made");
+    row.kept = lists;
+    run(r, &row);
+    ok = check(r,
+               f->status == 1 && !called(r, "^(testing|machine write)") &&
+                   fx_has(record(r),
+                          "\nfailed preflight: tests/native/kept.sha256 names no " CRYSIS_SAVE
+                          ", the save that games/crysis.load loads; "),
+               "a list without the save of games/crysis.load stops the release before the build") &&
+         ok;
+    snprintf(text, sizeof(text), "%sagain lenovo dirprobe.ext2 video/decode\n", head);
+    row.record = text;
+    run(r, &row);
+    ok = check(r, f->status == 75 && called(r, "^testing "),
+               "a rerun without games/crysis.load asks for no save") &&
+         ok;
+    snprintf(text, sizeof(text), "%sagain lenovo dirprobe.ext2 games/crysis.load\n", head);
+    run(r, &row);
+    ok = check(r, f->status == 1 && !called(r, "^testing "),
+               "a rerun of games/crysis.load asks for its save") &&
+         ok;
+    row.record = head;
+    ok = kept_file(r, "kept/" CRYSIS_SAVE, "a save\n", kept, CRYSIS_SAVE) &&
+         flow_put(f, "lists/kept.sha256", kept) && ok;
+    run(r, &row);
+    ok = check(r, f->status == 75 && called(r, "^testing "),
+               "a release with every kept file goes on to its build") &&
+         ok;
+    flow_put(f, "kept/native/video/clips/a.mp4", "another clip\n");
+    run(r, &row);
+    ok = check(r,
+               f->status == 1 && !called(r, "^(testing|machine write)") &&
+                   last_is(record(r), "failed preflight: the kept file "
+                                      "native/video/clips/a.mp4 has the wrong SHA-256"),
+               "a clip of the wrong digest stops the release before the build") &&
+         ok;
+    fx_remove(flow_path(f, "kept/native/video/clips/a.mp4"));
+    run(r, &row);
+    ok = check(r,
+               f->status == 1 && !called(r, "^(testing|machine write)") &&
+                   fx_has(record(r), "\nfailed preflight: the kept file "
+                                     "native/video/clips/a.mp4 is absent from "),
+               "an absent clip stops the release before the build") &&
+         ok;
+    return ok;
+}
 /** Every row of the steps on the Lenovo but its trial boot's and install's. */
 static int machine_rows(struct release *r)
 {
     int ok = lenovo_off_row(r);
     ok = lenovo_rows(r) && ok;
     ok = station_rows(r) && ok;
+    ok = kept_rows(r) && ok;
     return ok;
 }
 /** Succeed when directory `dir` has no entry whose name holds `text`. */
