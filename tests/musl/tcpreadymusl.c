@@ -93,9 +93,13 @@
 /* The longest delay, since a busy host's first steps may take milliseconds. */
 #define DELAY_NS    200000
 /* `room`: the least and the greatest `hold`, in turns of `delay`, and the
- * parts it is shared out in. */
+ * parts it is shared out in. The greatest is some tenths of a second, far
+ * above a step's time: on a host that gives the guest a small share of its
+ * processors a step takes tens of milliseconds, and a `hold` that cannot
+ * grow past the step has every round sleep. Twice it fits a long of 32
+ * bits. */
 #define HOLD_LEAST  1024
-#define HOLD_MOST   (1L << 24)
+#define HOLD_MOST   (1L << 28)
 #define HOLD_PARTS  64
 
 enum {
