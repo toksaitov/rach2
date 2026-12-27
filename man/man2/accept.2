@@ -109,10 +109,11 @@ returns.
 An address-copy failure frees the descriptor and discards the dequeued
 connection.
 .Pp
-A TCP listener's accept queue holds at most 15 completed connections,
-whatever the backlog
+A TCP listener's accept queue holds one completed connection more than the
+backlog
 .Xr listen 2
-was given.
+was given, and a request that finds it full is dropped, for the peer to send
+again.
 The TCP listener drops an incoming SYN when the free-frame count is at
 or below the memory reserve, before allocating the connection.
 Such a drop produces no error from

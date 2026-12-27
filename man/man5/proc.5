@@ -1367,6 +1367,10 @@ kernel keeps, in Linux's order, which
 reads by name: RcvPruned, the segments of a TCP connection dropped, whole or
 in part, for want of memory; DelayedACKLost, the segments of data received
 again whole;
+ListenOverflows, the requests for a connection and the last acknowledgements
+of a handshake dropped at a full accept queue
+.Pq Xr listen 2 ,
+and ListenDrops, those and the requests dropped for want of memory;
 TCPRenoRecovery and TCPSackRecovery, the recoveries begun by duplicate
 acknowledgements without the peer's SACK ranges and with them, and
 TCPFastRetrans, the segments they sent again;
@@ -1833,6 +1837,13 @@ refused with
 .Er EINVAL ,
 and the first range whose ends are both odd or both even is taken and
 logged.
+.Pa net/ipv4/tcp_abort_on_overflow ,
+0, from 0 to 255, has the last acknowledgement of a handshake that finds the
+accept queue full answered with a reset unless it is 0, and
+.Pa net/core/somaxconn ,
+4096, from 0 to 2147483647, is the largest backlog of a listener that calls
+.Xr listen 2
+after the write.
 .Pa net/core/netdev_max_backlog ,
 1000, the datagrams the input queue of a processor's loopback backlog
 holds before it drops the next, less one, as Linux's: a send to this
@@ -2092,6 +2103,7 @@ or
 .Fn proc_dou8vec_minmax ,
 .Pa fs/nr_open ,
 .Pa fs/pipe-max-size ,
+.Pa net/ipv4/tcp_abort_on_overflow ,
 .Pa net/ipv4/tcp_keepalive_probes ,
 .Pa net/ipv4/tcp_moderate_rcvbuf ,
 .Pa net/ipv4/tcp_mtu_probing ,

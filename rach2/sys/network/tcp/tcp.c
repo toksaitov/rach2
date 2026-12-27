@@ -149,6 +149,7 @@ int tcp_keepalive_intvl = TCP_KEEPINTVL_DEFAULT;
 int tcp_keepalive_probes = TCP_KEEPCNT_DEFAULT;
 int tcp_retries2 = TCP_RETRIES2_DEFAULT;
 int tcp_mtu_probing = TCP_MTU_PROBING_DEFAULT;
+int tcp_abort_on_overflow;
 int tcp_delack = 1;
 int tcp_ack_batch = 1;
 
@@ -2771,9 +2772,9 @@ int tcp_bind(struct socket *sock, net_addr_t ip, uint16_t port)
  * any other gets a reset that acknowledges every sequence number the
  * segment occupied, its SYN and FIN one each, so that the peer accepts it.
  * The callers never pass a reset, since a reset is not answered with one.
- * The same reset answers a SYN to a full backlog or one the machine has no
- * memory for, and a handshake that completes after its listener closed,
- * and a connection's own resets; `ifindex` is the card such a connection or
+ * The same reset answers a handshake that completes after its listener closed,
+ * or at a full accept queue with `tcp_abort_on_overflow` on, and a
+ * connection's own resets; `ifindex` is the card such a connection or
  * listener is bound to, which the reset leaves by, and 0 for none.
  */
 static void tcp_send_rst_unmatched(int ifindex, net_addr_t local_ip, net_addr_t remote_ip,
@@ -3761,10 +3762,10 @@ static void tcp_timers_run(void)
     spin_unlock_irqrestore(&tcp_table_lock, flags);
 }
 
-/* The first connection a full backlog refused is recorded, so a log that
- * shows a reset before a session says why; the rest are not, since a
- * listener that falls behind would fill the log. */
-static int backlog_refusal_logged;
+/* The first request dropped at a full accept queue is recorded, so that a log
+ * says why a peer waited a second; the rest are only counted, since a listener
+ * that falls behind would fill the log. */
+static int overflow_logged;
 
 /**
  * The port is checked here and not in `bind`, because `bind` and `listen` are
@@ -6202,6 +6203,44 @@ static struct tcb *tcp_passive_alloc(const struct tcb *tcb, uint16_t port)
     return conn;
 }
 
+/** Count what the full accept queue of the listener of `port` dropped, in
+ * ListenOverflows and ListenDrops, and log the first of the boot. */
+static void tcp_overflow_note(uint16_t port)
+{
+    net_mib.tcp_listen_overflows++;
+    net_mib.tcp_listen_drops++;
+    if (!overflow_logged) {
+        overflow_logged = 1;
+        klog(KLOG_WARN, "tcp",
+             "accept: the queue of port %d is full and a request is dropped, which the peer sends "
+             "again; later ones are not recorded",
+             (int)port);
+    }
+}
+
+/**
+ * Whether `seg`, whose ACK would end the passive handshake `tcb`, finds the
+ * accept queue full, and is dropped. The handshake stays, as Linux's
+ * tcp_check_req leaves it when tcp_v4_syn_recv_sock makes no child
+ * (tcp_minisocks.c:960-968 in 6.18.67): the SYN-ACK goes again by its timer,
+ * the peer, which takes the connection for open, answers it or sends its data
+ * again, and the first of these to find room ends the handshake. With
+ * `tcp_abort_on_overflow` set the peer gets a reset and the handshake is freed,
+ * after which `tcb` may be gone.
+ */
+static int tcp_rx_overflow(struct tcb *tcb, const struct tcp_seg *seg)
+{
+    if (!tcb->passive || !tcb->listener || !socket_accept_full(tcb->listener)) {
+        return 0;
+    }
+    tcp_overflow_note(tcb->local_port);
+    if (tcp_abort_on_overflow) {
+        tcp_refuse(tcb, seg);
+        tcp_free_half_open(tcb);
+    }
+    return 1;
+}
+
 /**
  * Take the segment `seg`, offering `window`, for the listener `tcb`, which
  * takes only a SYN. A segment with an ACK belongs to a connection this side
@@ -6210,9 +6249,11 @@ static struct tcb *tcp_passive_alloc(const struct tcb *tcb, uint16_t port)
  * Linux's tcp_rcv_state_process has it answered (net/ipv4/tcp_input.c:7026-7028
  * in 6.18): its sender would otherwise wait for ever, or send its data again
  * until it gives up. Any other segment without a SYN is dropped. When the
- * listener's accept backlog is full, the SYN is
- * answered with a reset before anything is allocated, and only the first such
- * refusal is logged. When free memory is inside the last quarter of the
+ * listener's accept queue is full, the SYN is dropped too, whatever
+ * `tcp_abort_on_overflow` says, as Linux's tcp_conn_request drops it
+ * (tcp_input.c:7528-7531 in 6.18.67): the peer sends it again a second later,
+ * when `accept` may have made room, where a reset would fail its connect. When
+ * free memory is inside the last quarter of the
  * reserve, the SYN is dropped, and the peer sends it again: a connection may
  * take from the rest, of which a runaway is refused all and the faults of
  * other programs the lower half, so that a login reaches its server on a
@@ -6242,21 +6283,16 @@ static void tcp_rx_syn(struct tcb *tcb, const struct tcp_seg *seg, uint32_t wind
         return;
     }
     if (socket_accept_full(tcb->sock)) {
-        if (!backlog_refusal_logged) {
-            backlog_refusal_logged = 1;
-            klog(KLOG_WARN, "tcp",
-                 "accept: the backlog of port %d is full and the connection is refused; "
-                 "later refusals are not recorded",
-                 (int)seg->dst_port);
-        }
-        tcp_refuse(tcb, seg);
+        tcp_overflow_note(seg->dst_port);
         return;
     }
     if (frame_free_count() <= mem_reserve_frames() / 4u) {
+        net_mib.tcp_listen_drops++;
         return;
     }
     conn = tcp_passive_alloc(tcb, seg->dst_port);
     if (!conn) {
+        net_mib.tcp_listen_drops++;
         return;
     }
     sock = conn->sock;
@@ -6463,7 +6499,7 @@ static struct tcb *tcp_rx_tcb(struct tcb *tcb, struct tcp_seg *seg)
         break;
 
     case TCP_SYN_RCVD:
-        if (!tcp_rx_syn_rcvd(tcb, flags, seq, end, ack_num)) {
+        if (!tcp_rx_syn_rcvd(tcb, flags, seq, end, ack_num) || tcp_rx_overflow(tcb, seg)) {
             break;
         }
         tcp_handshake_done(tcb, ack_num, window);
@@ -6865,9 +6901,8 @@ int tcp_snapshot(struct tcp_row **rows)
         out[n].rxq = tcp_span(t->recv_tail, t->recv_head);
         out[n].backlog = 0;
         if (t->state == TCP_LISTEN) {
-            out[n].rxq =
-                (uint32_t)(t->sk->accept_tail - t->sk->accept_head) & (SOCK_ACCEPT_BACKLOG - 1);
-            out[n].backlog = SOCK_ACCEPT_BACKLOG - 1;
+            out[n].rxq = (uint32_t)t->sk->accept_count;
+            out[n].backlog = (uint32_t)t->sk->backlog;
         }
         out[n].uid = t->uid;
         out[n].inode = t->sock && t->state != TCP_TIME_WAIT ? t->inode : 0;
@@ -6964,11 +6999,9 @@ void tcp_info_get(const struct socket *sock, uint8_t out[TCP_INFO_SIZE])
     info32(out, 20, t->rcv_mss);
     if (t->state == TCP_LISTEN) {
         if (t->sock) {
-            info32(out, 24,
-                   (uint32_t)(t->sock->accept_tail - t->sock->accept_head) &
-                       (SOCK_ACCEPT_BACKLOG - 1));
+            info32(out, 24, (uint32_t)t->sock->accept_count);
+            info32(out, 28, (uint32_t)t->sock->backlog);
         }
-        info32(out, 28, SOCK_ACCEPT_BACKLOG - 1);
     } else {
         info32(out, 24, info_segs(t, in_flight));
         info32(out, 28, info_segs(t, sacked));

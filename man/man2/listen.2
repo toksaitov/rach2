@@ -36,27 +36,48 @@ as
 says.
 A dual-stack listener on :: covers both IPv4 and IPv6; IPV6_V6ONLY
 allows a separate IPv4 listener on the same port.
-A socket that is already listening or has any attached TCP control block
-cannot be made a listener by another call.
+A call on a socket that listens already gives its queue a new backlog and
+changes nothing else; a socket that is connected or connecting cannot be
+made a listener.
 Datagram and raw sockets do not support this operation.
 .Pp
-The kernel ignores
-.Fa backlog .
-Each listener has a 16-entry circular accept array, with one entry unused
-to distinguish a full queue from an empty one.
-It can queue at most 15 completed connections.
-When the queue is full, a new connection request is refused with a TCP
-reset before a connection is allocated.
-The first such refusal is recorded in the kernel log; later refusals at
-this check are not recorded.
-If the queue fills while a handshake is completing, that connection is
-closed and the queue refusal is logged.
+The queue is full once it holds more than
+.Fa backlog
+connections, so one more than that, as on Linux.
+The largest backlog is
+.Pa /proc/sys/net/core/somaxconn ,
+4096, which a larger one and a negative one become.
+.Pp
+A request for a connection that finds the queue full is dropped, as on
+Linux.
+The peer sends it again after one second, then after two more, and so on,
+so its
+.Xr connect 2
+takes that much longer, and fails with
+.Er ETIMEDOUT
+only when
+.Xr accept 2
+makes no room in about two minutes.
+A handshake begun before the queue filled may end while it is full.
+Its last acknowledgement is dropped, and the peer, for which the
+connection is open, may send already.
+The connection is queued once there is room and the peer has sent its data
+again or has answered the repeated SYN-ACK.
+With
+.Pa /proc/sys/net/ipv4/tcp_abort_on_overflow
+at anything but 0, such a handshake is ended by a reset instead, and the
+peer reads
+.Er ECONNRESET ;
+a request is dropped even then.
+Both are counted in ListenOverflows and ListenDrops of
+.Pa /proc/net/netstat ,
+and the first of the boot is recorded in the kernel log.
+.Pp
 Closing a listener frees the connections still in their handshake on its
 port, with their sockets.
-The peer's final acknowledgement then finds no connection: with no listener
-on the port it is answered with a reset, and a listener opened on the port
-since ignores it, so a connection begun under one listener is never
-accepted by another.
+The peer's final acknowledgement then finds no connection and is answered with
+a reset, by a listener opened on the port since too, so a connection begun
+under one listener is never accepted by another.
 Each completed connection still queued is ended with a reset, whether
 or not its peer's data was read, as Linux's inet_csk_listen_stop ends
 it, so the peer reads
@@ -106,7 +127,7 @@ is not an open descriptor.
 .It Bq Er EFAULT
 The socketcall argument array cannot be read from user memory.
 .It Bq Er EINVAL
-The socket is already listening or has a TCP control block.
+The socket is connected or connecting.
 .It Bq Er ENOBUFS
 The kernel could not allocate a TCP control block.
 The call waits first for what the kernel can take back from its caches, for

@@ -165,6 +165,8 @@ struct net_counts {
      * them. */
     uint32_t tcp_rcv_pruned; /* a segment's data dropped for want of memory */
     uint32_t tcp_delayed_ack_lost;
+    uint32_t tcp_listen_overflows; /* a SYN or a last ACK at a full accept queue */
+    uint32_t tcp_listen_drops;     /* those, and the SYNs no memory was left for */
     uint32_t tcp_reno_recovery;
     uint32_t tcp_sack_recovery;
     uint32_t tcp_fast_retrans;

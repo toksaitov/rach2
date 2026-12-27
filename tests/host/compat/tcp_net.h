@@ -167,7 +167,7 @@ void socket_put(struct socket *sock)
 /** Whether the listener's queue is full, as socket.c answers. */
 int socket_accept_full(const struct socket *sock)
 {
-    return ((sock->accept_tail + 1) & (SOCK_ACCEPT_BACKLOG - 1)) == sock->accept_head;
+    return sock->accept_count > sock->backlog;
 }
 
 /** -EINVAL: the model's sockets hold no filter to copy. */

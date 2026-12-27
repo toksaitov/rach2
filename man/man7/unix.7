@@ -91,7 +91,9 @@ its listener's name.
 .Ss Connections
 .Xr listen 2
 makes a bound stream or sequenced-packet socket accept connections; its
-backlog is at most 4096, and a second
+backlog is at most
+.Pa /proc/sys/net/core/somaxconn ,
+4096, and a second
 .Xr listen 2
 changes it.
 .Xr connect 2

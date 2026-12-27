@@ -7574,7 +7574,9 @@ static int procfs_gen_netsnmp(struct procfs_text *t)
  * Render /proc/net/netstat: of the TcpExt counters Linux keeps, the ones this
  * stack has (`net_mib`), a line of names and a line of values, in Linux's
  * order, which `nstat` reads by name: the segments whose data was dropped for
- * want of memory, the segments of data received again whole, the fast
+ * want of memory, the segments of data received again whole, the SYNs and last
+ * acknowledgements dropped at a full accept queue, those and the SYNs dropped
+ * for want of memory, the fast
  * recoveries without SACK and with it and the segments they sent again, the
  * retransmission timeouts, the connections ended by data no program will read,
  * by a close with data unread and by the timeouts, the times the connections'
@@ -7593,7 +7595,8 @@ static int procfs_gen_netnetstat(struct procfs_text *t)
     net_mib_read(&sum);
     ap_str(
         t,
-        "TcpExt: RcvPruned DelayedACKLost TCPRenoRecovery TCPSackRecovery TCPFastRetrans "
+        "TcpExt: RcvPruned DelayedACKLost ListenOverflows ListenDrops TCPRenoRecovery "
+        "TCPSackRecovery TCPFastRetrans "
         "TCPTimeouts TCPAbortOnData TCPAbortOnClose "
         "TCPAbortOnTimeout TCPMemoryPressures TCPBacklogDrop TCPTimeWaitOverflow TCPChallengeACK "
         "TCPSYNChallenge "
@@ -7604,6 +7607,8 @@ static int procfs_gen_netnetstat(struct procfs_text *t)
         "TcpExt:");
     ap_mib(t, m->tcp_rcv_pruned);
     ap_mib(t, m->tcp_delayed_ack_lost);
+    ap_mib(t, m->tcp_listen_overflows);
+    ap_mib(t, m->tcp_listen_drops);
     ap_mib(t, m->tcp_reno_recovery);
     ap_mib(t, m->tcp_sack_recovery);
     ap_mib(t, m->tcp_fast_retrans);
@@ -11964,6 +11969,8 @@ static const struct {
     {SYNTH_SYS_DIRTYTIME_EXPIRE, &dirtytime_expire_interval, SYSCTL_INT, 0, 0x7FFFFFFF},
     {SYNTH_SYS_LOCK_STAT, &sleep_lock_stat, SYSCTL_INT, -0x7FFFFFFF - 1, 0x7FFFFFFF},
     {SYNTH_SYS_NETDEV_MAX_BACKLOG, &netdev_max_backlog, SYSCTL_INT, -0x7FFFFFFF - 1, 0x7FFFFFFF},
+    {SYNTH_SYS_SOMAXCONN, &net_somaxconn, SYSCTL_INT, 0, 0x7FFFFFFF},
+    {SYNTH_SYS_TCP_ABORT_ON_OVERFLOW, &tcp_abort_on_overflow, SYSCTL_UINT, 0, 255},
     {SYNTH_SYS_NETDEV_BUDGET, &netdev_budget, SYSCTL_INT, -0x7FFFFFFF - 1, 0x7FFFFFFF},
     {SYNTH_SYS_NETDEV_BUDGET_USECS, &netdev_budget_usecs, SYSCTL_INT, 2 * 1000000 / TICK_HZ,
      0x7FFFFFFF},

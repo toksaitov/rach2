@@ -75,9 +75,9 @@ int32_t unix_connect(fd_entry_t *e, uintptr_t addr, uint32_t addrlen);
 
 /**
  * listen(2): the bound socket takes connections, queueing at most
- * `backlog`, UNIX_SOMAXCONN for one negative or larger; a listening socket
- * may call it again to change the backlog. -EOPNOTSUPP for a datagram
- * socket, -EINVAL for one connected or not bound.
+ * `backlog`, which the caller has bounded; a listening socket may call it
+ * again to change the backlog. -EOPNOTSUPP for a datagram socket, -EINVAL for
+ * one connected or not bound.
  */
 int32_t unix_listen(fd_entry_t *e, int backlog);
 

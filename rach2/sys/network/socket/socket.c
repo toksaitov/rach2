@@ -834,28 +834,24 @@ struct sock_dgram *socket_dgram_take(struct socket *sock, int peek)
     return d;
 }
 
+int net_somaxconn = 4096;
+
 int socket_accept_full(const struct socket *listen_sock)
 {
-    return ((listen_sock->accept_tail + 1) & (SOCK_ACCEPT_BACKLOG - 1)) == listen_sock->accept_head;
+    return listen_sock->accept_count > listen_sock->backlog;
 }
 
-/* Whether a connection closed for a full accept queue has been logged; one
- * line says what the peers then see, and a listener that falls behind does not
- * fill the log. */
-static int accept_refusal_logged;
-
 /**
- * The accept queue is a ring whose size is a power of two, and its indexes
- * wrap by a mask. `tcp_rx` answers a SYN with a reset while the queue is
- * full, so a full queue here meets a connection that completed after the
- * queue filled, and its close sends a FIN. A listener that has stopped has
- * emptied its queue, so the connection is reset as those of the queue were
- * (Linux's inet_csk_reqsk_queue_add).
+ * The queue is not asked for room: `tcp_rx` leaves a handshake as it is while
+ * the queue is full, and one that ends beside another may go past the backlog
+ * by one, as Linux's inet_csk_reqsk_queue_add lets it. A listener that has
+ * stopped has emptied its queue, so the connection is reset as those of the
+ * queue were.
  */
 void socket_tcp_accept(struct socket *listen_sock, struct socket *conn_sock)
 {
     uint32_t flags;
-    int listening, full;
+    int listening;
 
     if (!listen_sock || !conn_sock)
         return;
@@ -863,24 +859,23 @@ void socket_tcp_accept(struct socket *listen_sock, struct socket *conn_sock)
     socket_publish(conn_sock);
     flags = spin_lock_irqsave(&listen_sock->accept_lock);
     listening = listen_sock->listening;
-    full = socket_accept_full(listen_sock);
-    if (listening && !full) {
-        listen_sock->accept_queue[listen_sock->accept_tail] = conn_sock;
-        listen_sock->accept_tail = (listen_sock->accept_tail + 1) & (SOCK_ACCEPT_BACKLOG - 1);
+    if (listening) {
+        conn_sock->accept_next = NULL;
+        if (listen_sock->accept_first) {
+            listen_sock->accept_last->accept_next = conn_sock;
+        } else {
+            listen_sock->accept_first = conn_sock;
+        }
+        listen_sock->accept_last = conn_sock;
+        listen_sock->accept_count++;
         ready_store(listen_sock);
     }
     spin_unlock_irqrestore(&listen_sock->accept_lock, flags);
-    if (listening && !full) {
+    if (listening) {
         wq_wake(&listen_sock->waiters, WQ_ALL | WQ_TELL(WQ_DATA));
         return;
     }
-    if (!listening) {
-        tcp_forget_queued(conn_sock);
-    } else if (!accept_refusal_logged) {
-        accept_refusal_logged = 1;
-        klog(KLOG_WARN, "socket",
-             "accept: the queue is full and a connection is closed; later ones are not recorded");
-    }
+    tcp_forget_queued(conn_sock);
     socket_unref_locked(conn_sock);
 }
 
@@ -888,13 +883,14 @@ void socket_tcp_accept(struct socket *listen_sock, struct socket *conn_sock)
  * is empty. The caller holds `accept_lock`. */
 static struct socket *accept_pop(struct socket *sock)
 {
-    struct socket *conn;
+    struct socket *conn = sock->accept_first;
 
-    if (sock->accept_head == sock->accept_tail) {
+    if (!conn) {
         return NULL;
     }
-    conn = sock->accept_queue[sock->accept_head];
-    sock->accept_head = (sock->accept_head + 1) & (SOCK_ACCEPT_BACKLOG - 1);
+    sock->accept_first = conn->accept_next;
+    conn->accept_next = NULL;
+    sock->accept_count--;
     ready_store(sock);
     return conn;
 }
@@ -918,8 +914,9 @@ static void listening_set(struct socket *sock, int on)
     spin_unlock_irqrestore(&sock->accept_lock, flags);
 }
 
-void socket_listen(struct socket *sock)
+void socket_listen(struct socket *sock, int backlog)
 {
+    sock->backlog = backlog;
     listening_set(sock, 1);
 }
 
@@ -1564,7 +1561,7 @@ static uint32_t stream_ready(const struct socket *sock)
     uint32_t ready = 0;
 
     if (sock->listening) {
-        return sock->accept_head != sock->accept_tail ? POLLIN : 0;
+        return sock->accept_count != 0 ? POLLIN : 0;
     }
     if (!tcb) {
         ready = POLLHUP | POLLOUT;
