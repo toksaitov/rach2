@@ -111,6 +111,8 @@ Cases of `tests/run nix-boot` but for the second. They had run on #7006, but for
 
 The rehearsal passed whole on 6 GiB (#6989, #7009) and then at the full size of `/data`, 137 GiB with 1,474,282 names, on d360c7a642: the nine steps, the starts from ext4 among them, the way back, the steps again with 20 stops, and an upgrade. On 27 December the nine steps passed once more with the released kernel, recovery and programs, e5f180439a, with 111.7 GiB in use as on the LENOVO, and now with a whole check of the volume and of the root image after the trial start (#7272). [Its times](../../tools/lenovo/ext4move/Readme.md#results) are in the tools' Readme.
 
+Partition 3 is no part of that change: the next release writes it whole as ext4, over ext2 and over ext4 alike, and a release over volumes of ext4 has been run (#7285). [What was run](move.md#partition-3) is in the steps of the move.
+
 ## What it costs
 
 * **The starts:** [starts.md](starts.md), on ext2 before and after, and on ext2 and ext4 with one kernel, three rounds each (#7006, and #7023 for Chromium and Blender). The boot is faster on ext4, and Firefox, Chromium, VS Code, IDEA, Blender and Thunar start no slower. Steam is open, as said above.
