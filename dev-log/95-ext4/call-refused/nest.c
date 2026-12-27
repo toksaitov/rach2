@@ -575,8 +575,8 @@ int main(void)
     }
 out:
     put("/dev/framefail", "0");
-    if (!single && umount("/m2") != 0) {
-        bad("umount of /m2");
+    if (umount(single ? "/m1" : "/m2") != 0) {
+        bad("umount of %s", single ? "/m1" : "/m2");
     }
     for (i = single ? 0 : 1; i >= 0; i--) {
         char dev[16];
