@@ -914,7 +914,11 @@ An unmount on a shared mount removes the mount at the same place from every
 mount that receives from it, and is
 .Er EBUSY
 when one of those is in use.
-A copy with another mount on it that stays is left.
+A copy with another mount on it that stays is left, and so are the copies
+that one is on, so that the mount keeps its place; a mount over the root of a
+copy that goes takes that copy's place.
+In the mount namespace of another user namespace the copies go too, though no
+process there could unmount them.
 .Pp
 .Dv MNT_DETACH
 takes the mount, and every mount below it, from the caller's mount

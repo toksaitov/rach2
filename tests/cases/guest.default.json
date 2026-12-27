@@ -7473,6 +7473,7 @@
         {"assertion_id": "unmount-busy", "checks": "a copy in use makes the unmount EBUSY, and nothing goes", "source": "program"},
         {"assertion_id": "unmount-lazy", "checks": "a lazy unmount takes a tree and its copies at once, and an open file still writes", "source": "program"},
         {"assertion_id": "unmount-covered", "checks": "a mount of the slave's own over a received copy stays when the copy goes", "source": "program"},
+        {"assertion_id": "unmount-below", "checks": "a lazy unmount of a tree leaves a slave the copy below which it has a mount of its own, and that mount keeps its place", "source": "program"},
         {"assertion_id": "bound-base", "checks": "a bind outlives the unmount of the mount it was made from", "source": "program"},
         {"assertion_id": "unmount-flags", "checks": "UMOUNT_NOFOLLOW refuses a symbolic link's target with EINVAL, MNT_FORCE unmounts, and an unknown flag is EINVAL", "source": "program"},
         {"assertion_id": "move", "checks": "MS_MOVE carries a tree to another place, with its open files and working directories", "source": "program"},
@@ -7481,6 +7482,7 @@
         {"assertion_id": "move-root", "checks": "a root moved over / is the namespace's new root", "source": "program"},
         {"assertion_id": "namespace", "checks": "a new mount namespace's copies are peers of shared mounts and receive what they receive", "source": "program"},
         {"assertion_id": "user-namespace", "checks": "a mount namespace of a new user namespace receives but does not send, and may not take off the mounts it was given", "source": "program"},
+        {"assertion_id": "locked-copies", "checks": "the lazy unmount of a tree takes its copies in a mount namespace of a new user namespace", "source": "program"},
         {"assertion_id": "pivot-refused", "checks": "pivot_root refuses a shared parent and a shared new root with EINVAL", "source": "program"},
         {"assertion_id": "argument-errors", "checks": "a change of propagation and a mount refuse wrong flags, places and types in Linux's order", "source": "program"}
       ],

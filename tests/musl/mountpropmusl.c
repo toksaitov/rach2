@@ -40,11 +40,11 @@ extern char **environ;
 
 /* The assertions, a check each, in the order the program makes them. */
 static const char *const assertion_id[] = {
-    "private",         "shared",        "slave",          "slave-shared",   "unbindable",
-    "late-bind",       "propagate-off", "unmount-passed", "unmount-busy",   "unmount-lazy",
-    "unmount-covered", "bound-base",    "unmount-flags",  "move",           "move-shared",
-    "move-refused",    "move-root",     "namespace",      "user-namespace", "pivot-refused",
-    "argument-errors"};
+    "private",         "shared",        "slave",          "slave-shared",  "unbindable",
+    "late-bind",       "propagate-off", "unmount-passed", "unmount-busy",  "unmount-lazy",
+    "unmount-covered", "unmount-below", "bound-base",     "unmount-flags", "move",
+    "move-shared",     "move-refused",  "move-root",      "namespace",     "user-namespace",
+    "locked-copies",   "pivot-refused", "argument-errors"};
 
 /** Report one failed check, end the report there, and return 1. */
 static int fail(const char *what)
@@ -341,6 +341,23 @@ static int check_unmount_covered(void)
     return 0;
 }
 
+/** A lazy unmount of a tree leaves a slave the copy below which it has a mount
+ * of its own, so that this mount keeps its place, as Linux's
+ * `trim_ancestors` (fs/pnode.c) does. */
+static int check_unmount_below(void)
+{
+    if (tmpfs(TOP "/a/x") != 0 || mkdir(TOP "/a/x/d", 0755) != 0 || tmpfs(TOP "/a/x/d") != 0 ||
+        tmpfs(TOP "/c/x/d") != 0 || touch(TOP "/c/x/d/mine") != 0 ||
+        umount2(TOP "/a/x", MNT_DETACH) != 0 || mounted(TOP "/a/x") || mounted(TOP "/b/x") ||
+        !mounted(TOP "/c/x") || access(TOP "/c/x/mine", F_OK) == 0 ||
+        access(TOP "/c/x/d/mine", F_OK) != 0 || umount(TOP "/c/x/d") != 0 ||
+        mounted(TOP "/c/x/d") || umount(TOP "/c/x") != 0 || mounted(TOP "/c/x")) {
+        return fail("unmount-below");
+    }
+    report_held();
+    return 0;
+}
+
 /** A bind outlives the mount its source was on. */
 static int check_bound_base(void)
 {
@@ -371,7 +388,8 @@ static int check_unmount_flags(void)
 static int unmounts(void)
 {
     return check_unmount_passed() || check_unmount_busy() || check_unmount_lazy() ||
-           check_unmount_covered() || check_bound_base() || check_unmount_flags();
+           check_unmount_covered() || check_unmount_below() || check_bound_base() ||
+           check_unmount_flags();
 }
 
 /** A move takes the mounts below along, with the open files and the working
@@ -514,39 +532,86 @@ static int turn(int fd)
     return read(fd, &c, 1) == 1;
 }
 
-/** Mounts passed between mount namespaces. */
-static int namespaces(void)
+/** The turns of the program beside `copied`: whether each came out right. */
+static int beside_copied(int go, int back)
+{
+    return turn(back) && tmpfs(TOP "/a/x") == 0 && write(go, "", 1) == 1 && turn(back) &&
+           mounted(TOP "/a/y") && umount(TOP "/a/y") == 0 && write(go, "", 1) == 1 && turn(back) &&
+           !mounted(TOP "/a/y");
+}
+
+/** Run `child` in a child, which gives the step that failed, 0 for none, beside
+ * `own` here, with the pipes that carry their turns: whether both came out
+ * right. */
+static int beside(int (*child)(int go, int back), int (*own)(int go, int back))
 {
     void (*old_pipe)(int);
     int go[2], back[2], held, reaped;
     pid_t pid;
 
-    if (fresh() != 0 || change(TOP "/a", MS_SHARED) != 0 || pipe(go) != 0) {
-        return fail("namespace");
+    if (pipe(go) != 0) {
+        return 0;
     }
     if (pipe(back) != 0) {
         close(go[0]);
         close(go[1]);
-        return fail("namespace");
+        return 0;
     }
     pid = fork();
     if (pid == 0) {
         close(go[1]);
         close(back[0]);
-        _exit(copied(go[0], back[1]));
+        _exit(child(go[0], back[1]));
     }
     close(go[0]);
     close(back[1]);
     old_pipe = signal(SIGPIPE, SIG_IGN);
-    held = pid > 0 && turn(back[0]) && tmpfs(TOP "/a/x") == 0 && write(go[1], "", 1) == 1 &&
-           turn(back[0]) && mounted(TOP "/a/y") && umount(TOP "/a/y") == 0 &&
-           write(go[1], "", 1) == 1 && turn(back[0]) && !mounted(TOP "/a/y");
+    held = pid > 0 && own(go[1], back[0]);
     close(go[1]);
     close(back[0]);
     signal(SIGPIPE, old_pipe);
     reaped = child_ok(pid);
-    if (!held || !reaped) {
+    return held && reaped;
+}
+
+/** Mounts passed between mount namespaces. */
+static int namespaces(void)
+{
+    if (fresh() != 0 || change(TOP "/a", MS_SHARED) != 0 || !beside(copied, beside_copied)) {
         return fail("namespace");
+    }
+    report_held();
+    return 0;
+}
+
+/** In a namespace of a new user namespace, whose copies are locked together:
+ * those of the tree at TOP/a/x go when the program takes that tree away.
+ * Returns the step that failed, 0 for none. */
+static int copies_go(int go, int back)
+{
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0 || !mounted(TOP "/a/x/d")) {
+        return 1;
+    }
+    if (write(back, "", 1) != 1 || !turn(go)) {
+        return 2;
+    }
+    return mounted(TOP "/a/x/d") || mounted(TOP "/a/x") ? 3 : 0;
+}
+
+/** The turn of the program beside `copies_go`. */
+static int beside_copies_go(int go, int back)
+{
+    return turn(back) && umount2(TOP "/a/x", MNT_DETACH) == 0 && write(go, "", 1) == 1;
+}
+
+/** The lock on copies in another user namespace holds against the processes
+ * there, and not against the unmount of what they are copies of. */
+static int check_locked_copies(void)
+{
+    if (fresh() != 0 || change(TOP "/a", MS_SHARED) != 0 || tmpfs(TOP "/a/x") != 0 ||
+        mkdir(TOP "/a/x/d", 0755) != 0 || tmpfs(TOP "/a/x/d") != 0 ||
+        !beside(copies_go, beside_copies_go)) {
+        return fail("locked-copies");
     }
     report_held();
     return 0;
@@ -605,7 +670,7 @@ static int children(void)
         return fail("user-namespace");
     }
     report_held();
-    return 0;
+    return check_locked_copies();
 }
 
 /** The refusals of pivot_root and of mount(2)'s flags. */

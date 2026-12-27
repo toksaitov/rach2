@@ -551,10 +551,11 @@ static struct vfs_mount *ended;
 
 /** Take the marked mount and its copies that go from view; none of them comes
  * off its parent before its own end. */
-static struct vfs_mount *vfs_umount_take(void)
+static struct vfs_mount *vfs_umount_take(const struct vfs_mount *named)
 {
     int i;
 
+    (void)named;
     vfs_mount_unsee(marked);
     for (i = 0; i < mount_slots; i++) {
         if (records[i].goes && records[i].bind_of == marked)

@@ -34,7 +34,7 @@ static struct idset groups = {1u, NULL, 1};
 
 /* The values of a record's `mark`, 0 between changes. */
 #define MARK_GOES  1 /* an unmount takes it away */
-#define MARK_ASKED 2 /* it is at the place of one that goes, and may stay */
+#define MARK_ASKED 2 /* it is at the place of one that goes, and may go too */
 #define MARK_GROUP 3 /* the attachment under way put it in a group */
 
 /* The most mounts a namespace may have, as Linux's fs.mount-max limits them:
@@ -1005,6 +1005,12 @@ uint32_t vfs_mount_users(const struct vfs_mount *m)
     return vfs_mount_refs(m) - mount_others(m);
 }
 
+/** Whether the mount `c` is over the root of the mount it is on. */
+static int over_root(const struct vfs_mount *c)
+{
+    return c->covered && c->covered == c->parent->root;
+}
+
 /** Whether a mount in some view is on `m`. With `over`, one over the root
  * of `m` is no such mount, and `*over` has it, or NULL. */
 static int has_mounts(const struct vfs_mount *m, struct vfs_mount **over)
@@ -1019,7 +1025,7 @@ static int has_mounts(const struct vfs_mount *m, struct vfs_mount **over)
         if (vfs_mount_unseen(c)) {
             continue;
         }
-        if (over && c->covered && c->covered == m->root) {
+        if (over && over_root(c)) {
             *over = c;
         } else {
             n = 1;
@@ -1076,36 +1082,143 @@ static struct vfs_mount *spot_next(const struct vfs_mount *m, int *i)
     return NULL;
 }
 
-int vfs_umount_busy(const struct vfs_mount *m, int spread)
+/** Ask each mount that is at the place of a marked one on a mount that receives
+ * from its parent. */
+static void marks_ask(void)
 {
-    struct vfs_mount *q, *over;
-    int i = 0;
+    int i, j;
 
-    if (vfs_mount_users(m) > 0 || has_mounts(m, NULL)) {
-        return 1;
-    }
-    while (spread && (q = spot_next(m, &i)) != NULL) {
-        if (!has_mounts(q, &over) && vfs_mount_users(q) > 0) {
-            return 1;
+    for (i = 0; i < vfs_mount_slots(); i++) {
+        const struct vfs_mount *m = vfs_mount_at(i);
+        struct vfs_mount *q;
+
+        j = 0;
+        while (m && m->mark == MARK_GOES && (q = spot_next(m, &j)) != NULL) {
+            if (!q->mark) {
+                q->mark = MARK_ASKED;
+            }
         }
     }
-    return 0;
 }
 
-/** A copy with mounts on it stays, whoever uses it. Each is shut by a full
+/** Have an asked mount stay when a mount that stays would lose its place with
+ * it, as Linux's `trim_one` and `trim_ancestors` do (fs/pnode.c): one over the
+ * root of a mount that goes takes that mount's place, so in the row of mounts
+ * down from one that stays, each asked one stays but where the next is over its
+ * root. */
+static void marks_trim(void)
+{
+    int i;
+
+    for (i = 0; i < vfs_mount_slots(); i++) {
+        const struct vfs_mount *c = vfs_mount_at(i);
+        struct vfs_mount *p;
+
+        if (!c || c->mark || vfs_mount_unseen(c)) {
+            continue;
+        }
+        for (p = c->parent; p && p->mark == MARK_ASKED; c = p, p = p->parent) {
+            if (!over_root(c)) {
+                p->mark = 0;
+            }
+        }
+    }
+}
+
+/** Whether the asked mount `q` goes: a locked one goes only with the one it is
+ * on, whose place it hides, so of a row of asked mounts those go that are on or
+ * above one that is not locked, and all of them when the row is on a mount that
+ * goes, as in Linux's `handle_locked` (fs/pnode.c). */
+static int asked_goes(const struct vfs_mount *q)
+{
+    while (q->mark == MARK_ASKED && q->locked) {
+        q = q->parent;
+    }
+    return q->mark != 0;
+}
+
+/** Mark the mounts that go with the marked ones, those at the same places on
+ * the mounts that receive from their parents. With `named` the one marked is
+ * the mount that an unmount names, and no lock keeps a copy of that one. The
+ * marks are good until `marks_clear`. */
+static void marks_spread(int named)
+{
+    int i;
+
+    marks_ask();
+    marks_trim();
+    for (i = 0; i < vfs_mount_slots(); i++) {
+        struct vfs_mount *q = vfs_mount_at(i);
+
+        if (q && q->mark == MARK_ASKED && (named || asked_goes(q))) {
+            q->mark = MARK_GOES;
+        }
+    }
+}
+
+/** Take every mark back. */
+static void marks_clear(void)
+{
+    int i;
+
+    for (i = 0; i < vfs_mount_slots(); i++) {
+        struct vfs_mount *m = vfs_mount_at(i);
+
+        if (m) {
+            m->mark = 0;
+        }
+    }
+}
+
+/** Mark the copies that an unmount of `m` takes along, and `m`, until
+ * `marks_clear`: 1, or 0 with nothing marked when the unmount is passed on to
+ * no other mount. */
+static int copies_mark(struct vfs_mount *m)
+{
+    if (!m->parent || !m->parent->group) {
+        return 0;
+    }
+    m->mark = MARK_GOES;
+    marks_spread(1);
+    return 1;
+}
+
+int vfs_umount_busy(struct vfs_mount *m, int spread)
+{
+    int i, busy = vfs_mount_users(m) > 0 || has_mounts(m, NULL);
+
+    if (busy || !spread || !copies_mark(m)) {
+        return busy;
+    }
+    for (i = 0; i < vfs_mount_slots() && !busy; i++) {
+        const struct vfs_mount *q = vfs_mount_at(i);
+
+        busy = q && q != m && q->mark == MARK_GOES && vfs_mount_users(q) > 0;
+    }
+    marks_clear();
+    return busy;
+}
+
+/** A copy that stays may be used by anyone. Each that goes is shut by a full
  * barrier before its operations are counted, as `vfs_enter` counts one before
  * it reads `shut`. */
-struct vfs_mount *vfs_copies_shut(const struct vfs_mount *m)
+struct vfs_mount *vfs_copies_shut(struct vfs_mount *m)
 {
-    struct vfs_mount *q, *over, *on = NULL;
-    int i = 0;
+    struct vfs_mount *on = NULL;
+    int i;
 
-    while ((q = spot_next(m, &i)) != NULL) {
-        if (!has_mounts(q, &over)) {
+    if (!copies_mark(m)) {
+        return NULL;
+    }
+    for (i = 0; i < vfs_mount_slots(); i++) {
+        struct vfs_mount *q = vfs_mount_at(i);
+
+        if (q && q != m && q->mark == MARK_GOES) {
             arch_atomic_xchg(&q->shut, 1);
             on = on || vfs_mount_visits(q) == 0 ? on : q;
         }
     }
+    marks_clear();
     return on;
 }
 
@@ -1127,60 +1240,15 @@ void vfs_umount_mark(struct vfs_mount *m)
     m->mark = MARK_GOES;
 }
 
-/** Whether the asked mount `q` goes: every mount on it goes, but one over
- * its root, and it is not locked to a parent that stays. */
-static int asked_goes(const struct vfs_mount *q)
-{
-    const struct vfs_mount *c;
-
-    if (q->locked && q->parent->mark != MARK_GOES) {
-        return 0;
-    }
-    for (c = q->children; c; c = c->sibling) {
-        if (!vfs_mount_unseen(c) && c->mark != MARK_GOES &&
-            !(c->covered && c->covered == q->root)) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
-/** Mark the mounts that go with the marked ones. */
-static void marks_spread(void)
-{
-    int i, j, more = 1;
-
-    for (i = 0; i < vfs_mount_slots(); i++) {
-        struct vfs_mount *m = vfs_mount_at(i), *q;
-
-        j = 0;
-        while (m && m->mark == MARK_GOES && (q = spot_next(m, &j)) != NULL) {
-            if (!q->mark) {
-                q->mark = MARK_ASKED;
-            }
-        }
-    }
-    while (more) {
-        more = 0;
-        for (i = 0; i < vfs_mount_slots(); i++) {
-            struct vfs_mount *q = vfs_mount_at(i);
-
-            if (q && q->mark == MARK_ASKED && asked_goes(q)) {
-                q->mark = MARK_GOES;
-                more = 1;
-            }
-        }
-    }
-}
-
-/** Put the mount `over`, which covers the root of `m` and stays when `m`
- * goes, at the place of `m`, or of the mount highest above `m` that goes
- * too, as Linux's `propagate_umount` restores such a mount. The mounts below
- * `over` take their places from the new one, since a nameless one is entered
- * by its path below its parent's: /proc of the root that bubblewrap leaves
- * over its first bind when it lets go of the old root. With no memory for
- * the paths, all keep the ones they had until the unmount holds no lock and
- * can wait for reclaim (`vfs_places_put`). */
+/** Put the mount `over`, which covers the root of `m` and stays when `m` goes,
+ * at the place of `m`, or in a row of mounts over each other's roots that go at
+ * the place of the lowest, as Linux's `reparent` does (fs/pnode.c): that place
+ * is the one `over` had (`marks_trim`). The mounts below `over` take their
+ * places from the new one, since a nameless one is entered by its path below
+ * its parent's: /proc of the root that bubblewrap leaves over its first bind
+ * when it lets go of the old root. With no memory for the paths, all keep the
+ * ones they had until the unmount holds no lock and can wait for reclaim
+ * (`vfs_places_put`). */
 static void topper_stays(struct vfs_mount *over, struct vfs_mount *m)
 {
     struct vfs_ref was;
@@ -1238,12 +1306,15 @@ static int goes_off(const struct vfs_mount *m)
            !(m->locked && m->parent->mark == MARK_GOES);
 }
 
-struct vfs_mount *vfs_umount_take(void)
+struct vfs_mount *vfs_umount_take(const struct vfs_mount *named)
 {
-    struct vfs_mount *over, *off = NULL;
-    int i;
+    struct vfs_mount *over, *q, *off = NULL;
+    int i = 0;
 
-    marks_spread();
+    while ((q = spot_next(named, &i)) != NULL) {
+        q->locked = 0;
+    }
+    marks_spread(0);
     vfs_seq_begin();
     for (i = 0; i < vfs_mount_slots(); i++) {
         struct vfs_mount *m = vfs_mount_at(i);
@@ -1265,13 +1336,7 @@ struct vfs_mount *vfs_umount_take(void)
             off = goes_off(m) ? vfs_mount_off(m, off) : off;
         }
     }
-    for (i = 0; i < vfs_mount_slots(); i++) {
-        struct vfs_mount *m = vfs_mount_at(i);
-
-        if (m) {
-            m->mark = 0;
-        }
-    }
+    marks_clear();
     vfs_hidden_loosen();
     vfs_seq_end();
     return off;

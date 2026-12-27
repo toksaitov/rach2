@@ -168,13 +168,13 @@ uint32_t vfs_mount_users(const struct vfs_mount *m);
 /** Whether an unmount of `m` is refused: something uses it or a mount is on
  * it, or, with `spread`, something uses a copy of it that would go with
  * it. */
-int vfs_umount_busy(const struct vfs_mount *m, int spread);
+int vfs_umount_busy(struct vfs_mount *m, int spread);
 
 /** Let nobody enter the copies of `m` that an unmount of it takes along, until
  * `vfs_copies_open` in the same hold of the tree lock, and return one that an
  * operation is on, or NULL. With NULL no user comes to a copy before that call,
  * so that `vfs_umount_busy` answers for as long. */
-struct vfs_mount *vfs_copies_shut(const struct vfs_mount *m);
+struct vfs_mount *vfs_copies_shut(struct vfs_mount *m);
 
 /** Let operations enter the copies that `vfs_copies_shut` shut. An unmount that
  * goes through has taken them from view by then. */
@@ -190,14 +190,17 @@ void vfs_hidden_loosen(void);
 void vfs_umount_mark(struct vfs_mount *m);
 
 /** Take the marked mounts from view, and with them the mounts at the same
- * places on the mounts that receive from their parents, but for one with a
- * mount on it that stays; a mount over the root of one that goes takes its
- * place. Each comes off the mount it was on, but for a permanent one, one that
- * the caller has begun to unmount, and one locked to a mount that goes too,
- * whose place must not come to light. Nothing is unmounted: `vfs_reap_detached`
- * does that. One change of what paths name. Returns the chain of those that
- * covered a node, for `vfs_places_put`. */
-struct vfs_mount *vfs_umount_take(void);
+ * places on the mounts that receive from their parents, but for one whose end
+ * would give a mount that stays another place, and for one locked to a mount
+ * that stays; a mount over the root of one that goes takes its place. The
+ * copies of `named`, the mount that the unmount names, are locked no longer, as
+ * by Linux's `propagate_mount_unlock` (fs/pnode.c). Each comes off the mount it
+ * was on, but for a permanent one, one that the caller has begun to unmount,
+ * and one locked to a mount that goes too, whose place must not come to light.
+ * Nothing is unmounted: `vfs_reap_detached` does that. One change of what paths
+ * name. Returns the chain of those that covered a node, for `vfs_places_put`.
+ * */
+struct vfs_mount *vfs_umount_take(const struct vfs_mount *named);
 
 /** Take the mount `c`, which has left the view, off the mount it is on: it has
  * no parent from then on, and a `..` at its root stays there, as on Linux
