@@ -5781,6 +5781,8 @@ static void open_unbind(fd_entry_t *entry)
     }
 }
 
+static int open_dir_placed(struct open_file *ofd, const char *name, const struct vfs_stamp *st);
+
 /**
  * The descriptor for an opened node, in the slot `fd` the open reserved,
  * with `name`, the path without its leading slash, recorded
@@ -5811,7 +5813,8 @@ static void open_unbind(fd_entry_t *entry)
  * with the description in use. With `st`, the stamp of the walk that found
  * the file, the truncation is CALL_AGAIN with nothing cut when what the walk
  * found changed before the file's lock was taken (`open_truncate`), and the
- * description is freed as on any failure, for the caller to walk again.
+ * description is freed as on any failure, for the caller to walk again; so is
+ * the open of a directory that was removed since the walk (`open_dir_placed`).
  */
 static int32_t open_install(struct vfs_ref *ref, int fd, const char *name, int flags,
                             const struct vfs_stamp *st)
@@ -5862,6 +5865,13 @@ static int32_t open_install(struct vfs_ref *ref, int fd, const char *name, int f
         rc = open_truncate(entry->ofd, ref->mnt, st);
         if (rc != 0) {
             open_unbind(entry);
+            fd_free(current_proc->fds, fd);
+            return rc;
+        }
+    }
+    if (type == FD_TYPE_DIR) {
+        rc = open_dir_placed(entry->ofd, name, st);
+        if (rc != 0) {
             fd_free(current_proc->fds, fd);
             return rc;
         }
@@ -6956,6 +6966,49 @@ static void open_record_place(struct open_file *ofd, const char *name)
 }
 
 /**
+ * Mark the description `ofd` open on a directory (`fd_ofd_watched`), whose open
+ * nobody was told of yet, and, while a watch is on its file system, make the
+ * record of its entry (`open_record_place`). 0; or CALL_AGAIN for a directory
+ * without one that may have been removed since the walk of the stamp `st`, NULL
+ * for a walk that is not made again: no later look finds the directory it was
+ * in. The root of a file system has no entry, and a type that counts no holds
+ * has no records.
+ *
+ * The first try of an open leaves every such directory to the second, since
+ * the counts it asks are those of the nodes above, and a type may free those
+ * and make them anew once the walk has let go of them. A removal looks for
+ * marks, and gives the record to each description that has none (`dir_opened`
+ * in vfs.c), under the lock of the directory it removes, which it holds until
+ * its change has ended. So once the second try has had that lock, a removal
+ * that began before has moved the one sequence, and one that begins later
+ * finds the mark. The caller frees a description that is refused, whose close
+ * nobody is told of. May sleep.
+ */
+static int open_dir_placed(struct open_file *ofd, const char *name, const struct vfs_stamp *st)
+{
+    const struct vfs_mount *base = vfs_mount_base(ofd->vmnt);
+    struct vfs_ref dir;
+
+    fd_ofd_watched(ofd, ofd->watch_flags | OFD_WATCH_DIR);
+    if (!inotify_mount_watched(ofd->vmnt) || ofd->vnode == base->root || !base->type->ops->hold ||
+        !base->type->ops->put) {
+        return 0;
+    }
+    open_record_place(ofd, name);
+    if (ofd->place || !st) {
+        return 0;
+    }
+    if (st->path) {
+        return CALL_AGAIN;
+    }
+    dir.mnt = ofd->vmnt;
+    dir.node = ofd->vnode;
+    vfs_node_lock(&dir);
+    vfs_node_unlock(&dir);
+    return ofd->place || vfs_stamp_still(st) ? 0 : CALL_AGAIN;
+}
+
+/**
  * Tell inotify of the change `mask` of the attributes or the length of the file
  * `ref`, which the caller holds and no lock of: the watches of the directory it
  * is in first, under its name there, and then its own, as Linux's `fsnotify`
@@ -7227,33 +7280,37 @@ static int32_t open_make_unlocked(struct vfs_ref *ref, struct vfs_name *entry, i
  * Publish the descriptor `fd`, whose description `open_make_unlocked` made with
  * `name` and `flags`. For O_TRUNC the file is cut first, by the stamp of the
  * walk that noted `seen`, NULL for a file the open made, which has nothing to
- * cut (`open_truncate`). What `open_done` does for such an open, the
+ * cut (`open_truncate`), and a directory gets the record of its entry or is
+ * walked to again (`open_dir_placed`). What `open_done` does for an open, the
  * description's watch flags, a directory's entry while a watch is on its file
  * system (`open_record_place`) and inotify's reports of the open and of the
  * cut (`desc_told`), is done before the entry is published, as Linux's
  * `vfs_open` reports the open before `fd_install` (fs/open.c): once published,
  * another thread may close the descriptor and open another file in its slot.
  * The descriptor, or a negative errno with everything given back, CALL_AGAIN
- * among them with nothing cut.
+ * among them with nothing cut and nobody told.
  */
 static int32_t open_install_unlocked(int fd, const char *name, int flags, struct walk_seen *seen)
 {
     fd_entry_t *e = fd_slot(current_proc->fds, fd);
     int cut = seen && (flags & O_TRUNC);
+    struct vfs_stamp walk;
     uint32_t events;
+    int rc = 0;
 
-    if (cut) {
-        struct vfs_stamp walk;
-        int rc;
-
+    if (seen) {
         vfs_stamp_init(&walk, seen->seq, 1);
         walk.path = seen;
+    }
+    if (cut) {
         walk_gate(WALK_GATE_HANDOFF);
         rc = open_truncate(e->ofd, e->ofd->vmnt, &walk);
-        if (rc != 0) {
-            fd_free(current_proc->fds, fd);
-            return rc;
-        }
+    } else if (e->type == FD_TYPE_DIR) {
+        rc = open_dir_placed(e->ofd, name, seen ? &walk : NULL);
+    }
+    if (rc != 0) {
+        fd_free(current_proc->fds, fd);
+        return rc;
     }
     events = (e->ofd->watch_flags & OFD_WATCH_SETID) ? IN_ATTRIB : 0u;
     fd_ofd_watched(e->ofd, OFD_WATCH_OPEN | ((e->flags & FD_FLAG_WRITE) ? OFD_WATCH_WRITE : 0u) |
@@ -7439,12 +7496,12 @@ static int32_t open_cached_table(struct vfs_ref *ref, char *path, int flags, str
 
 /**
  * Resolve and check the cached path `path` with its pending descriptor `fd`.
- * Install it on success, or free it on error. A walk that must fall back
- * leaves the reservation in `*reserved` when that is supplied, for the second
- * try of the absolute open, which has none to take when a file O_TRUNC was to
- * cut has lost its name since the walk. `want`, NULL but for open_by_handle_at,
- * is the file the walk must reach (`handle_is`), which is asked before anything
- * is opened.
+ * Install it on success, or free it on error. A walk that must fall back leaves
+ * the reservation in `*reserved` when that is supplied, for the second try of
+ * the absolute open, which has none to take when a file O_TRUNC was to cut, or
+ * a directory, has lost its name since the walk. `want`, NULL but for
+ * open_by_handle_at, is the file the walk must reach (`handle_is`), which is
+ * asked before anything is opened.
  */
 static int32_t open_cached_file(int fd, char *path, struct unlocked_path *up, int flags,
                                 const struct handle_want *want, int *reserved)

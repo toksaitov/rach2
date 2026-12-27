@@ -1546,6 +1546,15 @@ int mem_call_wait(uint64_t *since)
     return 0;
 }
 
+/** No row watches a directory, so no open of one is made again. */
+static int open_dir_placed(struct open_file *ofd, const char *name, const struct vfs_stamp *st)
+{
+    (void)ofd;
+    (void)name;
+    (void)st;
+    return 0;
+}
+
 static int32_t handle_check(struct vfs_ref *ref, const struct handle_want *want);
 
 #include "syscall_open.inc"

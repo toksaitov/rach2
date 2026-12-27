@@ -24,7 +24,8 @@
  * directory with no name left ends when its last descriptor is closed and its
  * last mapping is gone. A device and a directory that were open before the
  * watch, the directory by its path or as ".", are told to the directory they
- * are in, and so is a directory removed since. A file made with the name of a
+ * are in, and so is a directory removed since, or at the moment of its open.
+ * A file made with the name of a
  * removed one that is open has another number and tells the watch of the
  * removed one nothing. A message queue's file and /dev/mqueue hear of what is
  * done through mq_open's descriptor as of an open file's, after mq_unlink too.
@@ -76,6 +77,7 @@
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sendfile.h>
@@ -178,6 +180,7 @@ enum {
     DEVICE_EARLY,
     DIRECTORY_EARLY,
     REMOVED_EARLY,
+    REMOVED_RACED,
     NAME_AGAIN,
     REMOVED_ORDER,
     TWO_NAMES,
@@ -240,6 +243,7 @@ static const struct {
     {"device-early", "a device opened before the watch"},
     {"directory-early", "a directory opened before the watch"},
     {"removed-early", "a directory opened before the watch and removed"},
+    {"removed-raced", "a directory opened while it is removed or replaced"},
     {"name-again", "a new file with the name of a removed one that is open"},
     {"removed-order", "a file and a directory removed while nobody has them open"},
     {"two-names", "a file whose two names are removed, open by both and by one"},
@@ -966,6 +970,115 @@ static int removed_early(int fd)
     return expect(fd, w, COUNT(w), REMOVED_EARLY);
 }
 
+/* What `removed_raced` shares with the process that removes: the round to make,
+ * the last one made and its errno, how long to wait first, and whether to
+ * rename "p/t" over the directory in place of its rmdir. */
+struct race {
+    volatile int go, done, error;
+    int wait, replace;
+};
+
+/* The rounds of `removed_raced` for each of the two removals. */
+#define RACES 3000
+
+/** Pass a time that `n` measures, without the kernel. */
+static void idle(int n)
+{
+    volatile int i;
+
+    for (i = 0; i < n; i++) {
+    }
+}
+
+/** Remove "p/s" once in each round of `r`, until one below 0. Does not
+ * return. */
+static void race_remover(struct race *r)
+{
+    int round = 0;
+
+    for (;;) {
+        while (r->go == round) {
+            sched_yield();
+        }
+        round = r->go;
+        if (round < 0) {
+            _exit(0);
+        }
+        idle(r->wait);
+        r->error = (r->replace ? rename(at("p/t"), at("p/s")) : rmdir(at("p/s"))) != 0 ? errno : 0;
+        __sync_synchronize();
+        r->done = round;
+    }
+}
+
+/** Open "p/s" while the process of `r` removes it, or puts another directory in
+ * its place, in round `round`: "p", which the instance `fd` watches, is told of
+ * the open and of the close, the directory removed by then or not, and of
+ * nothing when the open finds none. Returns 0, or 1 once the failure is
+ * reported. */
+static int race_round(int fd, struct race *r, int round)
+{
+    static const struct want w[] = {{1, IN_OPEN | IN_ISDIR, "s"},
+                                    {1, IN_CLOSE_NOWRITE | IN_ISDIR, "s"}};
+    int f, told, error;
+
+    if (mkdir(at("p/s"), 0755) != 0 || (r->replace && mkdir(at("p/t"), 0755) != 0)) {
+        return fail(REMOVED_RACED);
+    }
+    r->wait = round * 7 % 300;
+    __sync_synchronize();
+    r->go = round;
+    idle(round * 13 % 500);
+    f = open(at("p/s"), O_RDONLY | O_DIRECTORY);
+    error = f < 0 ? errno : 0;
+    while (r->done != round) {
+        sched_yield();
+    }
+    errno = r->error ? r->error : error;
+    if (r->error || (f < 0 && (error != ENOENT || r->replace)) || (f >= 0 && close(f) != 0)) {
+        return fail(REMOVED_RACED);
+    }
+    if (f >= 0 && expect(fd, w, COUNT(w), REMOVED_RACED)) {
+        return 1;
+    }
+    if (ioctl(fd, FIONREAD, &told) != 0 || told != 0 || (r->replace && rmdir(at("p/s")) != 0)) {
+        return fail(REMOVED_RACED);
+    }
+    return 0;
+}
+
+/** On the instance `fd`, which watches "p", another process removes the
+ * directory "p/s" at the moment it is opened, by an rmdir and by a rename of
+ * another over it (`race_round`). Returns 0, or 1 once the failure is
+ * reported. */
+static int removed_raced(int fd)
+{
+    struct race *r =
+        mmap(NULL, sizeof *r, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    int round, status, rc = 0;
+    pid_t pid;
+
+    if (r == MAP_FAILED || inotify_add_watch(fd, at("p"), IN_OPEN | IN_CLOSE) != 1 ||
+        (pid = fork()) < 0) {
+        return fail(REMOVED_RACED);
+    }
+    if (pid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        race_remover(r);
+    }
+    for (round = 1; round <= 2 * RACES && !rc; round++) {
+        r->replace = round > RACES;
+        rc = race_round(fd, r, round);
+    }
+    r->go = -1;
+    if (waitpid(pid, &status, 0) != pid && !rc) {
+        rc = fail(REMOVED_RACED);
+    }
+    rmdir(at("p/t"));
+    munmap(r, sizeof *r);
+    return rc;
+}
+
 /** On the instance `fd`, the file "a" of the directory `dir` is watched and
  * removed while it is open: the next file of that name has another number, and
  * the watch hears of no write to it. The next file is left, for `alone` to
@@ -1588,13 +1701,14 @@ static int ends(void)
            alone(cut_removed, CUT_REMOVED) || alone(removed_open, REMOVED_OPEN) ||
            alone(removed_mapped, REMOVED_MAPPED) || alone(replaced_open, REPLACED_OPEN) ||
            alone(device_early, DEVICE_EARLY) || alone(directory_early, DIRECTORY_EARLY) ||
-           alone(removed_early, REMOVED_EARLY) || alone(name_again, NAME_AGAIN) ||
-           alone(removed_order, REMOVED_ORDER) || alone(two_names, TWO_NAMES) ||
-           alone(fifo_used, FIFO_USED) || alone(device_used, DEVICE_USED) ||
-           alone(table_used, TABLE_USED) || alone(queue_used, QUEUE_USED) ||
-           alone(process_ended, PROCESS_ENDED) || alone(process_before, PROCESS_BEFORE) ||
-           alone(cut_by_path, CUT_BY_PATH) || alone(changed_by_link, CHANGED_BY_LINK) ||
-           alone(program_run, PROGRAM_RUN) || alone(program_written, PROGRAM_WRITTEN);
+           alone(removed_early, REMOVED_EARLY) || alone(removed_raced, REMOVED_RACED) ||
+           alone(name_again, NAME_AGAIN) || alone(removed_order, REMOVED_ORDER) ||
+           alone(two_names, TWO_NAMES) || alone(fifo_used, FIFO_USED) ||
+           alone(device_used, DEVICE_USED) || alone(table_used, TABLE_USED) ||
+           alone(queue_used, QUEUE_USED) || alone(process_ended, PROCESS_ENDED) ||
+           alone(process_before, PROCESS_BEFORE) || alone(cut_by_path, CUT_BY_PATH) ||
+           alone(changed_by_link, CHANGED_BY_LINK) || alone(program_run, PROGRAM_RUN) ||
+           alone(program_written, PROGRAM_WRITTEN);
 }
 
 int main(int argc, char **argv)
