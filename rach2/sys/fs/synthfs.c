@@ -81,14 +81,15 @@ static int comp_eq(struct comp c, const char *lit)
 }
 
 /** The decimal number the component `c` spells, or -1 when it is empty, has
- * a character that is not a digit, or is past 2147483639, so that a long
- * /proc/<n> cannot wrap. */
+ * a character that is not a digit or a zero before its first other digit, as
+ * Linux's `name_to_int` (fs/proc/util.c) refuses one, or is past 2147483639, so
+ * that a long /proc/<n> cannot wrap. */
 static int comp_uint(struct comp c)
 {
     int v = 0;
     int i;
 
-    if (c.len == 0) {
+    if (c.len == 0 || (c.len > 1 && c.s[0] == '0')) {
         return -1;
     }
     for (i = 0; i < c.len; i++) {
