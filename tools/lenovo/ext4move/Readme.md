@@ -2,7 +2,7 @@
 
 These programs make a volume of an installed machine anew as ext4 on another disk, prove it there, and only then move it into the volume's own partition. The machine runs its recovery system the whole time and is reached over ssh; the other computer, the Mac, holds the disk with the images and the notes. `volmove` moves a volume between the partition and a file, piece by piece, and goes on after any cut; `volmake` lists the old volume and makes the new one, in a small Linux in QEMU that has no network. Until the new volume is whole and has the old one's list, the partition is only read, and after that the old volume's image leads back to it at any moment.
 
-Nothing here has touched a real volume: what is proven is proven on made-up ones, the whole move at the full size of the LENOVO's `/data` among it, as [Results](#results) says.
+The LENOVO's `/data` was moved with them on 27 December 2026. [Results](#results) has that move, and the rehearsal on a made-up volume of the same size before it.
 
 ## Use
 
@@ -12,6 +12,8 @@ The testing PC makes the two things that the Mac cannot, and the Mac takes them 
     sh tools/lenovo/ext4move/mkpeer.sh build/tmp/volpeer
     python3 tools/lenovo/ext4move/guest/mkguest aarch64-linux build/tmp/guest
     python3 tools/lenovo/ext4move/guest/mkguest rach2 build/tmp/guest-ours build/x86_64
+
+The Mac runs the programs from a checkout of the tree: `volmake` starts its guests through `tests/system/guest_limit.py`, which a copy of `tools/lenovo/ext4move` alone does not have.
 
 NOTES is a directory on the Mac's own disk with `volpeer`, `guest/`, `guest-ours/` and the file `target`, whose other lines `volmove look` helps to write once it has the first, by showing `/proc/disk` there:
 
@@ -99,8 +101,29 @@ The rehearsal of `/data` at its full size and with the LENOVO's bytes in use, on
 * **Every step ended as it should.** The new volume in its partition is clean and has the old one's list. Our kernel sees in it every name that Linux does. Its system starts from the image and from the partition, with `/` and `/data` as ext4, and leaves both volumes clean, by recovery's `e2fsck` and by Linux's. The way back leaves the partition with the sum of `out`, and the old system starts from it by the same steps.
 * **`back` sends only the pieces that differ,** which here were few, since the large files of both volumes are zeros. On a real volume nearly all differ, and the sending takes as long as that of `in`.
 * **The 20 stops and the upgrade** passed on the same day with the same programs on a volume of 6 GiB, and at the full length on 25 December, on d360c7a642 with 12.6 GiB in use.
-* **What the real move adds** is the external disk, which each step from 2 to 7 reads or writes, the Mac's emulation of our kernel, and the LENOVO's network. The small run from the Mac read the external disk at 307 MiB/s, took 2.7 times this PC's time for the names of `list` and `new`, and 3.7 times its emulation for `ours`. By these the LENOVO's `/data` takes three to three and a half hours.
+* **What the real move adds** is the external disk, which each step from 2 to 7 reads or writes, the Mac's emulation of our kernel, and the LENOVO's network. The small run from the Mac read the external disk at 307 MiB/s, took 2.7 times this PC's time for the names of `list` and `new`, and 3.7 times its emulation for `ours`. By these the LENOVO's `/data` was reckoned at three to three and a half hours; the move below took a quarter of an hour more.
 * **99 GiB of the bytes are zeros** in files of 64 MiB, which take no memory. A sum, a cipher and a copy take as long over them as over others; the compression of `copy` does not. By itself it took 5,250 MiB/s of zeros, 810 of programs and 460 of random bytes.
+
+The move of the LENOVO's `/data` itself, on 27 December 2026, from the Mac with the volumes on the external disk over USB: 137 GiB with 1,303,674 names. The figures are the manager's, from its record of the move (#7293). The volume is ext4 since 16:12 (UTC+6), and the installed system started normally from it at 16:17.
+
+| Step | Seconds | What |
+|---|---:|---|
+| 2, `out` | 3,283 | with the second reading, whose sum was the same |
+| 2, `seal` of the old | 417 | |
+| 2, `copy` | 398 | 50,758,946,953 bytes, compared |
+| 3, `list` | 1,309 | |
+| 4, `root` | 25 | 2,447 names |
+| 5, `new` | 2,289 | |
+| 5, `seal` of the new | 340 | |
+| 6, `start OLD`, `ours NEW`, `start NEW` | 110, 387, 111 | |
+| 7, `in` | 4,560 | the comparison of OLD, COPY and NEW with their seals, 27 minutes; the writing at 55 MiB/s, some 36; the reading back at 152 MiB/s |
+| 7, the first whole check | 52 | nothing found |
+| 9, the second whole check | 58 | with the root image and the restart |
+| the two starts and the way to recovery | 25 to 26 each | |
+
+* **The steps add up to 3 hours 44 minutes,** 13,415 s, where the rehearsal took 75 minutes and three to three and a half hours were reckoned. `out`, `list` and `in` took longer than reckoned, and the starts in a guest less.
+* **The upload into recovery went at 53 to 57 MiB/s,** where the rehearsal sent at 142 and 83 were reckoned from the network. Dropbear's cipher on the one processor of a session bounds it; `eth0` dropped no packet.
+* **The second `e2fsck` prints the numbers of files and blocks of the first,** since the system writes inside its root image. The dates of the volume show that it wrote.
 
 ## Interfaces
 
