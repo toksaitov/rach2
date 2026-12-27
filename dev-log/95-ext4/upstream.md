@@ -243,3 +243,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: nothing in the kernel. The cases of `tests/run stall` print when the guest itself stood, so that a lost key press of that time is not taken for the kernel's.
 * Status: unreported. A search of the web on 2026-12-26 found no report of it.
 * Next: run the reproduction on an AMD host without Hyper-V, where the order should hold, and on an Intel host under Hyper-V, where KVM can ask for the exit by the preemption timer; then report it to kvm@vger.kernel.org and, if the order is Hyper-V's to keep, to Microsoft through WSL's issues.
+
+## QEMU counts the first extent of a VMDK descriptor twice behind a blank line
+
+* Project: QEMU 10.2.1, Ubuntu's package 1:10.2.1+ds-1ubuntu3.4; the source read is that of 11.1.2, `qemu-11.1.2.tar.xz` with SHA-256 `731b5681...8016`, which has the same lines.
+* Fails: a descriptor with a blank line before its first `RW` line gives a disk with that extent twice, so that the disk is longer by it and every byte behind it is displaced, with no word of it. `vmdk_parse_extents` (`block/vmdk.c:1169`) goes from line to line and gives each to `sscanf` with the format `%10s ...`, which skips white space, line ends among it: at the blank line it reads the `RW` line behind it, and at that line reads it again.
+* Found: 2026-12-27 on the testing PC, task #7295, with a descriptor that put a file of the host into a volume without a copy: the guest found no root inode on it.
+* Reproduction: `truncate -s 1M a.bin`; `printf '# Disk DescriptorFile\nversion=1\nCID=fffffffe\nparentCID=ffffffff\ncreateType="twoGbMaxExtentFlat"\n\nRW 2048 FLAT "a.bin" 0\n' > v.vmdk`; `qemu-img info v.vmdk` gives 2 MiB and two extents, and without the blank line 1 MiB and one.
+* Evidence: the two runs of the reproduction on 2026-12-27 with 10.2.1.
+* Rach2: nothing in the tree writes such a descriptor. One written by hand has no blank line.
+* Status: unreported. Whether QEMU's list has it was not looked up.
+* Next: look for it among QEMU's issues, try the current master, and report it there; the repair skips a line that is empty before `sscanf`.
