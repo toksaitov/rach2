@@ -1726,6 +1726,11 @@
           "source": "scenario"
         },
         {
+          "assertion_id": "tcpjoin",
+          "checks": "tests/host/tcpjoin_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
+          "source": "scenario"
+        },
+        {
           "assertion_id": "icmp6_hop",
           "checks": "tests/host/icmp6_hop_hosttest.c gives the ICMPv6 address unreachable this machine makes about a datagram whose next hop did not answer to the connection, UDP socket or ICMP socket that sent it, from a link-local address in its card's scope, and limits those about forwarded datagrams, under ASan and UBSan and exits 0",
           "source": "scenario"
@@ -2122,7 +2127,7 @@
           "witness_id": "checks",
           "kind": "counter",
           "means": "a check of the case has ended, passed or failed",
-          "limit": 408
+          "limit": 414
         }
       ],
       "bounds": {

@@ -18,6 +18,7 @@
 #include "isr.h"
 #include "klog.h"
 #include "mm/heap.h"
+#include "compat/rx_pass.h"
 
 extern int printf(const char *format, ...);
 
@@ -155,6 +156,7 @@ void ethernet_rx(struct netdev *nd, const uint8_t *data, uint16_t len)
 {
     unsigned i;
 
+    rx_pass_frame();
     deliveries++;
     if (nd != &iface || len != 60) {
         bad_frames++;
@@ -271,6 +273,13 @@ int main(void)
     pending = RTL_ISR_LINK;
     rtl8139_irq(0);
     check(link_changes == 1 && pending == 0, "a link change is told to the interface");
+    check(rx_pass_kept(), "each frame came inside a pass that ended");
+    k_memset(ring + rx_ptr, 0, 4); /* a header without ROK */
+    write_pointer = 0;             /* where the reset begins the ring again */
+    occupied = 1;
+    pending = RTL_ISR_ROK;
+    rtl8139_irq(0);
+    check(iface.rx_errors == 2 && rx_pass_kept(), "a pass that meets a bad header ends too");
     check(rtl8139_tx(0, ring, 60) == NETDEV_TX_OK, "a transmit still completes");
     check(tx_starts == 1 && bad_locks == 0 && lock_depth == 0,
           "transmit starts under the saved interrupt flag and restores it");
