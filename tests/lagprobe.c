@@ -72,8 +72,8 @@
  * takes MemAvailable in pages, less a 64th, and a page at a time more until
  * the buffer cache is empty, its dirty buffers written back by reclaim; one
  * more mapping must be given, the file's bytes must read back whole after a
- * sync, the mount must still take a write, and the buffer cache must have
- * shrunk.
+ * megabyte is given back and a sync, the mount must still take a write, and the
+ * buffer cache must have shrunk.
  *
  * With no argument the mode is `sleep`. Prints "LAGPROBE OK" and exits 0, or
  * "LAGPROBE FAIL: " and the reason and exits 1.
@@ -377,7 +377,7 @@ static void sleep_ms(int ms)
 
     ts[0] = ms / 1000;
     ts[1] = (ms % 1000) * 1000000;
-    /* interval: pause between syncs and before a competing mount */
+    /* interval: pause between syncs or looks, and before a competing mount */
     syscall2(SYS_NANOSLEEP, (long)ts, 0);
 }
 
@@ -1275,10 +1275,14 @@ static void say_numbers(unsigned a, unsigned b, unsigned c, unsigned d)
  * the 64th, since its last buffers go only once the free count is under the
  * low watermark, whose wake has kswapd write the dirty ones back. A share of
  * MemTotal would ask for the reserve the kernel keeps from every user fault,
- * and for frames its own heap holds. `total` is MemTotal, for the numbers a
- * failure prints.
+ * and for frames its own heap holds. No page more is taken while a request
+ * waits for the device (`disk-in-flight` in /proc/disk): the last dirty buffer
+ * goes only when its write is answered, and pages taken meanwhile could leave
+ * the kernel nothing to reclaim, for which it ends the probe, as Linux would.
+ * `total` is MemTotal, for the numbers a failure prints. Returns the mapping,
+ * whose first `take` bytes, more than DIRTY_BYTES, are written.
  */
-static void take_available(unsigned total, unsigned buffers)
+static unsigned char *take_available(unsigned total, unsigned buffers)
 {
     unsigned available = meminfo_kb("MemAvailable:");
     unsigned long take, spare, off;
@@ -1299,19 +1303,26 @@ static void take_available(unsigned total, unsigned buffers)
     }
     for (; off < take + spare && meminfo_kb("Buffers:") != 0; off += 4096) {
         mem[off] = 1;
+        while (disk_counter("disk-in-flight ") > 0) {
+            sleep_ms(4);
+        }
     }
+    return mem;
 }
 
 /** A megabyte left dirty in the buffer cache of the KRFFS volume, whose
  * writes stay dirty until a sync where the FAT32 volume's go through, then
  * memory taken until the buffer cache is empty (`take_available`), and one
  * more mapping, which must be given; the file whole and the mount writable
- * after. The commands, the flushes, the ticks requests spent in flight and
- * the lag's answers are printed at the end. */
+ * after. As much as the file takes is given back before it is read again, since
+ * a process that holds all of memory may be ended at any page it needs. The
+ * commands, the flushes, the ticks requests spent in flight and the lag's
+ * answers are printed at the end. */
 static void run_dirty(void)
 {
     unsigned total, buffers_before, buffers_after;
     unsigned long off;
+    unsigned char *mem;
     int fd, i;
 
     if (syscall2(SYS_MKDIR, (long)"/ly", 0755) != 0) {
@@ -1338,7 +1349,7 @@ static void run_dirty(void)
     if (total == 0xFFFFFFFFu || buffers_before < 512) {
         fail("the buffer cache does not hold the file");
     }
-    take_available(total, buffers_before);
+    mem = take_available(total, buffers_before);
     if (probe_mmap(0, 4096, 3, 0x22, -1, 0) == -ENOMEM) {
         fail("the mapping after the pressure");
     }
@@ -1346,6 +1357,9 @@ static void run_dirty(void)
     if (buffers_after >= buffers_before) {
         say_numbers(total, buffers_before, buffers_after, meminfo_kb("MemFree:"));
         fail("the buffer cache did not give frames back under pressure");
+    }
+    if (syscall2(SYS_MUNMAP, (long)mem, DIRTY_BYTES) != 0) {
+        fail("munmap of a part of the memory taken");
     }
     if (syscall1(SYS_SYNC, 0) != 0) {
         fail("sync after the pressure");
