@@ -14,6 +14,7 @@
 #include "../../mm/kheap.h"
 #include "../../proc/mutex.h"
 #include "../../proc/process.h"
+#include "../../proc/refusal.h"
 #include "../../virtio/virtio.h"
 
 #define VFS_PAGE 4096u
@@ -177,6 +178,22 @@ static void fail_sent(struct virtiofs *v, uint64_t unique, int error)
     end_sent(v, unique, error);
 }
 
+/** Copy the first `len` bytes of the body of the reply in the request `source`
+ * to `to`, from the pages the device wrote, the header before them. */
+static void body_copy(void *source, void *to, uint32_t len)
+{
+    const struct virtiofs_req *r = source;
+    uint32_t i = r->out_pages, from = (uint32_t)sizeof(struct fuse_out), at = 0, n;
+
+    while (at < len) {
+        n = len - at < VFS_PAGE - from ? len - at : VFS_PAGE - from;
+        k_memcpy((char *)to + at, (const char *)r->page[i] + from, n);
+        at += n;
+        from = 0;
+        i++;
+    }
+}
+
 /**
  * Pass the reply the device wrote into `r` to the connection. A reply that
  * is shorter than its header, longer than the room or than what the device
@@ -187,18 +204,20 @@ static void fail_sent(struct virtiofs *v, uint64_t unique, int error)
  */
 static void answer(struct virtiofs *v, struct virtiofs_req *r)
 {
-    const struct fuse_out *out = r->page[r->out_pages];
-    struct fuse_out *whole = NULL;
-    const void *body = out + 1;
-    uint32_t i, at, len;
+    struct fuse_out out;
+    uint32_t len;
     int rc;
 
     if (r->got == 0 && r->opcode == FUSE_DESTROY) {
         end_sent(v, r->unique, 0);
         return;
     }
-    if (r->got < sizeof(*out) || out->len < sizeof(*out) || out->len > r->got ||
-        out->len > r->in_room || out->unique != r->unique) {
+    k_memset(&out, 0, sizeof(out));
+    if (r->got >= sizeof(out)) {
+        k_memcpy(&out, r->page[r->out_pages], sizeof(out));
+    }
+    if (out.len < sizeof(out) || out.len > r->got || out.len > r->in_room ||
+        out.unique != r->unique) {
         if (v->refused++ == 0) {
             klog(KLOG_WARN, "virtiofs", "refused: %s: a reply of %u bytes to request %u", v->tag,
                  (unsigned)r->got, (unsigned)r->unique);
@@ -206,24 +225,12 @@ static void answer(struct virtiofs *v, struct virtiofs_req *r)
         fail_sent(v, r->unique, -EIO);
         return;
     }
-    len = out->len - (uint32_t)sizeof(*out);
-    if (out->len > VFS_PAGE) {
-        whole = kmalloc(out->len);
-        if (!whole) {
-            fail_sent(v, r->unique, -ENOMEM);
-            return;
-        }
-        i = r->out_pages;
-        for (at = 0; at < out->len; i++) {
-            uint32_t n = out->len - at < VFS_PAGE ? out->len - at : VFS_PAGE;
-
-            k_memcpy((char *)whole + at, r->page[i], n);
-            at += n;
-        }
-        out = whole;
-        body = whole + 1;
+    len = out.len - (uint32_t)sizeof(out);
+    if (out.len > VFS_PAGE) {
+        rc = fuse_reply_parts(v->fc, &out, len, body_copy, r);
+    } else {
+        rc = fuse_reply(v->fc, &out, (const struct fuse_out *)r->page[r->out_pages] + 1, len);
     }
-    rc = fuse_reply(v->fc, out, len ? body : NULL, len);
     if (rc == -EINVAL) {
         if (v->refused++ == 0) {
             klog(KLOG_WARN, "virtiofs", "refused: %s: a malformed reply to request %u", v->tag,
@@ -233,7 +240,6 @@ static void answer(struct virtiofs *v, struct virtiofs_req *r)
     } else if (rc == 0) {
         v->answered++;
     }
-    kfree(whole);
 }
 
 /** Put `r` on the queue `q`: 0 with the connection told it is delivered,
@@ -284,6 +290,22 @@ static int held_any(const struct virtiofs *v)
     return 0;
 }
 
+/** `req_make` that waits for reclaim when it is refused memory
+ * (`refusal_wait_work`): the program that asked waits in another thread, whose
+ * call was refused nothing and would end with the error. */
+static struct virtiofs_req *req_make_waiting(struct virtiofs *v, const struct fuse_in *message,
+                                             uint32_t out_len, uint32_t in_room)
+{
+    struct virtiofs_req *r;
+    uint64_t since = 0;
+
+    do {
+        refusals_forget();
+        r = req_make(v, message, out_len, in_room);
+    } while (!r && refusal_wait_work(&since));
+    return r;
+}
+
 /**
  * Send the requests that waited for room, then take requests from the
  * connection and send them until it has none or a queue is full. INTERRUPT
@@ -327,7 +349,7 @@ static void send_more(struct virtiofs *v)
             continue;
         }
         q = queue_for(v, message->opcode);
-        r = req_make(v, message, (uint32_t)rc, q == &v->q[0] ? 0 : fuse_reply_room(freq));
+        r = req_make_waiting(v, message, (uint32_t)rc, q == &v->q[0] ? 0 : fuse_reply_room(freq));
         if (!r) {
             v->failed++;
             fuse_delivered(v->fc, freq, -ENOMEM);

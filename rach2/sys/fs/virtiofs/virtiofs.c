@@ -149,8 +149,8 @@ static struct virtiofs *by_mount(const struct vfs_mount *mnt)
 }
 
 /** Bring the queues of `v` up if they are down and give it a connection for a
- * mount: 0, -EINVAL for a device that has gone since `mount_begin`, -EIO or
- * -ENOMEM. */
+ * mount: 0, -EINVAL for a device that has gone since `mount_begin`, -ENOMEM, or
+ * -EIO for queues that the device did not bring up. */
 static int conn_begin(struct virtiofs *v)
 {
     struct fuse_conn *fc;
@@ -159,8 +159,8 @@ static int conn_begin(struct virtiofs *v)
     mutex_lock(&v->mutex);
     if (v->gone) {
         rc = -EINVAL;
-    } else if (!v->up && virtiofs_up(v) != 0) {
-        rc = -EIO;
+    } else if (!v->up && (rc = virtiofs_up(v)) != 0) {
+        rc = rc == -ENOMEM ? -ENOMEM : -EIO;
     } else if ((fc = fuse_conn_new(virtiofs_kick, v)) == NULL) {
         rc = -ENOMEM;
     } else {

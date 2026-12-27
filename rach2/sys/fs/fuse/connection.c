@@ -921,12 +921,20 @@ static int notify(struct fuse_conn *fc, int32_t code, const void *body, uint32_t
     return code == FUSE_NOTIFY_POLL ? 0 : -ENOENT;
 }
 
+/* The body of a reply: whole at `at`, or in pieces of which `copy` puts the
+ * first `len` bytes at `to`. */
+struct reply_body {
+    const void *at;
+    void (*copy)(void *source, void *to, uint32_t len);
+    void *source;
+};
+
 /** Finish the delivered request `r` with the reply `out` and its `len` body
- * bytes, which `fuse_reply` checked: 0, or -EINVAL for a body outside the
- * size the request takes. An INTERRUPT's EAGAIN asks again for a request
- * still outstanding. */
+ * bytes, which `reply` checked: 0, or -EINVAL for a body outside the size the
+ * request takes. An INTERRUPT's EAGAIN asks again for a request still
+ * outstanding. INIT's body is whole, since one in pieces is longer. */
 static int answer(struct fuse_conn *fc, struct fuse_request *r, const struct fuse_out *out,
-                  const void *body, uint32_t len)
+                  const struct reply_body *body, uint32_t len)
 {
     struct fuse_request *of;
     uint64_t interrupted;
@@ -937,14 +945,16 @@ static int answer(struct fuse_conn *fc, struct fuse_request *r, const struct fus
             return -EINVAL;
         }
         complete(fc, r, out->error);
-        init_reply(fc, body, len, out->error);
+        init_reply(fc, body->at, len, out->error);
         return 0;
     }
     if (!out->error && (len < r->min || len > r->max)) {
         return -EINVAL;
     }
-    if (len) {
-        k_memcpy(r->reply, body, len);
+    if (len && body->copy) {
+        body->copy(body->source, r->reply, len);
+    } else if (len) {
+        k_memcpy(r->reply, body->at, len);
     }
     result = out->error ? out->error : (int)len;
     interrupted = r->interrupted;
@@ -959,8 +969,9 @@ static int answer(struct fuse_conn *fc, struct fuse_request *r, const struct fus
     return 0;
 }
 
-/** `fuse_reply` with the connection's lock held. */
-static int reply(struct fuse_conn *fc, const struct fuse_out *out, const void *body, uint32_t len)
+/** `fuse_reply` and `fuse_reply_parts` with the connection's lock held. */
+static int reply(struct fuse_conn *fc, const struct fuse_out *out, const struct reply_body *body,
+                 uint32_t len)
 {
     struct fuse_request *r;
 
@@ -968,7 +979,8 @@ static int reply(struct fuse_conn *fc, const struct fuse_out *out, const void *b
         return -EINVAL;
     }
     if (out->unique == 0 && out->error > 0) {
-        return fc->state == FUSE_READY ? notify(fc, out->error, body, len) : -EINVAL;
+        return fc->state == FUSE_READY && !body->copy ? notify(fc, out->error, body->at, len)
+                                                      : -EINVAL;
     }
     if (out->error > 0 || out->error < -4095 || (out->error && len)) {
         return -EINVAL;
@@ -985,10 +997,29 @@ static int reply(struct fuse_conn *fc, const struct fuse_out *out, const void *b
 
 int fuse_reply(struct fuse_conn *fc, const struct fuse_out *out, const void *body, uint32_t len)
 {
+    struct reply_body whole;
     int rc;
 
+    whole.at = body;
+    whole.copy = NULL;
+    whole.source = NULL;
     fuse_conn_enter(fc);
-    rc = reply(fc, out, body, len);
+    rc = reply(fc, out, &whole, len);
+    fuse_conn_leave(fc);
+    return rc;
+}
+
+int fuse_reply_parts(struct fuse_conn *fc, const struct fuse_out *out, uint32_t len,
+                     void (*copy)(void *source, void *to, uint32_t len), void *source)
+{
+    struct reply_body parts;
+    int rc;
+
+    parts.at = NULL;
+    parts.copy = copy;
+    parts.source = source;
+    fuse_conn_enter(fc);
+    rc = reply(fc, out, &parts, len);
     fuse_conn_leave(fc);
     return rc;
 }

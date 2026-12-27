@@ -73,6 +73,12 @@ void fuse_delivered(struct fuse_conn *fc, struct fuse_request *request, int erro
  * Return 0 or a negative errno for an unmatched or invalid reply. */
 int fuse_reply(struct fuse_conn *fc, const struct fuse_out *out, const void *body, uint32_t len);
 
+/** `fuse_reply` of a request's answer whose body lies in pieces, longer than
+ * INIT's: `copy` puts its first `len` bytes from `source` at `to`, under the
+ * connection's lock, so that the transport needs no memory to join them. */
+int fuse_reply_parts(struct fuse_conn *fc, const struct fuse_out *out, uint32_t len,
+                     void (*copy)(void *source, void *to, uint32_t len), void *source);
+
 /** The most bytes a reply to the dequeued request `request` may hold, its
  * header included, for a transport that gives the daemon room for the
  * reply with the request, as virtio does. A request that takes no reply
