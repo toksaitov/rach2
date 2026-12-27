@@ -13,6 +13,7 @@
 #include "../ip/ip.h"
 #include "../ip6/ip6.h"
 #include "../socket/packet.h"
+#include "../tcp/tcpjoin.h"
 #include "../netif.h"
 #include "../../serial.h"
 #include "../../lib/kstring.h"
@@ -103,6 +104,16 @@ void ethernet_rx(struct netdev *nd, const uint8_t *data, uint16_t len)
         break;
     }
     ip_ns = ns;
+}
+
+void ethernet_rx_begin(void)
+{
+    tcp_join_begin();
+}
+
+void ethernet_rx_end(void)
+{
+    tcp_join_end();
 }
 
 /**

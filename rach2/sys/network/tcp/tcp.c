@@ -31,6 +31,7 @@
 #include "../../lib/lockdep.h"
 #include "../../lib/kerrno.h"
 #include "tcp.h"
+#include "tcpjoin.h"
 #include "rcvwnd.h"
 #include "../socket/socket.h"
 #include "../socket/sockfilter.h"
@@ -241,24 +242,6 @@ static void tcp_put_off(struct tcb *tcb, unsigned int work);
 #define TCP_WORK_PUMP  2u
 #define TCP_WORK_BATCH 4u
 #define TCP_WORK_MTU   8u
-
-/* A segment received, its checksum and lengths checked: the addresses and
- * ports it came with, its `len` bytes from the header on, of which the header
- * has `hdr_len`; for a SYN that opens again the pair of a TIME_WAIT
- * (`tcp_time_wait_reopen`), `reopens` and the initial sequence number `isn` the
- * new connection must take; and, once `has_ts`, the peer's timestamp and the
- * one of this side's it echoes, for a connection that has them or has offered
- * them (`tcp_rx_tcb`). */
-struct tcp_seg {
-    net_addr_t src_ip, dst_ip;
-    uint16_t src_port, dst_port;
-    const uint8_t *data;
-    uint16_t len, hdr_len;
-    int reopens;
-    uint32_t isn;
-    int has_ts;
-    uint32_t ts_val, ts_ecr;
-};
 
 /* The key the initial sequence numbers are hashed under, and whether it has
  * been drawn; `tcp_isn_key` draws it. */
@@ -5972,10 +5955,11 @@ static void tcp_enter_quickack(struct tcb *tcb)
 }
 
 /**
- * Whether the acknowledgement of the segment `data`, with `payload_len`
+ * Whether the acknowledgement of the segment `seg`, with `payload_len`
  * bytes of data, which found `rcv_nxt` at `expected` and data past a hole
  * when `had_ooo`, may wait, as Linux's __tcp_ack_snd_check lets it. Sets
- * the window the acknowledgement offers (`rcv_wnd`) first.
+ * the window the acknowledgement offers (`rcv_wnd`) first. A joined segment
+ * counts for `rcv_mss` with the data of one of its parts.
  *
  * Only data taken in order waits, with no FIN and with nothing past a hole
  * before or after. A segment wholly old entered quick mode already
@@ -5992,18 +5976,19 @@ static void tcp_enter_quickack(struct tcb *tcb)
  * mode or past `rcv_mss`, or at its deadline, TCP_DELACK_TICKS after the
  * first segment held (`tcp_delack_expire`).
  */
-static int tcp_delack_hold(struct tcb *tcb, const uint8_t *data, uint32_t expected, int had_ooo,
-                           uint16_t payload_len)
+static int tcp_delack_hold(struct tcb *tcb, const struct tcp_seg *seg, uint32_t expected,
+                           int had_ooo, uint16_t payload_len)
 {
-    uint8_t flags = data[13];
-    uint32_t seq = read32be(data + 4), owed;
+    uint8_t flags = seg->data[13];
+    uint32_t seq = read32be(seg->data + 4), owed;
 
     tcb->rcv_wnd = tcp_rcv_window(tcb);
     tcb->ack_sched = 1;
     if (payload_len == 0 || tcb->rcv_nxt == expected) {
         return 0;
     }
-    tcp_delack_note(tcb, flags, (uint8_t)((data[12] >> 4) * 4u), payload_len);
+    tcp_delack_note(tcb, flags, (uint8_t)seg->hdr_len,
+                    seg->size < payload_len ? seg->size : payload_len);
     if ((flags & TCP_FIN) || seq != expected || tcb->rcv_nxt != expected + payload_len || had_ooo ||
         tcb->ooo_count != 0) {
         return 0;
@@ -6199,7 +6184,7 @@ static void tcp_dup_ack(struct tcb *tcb)
 }
 
 /**
- * Take the segment `data` of `len` bytes, whose header is `hdr_len` bytes
+ * Take the first `len` bytes of the segment `seg`, all that a filter left of it
  * and whose window field gives `window`, on the connection `tcb` in
  * ESTABLISHED, which `tcp_rx_check` let on, or which the segment brought
  * there from SYN_RCVD, as Linux's tcp_rcv_state_process takes the data of
@@ -6208,9 +6193,11 @@ static void tcp_dup_ack(struct tcb *tcb)
  * segment brings, since data that came with them left the network's count
  * (`tcp_pipe`) and no plain acknowledgement need follow.
  */
-static void tcp_rx_established(struct tcb *tcb, const uint8_t *data, uint16_t hdr_len, uint16_t len,
+static void tcp_rx_established(struct tcb *tcb, const struct tcp_seg *seg, uint16_t len,
                                uint32_t window)
 {
+    const uint8_t *data = seg->data;
+    uint16_t hdr_len = seg->hdr_len;
     uint8_t flags = data[13];
     uint32_t seq = read32be(data + 4), ack_num = read32be(data + 8);
     const uint8_t *payload = data + hdr_len;
@@ -6254,7 +6241,7 @@ static void tcp_rx_established(struct tcb *tcb, const uint8_t *data, uint16_t hd
     }
 
     if (needs_ack) {
-        if (tcp_delack_hold(tcb, data, expected, had_ooo, payload_len)) {
+        if (tcp_delack_hold(tcb, seg, expected, had_ooo, payload_len)) {
             return;
         }
         tcp_send_flags(tcb, TCP_ACK);
@@ -6777,8 +6764,8 @@ static struct tcb *tcp_rx_tcb(struct tcb *tcb, struct tcp_seg *seg)
             return NULL;
         }
     }
-    tcb->segs_in++;
-    tcb->data_segs_in += len > hdr_len;
+    tcb->segs_in += seg->segs;
+    tcb->data_segs_in += len > hdr_len ? seg->segs : 0;
 
     end = seq + (uint32_t)(len - hdr_len) + ((flags & TCP_SYN) != 0) + ((flags & TCP_FIN) != 0);
     seg->has_ts = tcb->ts_offer && tcp_ts_find(seg);
@@ -6819,7 +6806,7 @@ static struct tcb *tcp_rx_tcb(struct tcb *tcb, struct tcp_seg *seg)
             tcb_forget_listener(tcb);
         }
         if (tcb->in_use) {
-            tcp_rx_established(tcb, data, hdr_len, len, window);
+            tcp_rx_established(tcb, seg, len, window);
         }
         break;
 
@@ -6857,7 +6844,7 @@ static struct tcb *tcp_rx_tcb(struct tcb *tcb, struct tcp_seg *seg)
         break;
 
     case TCP_ESTABLISHED:
-        tcp_rx_established(tcb, data, hdr_len, len, window);
+        tcp_rx_established(tcb, seg, len, window);
         break;
 
     case TCP_FIN_WAIT_1: {
@@ -7053,34 +7040,71 @@ static void tcp_rx_late(struct sock_lock *l, struct sock_late *late)
 }
 
 /**
- * Leave the segment `seg` to the call that has the socket of `tcb`, or drop it,
- * which the peer mends by sending it again, when the heap has no room or the
- * bytes left already pass Linux's bound (tcp_add_backlog): twice the receive
- * buffer, half the send buffer and 64 KiB. The caller holds the socket's
- * spinlock.
+ * Leave to the call that has the socket of `tcb` the `len` bytes of data at
+ * `at` of the segment `seg`, with its header, as a segment that stands for
+ * `segs` of the network's. Returns 0 when the heap has no room or the bytes
+ * left already pass Linux's bound (tcp_add_backlog): twice the receive buffer,
+ * half the send buffer and 64 KiB.
  */
-static void tcp_rx_leave(struct tcb *tcb, const struct tcp_seg *seg)
+static int tcp_rx_keep(struct tcb *tcb, const struct tcp_seg *seg, uint32_t at, uint32_t len,
+                       uint16_t segs)
 {
-    struct tcp_late_seg *s = kmalloc(sizeof(*s) + seg->len);
+    uint32_t bytes = (uint32_t)sizeof(struct tcp_late_seg) + seg->hdr_len + len;
     uint32_t rcv =
         (uint32_t)tcb->sk->rcvbuf < 0x40000000u ? (uint32_t)tcb->sk->rcvbuf : 0x40000000u;
     uint32_t limit = 2u * rcv + (uint32_t)tcb->sk->sndbuf / 2u + 65536u;
+    struct tcp_late_seg *s = kmalloc(bytes);
+    uint8_t *data;
 
-    if (s) {
-        s->late.run = tcp_rx_late;
-        s->late.bytes = (uint32_t)sizeof(*s) + seg->len;
-        s->tcb = tcb;
-        s->seg = *seg;
-        s->seg.data = k_memcpy(s + 1, seg->data, seg->len);
-        s->ifindex = ip_rx_ifindex;
-        s->mark = ip_rx_mark;
-        if (sock_later(&tcb->sk->lock, &s->late, limit)) {
-            tcb_hold(tcb);
-            return;
-        }
-        kfree(s);
+    if (!s) {
+        return 0;
     }
-    net_mib.tcp_backlog_drop++;
+    data = (uint8_t *)(s + 1);
+    k_memcpy(data, seg->data, seg->hdr_len);
+    k_memcpy(data + seg->hdr_len, seg->data + seg->hdr_len + at, len);
+    write32be(data + 4, read32be(data + 4) + at);
+    if (seg->hdr_len + at + len < seg->len) {
+        data[13] &= (uint8_t)~TCP_PSH; /* the last segment's */
+    }
+    s->late.run = tcp_rx_late;
+    s->late.bytes = bytes;
+    s->tcb = tcb;
+    s->seg = *seg;
+    s->seg.data = data;
+    s->seg.len = (uint16_t)(seg->hdr_len + len);
+    s->seg.segs = segs;
+    s->ifindex = ip_rx_ifindex;
+    s->mark = ip_rx_mark;
+    if (!sock_later(&tcb->sk->lock, &s->late, limit)) {
+        kfree(s);
+        return 0;
+    }
+    tcb_hold(tcb);
+    return 1;
+}
+
+/**
+ * Leave the segment `seg` to the call that has the socket of `tcb`. A joined
+ * one that finds no room whole is left as the segments it came in, as far as
+ * they do, since a heap in pieces that has none of 32 KiB has some of 2 KiB for
+ * long, and the peer would send a stream's data again and again into it. What
+ * finds no room is dropped, which the peer mends by sending it again. The
+ * caller holds the socket's spinlock.
+ */
+static void tcp_rx_leave(struct tcb *tcb, const struct tcp_seg *seg)
+{
+    uint32_t len = (uint32_t)(seg->len - seg->hdr_len), at = 0;
+
+    if (tcp_rx_keep(tcb, seg, 0, len, seg->segs)) {
+        return;
+    }
+    while (seg->segs > 1 && at < len &&
+           tcp_rx_keep(tcb, seg, at, len - at < seg->size ? len - at : seg->size, 1)) {
+        at += seg->size;
+    }
+    if (at < len || len == 0) {
+        net_mib.tcp_backlog_drop++;
+    }
 }
 
 /** Give the segment `seg` to `tcb`, found for it, whose hold the caller keeps:
@@ -7145,7 +7169,14 @@ static void tcp_rx_addr(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *dat
     seg.dst_port = read16be(data + 2);
     seg.data = data;
     seg.len = len;
-    tcp_rx_blocks(&seg, tcp_seg_find(&seg));
+    seg.segs = 1;
+    seg.size = (uint16_t)(len - seg.hdr_len);
+    tcp_join_rx(&seg);
+}
+
+void tcp_rx_seg(struct tcp_seg *seg)
+{
+    tcp_rx_blocks(seg, tcp_seg_find(seg));
 }
 
 void tcp_count(struct tcp_counts *c)

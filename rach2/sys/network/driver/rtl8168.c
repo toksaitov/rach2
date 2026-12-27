@@ -1479,9 +1479,9 @@ static int r8168_collect(struct r8168_batch *batch)
 }
 
 /**
- * Deliver a batch inside a `net_lock` bracket. The driver
- * lock is free, since the stack can send a reply through this card. A stop
- * or a new bring-up while the worker waited for the bracket invalidates
+ * Deliver a batch, a pass (`ethernet_rx_begin`), inside a `net_lock` bracket.
+ * The driver lock is free, since the stack can send a reply through this card.
+ * A stop or a new bring-up while the worker waited for the bracket invalidates
  * the batch before any of its buffers are read, and one that comes later waits
  * for its end.
  */
@@ -1501,6 +1501,7 @@ static void r8168_deliver(const struct r8168_batch *batch)
              "interrupts: a source the acknowledgement does not clear; polled from now on");
         r8168_look_next();
     }
+    ethernet_rx_begin();
     for (i = 0; i < batch->count; i++) {
         uint32_t idx = (batch->first + i) % R8168_RX_RING;
         uint32_t opts = batch->opts[i];
@@ -1518,6 +1519,7 @@ static void r8168_deliver(const struct r8168_batch *batch)
             ethernet_rx(rtl8168_iface, r8168_rx_buf[idx], (uint16_t)(len - 4));
         }
     }
+    ethernet_rx_end();
 }
 
 /**

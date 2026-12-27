@@ -348,8 +348,9 @@ static void rtl8139_rx_reset(void)
 
 /**
  * Give the frames in the receive ring to `ethernet_rx`, up to the card's
- * write offset as it was when the call began. Called from the interrupt
- * handler, with interrupts off.
+ * write offset as it was when the call began, which is a pass
+ * (`ethernet_rx_begin`). Called from the interrupt handler, with interrupts
+ * off.
  *
  * Each header's status and length are checked before the length is used,
  * and each frame is given without its 4-byte frame check sequence; the read
@@ -377,6 +378,7 @@ static void rtl8139_rx(void)
     bound = (uint32_t)pci_io_read16(iobase + RTL_CBR) % RTL_RX_RING;
     taken = 0;
 
+    ethernet_rx_begin();
     while (!(pci_io_read8(iobase + RTL_CHIPCMD) & RTL_CMD_RXEMPTY)) {
         if (taken > 0 && rx_ptr == bound) {
             break;
@@ -396,7 +398,7 @@ static void rtl8139_rx(void)
                  (unsigned)status, (int)pkt_len);
             ethernet_note_rx_error(rtl8139_iface);
             rtl8139_rx_reset();
-            return;
+            break;
         }
 
         /* The length counts the 4-byte frame check sequence. */
@@ -408,6 +410,7 @@ static void rtl8139_rx(void)
         rx_ptr %= RTL_RX_RING;
         pci_io_write16(iobase + RTL_CAPR, (uint16_t)(rx_ptr - 16));
     }
+    ethernet_rx_end();
 }
 
 /* The sources unmasked at bring-up; TOK needs no work. */

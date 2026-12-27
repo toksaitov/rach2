@@ -752,7 +752,7 @@ static int e1000_tx_frame(struct e1000 *e, const uint8_t *data, uint16_t len)
 
 /**
  * Take finished frames off the receive ring and give them to `ethernet_rx`,
- * at most a ring's worth in one call.
+ * at most a ring's worth in one call, which is a pass (`ethernet_rx_begin`).
  *
  * Three things are checked before a frame is delivered, and any one of them
  * failing drops it and counts it. The error byte must be clear, because a
@@ -780,6 +780,7 @@ static void e1000_rx(struct e1000 *e)
     uint32_t last = 0;
     uint32_t budget;
 
+    ethernet_rx_begin();
     for (budget = 0; budget < E1000_RX_RING_SIZE; budget++) {
         volatile struct e1000_rx_desc *d = &e->rx_ring[e->rx_cur];
         uint8_t status = E1000_RXD_STATUS(d);
@@ -828,6 +829,7 @@ static void e1000_rx(struct e1000 *e)
     if (taken != 0) {
         io->w32(e, E1000_RDT, last);
     }
+    ethernet_rx_end();
 }
 
 /**

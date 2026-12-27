@@ -222,9 +222,9 @@ static void vnet_rx_more(struct vnet_pair *p, const uint8_t *data, uint32_t len)
 /**
  * The receive queue's `done`: the device has filled the buffer `token` with
  * `len` bytes. The frame goes to the stack and the buffer back to the
- * queue; `vnet_rx_batch` tells the device once the reap is over. Called
- * from the interrupt handler, or from a polled device's poll, with
- * interrupts off, as `ethernet_rx` asks.
+ * queue; `vnet_rx_batch` tells the device once the reap is over, which is one
+ * pass (`ethernet_rx_begin`). Called from the interrupt handler, or from a
+ * polled device's poll, with interrupts off, as `ethernet_rx` asks.
  */
 static void vnet_rx_done(struct virtqueue *vq, void *token, uint32_t len)
 {
@@ -232,6 +232,7 @@ static void vnet_rx_done(struct virtqueue *vq, void *token, uint32_t len)
     struct vnet_buf *b = (struct vnet_buf *)token;
 
     if (p->v->up && p->v->nd) {
+        ethernet_rx_begin();
         if (p->rx_left == 0) {
             vnet_rx_first(p, b->data, len);
         } else {
@@ -241,10 +242,12 @@ static void vnet_rx_done(struct virtqueue *vq, void *token, uint32_t len)
     (void)vnet_rx_give(p, b);
 }
 
-/** The receive queue's `batch`: tell the device of the buffers a reap gave
- * back, once, as Linux's try_fill_recv kicks after it has filled. */
+/** The receive queue's `batch`: end the pass of a reap, and tell the device of
+ * the buffers it gave back, once, as Linux's try_fill_recv kicks after it has
+ * filled. */
 static void vnet_rx_batch(struct virtqueue *vq)
 {
+    ethernet_rx_end();
     virtqueue_kick(vq);
 }
 
