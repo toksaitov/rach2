@@ -24,6 +24,7 @@
 extern int printf(const char *fmt, ...);
 
 #include "../../rach2/sys/usb/msc.h"
+#include "../../rach2/sys/usb/core.h"
 
 #include "../../rach2/sys/block/block.h"
 #include "../../rach2/sys/usb/hcd.h"
@@ -450,7 +451,8 @@ int usb_core_endpoint_quiesce(struct xhci_ctrl *hc, int device, int endpoint)
     return answer;
 }
 
-static int stage_of_last; /* the stage of the transfer being answered */
+static int stage_of_last;    /* the stage of the transfer being answered */
+static int slot_of_last = 1; /* and the slot it was handed over for */
 
 /* The block layer's side, recorded rather than driven: the completions, and
  * the status and request of the last. */
@@ -470,7 +472,7 @@ static void answer(int endpoint, int status, uint32_t length, uint32_t residual,
                    uint32_t generation)
 {
     wire.pending = 1;
-    wire.completion.device = 1;
+    wire.completion.device = slot_of_last;
     wire.completion.endpoint = endpoint;
     wire.completion.status = status;
     wire.completion.length = length;
@@ -856,20 +858,26 @@ static uint32_t wrapper_signature(void)
 
 static void meet(int code, int key, int asc, int ascq);
 
-/** Put another medium, of 0xEE throughout, in the unit when the command in
- * flight is the one that `swap_at` waits for. */
-static void swap_medium(void)
+/** Put another medium, of 0xEE throughout, in the unit. */
+static void other_medium(void)
 {
     unsigned i;
 
-    if (dev.swap_at == 0 || dev.resets == 0 || cmd.cdb[0] != dev.swap_at - 1) {
-        return;
-    }
-    dev.swap_at = 0;
     dev.swapped = 1;
     for (i = 0; i < sizeof(dev.medium); i++) {
         dev.medium[i] = 0xEE;
     }
+}
+
+/** Put another medium in the unit when the command in
+ * flight is the one that `swap_at` waits for. */
+static void swap_medium(void)
+{
+    if (dev.swap_at == 0 || dev.resets == 0 || cmd.cdb[0] != dev.swap_at - 1) {
+        return;
+    }
+    dev.swap_at = 0;
+    other_medium();
     if (dev.swap_blocks != 0) {
         dev.last_block = dev.swap_blocks - 1;
     }
@@ -910,7 +918,7 @@ int xhci_submit(struct xhci_ctrl *hc, int device, int endpoint, const struct usb
     int stage = stage_of(endpoint, transfer);
     int refused = transfer_refused(stage, transfer->setup, transfer->buffer);
 
-    (void)device;
+    slot_of_last = device;
     if (!dev.attached) {
         return -1;
     }
@@ -1056,13 +1064,63 @@ int xhci_submit_frames(struct xhci_ctrl *hc, int device, int endpoint,
 
 static int drops; /* devices handed back to the core */
 
-/** Count a stick the driver handed back to the core. */
+/* What comes up at the port of a stick that was handed back. */
+#define PORT_SAME    0 /* the same stick */
+#define PORT_ANOTHER 1 /* one that says it is another, with another medium */
+#define PORT_EMPTY   2 /* none */
+
+/* The core's side of a port reset, for the rows that turn it on: a stick that
+ * is handed back has its slot closed after `close_in` passes and is enumerated
+ * `arrive_in` passes later, in the other one of two slots. In the other rows
+ * the core knows no stick, as one that is being brought up, so one that is
+ * handed back is refused. */
+static struct {
+    int on;
+    int returns; /* one of the three above */
+    int broken;  /* the reset mends nothing of the stick */
+    int passes;  /* what each of the two waits takes */
+    int close_in, arrive_in;
+    int device;         /* the slot of the stick handed back */
+    int another;        /* another stick has come up */
+    void (*back)(void); /* what the stick meets once it is back, or NULL */
+} port;
+
+/** Count a stick the driver handed back to the core, and begin its port's
+ * reset. */
 void usb_core_device_drop(struct xhci_ctrl *hc, int device, const char *why)
 {
-    (void)hc;
-    (void)device;
     (void)why;
     drops++;
+    if (port.on) {
+        port.device = device;
+        port.close_in = port.passes;
+        wire.pending = 0;
+        msc_detach(hc, device);
+    }
+}
+
+/** Fill in that the stick runs, or return -1 for a port that is not reset. */
+int usb_core_known(struct xhci_ctrl *hc, int device, struct usb_known *out)
+{
+    (void)device;
+    out->hc = hc;
+    return port.on ? 0 : -1;
+}
+
+/** Return whether the stick that came up is the one that was handed back. */
+int usb_core_again(const struct usb_known *was, struct xhci_ctrl *hc, int device)
+{
+    (void)was;
+    (void)hc;
+    (void)device;
+    return !port.another;
+}
+
+/** Return whether the port's stick is being closed or enumerated. */
+int usb_core_coming(const struct usb_known *was)
+{
+    (void)was;
+    return port.close_in > 0 || port.arrive_in > 0;
 }
 
 /**
@@ -1220,6 +1278,43 @@ static block_device_t *msc_block_device(int index)
 
 /* ---- the pump, and the rows ---- */
 
+/** Answer the core's Disable Slot of `device`: retire every record and tell
+ * the driver. */
+static void close_slot(int device)
+{
+    td_retire_all();
+    msc_slot_closed(0, device);
+}
+
+/** Take the port of a stick that was handed back one pass on: give its slot
+ * back, then enumerate what is there. */
+static void port_pass(void)
+{
+    if (port.close_in > 0 && --port.close_in == 0) {
+        close_slot(port.device);
+        port.arrive_in = port.returns == PORT_EMPTY ? 0 : port.passes;
+        return;
+    }
+    if (port.arrive_in == 0 || --port.arrive_in != 0) {
+        return;
+    }
+    if (!port.broken) {
+        dev.reset_never = dev.reset_stalls = dev.reset_unsent = dev.devclear_stalls = 0;
+        dev.vanish_at = dev.answers_lost = 0;
+        clear_answer = quiesce_answer = 1;
+        quiesce_answer_for[EP_IN] = quiesce_answer_for[EP_OUT] = 1;
+        keep_data_td = 0;
+    }
+    if (port.returns == PORT_ANOTHER) {
+        port.another = 1;
+        other_medium();
+    }
+    CHECK("what is at the port is taken", msc_attach(0, 3 - port.device, 0, EP_IN, EP_OUT) == 0);
+    if (port.back != 0) {
+        port.back();
+    }
+}
+
 /**
  * Turn the pump once: hand the driver the completion the model owes, then
  * step it by `elapsed_ms`.
@@ -1236,7 +1331,16 @@ static void pump(uint32_t elapsed_ms)
         wire.pending = 0;
         msc_completion(&c);
     }
+    port_pass();
     msc_step(elapsed_ms);
+}
+
+/** Make `n` passes, a millisecond each. */
+static void passes(int n)
+{
+    while (n-- > 0) {
+        pump(1);
+    }
 }
 
 /** Turn the pump, a millisecond a turn, until the stick is ready or the
@@ -1252,14 +1356,6 @@ static int run_until_settled(int turns)
         }
     }
     return 0;
-}
-
-/** Answer the core's Disable Slot of `device`: retire every record and tell
- * the driver. */
-static void close_slot(int device)
-{
-    td_retire_all();
-    msc_slot_closed(0, device);
 }
 
 /**
@@ -1302,6 +1398,11 @@ static void model_reset(void)
     block.last_status = 0;
     block.last = 0;
 
+    for (i = 0; i < (int)sizeof(port); i++) {
+        ((unsigned char *)&port)[i] = 0;
+    }
+    port.passes = 3;
+    msc_step(0); /* a stick waited for at its port cannot come back any more */
     for (i = 0; i < MSC_MAX_DEVICES; i++) {
         msc_detach(0, 1 + i);
         close_slot(1 + i);
@@ -2360,6 +2461,250 @@ static void swapped_card_rows(void)
     pass_ms = 1;
 }
 
+#define STUCK_WAYS 8
+
+/** Lose a command of the stick by `way`, one of STUCK_WAYS, in such a way that
+ * its class reset does not bring it back. */
+static void stick_fast(int way)
+{
+    dev.phase_error = way < 5;
+    dev.reset_stalls = way == 0;
+    dev.reset_never = way == 1;
+    dev.reset_unsent = way == 2;
+    dev.devclear_stalls = way == 3;
+    clear_answer = way == 4 ? -1 : 1;
+    if (way >= 5) { /* a stage is never answered, nor its endpoint stopped */
+        dev.vanish_at = way == 5 ? 1 : way == 6 ? 2 : 3;
+        quiesce_answer_for[EP_IN] = -1;
+    }
+    port.on = 1;
+}
+
+/** Serve a command of `kind` that `stick_fast` loses by `way` to a new stick, a
+ * `fixed` one or not, with a write to flush when `dirty`, whose port then has
+ * `returns`: its status. */
+static int served_stuck(int way, int kind, int fixed, int dirty, int returns)
+{
+    CHECK("a stick is there", stick_up(fixed, dirty));
+    stick_fast(way);
+    port.returns = returns;
+    return served_kind(kind);
+}
+
+/** A command that is lost by `way` to a stick in `state`, a fixed one by its
+ * first bit and with a write to flush by its second, and that comes back: it is
+ * done, and the disk layer hears of nothing. */
+static void stuck_and_back(int way, int kind, int state)
+{
+    int rc = served_stuck(way, kind, state & 1, state >> 1, PORT_SAME);
+    int kept = drops == 1 && departures == 0 && arrivals == 1 && pages_reused == 0;
+
+    if (rc != 0 || !kept || (kind == 1 && dev.medium[9 * SECTOR] != 0x5A) ||
+        (kind == 2 && dev.syncs == 0) || served_kind(1) != 0 || served_kind(2) != 0) {
+        printf("  FAIL: command %d of a stick stuck by way %d in state %d: status %d, "
+               "%d port resets, %d departures\n",
+               kind, way, state, rc, drops, departures);
+        fails++;
+    }
+}
+
+/** As `stuck_and_back` with another stick at the port, or none, by `returns`:
+ * the command fails, and nothing reaches the other one's medium. */
+static void stuck_and_gone(int way, int kind, int state, int returns)
+{
+    int rc = served_stuck(way, kind, state & 1, state >> 1, returns);
+
+    passes(200);
+    if (rc != -EIO || drops != 1 || departures != 1 || pages_reused != 0 || served_kind(1) == 0 ||
+        (returns == PORT_ANOTHER && (!swapped_untouched() || !msc_ready(1)))) {
+        printf("  FAIL: command %d of a stick stuck by way %d in state %d whose port has %s: "
+               "status %d, %d port resets, %d departures\n",
+               kind, way, state, returns == PORT_EMPTY ? "none" : "another", rc, drops, departures);
+        fails++;
+    }
+}
+
+/** A stick that its class reset does not bring back has its port reset, after
+ * each command, in each way and in each state. */
+static void port_reset_rows(void)
+{
+    int way, kind, state;
+
+    pass_ms = 100;
+    for (way = 0; way < STUCK_WAYS; way++) {
+        for (kind = 0; kind < 3; kind++) {
+            if (kind == 2 && way == 6) {
+                continue; /* a flush has no data stage */
+            }
+            for (state = 0; state < 4; state++) {
+                stuck_and_back(way, kind, state);
+                stuck_and_gone(way, kind, state, PORT_ANOTHER);
+                stuck_and_gone(way, kind, state, PORT_EMPTY);
+            }
+        }
+    }
+    pass_ms = 1;
+}
+
+/** The card is another one once the stick is back, which its attention
+ * tells. */
+static void back_changed(void)
+{
+    other_medium();
+    meet(0x70, 0x06, 0x28, 0);
+}
+
+/** The card is another one, of another size, and nothing tells it. */
+static void back_smaller(void)
+{
+    other_medium();
+    dev.last_block = MEDIUM_SECTORS / 2 - 1;
+}
+
+/** The reader has no card. */
+static void back_without(void)
+{
+    other_medium();
+    dev.met_always = 1;
+    meet(0x70, 0x02, 0x3A, 0);
+}
+
+/** The stick tells that it was reset. */
+static void back_reset(void)
+{
+    meet(0x70, 0x06, 0x29, 0);
+}
+
+/** What a stick says once it is back decides as it does after a class reset: a
+ * card that is another, or gone, is never written, and a reset loses the writes
+ * that no flush had followed. */
+static void port_medium_rows(void)
+{
+    static void (*const backs[])(void) = {back_changed, back_smaller, back_without};
+    unsigned k;
+    int kind, dirty;
+
+    pass_ms = 100;
+    for (k = 0; k < sizeof(backs) / sizeof(backs[0]); k++) {
+        for (kind = 0; kind < 3; kind++) {
+            for (dirty = 0; dirty < 2; dirty++) {
+                CHECK("a reader is there", stick_up(0, dirty));
+                stick_fast(0);
+                port.back = backs[k];
+                if (served_kind(kind) != -EIO || served_kind(1) == 0 || served_kind(1) == 0 ||
+                    !swapped_untouched()) {
+                    printf("  FAIL: command %d, card %u, dirty %d: the new card was written\n",
+                           kind, k, dirty);
+                    fails++;
+                }
+            }
+        }
+    }
+    for (dirty = 0; dirty < 2; dirty++) {
+        CHECK("a stick is there", stick_up(0, dirty));
+        stick_fast(0);
+        port.back = back_reset;
+        CHECK("a stick that lost no write in its reset goes on, and one that did does not",
+              served_kind(1) == (dirty ? -EIO : 0) && departures == dirty);
+    }
+    pass_ms = 1;
+}
+
+/** Requests that come before the port's reset and during it wait for the stick,
+ * in their order, for as long as the core takes, and fail with it. */
+static void port_queue_rows(void)
+{
+    static unsigned char pages[3][SECTOR];
+    static struct block_request r[3];
+    int returns, i;
+
+    for (returns = PORT_SAME; returns <= PORT_EMPTY; returns++) {
+        block_device_t *device;
+
+        CHECK("a stick is there", stick_up(0, 1));
+        device = msc_block_device(0);
+        stick_fast(0);
+        port.returns = returns;
+        port.passes = 2000;
+        block.completions = 0;
+        for (i = 0; i < 3; i++) {
+            r[i] = *make_request(1, 9 + (uint64_t)i, 1, pages[i]);
+            pages[i][0] = (unsigned char)(0x60 + i);
+        }
+        CHECK("two writes are taken",
+              device->submit(device, &r[0]) == 0 && device->submit(device, &r[1]) == 0);
+        for (i = 0; i < 100 && drops == 0; i++) {
+            pump(1);
+        }
+        CHECK("and a third while the port is reset",
+              drops == 1 && device->submit(device, &r[2]) == 0);
+        begins = 0;
+        for (i = 0; i < 3000 && returns != PORT_EMPTY; i++) {
+            pump(100);
+        }
+        CHECK("and wait five minutes",
+              returns == PORT_EMPTY || (block.completions == 0 && departures == 0));
+        CHECK("the time of the first begun again at each pass",
+              returns == PORT_EMPTY || begins == 3000);
+        for (i = 0; i < 3000; i++) {
+            pump(1);
+        }
+        for (i = 0; i < 3; i++) {
+            CHECK("and are done by the same stick and fail without it",
+                  r[i].state == BLOCK_REQ_DONE && r[i].status == (returns ? -EIO : 0) &&
+                      (returns || dev.medium[(9 + i) * SECTOR] == 0x60 + i));
+        }
+        CHECK("each once", block.completions == 3 && departures == (returns != PORT_SAME));
+        CHECK("and nothing reaches another's medium",
+              returns != PORT_ANOTHER || swapped_untouched());
+    }
+}
+
+/** A stick that no reset mends: its port is reset for five tries at most, and
+ * then it is given up. */
+static void port_tries_rows(void)
+{
+    int kind, fixed;
+
+    pass_ms = 1000;
+    for (kind = 0; kind < 3; kind++) {
+        for (fixed = 0; fixed < 2; fixed++) {
+            CHECK("a stick is there", stick_up(fixed, 0));
+            stick_fast(0);
+            dev.phase_error = 0;
+            dev.vanish_at = 1; /* it takes no command any more */
+            port.broken = 1;
+            CHECK("a command fails", served_kind(kind) == -EIO && drops <= 6);
+            CHECK("and so does the next", served_kind(kind) == -EIO);
+            CHECK("and the stick is given up", drops <= 6 && departures == 1);
+        }
+    }
+    pass_ms = 1;
+}
+
+/** The other units of a reader whose port was reset are asked for their medium
+ * once, before anything is written to them. */
+static void port_unit_rows(void)
+{
+    static unsigned char page[SECTOR];
+    int tests, smaller;
+
+    for (smaller = 0; smaller < 2; smaller++) {
+        attach_units(2);
+        stick_fast(0);
+        CHECK("a write to one unit is done", served_kind(1) == 0 && drops == 1);
+        tests = dev.tests_seen[1];
+        if (smaller) {
+            back_smaller();
+        }
+        CHECK("and one to the other when its card is as large as it was",
+              served(1, make_request(1, 9, 1, page), 0) == (smaller ? -EIO : 0) &&
+                  dev.tests_seen[1] == tests + 1 && (!smaller || swapped_untouched()));
+        CHECK("which is asked once", smaller || (served(1, make_request(1, 9, 1, page), 0) == 0 &&
+                                                 dev.tests_seen[1] == tests + 1));
+    }
+}
+
 /** A data stage that finds no memory waits for it without a limit, and one that
  * cannot be handed over, or a class reset. */
 static void no_memory_rows(void)
@@ -2607,14 +2952,6 @@ static void pump_until(int want)
 static int ended(int n, const struct block_request *r, int status)
 {
     return block.completions == n && block.last == r && block.last_status == status;
-}
-
-/** Make `n` passes, a millisecond each. */
-static void passes(int n)
-{
-    while (n-- > 0) {
-        pump(1);
-    }
 }
 
 /** Reads into page frames, two at once as a window read ahead gives them: one
@@ -3246,6 +3583,11 @@ int main(void)
     passing_error_rows();
     tries_rows();
     swapped_card_rows();
+    port_reset_rows();
+    port_medium_rows();
+    port_queue_rows();
+    port_tries_rows();
+    port_unit_rows();
     no_memory_rows();
     lost_sense_rows();
     partial_sense_rows();

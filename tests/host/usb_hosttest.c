@@ -157,6 +157,17 @@ int xhci_port_connected(struct xhci_ctrl *hc, int port)
     return port_present;
 }
 
+/* The connection changes of every root port. */
+static uint32_t port_connects;
+
+/** Return `port_connects`. */
+uint32_t xhci_port_connects(struct xhci_ctrl *hc, int port)
+{
+    (void)hc;
+    (void)port;
+    return port_connects;
+}
+
 /* Whether the root ports have settled and can be reset. */
 static int port_settled;
 
@@ -641,6 +652,15 @@ int hub_port_status(struct xhci_ctrl *hc, int owner, int port, struct usb_port_s
     (void)port;
     out->connected = 0;
     return -1;
+}
+
+/** Return 0, as `hub_port_status` finds no port. */
+uint32_t hub_port_connects(struct xhci_ctrl *hc, int owner, int port)
+{
+    (void)hc;
+    (void)owner;
+    (void)port;
+    return 0;
 }
 
 /** Return 0, as `hub_port_status` finds no port. */
@@ -1487,6 +1507,99 @@ static void quiesce_rows(void)
     usb_core_step(STEP_MS);
     CHECK("until the deadline, which leaves a tombstone",
           d->state == ST_TOMBSTONE && slots_closed == 0 && ring.count == 0);
+    usb_core_reset();
+}
+
+/** Put the stick of `known_rows` in entry `i`, which stands in `state`, on slot
+ * `slot` of root port 0. */
+static struct usb_device_state *same_stick(int i, int state, int slot)
+{
+    static const char serial[] = "0123AB";
+    struct usb_device_state *d = stick_at(i, state, slot);
+    unsigned k;
+
+    d->port = 0;
+    d->vendor = 0x46F4;
+    d->product = 1;
+    d->release = 0x100;
+    for (k = 0; k < sizeof(serial); k++) {
+        d->serial[k] = serial[k];
+    }
+    return d;
+}
+
+/**
+ * Check how a stick is known again after a reset of its port: a running one
+ * says what it is, one enumerated on the same port is the same when the port
+ * had no connection change and every name agrees, and one is waited for while
+ * the port is connected, was not refused and has no device that runs or was
+ * given up.
+ */
+static void known_rows(void)
+{
+    static const struct {
+        int state, coming;
+    } ways[] = {{ST_CLOSING, 1}, {ST_SETTLING, 1}, {ST_STRINGS, 1},
+                {ST_RUNNING, 0}, {ST_HALTED, 0},   {ST_TOMBSTONE, 0}};
+    struct usb_known was;
+    struct usb_device_state *d;
+    unsigned k;
+
+    usb_core_reset();
+    port_present = 1;
+    port_connects = 7;
+    d = same_stick(0, ST_RUNNING, 1);
+    d->connects = 7;
+    CHECK("a running stick is known", usb_core_known(the_ctrl, 1, &was) == 0 && was.port == 0 &&
+                                          was.owner == -1 && was.connects == 7 &&
+                                          was.vendor == 0x46F4 && was.serial[5] == 'B');
+    CHECK("and one on another slot is not", usb_core_known(the_ctrl, 2, &was) != 0);
+    d->state = ST_CLOSING;
+    CHECK("nor one that is being closed", usb_core_known(the_ctrl, 1, &was) != 0);
+
+    usb_core_reset();
+    d = same_stick(1, ST_STRINGS, 2);
+    CHECK("the same stick is known again", usb_core_again(&was, the_ctrl, 2));
+    CHECK("but not on another slot", !usb_core_again(&was, the_ctrl, 1));
+    port_connects = 8;
+    CHECK("nor once the port had a connection change", !usb_core_again(&was, the_ctrl, 2));
+    port_connects = 7;
+    d->port = 1;
+    CHECK("nor on another port", !usb_core_again(&was, the_ctrl, 2));
+    d = same_stick(1, ST_STRINGS, 2);
+    d->vendor++;
+    CHECK("nor one of another vendor", !usb_core_again(&was, the_ctrl, 2));
+    d = same_stick(1, ST_STRINGS, 2);
+    d->product++;
+    CHECK("nor another product", !usb_core_again(&was, the_ctrl, 2));
+    d = same_stick(1, ST_STRINGS, 2);
+    d->release++;
+    CHECK("nor of another release", !usb_core_again(&was, the_ctrl, 2));
+    d = same_stick(1, ST_STRINGS, 2);
+    d->serial[5] = 'C';
+    CHECK("nor with another serial", !usb_core_again(&was, the_ctrl, 2));
+    d = same_stick(1, ST_STRINGS, 2);
+    d->serial[4] = 0;
+    CHECK("nor a part of it", !usb_core_again(&was, the_ctrl, 2));
+
+    for (k = 0; k < sizeof(ways) / sizeof(ways[0]); k++) {
+        usb_core_reset();
+        (void)same_stick(1, ways[k].state, 2);
+        CHECK("a stick on its way is waited for, and one that is there or lost is not",
+              usb_core_coming(&was) == ways[k].coming);
+    }
+    usb_core_reset();
+    CHECK("and one whose port is connected with no device yet", usb_core_coming(&was));
+    port_refuse(the_ctrl, -1, 0);
+    CHECK("but not at a port that was refused", !usb_core_coming(&was));
+    usb_core_reset();
+    port_present = 0;
+    CHECK("nor at an empty one", !usb_core_coming(&was));
+    port_present = 1;
+    was.owner = 3;
+    CHECK("nor below a hub that has gone", !usb_core_coming(&was));
+    port_present = 0;
+    port_connects = 0;
     usb_core_reset();
 }
 
@@ -3251,9 +3364,9 @@ int main(int argc, char **argv)
     if (argc > 1) {
         return run_selected(argv[1]);
     }
-
     quiesce_rows();
     clear_rows();
+    known_rows();
     slot_timeout_rows();
     leds_rows();
     long_report_rows();

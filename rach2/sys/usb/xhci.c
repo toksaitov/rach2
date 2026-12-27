@@ -417,6 +417,9 @@ struct xhci_ctrl {
     uint32_t *port_deadline;
     uint32_t *port_connect_at;
     uint8_t *port_connected;
+    /* How many connection changes the scan has seen, one that ended before the
+     * scan among them, which only the port's change bit shows. */
+    uint32_t *port_connects;
     /* 1 from `xhci_port_reset_begin` until `xhci_port_reset_done` answers or
      * the scan sees the port disconnected, which ends the core's reset; the
      * scan clears the reset's change bit only on a port where this is 0. */
@@ -1124,12 +1127,29 @@ static void ctrl_free_tables(struct xhci_ctrl *hc)
     kfree(hc->port_deadline);
     kfree(hc->port_connect_at);
     kfree(hc->port_connected);
+    kfree(hc->port_connects);
     kfree(hc->port_resetting);
     hc->port_deadline = 0;
     hc->port_connect_at = 0;
     hc->port_connected = 0;
+    hc->port_connects = 0;
     hc->port_resetting = 0;
     hc->nslots = 0;
+}
+
+/** Take the tables of the root ports, a cleared entry for each: 0, or -1 when
+ * there is no memory for one, and the caller frees the others. */
+static int ports_alloc(struct xhci_ctrl *hc)
+{
+    hc->port_deadline = (uint32_t *)kzalloc(hc->caps.max_ports * sizeof(uint32_t));
+    hc->port_connect_at = (uint32_t *)kzalloc(hc->caps.max_ports * sizeof(uint32_t));
+    hc->port_connected = (uint8_t *)kzalloc(hc->caps.max_ports);
+    hc->port_connects = (uint32_t *)kzalloc(hc->caps.max_ports * sizeof(uint32_t));
+    hc->port_resetting = (uint8_t *)kzalloc(hc->caps.max_ports);
+    return hc->port_deadline && hc->port_connect_at && hc->port_connected && hc->port_connects &&
+                   hc->port_resetting
+               ? 0
+               : -1;
 }
 
 /**
@@ -1205,11 +1225,7 @@ int xhci_read_caps(struct xhci_ctrl *hc)
     }
     k_memset(hc->dcbaa, 0, 4096);
 
-    hc->port_deadline = (uint32_t *)kzalloc(hc->caps.max_ports * sizeof(uint32_t));
-    hc->port_connect_at = (uint32_t *)kzalloc(hc->caps.max_ports * sizeof(uint32_t));
-    hc->port_connected = (uint8_t *)kzalloc(hc->caps.max_ports);
-    hc->port_resetting = (uint8_t *)kzalloc(hc->caps.max_ports);
-    if (!hc->port_deadline || !hc->port_connect_at || !hc->port_connected || !hc->port_resetting) {
+    if (ports_alloc(hc) != 0) {
         hc->err = "the port state could not be allocated";
         return -1;
     }
@@ -1980,6 +1996,9 @@ static void port_scan(struct xhci_ctrl *hc)
         clears = hc->port_resetting[i] ? PORTSC_SCAN_CLEARS : PORTSC_CHANGES;
         if (value & clears) {
             w32(hc, portsc_offset(hc, (int)i), (value & PORTSC_NEUTRAL) | (value & clears));
+        }
+        if ((value & PORTSC_CSC) || now_connected != hc->port_connected[i]) {
+            hc->port_connects[i]++;
         }
         if (now_connected != hc->port_connected[i]) {
             hc->activity++;
@@ -4652,6 +4671,21 @@ int xhci_port_connected(struct xhci_ctrl *hc, int port)
 
     spin_unlock_irqrestore(&hc->lock, flags);
     return rc;
+}
+
+uint32_t xhci_port_connects(struct xhci_ctrl *hc, int port)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    uint32_t n = 0;
+
+    if (port >= 0 && (uint32_t)port < hc->caps.max_ports) {
+        n = hc->port_connects[port];
+        if (r32(hc, portsc_offset(hc, port)) & PORTSC_CSC) {
+            n++; /* the next scan counts it */
+        }
+    }
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return n;
 }
 
 int xhci_port_settled(struct xhci_ctrl *hc, int port)

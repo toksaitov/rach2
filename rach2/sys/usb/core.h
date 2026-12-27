@@ -160,11 +160,13 @@ struct xhci_ctrl;
  * the reset finished, 0 while it runs and -1 when it failed. `connected` is
  * 1 when the port had a device at its last reading, with no register access:
  * the controller's scan for a root port (`xhci_port_connected`), the hub's
- * last status for a hub's.
+ * last status for a hub's. `connects` counts the connection changes the port
+ * has had, by the same readings.
  */
 struct usb_port_ops {
     int (*status)(struct xhci_ctrl *hc, int owner, int port, struct usb_port_status *out);
     int (*connected)(struct xhci_ctrl *hc, int owner, int port);
+    uint32_t (*connects)(struct xhci_ctrl *hc, int owner, int port);
     int (*settled)(struct xhci_ctrl *hc, int owner, int port);
     int (*reset_begin)(struct xhci_ctrl *hc, int owner, int port);
     int (*reset_done)(struct xhci_ctrl *hc, int owner, int port);
@@ -249,10 +251,42 @@ int usb_core_endpoint_quiesce(struct xhci_ctrl *hc, int device, int endpoint);
  * shows a connection, so the next pass enumerates it again through a port
  * reset, which is what a replug by hand does. This is for a device that stops
  * answering while its port still reports a connection, such as a stick behind
- * a SuperSpeed hub whose link stays up. Nothing is done for a device not
- * running on `hc` at slot `device`.
+ * a SuperSpeed hub whose link stays up. A class driver that wants to go on with
+ * the same device asks for `usb_core_known` first. Nothing is done for a device
+ * not running on `hc` at slot `device`.
  */
 void usb_core_device_drop(struct xhci_ctrl *hc, int device, const char *why);
+
+/**
+ * Where a device is and what it says it is, by which its class driver knows it
+ * again when its port was reset to recover it (`usb_core_again`).
+ */
+struct usb_known {
+    struct xhci_ctrl *hc;
+    int owner;         /* its hub's entry, or -1 on a root port */
+    int port;          /* numbered from zero */
+    uint32_t connects; /* the port's connection changes when it was configured */
+    uint16_t vendor;
+    uint16_t product;
+    uint16_t release;
+    char serial[128]; /* its serial number, or empty */
+};
+
+/** Fill `out` with what the running device at slot `device` of `hc` is: 0, or
+ * -1 when none runs there. In a pass. */
+int usb_core_known(struct xhci_ctrl *hc, int device, struct usb_known *out);
+
+/** Whether the device at slot `device` of `hc`, which is being configured or
+ * runs, is the one `was` describes: it is on the same port, whose connection
+ * has not changed since, and says that it is the same, as Linux compares the
+ * descriptors after a reset (`descriptors_changed`, drivers/usb/core/hub.c). In
+ * a pass. */
+int usb_core_again(const struct usb_known *was, struct xhci_ctrl *hc, int device);
+
+/** Whether the device `was` describes, which was dropped, may still come back:
+ * its port has a device that is being closed or enumerated, or waits for that.
+ * In a pass. */
+int usb_core_coming(const struct usb_known *was);
 
 /** How many devices are configured and running; read at boot by `usb_init`. */
 int usb_core_count(void);

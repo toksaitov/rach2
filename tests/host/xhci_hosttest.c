@@ -2452,6 +2452,30 @@ void mmio_unmap(uintptr_t va, size_t size)
     (void)size;
 }
 
+/** Check the count of the connection changes of root port 0, on which a device
+ * is put: a reset adds none, and another device put in between two scans, which
+ * leaves the change bit alone to tell of it, adds one at once, not two. */
+static void check_port_connects(void)
+{
+    uint32_t n = xhci_port_connects(hc, 0);
+
+    reg[M_PORTSC(0)] |= M_PORTSC_CCS | M_PORTSC_CSC;
+    post_event(TRB_TYPE_PORT_CHANGE, TRB_COMPLETION_SUCCESS, 0, 1u << 24);
+    xhci_events(hc);
+    CHECK("a device put in is one connection change", xhci_port_connects(hc, 0) == n + 1);
+    n++;
+    reg[M_PORTSC(0)] |= M_PORTSC_PED | M_PORTSC_PRC;
+    post_event(TRB_TYPE_PORT_CHANGE, TRB_COMPLETION_SUCCESS, 0, 1u << 24);
+    xhci_events(hc);
+    CHECK("a port's reset is no connection change", xhci_port_connects(hc, 0) == n);
+    reg[M_PORTSC(0)] |= M_PORTSC_CSC;
+    CHECK("another device is counted before the scan", xhci_port_connects(hc, 0) == n + 1);
+    post_event(TRB_TYPE_PORT_CHANGE, TRB_COMPLETION_SUCCESS, 0, 1u << 24);
+    xhci_events(hc);
+    CHECK("and is the same one after it", xhci_port_connects(hc, 0) == n + 1);
+    CHECK("a port that is not there has none", xhci_port_connects(hc, 1000) == 0);
+}
+
 /**
  * Check the debounce of a connect, and when a drain reads the root ports:
  * after a port change event, while a connect settles and every
@@ -2478,6 +2502,7 @@ static void check_port_scan(void)
     reg[M_PORTSC(0)] &= ~M_PORTSC_CCS;
     xhci_events(hc);
     CHECK("a port with nothing on it is never settled", xhci_port_settled(hc, 0) == 0);
+    check_port_connects();
 
     /* The ports are read after a port change event, while a connect settles
      * and every PORT_POLL_MS; any other drain reads none. */
