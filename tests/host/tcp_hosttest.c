@@ -4510,6 +4510,55 @@ static void hystart_train_rows(uint32_t gap)
 }
 
 /**
+ * Check that a connection keeps every range of a loss that leaves a hole
+ * between each two segments: of forty segments the peer reports every
+ * second one, twenty ranges where the control block has room for eight.
+ * The recovery sends the twenty holes again and nothing the peer holds,
+ * and the ranges' heap array is freed with the last of them.
+ */
+static void sack_many_rows(void)
+{
+    static uint8_t bytes[40 * TCP_MSS];
+    struct socket sock;
+    struct tcb *conn;
+    uint32_t peer_seq = 53000, s0, b[2];
+    uint16_t lport;
+    unsigned k, holes = 0;
+
+    reset_all();
+    peer_sack = 1;
+    conn = open_conn(&sock, 135, &peer_seq, &lport);
+    peer_sack = 0;
+    conn->cwnd = 44u * TCP_MSS;
+    forget_rtt(conn);
+    s0 = conn->snd_una;
+    CHECK("forty segments go out whole",
+          tcp_send(&sock, bytes, (int)sizeof(bytes), TCP_SEND_PLAIN) == (int)sizeof(bytes) &&
+              n_segs == 40);
+    kernel_ticks += TCP_MS(20);
+    n_segs = 0;
+    for (k = 0; k < 20; k++) {
+        b[0] = s0 + (2 * k + 1) * TCP_MSS;
+        b[1] = b[0] + TCP_MSS;
+        rx_sacks(135, lport, peer_seq, s0, b, 1);
+    }
+    CHECK("every second one reported makes twenty ranges, past the eight of the block",
+          conn->sack_count == 20 && conn->sack_more != 0 && !conn->sack_stale &&
+              conn->recovering == TCP_RECOVER_FAST && conn->sack_recovery);
+    for (k = 0; k < n_segs && k < MAX_SEGS; k++) {
+        uint32_t at = read32be(segs[k].data + 4) - s0;
+
+        holes += at % (2 * TCP_MSS) == 0 && segs[k].len == TCP_HDR_SIZE + TCP_MSS;
+    }
+    CHECK("the recovery sends the twenty holes again and nothing the peer holds",
+          n_segs == 20 && holes == 20);
+    rx(135, lport, peer_seq, s0 + 40 * TCP_MSS, F_ACK, 65535, (const char *)0, 0);
+    CHECK("and the ranges' array is freed with the last of them",
+          conn->sack_count == 0 && conn->sack_more == 0 && conn->recovering == 0);
+    reset_all();
+}
+
+/**
  * Check that the receive MSS is learned from two shorter segments of one
  * length with their headers counted, as Linux's tcp_measure_rcv_mss counts
  * them, when the options vary between them: the second, 12 bytes of NOPs
@@ -4585,6 +4634,7 @@ static void ack_rows(void)
     hystart_rows(4);
     hystart_train_rows(2000);
     hystart_train_rows(3000);
+    sack_many_rows();
 }
 
 /** The urgent pointer of the segment this stack sent last, or -1. */
