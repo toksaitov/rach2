@@ -939,8 +939,11 @@ which has no mount on it
 .Pq Xr rmdir 2 , Xr unlink 2 , Xr rename 2 ,
 leaves its own namespace in the same way, with the mounts below it, which stay
 on it.
-A mount on a file with several names is on the file, by each of its names, and
-stays until the last of them is gone, where Linux has it on the one name.
+A mount on a file with several names is on the one it was made on: the others
+show the file, can be renamed and removed, and can have a mount of their own.
+A rename in another mount namespace takes the mount along to the new name.
+On KRFFS, FAT32 and exFAT, whose files have one name, the mount follows the file,
+and its line in the table keeps the old name.
 A mount with no parent, the root of the mount table or a namespace's copy of it,
 returns
 .Er EINVAL .
