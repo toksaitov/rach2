@@ -1240,7 +1240,7 @@ static void handle_root_row(void)
     const char *why = "open_by_handle_at opens a file below a caller's own root on the mount, and "
                       "gives ESTALE for one outside it";
     struct fhandle in, out;
-    char text[2];
+    char byte;
     long fd;
     int pid, st;
 
@@ -1259,7 +1259,7 @@ static void handle_root_row(void)
             sys_exit(100);
         }
         fd = syscall3(SYS_OPEN_BY_HANDLE_AT, AT_FDCWD, (long)&in, O_RDONLY);
-        if (fd < 0 || syscall3(SYS_READ, fd, (long)text, 2) != 2 || text[0] != 'i') {
+        if (fd < 0 || syscall3(SYS_READ, fd, (long)&byte, 1) != 1 || byte != 'i') {
             sys_exit(1);
         }
         fd = syscall3(SYS_OPEN_BY_HANDLE_AT, AT_FDCWD, (long)&out, O_RDONLY);
