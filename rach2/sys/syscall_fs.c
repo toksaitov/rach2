@@ -6891,36 +6891,22 @@ static int named_dir(const char *name, const struct vfs_mount *mnt, uint64_t ino
     return -1;
 }
 
-/**
- * Record in `ofd`, for inotify, the entry of the file opened where its walk
- * kept none (`ofd->name`): a directory's as the name cache or its tmpfs has it,
- * and that of any node of /dev, /proc or /sys as their tables do, whatever name
- * it was opened by (`vfs_dir_name`), and another device's, or a directory's
- * that the cache does not have, by the open's `name`, or with NULL the path the
- * description has recorded, when that names the file opened (`named_dir`). The
- * record follows the entry's renames, as Linux's dentry does. A directory being
- * renamed gets none, and is looked for at each event (`inotify_desc_dir`), and
- * one removed by now has its record from that (`fd_ofd_place`). The record is
- * stored whole, since a descriptor already published may be used by another
- * thread, whose report reads it with no lock.
- */
-static void open_record_place(struct open_file *ofd, const char *name)
+/** The record of the entry that `ofd`, on `mnt` with the number `ino`, was
+ * opened by, for `open_record_place`: a directory's as the name cache or its
+ * tmpfs has it, and that of any node of /dev, /proc or /sys as their tables do,
+ * whatever name it was opened by (`vfs_dir_name`), and another device's, or a
+ * directory's that the cache does not have, by the open's `name`, or with NULL
+ * the path the description has recorded, when that names the file opened
+ * (`named_dir`). NULL when none is found. */
+static struct vfs_name *open_place(const struct open_file *ofd, struct vfs_mount *mnt, uint64_t ino,
+                                   const char *name)
 {
     struct vfs_name *place = NULL;
     char *page = NULL;
     char leaf[VFS_NAME_MAX + 1];
     struct vfs_ref parent;
-    struct vfs_mount *mnt;
-    uint64_t ino;
     int asked = -1;
 
-    if (ofd->name || ofd->place) {
-        return;
-    }
-    mnt = inotify_desc_file(ofd, &ino);
-    if (!mnt) {
-        return;
-    }
     if (ofd->synth_mnt) {
         asked = vfs_dir_name(mnt, ofd->synth_node, &place);
     } else if (ofd->watch_flags & OFD_WATCH_DIR) {
@@ -6934,6 +6920,37 @@ static void open_record_place(struct open_file *ofd, const char *name)
         }
         path_buf_put(page);
     }
+    return place;
+}
+
+/**
+ * Record in `ofd`, for inotify, the entry of the file opened where its walk
+ * kept none (`ofd->name`), as `open_place` finds it. The record follows the
+ * entry's renames, as Linux's dentry does. A directory being renamed gets none,
+ * and is looked for at each event (`inotify_desc_dir`), and one removed by now
+ * has its record from that (`fd_ofd_place`). A search that was refused memory
+ * waits for reclaim and is made again (`refusal_wait`), since the directory of
+ * a process that has ended is found by no later one. The record is stored
+ * whole, since a descriptor already published may be used by another thread,
+ * whose report reads it with no lock.
+ */
+static void open_record_place(struct open_file *ofd, const char *name)
+{
+    struct vfs_name *place;
+    struct vfs_mount *mnt;
+    uint64_t ino, since = 0;
+
+    if (ofd->name || ofd->place) {
+        return;
+    }
+    mnt = inotify_desc_file(ofd, &ino);
+    if (!mnt) {
+        return;
+    }
+    refusals_forget();
+    do {
+        place = open_place(ofd, mnt, ino, name);
+    } while (!place && refusal_wait(&since));
     if (place && !fd_ofd_place(ofd, place)) {
         vfs_name_put(place);
     }
