@@ -61,13 +61,14 @@ The side that closes first holds the connection in
 for 60 seconds, Linux's length, which keeps its port from the next
 connection to the same peer; a FIN the peer sends again, or any segment
 with an acknowledgement, is acknowledged and starts the 60 seconds again.
-A SYN from the peer whose sequence number lies past the old connection's
-ends
+A SYN from the peer whose sequence number lies past the old connection's, or
+whose timestamp is newer than its last, ends
 .Dv TIME_WAIT
 when a listener has the port and opens the pair again, the new connection
 starting its own sequence numbers 65537 past the old one's last, as Linux
-does without timestamps; a reset at the next sequence number expected ends
-it too.
+does; a reset at the next sequence number expected ends it too.
+A segment with an older timestamp does neither, and is acknowledged and
+counted in PAWSTimewait.
 Another SYN, or an older one, is acknowledged at most once in 500 ms,
 the rest counted in TCPACKSkippedTimeWait.
 A connection in detached
@@ -88,6 +89,29 @@ for the machine's memory, half a power of two near one for each 128 KiB,
 from 256 to 262144; past that a connection skips
 .Dv TIME_WAIT ,
 counted in TCPTimeWaitOverflow.
+.Ss Timestamps
+Every segment of a connection has a timestamp (RFC 7323) when both ends'
+SYNs had one, as a SYN sent here has unless
+.Pa /proc/sys/net/ipv4/tcp_timestamps
+is 0.
+It counts milliseconds from a place that differs for each peer, so that it
+does not tell how long the machine has run, or from the start of the machine
+when the file holds more than 1, and takes 12 bytes of a segment, whose data
+is then at most 1448 bytes on Ethernet.
+A write of the file holds for the connections opened after it.
+.Pp
+The sequence numbers of a connection go round in 4 GiB, which take 34 seconds
+at 1 Gbit/s.
+A segment the network kept that long may have a number expected again, and its
+timestamp tells its data from what is sent now: one older than the last taken
+is dropped and acknowledged, counted in PAWSEstab, or in PAWSOldAck when it
+was an old acknowledgement alone, which draws no answer.
+A duplicate acknowledgement that a later one overtook is still taken, as is
+any segment once the last timestamp is 24 days old, and a reset ends an open
+connection whatever its timestamp.
+A SYN-ACK that echoes no timestamp of a SYN sent is answered with a reset,
+counted in PAWSActive, and an acknowledgement of a SYN-ACK that echoes none of
+its own is not taken, counted in TSEcrRejected.
 .Ss Acknowledgements
 Data received in order is acknowledged as Linux acknowledges it.
 The connection's first data, and data after a quiet time longer than its
@@ -108,8 +132,8 @@ Linux's
 is the longest one is held here.
 A full segment is the largest received, at least 536 bytes; two shorter
 segments in a row whose length with the header is the same, at least 556
-bytes, or 108 without FIN, SYN, URG or PSH, make that length less 20 the
-full one, whatever options each carries.
+bytes, or 108 without FIN, SYN, URG or PSH, make that length less 20 and the
+timestamps the full one, whatever other options each carries.
 .Pp
 A read that empties the receive buffer after a segment that ended a write
 of the peer's sends the held acknowledgement at once.
@@ -449,7 +473,8 @@ black hole, is detected as RFC 4821 and Linux's
 .Pa tcp_mtu_probing
 1 detect it, when that mode is set.
 The third timeout in a row of more than a floor of data, 536 bytes on IPv4
-and 1220 on IPv6, sent on a link that is up, lowers the segment size to 1024
+and 1220 on IPv6 less the timestamps, sent on a link that is up, lowers the
+segment size to 1024
 bytes, and each further timeout halves it, never below the floor.
 Ten minutes later a probe, a segment halfway between the size and the
 largest the peer and the path allow, goes ahead of new data when enough is
@@ -583,7 +608,8 @@ for a full table of them, TCPTimeWaitOverflow; the challenge acknowledgements se
 and the SYNs that drew one, TCPSYNChallenge; the SYNs and SYN-ACKs sent
 again, TCPSynRetrans; the answers of a handshake
 not yet ended held back by the limit, TCPACKSkippedSynRecv, those to a
-segment outside the window, TCPACKSkippedSeq, those to a connection in
+segment with an old timestamp, TCPACKSkippedPAWS, those to a segment outside
+the window, TCPACKSkippedSeq, those to a connection in
 .Dv TIME_WAIT ,
 TCPACKSkippedTimeWait, and the challenges held back,
 TCPACKSkippedChallenge; the keepalive probes sent,

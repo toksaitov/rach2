@@ -578,10 +578,12 @@ int synth_sys_count(void);
 #define SYNTH_SYS_TCP_WMEM               99
 #define SYNTH_SYS_TCP_MEM                100
 #define SYNTH_SYS_TCP_MODERATE_RCVBUF    101
-/* The entries of net/ipv4/tcp_abort_on_overflow, whose value is tcp/tcp.h's,
- * and net/core/somaxconn, whose value is socket/socket.h's `net_somaxconn`. */
+/* The entries of net/ipv4's tcp_abort_on_overflow and tcp_timestamps, whose
+ * values are tcp/tcp.h's, and net/core/somaxconn, whose value is
+ * socket/socket.h's `net_somaxconn`. */
 #define SYNTH_SYS_TCP_ABORT_ON_OVERFLOW  102
 #define SYNTH_SYS_SOMAXCONN              103
+#define SYNTH_SYS_TCP_TIMESTAMPS         104
 #define SYNTH_IPV4_PROMOTE_SECONDARIES   0
 #define SYNTH_IPV4_FORWARDING            1
 #define SYNTH_IPV4_KEYS                  2

@@ -73,8 +73,11 @@
  * path that loses a few segments of it. */
 #define TCP_OOO_RANGES     8
 /* The SACK blocks an acknowledgement names at most: four, 36 bytes of
- * options, when a segment has no timestamps (RFC 2018). */
+ * options, or three beside the timestamps (RFC 2018). */
 #define TCP_SACK_BLOCKS    4
+/* The bytes the timestamps take in the header of each segment of a connection
+ * that has them: two NOPs and the option (RFC 7323, appendix A). */
+#define TCP_TS_SPACE       12u
 /* The ranges a sender keeps of those the peer's SACK options reported
  * (`struct tcb`'s `sack_start`): twice what an option holds, since each
  * acknowledgement names only the newest ranges. */
@@ -121,6 +124,15 @@
  * tcp_invalid_ratelimit: 500 ms, so that two ends that each find the
  * other's segments unacceptable do not answer each other for ever. */
 #define TCP_INVALID_RATELIMIT    TCP_MS(500)
+/* The protection against wrapped sequence numbers (RFC 7323, section 5), with
+ * Linux's figures: an open connection takes a timestamp one millisecond older
+ * than the last (TCP_PAWS_WINDOW), and any at all when the last came 24 days
+ * ago (TCP_PAWS_WRAP), before which the peer's clock cannot have passed half
+ * its circle; and a connection opening or in TIME_WAIT takes a reset with any
+ * timestamp 60 s after the last (TCP_PAWS_MSL). */
+#define TCP_PAWS_SLACK           1
+#define TCP_PAWS_WRAP_TICKS      (24u * 86400u * TICK_HZ)
+#define TCP_PAWS_MSL_TICKS       (60u * TICK_HZ)
 /* A handshake is given up after this many retransmissions of its SYN or
  * SYN-ACK. */
 #define TCP_SYN_RETRIES          7
@@ -166,7 +178,8 @@
  * segments for TCP_PROBE_INTERVAL. Mode 1 starts it when a full-size segment
  * has timed out TCP_RETRIES1 times in a row: the segment size falls to
  * TCP_BASE_MSS, and halves at each further timeout, down to the floor of
- * TCP_MSS_DEFAULT on IPv4 and TCP_MSS_FLOOR6 on IPv6. Once started, a probe
+ * TCP_MSS_DEFAULT on IPv4 and TCP_MSS_FLOOR6 on IPv6, less the timestamps. Once
+ * started, a probe
  * of the size halfway to the largest the path may carry is sent from new
  * data; its acknowledgement raises the segment size to it, and its loss
  * lowers the top of the search. A search that has closed to within
@@ -331,6 +344,19 @@ struct tcb {
      * ranges an acknowledgement names first, in that order. */
     uint8_t sack_offer;
     uint8_t sack_ok;
+    /* Timestamps (RFC 7323): whether this side's SYN offers them, and whether
+     * both SYNs had them, after which every segment has. This side's are the
+     * milliseconds since the boot plus `ts_offset` (`tcp_ts_now`), `ts_syn`
+     * no later than that of its first SYN and `ts_syn_last` that of its last.
+     * `ts_recent` is the peer's to echo, which a segment's own is judged by
+     * (`tcp_ts_old`), and `ts_recent_at` the tick it was taken at, whole. */
+    uint8_t ts_offer;
+    uint8_t ts_ok;
+    uint32_t ts_offset;
+    uint32_t ts_syn;
+    uint32_t ts_syn_last;
+    uint32_t ts_recent;
+    uint64_t ts_recent_at;
     uint8_t sack_recent_count;
     uint32_t sack_recent[TCP_SACK_BLOCKS];
     /* Selective acknowledgement on the sending side (RFC 2018, RFC 6675):
@@ -674,6 +700,11 @@ extern int tcp_keepalive_probes;
 extern int tcp_retries2;
 extern int tcp_mtu_probing;
 extern int tcp_abort_on_overflow;
+/* net/ipv4/tcp_timestamps, from 0 to 255: 0 has a connection opened after the
+ * write neither offer timestamps nor take the peer's offer, 1, the default,
+ * adds an offset of the two addresses to them, so that they do not tell how
+ * long the machine has run, and any other adds none. */
+extern int tcp_timestamps;
 /* 1 to hold acknowledgements as Linux does (`tcp_delack_hold`) and to
  * announce a reopened window by Linux's rule (`tcp_window_update`), 0 to
  * acknowledge every segment at once; 1 to acknowledge a batch of frames

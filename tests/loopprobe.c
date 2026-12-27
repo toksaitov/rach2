@@ -1796,7 +1796,7 @@ static void bulk_transfer(int cs, int as)
  * the backlog must not rise.
  *
  * A write offers up to 64 KiB, so that a call puts the most it can on the
- * backlog: a window's worth, 65535 bytes, is 45 segments of 1460 bytes, and
+ * backlog: a window's worth, 65535 bytes, is 46 segments of 1448 bytes, and
  * the call's exit delivers the backlog. Its high-water mark is kept since
  * boot, so it can show that the backlog was pressed but not that this
  * transfer pressed it: the row requires LOOP_PEAK_FLOOR of it and prints it.

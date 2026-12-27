@@ -7574,7 +7574,8 @@ static int procfs_gen_netsnmp(struct procfs_text *t)
  * Render /proc/net/netstat: of the TcpExt counters Linux keeps, the ones this
  * stack has (`net_mib`), a line of names and a line of values, in Linux's
  * order, which `nstat` reads by name: the segments whose data was dropped for
- * want of memory, the segments of data received again whole, the SYNs and last
+ * want of memory, those refused for their timestamps, by what they met
+ * (net.h), the segments of data received again whole, the SYNs and last
  * acknowledgements dropped at a full accept queue, those and the SYNs dropped
  * for want of memory, the fast
  * recoveries without SACK and with it and the segments they sent again, the
@@ -7595,17 +7596,23 @@ static int procfs_gen_netnetstat(struct procfs_text *t)
     net_mib_read(&sum);
     ap_str(
         t,
-        "TcpExt: RcvPruned DelayedACKLost ListenOverflows ListenDrops TCPRenoRecovery "
+        "TcpExt: RcvPruned PAWSActive PAWSEstab TSEcrRejected PAWSOldAck PAWSTimewait "
+        "DelayedACKLost ListenOverflows ListenDrops TCPRenoRecovery "
         "TCPSackRecovery TCPFastRetrans "
         "TCPTimeouts TCPAbortOnData TCPAbortOnClose "
         "TCPAbortOnTimeout TCPMemoryPressures TCPBacklogDrop TCPTimeWaitOverflow TCPChallengeACK "
         "TCPSYNChallenge "
-        "TCPSynRetrans TCPACKSkippedSynRecv "
+        "TCPSynRetrans TCPACKSkippedSynRecv TCPACKSkippedPAWS "
         "TCPACKSkippedSeq TCPACKSkippedTimeWait TCPACKSkippedChallenge TCPKeepAlive "
         "TCPMTUPFail "
         "TCPMTUPSuccess\n"
         "TcpExt:");
     ap_mib(t, m->tcp_rcv_pruned);
+    ap_mib(t, m->tcp_paws_active);
+    ap_mib(t, m->tcp_paws_estab);
+    ap_mib(t, m->tcp_tsecr_rejected);
+    ap_mib(t, m->tcp_paws_old_ack);
+    ap_mib(t, m->tcp_paws_time_wait);
     ap_mib(t, m->tcp_delayed_ack_lost);
     ap_mib(t, m->tcp_listen_overflows);
     ap_mib(t, m->tcp_listen_drops);
@@ -7623,6 +7630,7 @@ static int procfs_gen_netnetstat(struct procfs_text *t)
     ap_mib(t, m->tcp_syn_challenge);
     ap_mib(t, m->tcp_syn_retrans);
     ap_mib(t, m->tcp_ack_skipped_syn_recv);
+    ap_mib(t, m->tcp_ack_skipped_paws);
     ap_mib(t, m->tcp_ack_skipped_seq);
     ap_mib(t, m->tcp_ack_skipped_time_wait);
     ap_mib(t, m->tcp_ack_skipped_challenge);
@@ -11972,6 +11980,7 @@ static const struct {
     {SYNTH_SYS_NETDEV_MAX_BACKLOG, &netdev_max_backlog, SYSCTL_INT, -0x7FFFFFFF - 1, 0x7FFFFFFF},
     {SYNTH_SYS_SOMAXCONN, &net_somaxconn, SYSCTL_INT, 0, 0x7FFFFFFF},
     {SYNTH_SYS_TCP_ABORT_ON_OVERFLOW, &tcp_abort_on_overflow, SYSCTL_UINT, 0, 255},
+    {SYNTH_SYS_TCP_TIMESTAMPS, &tcp_timestamps, SYSCTL_UINT, 0, 255},
     {SYNTH_SYS_NETDEV_BUDGET, &netdev_budget, SYSCTL_INT, -0x7FFFFFFF - 1, 0x7FFFFFFF},
     {SYNTH_SYS_NETDEV_BUDGET_USECS, &netdev_budget_usecs, SYSCTL_INT, 2 * 1000000 / TICK_HZ,
      0x7FFFFFFF},

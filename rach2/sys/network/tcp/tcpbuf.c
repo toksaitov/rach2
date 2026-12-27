@@ -413,8 +413,9 @@ void tcp_buffers_begin(struct tcb *tcb, uint32_t mss)
     tcb->rcvq_us = timer_now_us();
 }
 
-/** Without timestamps a round trip is at most the time in which the peer sends
- * a whole window, of which the shortest counts. */
+/** A round trip is at most the time in which the peer sends a whole window, of
+ * which the shortest counts. The timestamps give none here: this side's are
+ * read to the tick, longer than the round trip of a local network. */
 void tcp_rcv_measure(struct tcb *tcb)
 {
     uint32_t now, took;
