@@ -1374,6 +1374,17 @@ void vfs_name_dir(const struct vfs_name *name, struct vfs_ref *dir)
     (void)dir;
 }
 
+/** No row opens a removed directory by its descriptor: -1. */
+int vfs_name_entry(struct vfs_name *name, const struct vfs_mount *mnt, uint64_t *dir_ino,
+                   char *leaf)
+{
+    (void)name;
+    (void)mnt;
+    (void)dir_ino;
+    (void)leaf;
+    return -1;
+}
+
 /** No row opens a /dev name: -ENOENT. */
 int devfs_open(const char *name, int flags)
 {

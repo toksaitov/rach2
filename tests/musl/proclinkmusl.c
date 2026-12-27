@@ -13,7 +13,8 @@
  * moved to another directory has a link that names its new path, and once
  * unlinked that path and " (deleted)", as Linux's `d_path` gives. A directory
  * removed while open is still a directory with no names and no links, takes
- * no new name, and `..` climbs from it as the working directory. A child's
+ * no new name, opens again by "." relative to its descriptor, and is entered
+ * by fchdir, and `..` climbs from it as the working directory. A child's
  * working directory and root are reached through /proc/PID/cwd and root, and
  * ".." after cwd climbs from the directory. A child of uid 1000 holds a
  * directory open, dumpable again after its setuid: root and another process
@@ -55,18 +56,16 @@
  * etude's report (probe_report.h), for the case ETUDE_CASE names, has an
  * assertion for each row in order, a setup step joined to the row after it:
  * `fd-directory`, `lookup`, `dots`, `create`, `mkdir`, `rename`, `unlink`,
- * `renamed-lookup`,
- * `renamed-mkdir`, `renamed-chdir`, `renamed-file-link`, `moved-file-link`,
- * `deleted-file-link`, `removed-lookup`,
- * `removed-links`, `removed-create`, `removed-cwd`, `file-notdir`,
- * `pipe-notdir`, `closed-enoent`, `dev-through`, `cwd-root-other`,
- * `cwd-root-self`, `fd-other-root`, `fd-other-same-uid`, `fd-other-eacces`,
- * `fd-dir-owner`, `fd-dir-eacces`, `fd-dir-ended`, `long-link`,
- * `long-removal`, `thread-self`, `self-inodes`, `self-other-ns`,
- * `bind-above-renamed`, `bind-above-swapped`, `bind-root-shown`,
- * `cwd-above-renamed`, `cwd-mount-moved`, `cwd-unmounted`,
- * `cwd-outside-root` and `cleanup`. The first
- * failure fails its assertion and leaves the rest not run.
+ * `renamed-lookup`, `renamed-mkdir`, `renamed-chdir`, `renamed-file-link`,
+ * `moved-file-link`, `deleted-file-link`, `removed-lookup`, `removed-links`,
+ * `removed-create`, `removed-cwd`, `removed-dot`, `file-notdir`, `pipe-notdir`,
+ * `closed-enoent`, `dev-through`, `cwd-root-other`, `cwd-root-self`,
+ * `fd-other-root`, `fd-other-same-uid`, `fd-other-eacces`, `fd-dir-owner`,
+ * `fd-dir-eacces`, `fd-dir-ended`, `long-link`, `long-removal`, `thread-self`,
+ * `self-inodes`, `self-other-ns`, `bind-above-renamed`, `bind-above-swapped`,
+ * `bind-root-shown`, `cwd-above-renamed`, `cwd-mount-moved`, `cwd-unmounted`,
+ * `cwd-outside-root` and `cleanup`. The first failure fails its assertion and
+ * leaves the rest not run.
  */
 
 #define _GNU_SOURCE
@@ -395,6 +394,42 @@ static int removed(void)
         chdir("/") != 0) {
         chdir("/");
         return fail("a removed working directory");
+    }
+    report_held();
+    return 0;
+}
+
+/**
+ * Check that a directory removed while a descriptor is open on it, after a move
+ * to another directory, is reached by "." relative to the descriptor, as `ls`
+ * and `rm -r` open one: open gives the directory itself, which lists as ENOENT
+ * and whose /proc link has its last path; fstatat finds it with no links; and
+ * fchdir enters it, from where "." opens it, getcwd is ENOENT and `..` is the
+ * directory it was last in. Returns 0, or 1 after printing the failure.
+ */
+static int removed_dot(void)
+{
+    struct stat was, st;
+    char buf[256];
+    int e, again, ok;
+
+    if (mkdir(TOP "/e", 0755) != 0 || mkdir(TOP "/m", 0755) != 0 ||
+        (e = open(TOP "/e", O_RDONLY | O_DIRECTORY)) < 0 || rename(TOP "/e", TOP "/m/g") != 0 ||
+        rmdir(TOP "/m/g") != 0 || fstat(e, &was) != 0) {
+        return fail("the directory removed after a move");
+    }
+    again = openat(e, ".", O_RDONLY | O_DIRECTORY);
+    ok = again >= 0 && fstat(again, &st) == 0 && st.st_ino == was.st_ino &&
+         refused((int)syscall(SYS_getdents64, again, buf, sizeof(buf)), ENOENT) &&
+         link_is(again, TOP "/m/g (deleted)") && fstatat(e, ".", &st, 0) == 0 &&
+         st.st_ino == was.st_ino && st.st_nlink == 0;
+    close(again);
+    ok = ok && fchdir(e) == 0 && (again = open(".", O_RDONLY | O_DIRECTORY)) >= 0 &&
+         close(again) == 0 && syscall(SYS_getcwd, buf, sizeof(buf)) == -1 && errno == ENOENT &&
+         chdir("..") == 0 && cwd_is(TOP "/m");
+    close(e);
+    if (chdir("/") != 0 || rmdir(TOP "/m") != 0 || !ok) {
+        return fail("\".\" of a removed directory");
     }
     report_held();
     return 0;
@@ -1211,6 +1246,7 @@ static void plan(void)
                                       "removed-links",
                                       "removed-create",
                                       "removed-cwd",
+                                      "removed-dot",
                                       "file-notdir",
                                       "pipe-notdir",
                                       "closed-enoent",
@@ -1275,9 +1311,9 @@ int main(int argc, char **argv)
     if (d < 0) {
         return fail("the directory");
     }
-    bad = through(d) || renamed(d) || removed() || not_dirs() || cwd_root() || other_process() ||
-          fd_dir_search() || long_paths() || thread_self() || self_inodes() || self_other_ns() ||
-          bind_renamed() || cwd_renamed() || cwd_outside();
+    bad = through(d) || renamed(d) || removed() || removed_dot() || not_dirs() || cwd_root() ||
+          other_process() || fd_dir_search() || long_paths() || thread_self() || self_inodes() ||
+          self_other_ns() || bind_renamed() || cwd_renamed() || cwd_outside();
     close(d);
     if (umount2(TOP, 0) != 0 || rmdir(TOP) != 0) {
         return fail("the tmpfs's removal");

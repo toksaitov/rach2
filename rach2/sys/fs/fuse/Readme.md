@@ -70,6 +70,7 @@ An abort, by the last device close, the control file or a forced unmount (`umoun
 * The kernel never sends ACCESS, since the VFS's access check cannot tell `access(2)` from a walk's search check, nor LSEEK or COPY_FILE_RANGE, nor DESTROY to a `fuse` mount, which Linux too sends only to `fuseblk` and virtiofs.
 * CREATE always carries O_EXCL, since the VFS looks the name up first and opens again a file made meanwhile, where Linux sends the open's own flags, and is sent from minor 12 on.
 * Without `default_permissions` the VFS still checks that only the owner changes a file's mode or owner.
+* An open, an access check and `fchdir` ask the daemon for the attributes with GETATTR, as Linux does under `default_permissions` alone, so `.` of a removed directory is `ENOENT` from a daemon that no longer knows it.
 * The ring uses the 7.42 registration and commit commands with dedicated payload buffers. Buffer pools and direct registration of the client's pages are unavailable.
 
 ## Tests

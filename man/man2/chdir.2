@@ -79,15 +79,21 @@ Its path is the one the descriptor's
 .Li *at
 calls resolve against: a directory of a file system that rebuilds its
 path is named where it is now, after a rename too.
-On KRFFS, FAT32 and exFAT a directory a descriptor refers to is not
-removed, as
+On KRFFS a directory a descriptor refers to is not removed, as
 .Xr rmdir 2
 says.
-ext2 and tmpfs remove it, and
+The other file systems remove it, and
 .Fn fchdir
-of a directory removed since returns
+enters the removed directory, as on Linux:
+.Ql \&.
+is still the directory, which has no names and takes none,
+.Fn getcwd
+fails with
 .Er ENOENT ,
-where Linux enters the removed directory.
+and
+.Ql ..
+leads to the directory it was last in, where a path from the root reaches
+that one.
 A descriptor on anything but a directory returns
 .Er ENOTDIR .
 Entering takes search permission on the directory, as
@@ -234,9 +240,7 @@ collapsed request instead.
 .It Er ENOENT
 The path is empty or a component or synthetic process directory is missing.
 A symbolic link has an empty target.
-The directory
-.Fn fchdir
-names was removed by ext2 or tmpfs, or the working directory
+The working directory
 .Fn getcwd
 names has been removed or is outside the process's root.
 .It Er ENOMEM
