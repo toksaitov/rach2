@@ -29,7 +29,9 @@
 #
 # `kill`, on the host, finds the QEMU whose command line names WORKSPACE, a
 # case's own directory, by default the one above the script's, as etude
-# copies a case's artifacts into its bin/, and kills with SIGKILL its
+# copies a case's artifacts into its bin/. QEMU has the name it was given,
+# so a directory behind a symbolic link is looked for by that name and by
+# the one with every link resolved. `kill` then kills with SIGKILL QEMU's
 # virgl_render_server processes, the server QEMU started and the one it
 # forked for each context, and prints each, as the Debian reference's run
 # killed its own.
@@ -59,10 +61,11 @@ lost_tree()
 lost_kill()
 {
     [ $# -le 1 ] || lost_usage
-    ws=$(cd "${1:-$(dirname "$0")/..}" && pwd -P) || lost_die "no workspace ${1:-}"
+    ws=$(cd "${1:-$(dirname "$0")/..}" && pwd -L) || lost_die "no workspace ${1:-}"
+    real=$(cd "$ws" && pwd -P) || lost_die "no workspace $ws"
     q=
     for p in $(pgrep -u "$(id -u)" qemu-system || true); do
-        if tr '\0' '\n' < "/proc/$p/cmdline" 2>/dev/null | grep -qF "$ws/"; then
+        if tr '\0' '\n' < "/proc/$p/cmdline" 2>/dev/null | grep -qF -e "$ws/" -e "$real/"; then
             [ -z "$q" ] || lost_die "more than one QEMU names $ws"
             q=$p
         fi
