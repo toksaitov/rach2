@@ -667,12 +667,13 @@ int krffs_mkdir_at(krffs_mount_t *mount, const char *path, uint16_t mode, uint32
  * Remove the directory `path` names when no named node is in it, and stamp
  * its parent's modification and change times. An orphan does not keep the
  * directory, since it keeps its parent id but no path reaches it, so a
- * directory that holds only orphans is empty as POSIX means it. 0, or -1
- * for a path that is the root or not a directory, a named child, a read
- * that fails, or a removal that fails (`krffs_remove_at`). Whether the
- * directory is in use is the caller's question.
+ * directory that holds only orphans is empty as POSIX means it. With `held`,
+ * for a directory that somebody holds, the node stays without a name
+ * (`krffs_orphan_at`); otherwise it is freed (`krffs_remove_at`). 0, or -1 for
+ * a path that is the root or not a directory, a named child, a read that fails,
+ * or a removal that fails.
  */
-int krffs_rmdir_at(krffs_mount_t *mount, const char *path);
+int krffs_rmdir_at(krffs_mount_t *mount, const char *path, int held);
 
 /**
  * The `index`-th named child, in ring order, of the directory `path` names,
@@ -694,9 +695,10 @@ int krffs_readdir_at(krffs_mount_t *mount, const char *path, uint32_t index, cha
  *
  * No walk reaches a node with an empty name, and the scans that list or
  * count the children of a directory, or look for any, skip one, so it is in
- * no path, listing or count. It keeps its type, its data and its
- * parent id, so it is still a live file for whoever has it open and an
- * ordinary reserved node to the allocator. The caller frees it with
+ * no path, listing or count, and a directory is passed over by its identifier
+ * too, which a new one of its name has. It keeps its type, its data and its
+ * parent id, so it is still a live node for whoever has it open and an
+ * ordinary reserved one to the allocator. The caller frees it with
  * `krffs_remove_at` when its last holder lets it go. Returns 0, or -1 with
  * nothing changed for the root and KRFFS_NO_NODE, and -1 for a write that
  * fails, after which the name may still be there.

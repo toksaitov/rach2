@@ -2,7 +2,7 @@
  * krffsmount_hosttest.c: the mounted KRFFS volume, rach2/sys/fs/krffsmount.c
  * over rach2/sys/fs/krffs.c, with the descriptor table of fd.c: the one record
  * of a node somebody holds, a read beside moves of its file, a directory
- * removed under a walk, O_PATH pins, the end of a removed file's watches,
+ * removed while it is held, O_PATH, the end of a removed file's watches,
  * writeback errors, the order of the clean flag, and the error a failed
  * creation returns, a directory whose identifier another directory has among
  * them, an fsync that writes one file, and a file's data that the disk refuses.
@@ -18,7 +18,6 @@
  * host-deps: tests/host/compat/atomic_host.c
  * host-deps: tests/host/compat/walkseq_host.c
  * host-deps: rach2/sys/fs/sleeplock.c tests/host/compat/spin_none.c
- * host-deps: tests/host/compat/dir_held_host.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  *
  * `vfs_ns_lock` runs the operation queued in `waiting` before it gives the
@@ -92,7 +91,6 @@ static int files_lost, nobody_lost;
 static int watch_moves, watch_links, watch_ends;
 static char payload[8192];
 struct percpu cpu_table[NR_CPUS];
-process_t *proc_list;
 
 /** Count and print a failed row. */
 static void check(int ok, const char *what)
@@ -941,35 +939,146 @@ static void listing_after_removal(void)
     teardown();
 }
 
-/**
- * A directory that only a walk holds goes with its rmdir, and the walk then
- * finds nothing in it and makes nothing there, though the next node made has
- * its place.
+/** Watch the file at `at`, from no event on. */
+static void watch(uint64_t at)
+{
+    watch_on = at + 1;
+    watch_moves = watch_links = watch_ends = 0;
+}
+
+/** Make the directory `name` in `dir`, under the mount's lock: the node, held.
  */
-static void removed_under_walk(void)
+static void *make_dir(void *dir, const char *name)
+{
+    void *node = NULL;
+
+    vfs_ns_lock(&mount);
+    check(kv_mkdir(&mount, dir, name, 0755) == 0 && kv_lookup(&mount, dir, name, &node) == 0,
+          "make a fixture directory");
+    vfs_ns_unlock(&mount);
+    return node;
+}
+
+/** Remove the directory `name` of `dir` under the mount's lock, as `do_rmdir`
+ * calls the type. */
+static int remove_in(void *dir, const char *name)
+{
+    int rc;
+
+    vfs_ns_lock(&mount);
+    rc = kv_rmdir(&mount, dir, name);
+    vfs_ns_unlock(&mount);
+    return rc;
+}
+
+/** Whether `..` of `dir` is `up`. */
+static int is_above(void *dir, const void *up)
+{
+    void *node = NULL;
+    int rc = kv_lookup(&mount, dir, "..", &node);
+
+    if (rc == 0) {
+        kv_put(&mount, node);
+    }
+    return rc == 0 && node == up;
+}
+
+/** Whether nothing is found, listed or made in the removed directory `dir`. */
+static int is_empty(void *dir)
+{
+    struct vfs_dirent ent;
+    uint32_t cursor = 0;
+    void *node;
+    int none;
+
+    vfs_ns_lock(&mount);
+    none = kv_lookup(&mount, dir, "x", &node) == -ENOENT &&
+           kv_create(&mount, dir, "x", 0644, &node) == -ENOENT &&
+           kv_mkdir(&mount, dir, "x", 0755) == -ENOENT && kv_rmdir(&mount, dir, "x") == -ENOENT &&
+           kv_unlink(&mount, dir, "x") == -ENOENT &&
+           kv_rename(&mount, mount.root, "after", dir, "x") == -ENOENT;
+    vfs_ns_unlock(&mount);
+    return none && kv_readdir(&mount, dir, &cursor, &ent) == -ENOENT && kv_dir_removed(dir);
+}
+
+/**
+ * A directory that somebody holds loses its name at its rmdir and keeps its
+ * node, with no link, which takes new attributes. It has `.` and `..`, and
+ * nothing is found or made in it. Another of its name, which has the same
+ * identifier, is another directory, and the names in that one are not in the
+ * first. The last put frees the node and ends the watches.
+ */
+static void removed_while_held(void)
 {
     struct vfs_stat st;
-    void *dir, *node;
+    void *dir, *again, *node;
     uint64_t at;
 
     setup();
-    vfs_ns_lock(&mount);
-    check(kv_mkdir(&mount, mount.root, "gone", 0755) == 0, "a directory is made");
-    dir = look_up("gone");
+    dir = make_dir(mount.root, "d");
     at = place_of(dir);
-    check(kv_rmdir(&mount, mount.root, "gone") == 0, "an rmdir passes a walk's hold");
-    vfs_ns_unlock(&mount);
-    check(create("next") == at, "the next node made has the directory's place");
+    create("after");
+    watch(at);
+    check(remove_in(mount.root, "d") == 0, "an rmdir of a directory somebody holds removes it");
+    check(remove_in(mount.root, "d") == -ENOENT, "and its name");
+    check(kv_getattr(&mount, dir, &st) == 0 && st.nlink == 0 && st.ino == at + 1 &&
+              (st.mode & 0170000) == KRFFS_S_IFDIR,
+          "a removed directory has its number and no link");
+    check(is_above(dir, mount.root) && is_empty(dir), "it has a .. and no name");
+    st.mode = 0700;
+    check(kv_setattr(&mount, dir, VFS_SET_MODE, &st) == 0 && kv_getattr(&mount, dir, &st) == 0 &&
+              (st.mode & 07777) == 0700,
+          "it takes a mode");
+    check(kv_lookup(&mount, dir, ".", &node) == 0 && node == dir, "its . is itself");
+    kv_put(&mount, node);
+
+    again = make_dir(mount.root, "d");
+    check(again != dir && place_of(again) != at, "another of its name is another directory");
     vfs_ns_lock(&mount);
-    check(kv_lookup(&mount, dir, "x", &node) == -ENOENT &&
-              kv_lookup(&mount, dir, "..", &node) == -ENOENT &&
-              kv_create(&mount, dir, "x", 0644, &node) == -ENOENT &&
-              kv_open(&mount, dir, 0, &node) == -ENOENT && kv_getattr(&mount, dir, &st) == -ENOENT,
-          "a walk finds and makes nothing in a removed directory");
+    check(kv_create(&mount, again, "x", 0644, &node) == 0, "a file is made in that one");
+    kv_put(&mount, node);
     vfs_ns_unlock(&mount);
+    check(is_empty(dir), "which the removed one does not have");
+    check(remove_in(mount.root, "d") == -ENOTEMPTY, "and which keeps that one");
+    kv_put(&mount, again);
+    check(watch_ends == 0, "the watches of a removed directory stay while it is held");
     kv_put(&mount, dir);
-    check(place_of(look_up("next")) == at, "the last put of a removed directory frees no node");
-    kv_put(&mount, vol_of(&mount)->nodes);
+    check(watch_ends == 1, "and end with the last put");
+    check(create("next") == at, "which frees its node");
+    watch_on = 0;
+    teardown();
+}
+
+/**
+ * Each of a row of removed directories holds the one it was in, though nothing
+ * else does, so that `..` climbs them all; the last put of the innermost frees
+ * every node and every record, and the last put of one above frees none.
+ */
+static void removed_row(void)
+{
+    static const char *const names[3] = {"a", "b", "c"};
+    void *dirs[4];
+    uint64_t at[4];
+    int i;
+
+    setup();
+    dirs[0] = mount.root;
+    for (i = 1; i < 4; i++) {
+        dirs[i] = make_dir(dirs[i - 1], names[i - 1]);
+        at[i] = place_of(dirs[i]);
+    }
+    create("after");
+    for (i = 3; i > 0; i--) {
+        check(remove_in(dirs[i - 1], names[i - 1]) == 0, "remove each directory of the row");
+    }
+    kv_put(&mount, dirs[1]);
+    kv_put(&mount, dirs[2]);
+    check(is_above(dirs[3], dirs[2]) && is_above(dirs[2], dirs[1]) && is_above(dirs[1], mount.root),
+          "a removed directory climbs through those it was in");
+    check(create("next") != at[1], "which keep their nodes");
+    kv_put(&mount, dirs[3]);
+    check(records_gone(), "the last put of the innermost frees the records of all");
+    check(create("first") == at[1], "and their nodes");
     teardown();
 }
 
@@ -992,11 +1101,11 @@ static void directory(void)
 }
 
 /**
- * Pin a file for an O_PATH description, which opens nothing, unlink it and
- * create another: the pinned node keeps its place and its attributes, and
- * the last close frees the record and the node.
+ * Give a file to an O_PATH description, which opens nothing, unlink it and
+ * create another: the node keeps its place and its attributes, and the last
+ * close frees the record and the node.
  */
-static void pinned(void)
+static void unopened(void)
 {
     struct open_file *ofd;
     struct vfs_stat st;
@@ -1005,29 +1114,21 @@ static void pinned(void)
 
     setup();
     fd = open_new("kept");
-    check(kv_write(&mount, fd_slot(&table, fd)->ofd->fhandle, "K", 1, 0) == 1, "seed pinned file");
+    check(kv_write(&mount, fd_slot(&table, fd)->ofd->fhandle, "K", 1, 0) == 1, "seed the file");
     fd_free(&table, fd);
     fd = fd_alloc(&table);
     ofd = fd_slot(&table, fd)->ofd;
     ofd->vmnt = &mount;
     ofd->vnode = look_up("kept");
     at = place_of(ofd->vnode);
-    check(kv_pin(&mount, ofd->vnode, &ofd->pin) == 0, "pin the looked-up node");
-    check(unlink_name("kept") == 0, "unlink pinned file");
-    check(create("other") != at, "pinned node keeps its place");
-    check(kv_getattr(&mount, ofd->vnode, &st) == 0 && st.size == 1,
-          "pinned node keeps its attributes");
+    check(unlink_name("kept") == 0, "unlink a file with an O_PATH description");
+    check(create("other") != at, "a node that a description has keeps its place");
+    check(kv_getattr(&mount, ofd->vnode, &st) == 0 && st.size == 1 && st.nlink == 0,
+          "and its attributes, with no link");
     fd_free(&table, fd);
-    check(records_gone(), "last pin frees the record");
-    check(create("again") == at, "last pin frees the unlinked node");
+    check(records_gone(), "the last close frees the record");
+    check(create("again") == at, "and the unlinked node");
     teardown();
-}
-
-/** Watch the file at `at`, from no event on. */
-static void watch(uint64_t at)
-{
-    watch_on = at + 1;
-    watch_moves = watch_links = watch_ends = 0;
 }
 
 /**
@@ -1346,55 +1447,6 @@ static void taken_identifier(void)
     teardown();
 }
 
-/**
- * Remove the directory `name` of the volume's root under the mount's lock,
- * as `do_rmdir` calls the type.
- */
-static int remove_dir(const char *name)
-{
-    int rc;
-
-    vfs_ns_lock(&mount);
-    rc = kv_rmdir(&mount, mount.root, name);
-    vfs_ns_unlock(&mount);
-    return rc;
-}
-
-/**
- * A directory that is a process's working directory stays, with EBUSY: the
- * process holds the node, as a walk does, but by the mount and the node of its
- * record the volume finds that it is in use. Once the process has left, the
- * rmdir removes the directory and the next node made takes its place.
- */
-static void working_directory(void)
-{
-    static process_t walker;
-    static struct fs_struct walker_fs;
-    void *dir;
-    uint64_t at;
-
-    setup();
-    vfs_ns_lock(&mount);
-    check(kv_mkdir(&mount, mount.root, "work", 0755) == 0, "a directory is made");
-    vfs_ns_unlock(&mount);
-    dir = look_up("work");
-    at = place_of(dir);
-    create("after");
-    walker.fs = &walker_fs;
-    walker_fs.cwd_mnt = &mount;
-    walker_fs.cwd_node = dir;
-    proc_list = &walker;
-    check(remove_dir("work") == -EBUSY, "an rmdir of a process's working directory is EBUSY");
-    check(create("next") != at, "a working directory keeps its place");
-    walker_fs.cwd_mnt = NULL;
-    walker_fs.cwd_node = NULL;
-    kv_put(&mount, dir);
-    check(remove_dir("work") == 0, "an rmdir of the directory the process left removes it");
-    check(create("again") == at, "the next node made takes the removed directory's place");
-    proc_list = NULL;
-    teardown();
-}
-
 /** Rename `from` to `to` in the volume's root under the mount's lock, as
  * `do_rename` calls the type. */
 static int rename_name(const char *from, const char *to)
@@ -1426,8 +1478,8 @@ static void refusals(void)
     create("file");
     check(unlink_name("absent") == -ENOENT, "an unlink of a missing name is ENOENT");
     check(unlink_name("dir") == -EISDIR, "an unlink of a directory is EISDIR");
-    check(remove_dir("absent") == -ENOENT, "an rmdir of a missing name is ENOENT");
-    check(remove_dir("file") == -ENOTDIR, "an rmdir of a file is ENOTDIR");
+    check(remove_in(mount.root, "absent") == -ENOENT, "an rmdir of a missing name is ENOENT");
+    check(remove_in(mount.root, "file") == -ENOTDIR, "an rmdir of a file is ENOTDIR");
     check(rename_name("absent", "new") == -ENOENT, "a rename of a missing name is ENOENT");
     check(rename_name("dir", "new") == -EPERM, "a rename of a directory is EPERM");
     check(rename_name("file", "dir") == -EISDIR, "a rename over a directory is EISDIR");
@@ -2811,8 +2863,9 @@ int main(int argc, char **argv)
     relocation(1);
     directory();
     listing_after_removal();
-    removed_under_walk();
-    pinned();
+    removed_while_held();
+    removed_row();
+    unopened();
     watches_end();
     failed_relocation(0);
     failed_relocation(1);
@@ -2821,7 +2874,6 @@ int main(int argc, char **argv)
     creation_errors();
     owner_across();
     taken_identifier();
-    working_directory();
     refusals();
     halted_refusals();
     phase_reported();

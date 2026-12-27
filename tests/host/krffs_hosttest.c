@@ -4401,7 +4401,7 @@ static int image_rows(void)
     check(krffs_mkdir_at(&mount, "/dir", 0755, 0, 0) == -1, "and not twice");
     check(krffs_create_at(&mount, "/dir/inner") == 0, "a file inside it");
     check(krffs_walk(&mount, "/dir/inner") != KRFFS_NO_NODE, "resolves");
-    check(krffs_rmdir_at(&mount, "/dir") == -1, "a directory with a child is not removed");
+    check(krffs_rmdir_at(&mount, "/dir", 0) == -1, "a directory with a child is not removed");
     check(krffs_readdir_at(&mount, "/dir", 0, name, sizeof(name), &is_dir) == 1 && name[0] == 'i' &&
               is_dir == 0,
           "its one child is listed");
@@ -4411,7 +4411,7 @@ static int image_rows(void)
               name[0] == '/' && name[1] == 'd',
           "the child's path is rebuilt from its parents");
     check(krffs_unlink_at(&mount, "/dir/inner") == 0, "the child is removed");
-    check(krffs_rmdir_at(&mount, "/dir") == 0, "and then the directory is");
+    check(krffs_rmdir_at(&mount, "/dir", 0) == 0, "and then the directory is");
     check(krffs_chain_is_valid(&mount) == 1, "the chain is sound after the directory rows");
 
     check(krffs_rename_at(&mount, "/beta", "/gamma") == 0, "a file is renamed");

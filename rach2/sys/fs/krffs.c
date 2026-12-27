@@ -3847,7 +3847,7 @@ int krffs_next_id_at(krffs_mount_t *mount, uint64_t offset)
                : krffs_backend_write(mount, offset + KRFFS_FIELD_ID, &id, (uint32_t)sizeof(id));
 }
 
-int krffs_rmdir_at(krffs_mount_t *mount, const char *path)
+int krffs_rmdir_at(krffs_mount_t *mount, const char *path, int held)
 {
     uint64_t node = krffs_walk(mount, path);
     uint64_t scan = 0;
@@ -3875,7 +3875,7 @@ int krffs_rmdir_at(krffs_mount_t *mount, const char *path)
     } while (scan != 0 && ++steps < bound);
 
     krffs_stamp_parent(mount, node);
-    return krffs_remove_at(mount, node);
+    return held ? krffs_orphan_at(mount, node) : krffs_remove_at(mount, node);
 }
 
 int krffs_readdir_at(krffs_mount_t *mount, const char *path, uint32_t index, char *name_out,
