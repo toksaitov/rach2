@@ -1056,6 +1056,14 @@ static void sack_rows(void)
     reset_all();
 }
 
+/** Forget the round trips `conn` has timed, which `grow_window` made in no
+ * time at all, so that the next one is its least and its smoothed one. */
+static void forget_rtt(struct tcb *conn)
+{
+    conn->min_rtt_us = 0;
+    conn->srtt_us = 0;
+}
+
 /** Give the connection on the peer's `port` and `lport` an acknowledgement
  * of `ack` with the `n` SACK blocks `blocks`. */
 static void rx_sacks(uint16_t port, uint16_t lport, uint32_t peer_seq, uint32_t ack,
@@ -1073,9 +1081,11 @@ static void rx_sacks(uint16_t port, uint16_t lport, uint32_t peer_seq, uint32_t 
 
 /**
  * Check the sender's use of the peer's SACK blocks (RFC 6675): of a burst
- * of ten segments the peer acknowledges the first and reports holding the
- * third and fourth, which begins no recovery, two segments being no more
- * than the duplicates' three less one; then also the sixth to the tenth,
+ * of ten segments the peer acknowledges the first, a round trip of 20 ms
+ * after it went, and reports holding the third and fourth, which begins no
+ * recovery, two segments being no more than the duplicates' three less
+ * one, so that the hole may come late by a quarter of the round trip; then
+ * also the sixth to the tenth,
  * which begins a SACK recovery at once, on the second duplicate, counted in
  * TCPSackRecovery and not in TCPRenoRecovery, with the window the
  * threshold. It sends the two holes again, the second segment and the
@@ -1097,10 +1107,12 @@ static void sack_recovery_rows(void)
     peer_sack = 0;
     CHECK("a connection whose peer permits SACK", conn->sack_ok);
     grow_window(&sock, conn, 96, lport, peer_seq, 12 * TCP_MSS);
+    forget_rtt(conn);
     s0 = conn->snd_una;
     CHECK("a burst of ten segments goes out whole",
           tcp_send(&sock, bytes, (int)sizeof(bytes), TCP_SEND_PLAIN) == (int)sizeof(bytes) &&
               n_segs == 10);
+    kernel_ticks += TCP_MS(20);
     rx(96, lport, peer_seq, s0 + TCP_MSS, F_ACK, 65535, (const char *)0, 0);
     sack_was = net_mib.tcp_sack_recovery;
     reno_was = net_mib.tcp_reno_recovery;
@@ -1242,6 +1254,176 @@ static void sack_refused_row(void)
     kernel_ticks++;
     svc_timers_pass();
     CHECK("and the next tick sends neither again", n_segs == 2);
+    reset_all();
+}
+
+/**
+ * The end of `rack_rows`, on its connection `conn` of `sock`, the peer's
+ * port 99 and `lport`, whose path was seen to reorder: a hole that stays is
+ * lost once the reordering window has passed, and no sooner.
+ */
+static void rack_lost_rows(struct socket *sock, struct tcb *conn, uint16_t lport, uint32_t peer_seq)
+{
+    uint32_t s0, b[2], sack_was;
+    unsigned k;
+    static uint8_t bytes[10 * TCP_MSS];
+
+    s0 = conn->snd_una;
+    n_segs = 0;
+    CHECK("ten more go out",
+          tcp_send(sock, bytes, (int)sizeof(bytes), TCP_SEND_PLAIN) == (int)sizeof(bytes) &&
+              n_segs == 10);
+    kernel_ticks += TCP_MS(20);
+    rx(99, lport, peer_seq, s0 + TCP_MSS, F_ACK, 65535, (const char *)0, 0);
+    sack_was = net_mib.tcp_sack_recovery;
+    n_segs = 0;
+    b[0] = s0 + 2 * TCP_MSS;
+    b[1] = s0 + 10 * TCP_MSS;
+    rx_sacks(99, lport, peer_seq, s0 + TCP_MSS, b, 1);
+    CHECK("a hole below eight segments held waits out the window too",
+          conn->recovering == 0 && n_segs == 0 && conn->reo_due != 0);
+    kernel_ticks++;
+    svc_timers_pass();
+    CHECK("4 ms on it is not lost yet, the window being 5",
+          conn->recovering == 0 && n_segs == 0 && conn->reo_due != 0);
+    for (k = 0; k < 4 && conn->recovering == 0; k++) {
+        kernel_ticks++;
+        svc_timers_pass();
+    }
+    CHECK("and once the window has passed the timer takes it for lost and sends it again",
+          k <= 2 && conn->recovering == TCP_RECOVER_FAST && conn->sack_recovery && n_segs == 1 &&
+              read32be(segs[0].data + 4) == s0 + TCP_MSS && conn->reo_due == 0 &&
+              net_mib.tcp_sack_recovery == sack_was + 1);
+    rx(99, lport, peer_seq, s0 + 10 * TCP_MSS, F_ACK, 65535, (const char *)0, 0);
+    CHECK("whose acknowledgement ends the recovery, and tells no reordering",
+          conn->recovering == 0 && conn->reord_seen == 2);
+}
+
+/**
+ * Check how the sender tells a late segment from a lost one (RFC 8985), on a
+ * path of 20 ms. One segment held past a hole begins no recovery, and when
+ * the hole is acknowledged without having been sent again the connection
+ * has seen its path reorder, counted in TCPSACKReorder. From then on seven
+ * segments held past a hole, which the duplicates' rule takes for a loss
+ * at once, begin none either while the reordering window lasts, a quarter
+ * of the round trip, and the hole's late arrival makes the distance it
+ * came the connection's `reordering`, which TCP_INFO reports. A hole that
+ * stays is lost once the window has passed: the reordering timer begins
+ * the recovery and sends it again, and no sooner.
+ */
+static void rack_rows(void)
+{
+    struct socket sock;
+    struct tcb *conn;
+    uint32_t peer_seq = 15000, s0, b[2], seen_was;
+    uint16_t lport;
+    static uint8_t bytes[10 * TCP_MSS];
+    uint8_t info[TCP_INFO_SIZE];
+
+    reset_all();
+    peer_sack = 1;
+    conn = open_conn(&sock, 99, &peer_seq, &lport);
+    peer_sack = 0;
+    grow_window(&sock, conn, 99, lport, peer_seq, 12 * TCP_MSS);
+    forget_rtt(conn);
+    seen_was = net_mib.tcp_sack_reorder;
+    s0 = conn->snd_una;
+    CHECK("ten segments go out on a path of 20 ms",
+          conn->sack_ok && conn->reordering == TCP_REORDERING &&
+              tcp_send(&sock, bytes, (int)sizeof(bytes), TCP_SEND_PLAIN) == (int)sizeof(bytes) &&
+              n_segs == 10);
+    kernel_ticks += TCP_MS(20);
+    rx(99, lport, peer_seq, s0 + TCP_MSS, F_ACK, 65535, (const char *)0, 0);
+    n_segs = 0;
+    b[0] = s0 + 2 * TCP_MSS;
+    b[1] = s0 + 3 * TCP_MSS;
+    rx_sacks(99, lport, peer_seq, s0 + TCP_MSS, b, 1);
+    CHECK("one segment held past a hole begins no recovery, and a timer waits for the hole",
+          conn->recovering == 0 && n_segs == 0 && conn->reo_due != 0 && conn->reord_seen == 0);
+    rx(99, lport, peer_seq, s0 + 3 * TCP_MSS, F_ACK, 65535, (const char *)0, 0);
+    CHECK("the hole acknowledged, never sent again, says that the path reorders",
+          conn->recovering == 0 && conn->reord_seen == 1 &&
+              net_mib.tcp_sack_reorder == seen_was + 1 && conn->reo_due == 0 &&
+              conn->reordering == TCP_REORDERING);
+    n_segs = 0;
+    b[0] = s0 + 4 * TCP_MSS;
+    b[1] = s0 + 10 * TCP_MSS;
+    rx_sacks(99, lport, peer_seq, s0 + 3 * TCP_MSS, b, 1);
+    CHECK("after which six segments held past a hole begin none while the window lasts",
+          conn->recovering == 0 && n_segs == 0 && conn->reo_due != 0 && conn->cwnd >= 12 * TCP_MSS);
+    rx(99, lport, peer_seq, s0 + 10 * TCP_MSS, F_ACK, 65535, (const char *)0, 0);
+    tcp_info_get(&sock, info);
+    CHECK("and the hole's late arrival makes its distance the connection's reordering",
+          conn->recovering == 0 && conn->reord_seen == 2 && conn->reordering == 7 &&
+              info[88] == 7 && info[220] == 2 && net_mib.tcp_sack_reorder == seen_was + 2);
+    rack_lost_rows(&sock, conn, lport, peer_seq);
+    reset_all();
+}
+
+static int sent_ts(unsigned i, uint32_t *val, uint32_t *ecr);
+static struct tcb *open_ts_conn(struct socket *sock, uint16_t port, uint32_t *peer_seq,
+                                uint16_t *lport);
+
+/**
+ * Check that an acknowledgement in a recovery tells a late segment by the
+ * timestamp it echoes: three segments held past a hole begin a recovery
+ * that sends the hole again, and an acknowledgement short of the recovery's
+ * end that echoes the timestamp of the first send, older than the
+ * retransmission's, says that the path reorders, counted in TCPTSReorder,
+ * with the distance as the connection's `reordering`; one that echoes the
+ * retransmission's says nothing.
+ */
+static void rack_ts_rows(void)
+{
+    int late;
+
+    for (late = 1; late >= 0; late--) {
+        struct socket sock;
+        struct tcb *conn;
+        uint32_t peer_seq = 16000, s0, b[2], seen_was, first, again, ecr;
+        uint16_t lport;
+        static uint8_t bytes[10 * (TCP_MSS - 12)];
+        const uint32_t mss = TCP_MSS - 12;
+
+        reset_all();
+        peer_sack = 1;
+        conn = open_ts_conn(&sock, 100, &peer_seq, &lport);
+        peer_sack = 0;
+        grow_window(&sock, conn, 100, lport, peer_seq, 12 * mss);
+        forget_rtt(conn);
+        seen_was = net_mib.tcp_ts_reorder;
+        s0 = conn->snd_una;
+        kernel_ticks += TCP_MS(40);
+        CHECK("ten segments with timestamps go out",
+              conn->sack_ok && conn->ts_ok &&
+                  tcp_send(&sock, bytes, (int)sizeof(bytes), TCP_SEND_PLAIN) ==
+                      (int)sizeof(bytes) &&
+                  n_segs == 10 && sent_ts(1, &first, &ecr));
+        kernel_ticks += TCP_MS(20);
+        peer_tsecr = first;
+        rx(100, lport, peer_seq, s0 + mss, F_ACK, 65535, (const char *)0, 0);
+        n_segs = 0;
+        b[0] = s0 + 2 * mss;
+        b[1] = s0 + 5 * mss;
+        rx_sacks(100, lport, peer_seq, s0 + mss, b, 1);
+        CHECK("three segments held past a hole begin a recovery that sends it again",
+              conn->recovering == TCP_RECOVER_FAST && conn->sack_recovery && n_segs == 1 &&
+                  read32be(segs[0].data + 4) == s0 + mss && sent_ts(0, &again, &ecr) &&
+                  (int32_t)(again - first) > 0);
+        kernel_ticks++;
+        peer_tsecr = late ? first : again;
+        rx(100, lport, peer_seq, s0 + 5 * mss, F_ACK, 65535, (const char *)0, 0);
+        if (late) {
+            CHECK("an acknowledgement that echoes the first send says the path reorders",
+                  conn->reord_seen == 1 && net_mib.tcp_ts_reorder == seen_was + 1 &&
+                      conn->reordering == 4);
+        } else {
+            CHECK("one that echoes the retransmission says nothing",
+                  conn->reord_seen == 0 && net_mib.tcp_ts_reorder == seen_was &&
+                      conn->reordering == TCP_REORDERING);
+        }
+        peer_ts = 0;
+    }
     reset_all();
 }
 
@@ -5071,6 +5253,8 @@ int main(void)
     sack_recovery_rows();
     sack_data_row();
     sack_refused_row();
+    rack_rows();
+    rack_ts_rows();
     nagle_rows();
     half_close_rows();
     ephemeral_rows();
