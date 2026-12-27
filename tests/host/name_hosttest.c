@@ -6,7 +6,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/kirq_none.c
- * host-deps: tests/host/compat/mutex_none.c
+ * host-deps: tests/host/compat/mutex_none.c tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/walkseq_host.c
  *
  * The open that the name cache finishes begins what its walk has read
@@ -27,8 +27,11 @@
  * their own entries and no other; that an exchange keeps the two entries apart
  * when their directories share a list; and that every record of an entry open
  * many times moves, with one hold for each on its new directory and none left
- * on the old. The parents' holds and the mount's references are counted by
- * models of the VFS's calls. Every change of names stands for another thread's
+ * on the old. A mount's record (`vfs_name_for_mount`) holds its directory and
+ * no mount, follows a rename and an exchange, is no user of the file for an
+ * unlink, and is told from the record of another name and of the same name made
+ * again. The parents' holds and the mount's references are counted by models of
+ * the VFS's calls. Every change of names stands for another thread's
  * (`walkseq_host_other`), since fs/walkseq.c hides a thread's own changes from
  * its own walks. The test returns the number of failed checks.
  */
@@ -360,6 +363,54 @@ static void many_rows(void)
     CHECK(lost == 0 && holds == 0 && opens == 0);
 }
 
+/** The records of mounts on two names of a file, "f" and "g" of two
+ * directories, through the changes an open file's record sees. */
+static void mount_record_rows(void)
+{
+    struct vfs_name *open, *again, *f, *g;
+    struct vfs_ref parent;
+
+    parent.mnt = &held_mnt;
+    parent.node = dirs[1];
+    CHECK(vfs_name_capture(&parent, "f", &open) == 0 && open);
+    CHECK(vfs_name_for_mount(open, &f) == 0 && f);
+    parent.node = dirs[2];
+    CHECK(vfs_name_capture(&parent, "g", &again) == 0 && again);
+    CHECK(vfs_name_for_mount(again, &g) == 0 && g);
+    vfs_name_put(again);
+    CHECK(holds == 3 && opens == 1);
+    CHECK(vfs_name_one(f, open) && vfs_name_one(f, NULL) && vfs_name_one(NULL, g));
+    CHECK(!vfs_name_one(f, g) && !vfs_name_one(g, open));
+    CHECK(vfs_name_mounted(&held_mnt, dirs[1], "f") && vfs_name_mounted(&held_mnt, dirs[2], "g"));
+    CHECK(!vfs_name_mounted(&held_mnt, dirs[1], "g") && !vfs_name_mounted(&held_mnt, dirs[2], "f"));
+
+    /* It follows the name, alone or with an open file's record. */
+    CHECK(vfs_name_rename(&held_mnt, dirs[1], "f", dirs[3], "h") == 0);
+    CHECK(in_dir(f, dirs[3]) && vfs_name_one(f, open) &&
+          !vfs_name_mounted(&held_mnt, dirs[1], "f"));
+    vfs_name_exchange(&held_mnt, dirs[3], "h", dirs[2], "g");
+    CHECK(in_dir(f, dirs[2]) && in_dir(g, dirs[3]) && !vfs_name_one(f, g));
+    CHECK(holds == 3 && opens == 1);
+
+    /* A removal tells of the open file alone, and of none for a mount's. */
+    CHECK(vfs_name_unlink(&held_mnt, dirs[2], "g") == 1);
+    CHECK(vfs_name_deleted(f) && vfs_name_one(f, open) && !vfs_name_deleted(g));
+    CHECK(vfs_name_unlink(&held_mnt, dirs[3], "h") == 0 && vfs_name_deleted(g));
+
+    /* The name made again is another entry. */
+    parent.node = dirs[2];
+    CHECK(vfs_name_capture(&parent, "g", &again) == 0 && again);
+    CHECK(!vfs_name_one(f, again) && !vfs_name_mounted(&held_mnt, dirs[2], "g"));
+    vfs_name_put(again);
+    vfs_name_put(open);
+    vfs_name_put(g);
+    CHECK(vfs_name_ref(f) == f);
+    vfs_name_put(f);
+    CHECK(holds == 1 && opens == 0);
+    vfs_name_put(f);
+    CHECK(holds == 0 && opens == 0);
+}
+
 /** Check at the directory `parent` that a change with a count of its own
  * refuses the walk that has read that count, under way and ended, and not one
  * that has not read it. */
@@ -403,6 +454,7 @@ int main(int argc, char **argv)
     }
     list_rows();
     many_rows();
+    mount_record_rows();
     parent.mnt = &held_mnt;
     parent.node = &dir_node;
 

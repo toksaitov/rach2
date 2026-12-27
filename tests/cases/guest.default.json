@@ -6894,7 +6894,7 @@
         {"assertion_id": "mount-gone-with-name", "checks": "the caller then finds no /tmp/nsgone/at and no mount there in /proc/self/mountinfo", "source": "program"},
         {"assertion_id": "mount-gone-file-reads", "checks": "a file the caller opened on that mount still reads its byte", "source": "program"},
         {"assertion_id": "mount-point-busy-by-bind", "checks": "with /tmp/nsgone/a bound on /tmp/nsgone/b and a tmpfs on a/x, rmdir and rename of b/x fail with EBUSY", "source": "program"},
-        {"assertion_id": "mount-kept-by-second-name", "checks": "a bind on /tmp/nsgone/f, a file with the second name f2, is still in the mount table after a process in another mount namespace, with no mount on the file, removed f2", "source": "program"},
+        {"assertion_id": "mount-on-one-name", "checks": "with a bind on /tmp/nsgone/f, a file with the names f2 and f3 too, f2 shows the file itself; after a process in another mount namespace, with no mount on the file, removed f3 and renamed f to g, the mount table has the bind at g; a rename of g is EBUSY for the caller; and once another such process has removed the name the bind is on, no bind is in the table and f2 is there", "source": "program"},
         {"assertion_id": "map-341st-einval", "checks": "root writing a uid map of 341 extents to a child's new user namespace gets EINVAL", "source": "program"},
         {"assertion_id": "map-340-extents", "checks": "a map of 340 extents, written in descending order of first id, is taken", "source": "program"},
         {"assertion_id": "map-reads-sorted", "checks": "the map reads back as 340 lines sorted by first id, 0 first and 400 to 600 the 201st", "source": "program"},

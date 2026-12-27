@@ -197,7 +197,7 @@ static const char *const assertion_id[ROWS] = {"segment",
                                                "mount-gone-with-name",
                                                "mount-gone-file-reads",
                                                "mount-point-busy-by-bind",
-                                               "mount-kept-by-second-name",
+                                               "mount-on-one-name",
                                                "map-341st-einval",
                                                "map-340-extents",
                                                "map-reads-sorted",
@@ -1185,36 +1185,69 @@ static int mnt_beside(void)
     return 0;
 }
 
+/** Run `change` in a child with a copy of the caller's mount namespace that has
+ * let go of its copy of the mount on GONE/f. Returns whether it answered 0. */
+static int without_mount(int (*change)(void))
+{
+    pid_t pid;
+    int status;
+
+    fflush(stdout);
+    pid = fork();
+    if (pid == 0) {
+        _exit(unshare(CLONE_NEWNS) != 0 || umount(GONE "/f") != 0 || change() != 0);
+    }
+    return waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+/** Remove the third name of `mnt_link`'s file and give the first another. */
+static int link_renamed(void)
+{
+    return unlink(GONE "/f3") != 0 || rename(GONE "/f", GONE "/g") != 0;
+}
+
+/** Remove the name of `mnt_link`'s file that the mount is on. */
+static int link_removed(void)
+{
+    return unlink(GONE "/f");
+}
+
 /**
- * The row of a file with two names: the caller mounts a tmpfs file's bind on
- * GONE/f, which has the second name GONE/f2; a child with a copy of the
- * namespace lets go of its copy of the mount and removes f2, which is no mount
- * point there. The caller's mount stays. Returns 0, or 1 after printing the
+ * The row of a file with three names: the caller mounts a file's bind on
+ * GONE/f, and finds the file itself at the second name GONE/f2. A child with no
+ * mount there removes the third name and renames the first, which the mount
+ * goes along with; another removes the name the mount is on, and the mount
+ * leaves the caller's table while f2 stays. Returns 0, or 1 after printing the
  * failure.
  */
 static int mnt_link(void)
 {
-    pid_t pid;
-    int fd, status;
+    struct stat src, other;
+    int fd;
 
     if ((fd = open(GONE "/f", O_CREAT | O_WRONLY, 0644)) < 0 || close(fd) != 0 ||
         (fd = open(GONE "/src", O_CREAT | O_WRONLY, 0644)) < 0 || close(fd) != 0 ||
-        link(GONE "/f", GONE "/f2") != 0 ||
+        link(GONE "/f", GONE "/f2") != 0 || link(GONE "/f", GONE "/f3") != 0 ||
         mount(GONE "/src", GONE "/f", NULL, MS_BIND, NULL) != 0) {
-        return fail(R_MNT_LINK, "a file with two names, and a bind on the first");
+        return fail(R_MNT_LINK, "a file with three names, and a bind on the first");
     }
-    fflush(stdout);
-    pid = fork();
-    if (pid == 0) {
-        _exit(unshare(CLONE_NEWNS) != 0 || umount(GONE "/f") != 0 || unlink(GONE "/f2") != 0);
+    if (stat(GONE "/src", &src) != 0 || stat(GONE "/f2", &other) != 0 ||
+        other.st_ino == src.st_ino) {
+        return fail(R_MNT_LINK, "the second name shows the file and not the mount");
     }
-    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        return fail(R_MNT_LINK, "unlink of the second name in another namespace");
+    if (!without_mount(link_renamed) || mounted_at(GONE "/g") != 1 || mounted_at(GONE "/f") != 0) {
+        return fail(R_MNT_LINK, "the mount stays without the third name and goes with the first");
     }
-    if (mounted_at(GONE "/f") != 1) {
-        return fail(R_MNT_LINK, "a mount on a file stays when a second name of the file goes");
+    if (rename(GONE "/g", GONE "/f") != -1 || errno != EBUSY || umount(GONE "/g") != 0 ||
+        rename(GONE "/g", GONE "/f") != 0 ||
+        mount(GONE "/src", GONE "/f", NULL, MS_BIND, NULL) != 0) {
+        return fail(R_MNT_LINK, "a rename of the name, which is EBUSY until the unmount");
     }
-    return umount(GONE "/f") != 0 ? fail(R_MNT_LINK, "the unmount of the bind") : 0;
+    if (!without_mount(link_removed) || mounted_at(GONE "/f") != 0 ||
+        stat(GONE "/f2", &other) != 0) {
+        return fail(R_MNT_LINK, "the mount goes with its name while the second name stays");
+    }
+    return 0;
 }
 
 /**
@@ -1224,8 +1257,8 @@ static int mnt_link(void)
  * mount then leaves that namespace's table with the name, and a file open on
  * it still reads. A mount point of the caller's namespace is EBUSY to remove
  * and to rename by its name in a second bind of its file system as well. A
- * mount on a file stays when another namespace removes a second name of the
- * file. Returns 0, or 1 after printing the failure.
+ * mount on a file is on the one name it was made on. Returns 0, or 1 after
+ * printing the failure.
  */
 static int mnt_names(void)
 {
