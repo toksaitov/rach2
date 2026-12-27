@@ -833,8 +833,9 @@ int ext2_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mod
  * mount ends. No entry names it, so nothing is ordered after its table block
  * (`ext2_inode_commit`) until `ext2_link` gives it a name.
  * A `linkable` file may be named by `ext2_link`, once. The caller holds the
- * directory's lock. 0 with the node held, -ENOENT for a removed directory,
- * -EROFS, -ENOSPC, -ENOMEM, or -errno.
+ * directory's lock. 0 with the node held, -EPERM for a removed directory, as
+ * Linux's ext4 answers (`__ext4_new_inode`, fs/ext4/ialloc.c in 6.18), -EROFS,
+ * -ENOSPC, -ENOMEM, or -errno.
  */
 int ext2_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int linkable, void **node)
 {
@@ -849,7 +850,7 @@ int ext2_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int linkable, 
     }
     ext2_assert_node_locked(d);
     if (d->unlinked) {
-        return -ENOENT;
+        return -EPERM;
     }
     rc = new_begin(em, d, S_IFREG_ | (mode & 07777u), 1, TMPFILE_ROOM, &w);
     if (rc != 0) {

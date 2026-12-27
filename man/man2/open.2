@@ -206,6 +206,10 @@ with
 .Dv O_EXCL
 it can never have one.
 A file with no name is freed at its last close.
+On tmpfs a directory that has been removed does as well, while ext2, ext3 and
+ext4 return
+.Er EPERM ,
+as on Linux.
 Its link in
 .Pa /proc/self/fd
 reads as the directory's path followed by

@@ -118,10 +118,12 @@ struct tmpfs_dirent {
  *
  * The mount's `walk` covers `links`, `parent`, `self` and the counts of names,
  * and the first hold and the last, so that of a name's end and a hold's end
- * that meet the later one frees the node (`node_put`); `refs` changes in
- * atomic steps (`node_ref`). `attrs` covers the mode, the owners, the ACLs and
- * the times, which a read of the file stamps with no other lock, and the list
- * of extended attributes with their values, as the lock of Linux's
+ * that meet the later one frees the node (`node_put`); `refs` changes in atomic
+ * steps (`node_ref`). It guards the changes of the mount's list of the nodes
+ * that are held and have no name, `unnamed`, too, which a handle's search reads
+ * under RCU (`tmpfs_by_number`). `attrs` covers the mode, the owners, the ACLs
+ * and the times, which a read of the file stamps with no other lock, and the
+ * list of extended attributes with their values, as the lock of Linux's
  * `simple_xattrs` does (fs/xattr.c in 6.18). A stat takes none: it reads the
  * first whole by `moves` (`tmpfs_getattr`), and the rest a word each. A walk
  * finds a name in the table under RCU with no lock (`find`), and judges by the
@@ -157,7 +159,8 @@ struct tmpfs_node {
     struct tmpfs_xattr *xattrs; /* in the order they were made */
     struct posix_acl_new acl;   /* its access ACL and, for a directory, its default one */
     struct tmpfs_mount *tm;     /* the mount's state, which its space goes back to */
-    int linkable;               /* an O_TMPFILE file a hard link may name, until one does */
+    struct tmpfs_node *unnamed_next, **unnamed_at; /* on `unnamed`; at NULL when not there */
+    int linkable; /* an O_TMPFILE file a hard link may name, until one does */
 };
 
 /*
@@ -216,12 +219,13 @@ struct tmpfs_mount {
     struct spinlock walk; /* the tree above each node, and its first and last holds */
     struct spinlock space;
     struct tmpfs_node *root;
-    uint64_t next_ino;        /* the last inode number given; the root's is 1 */
-    struct shmem_quota quota; /* the pages its files hold, against size= */
-    uint32_t mount_mode;      /* initial mode from mode= */
-    uint32_t mount_uid;       /* the root's first owner when uid= gave it, else 0 */
-    uint32_t mount_gid;       /* its group when gid= did */
-    int noswap;               /* given: no page of its files goes to swap */
+    struct tmpfs_node *unnamed; /* the removed nodes and O_TMPFILE files something holds */
+    uint64_t next_ino;          /* the last inode number given; the root's is 1 */
+    struct shmem_quota quota;   /* the pages its files hold, against size= */
+    uint32_t mount_mode;        /* initial mode from mode= */
+    uint32_t mount_uid;         /* the root's first owner when uid= gave it, else 0 */
+    uint32_t mount_gid;         /* its group when gid= did */
+    int noswap;                 /* given: no page of its files goes to swap */
     uint64_t max_inodes;
     uint64_t free_ispace;
 };
@@ -541,6 +545,35 @@ static void secret_put(struct secret_user *u)
     }
 }
 
+/** Put `n`, which is held and has no name, on its mount's list of such nodes.
+ * The caller holds the mount's `walk`. */
+static void unnamed_in(struct tmpfs_node *n)
+{
+    struct tmpfs_node **list = &n->tm->unnamed;
+
+    n->unnamed_next = *list;
+    n->unnamed_at = list;
+    if (n->unnamed_next) {
+        n->unnamed_next->unnamed_at = &n->unnamed_next;
+    }
+    rcu_assign_pointer(*list, n);
+}
+
+/** Take `n` off the list `unnamed_in` put it on, if it is there: it gets a name
+ * or is freed. `unnamed_next` stays, for a search that stands on `n`. The
+ * caller holds the mount's `walk`. */
+static void unnamed_out(struct tmpfs_node *n)
+{
+    if (!n->unnamed_at) {
+        return;
+    }
+    rcu_assign_pointer(*n->unnamed_at, n->unnamed_next);
+    if (n->unnamed_next) {
+        n->unnamed_next->unnamed_at = n->unnamed_at;
+    }
+    n->unnamed_at = NULL;
+}
+
 /** Give back one hold on `n`, the last under the mount's `walk`, under which
  * the last name goes too: 1 when `n` has neither left, and the caller frees
  * it, else 0. */
@@ -559,6 +592,9 @@ static int node_drop(struct tmpfs_node *n)
     }
     flags = spin_lock_irqsave(&n->tm->walk);
     last = node_ref(n, -1) == 0 && n->links == 0;
+    if (last) {
+        unnamed_out(n);
+    }
     spin_unlock_irqrestore(&n->tm->walk, flags);
     return last;
 }
@@ -770,6 +806,7 @@ static void link_entry(struct tmpfs_node *d, struct tmpfs_dirent *e, struct tmpf
     flags = spin_lock_irqsave(&d->tm->walk);
     d->nentries++;
     n->links += !moved;
+    unnamed_out(n);
     if (is_dir(n)) {
         was = n->parent;
         d->subdirs++;
@@ -827,6 +864,9 @@ static struct tmpfs_node *remove_entry(struct tmpfs_node *d, struct tmpfs_dirent
         (void)node_ref(n, 1);
         more = --n->links > 0;
         n->self = NULL;
+        if (!more) {
+            unnamed_in(n);
+        }
     }
     spin_unlock_irqrestore(&d->tm->walk, flags);
     if (!moved) {
@@ -1815,24 +1855,25 @@ static int tmpfs_link(struct vfs_mount *mnt, void *dir, const char *name, void *
 
 /** The `tmpfile` of tmpfs: a regular file with the permission bits of
  * `mode` and no name, owned as `new_node` says, held once, and `linkable`
- * as asked; -ENOENT for a removed `dir`, or -ENOSPC or -ENOMEM for no node
- * (`new_child`). Its last put frees it (`node_put`), as Linux's `shmem_tmpfile`
- * leaves the inode to its file (mm/shmem.c in 6.12). */
+ * as asked; or -ENOSPC or -ENOMEM for no node (`new_child`). A removed `dir`
+ * does as well, since the file gets no name in it. Its last put frees it
+ * (`node_put`), as Linux's `shmem_tmpfile` leaves the inode to its file
+ * (mm/shmem.c in 6.18). */
 static int tmpfs_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int linkable, void **node)
 {
     struct tmpfs_node *d = dir_of(mnt, dir);
     struct tmpfs_node *n;
-    int rc;
+    uint32_t flags;
+    int rc = new_child(mnt, d, T_IFREG | (mode & 07777u), &n);
 
-    if (removed(d)) {
-        return -ENOENT;
-    }
-    rc = new_child(mnt, d, T_IFREG | (mode & 07777u), &n);
     if (rc != 0) {
         return rc;
     }
     n->refs = 1;
     n->linkable = linkable != 0;
+    flags = spin_lock_irqsave(&n->tm->walk);
+    unnamed_in(n);
+    spin_unlock_irqrestore(&n->tm->walk, flags);
     *node = n;
     return 0;
 }
@@ -2943,12 +2984,32 @@ static void tmpfs_unlock_write(struct vfs_mount *mnt, void *node)
     sleep_lock_give(&((struct tmpfs_node *)node)->write_lock);
 }
 
+/** The node `ino` of `mnt` among those that something holds and that have no
+ * name, held, or NULL. */
+static struct tmpfs_node *unnamed_find(struct vfs_mount *mnt, uint64_t ino)
+{
+    struct tmpfs_node *n;
+
+    rcu_read_lock();
+    for (n = rcu_dereference(struct tmpfs_node, ((struct tmpfs_mount *)mnt->priv)->unnamed);
+         n && n->ino != ino; n = rcu_dereference(struct tmpfs_node, n->unnamed_next)) {
+    }
+    if (n && !tmpfs_hold_unless_gone(mnt, n)) {
+        n = NULL;
+    }
+    rcu_read_unlock();
+    return n;
+}
+
 /**
- * The `by_number` of tmpfs: the root, or the node that an entry of the table of
- * names gives, each chain read in an RCU section of its own. A name that a
- * rename moves meanwhile may be passed by, so the caller looks again when one
- * has changed. A file with no name is not found. The numbers of a mount are
- * never given again, so the generation is always 0.
+ * The `by_number` of tmpfs: the root; or the node that an entry of the table of
+ * names gives, each chain read in an RCU section of its own; or last, since a
+ * node goes there from the table, a removed node or an O_TMPFILE file that
+ * something holds (`unnamed_find`), as Linux finds an inode for as long as it
+ * is in memory (`shmem_fh_to_dentry`, mm/shmem.c in 6.18). A name that is moved
+ * or made meanwhile may be passed by, so the caller looks again when one has
+ * changed. The numbers of a mount are never given again, so the generation is
+ * always 0.
  */
 static int tmpfs_by_number(struct vfs_mount *mnt, uint64_t ino, uint32_t gen, void **node,
                            void **dir, char *leaf)
@@ -2977,6 +3038,9 @@ static int tmpfs_by_number(struct vfs_mount *mnt, uint64_t ino, uint32_t gen, vo
             }
         }
         rcu_read_unlock();
+    }
+    if (gen == 0 && !*node) {
+        *node = unnamed_find(mnt, ino);
     }
     return *node ? 0 : -ESTALE;
 }

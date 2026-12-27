@@ -1652,37 +1652,68 @@ static void rename_whiteout(void)
     tmpfs_put(&mnt, d);
 }
 
+/** Whether the number of the held `node`, which has no name, finds it. */
+static int held_by_number(void *node)
+{
+    char leaf[VFS_NAME_MAX + 1];
+    struct vfs_stat st;
+    void *n = NULL, *dir = NULL;
+    int found;
+
+    if (tmpfs_getattr(&mnt, node, &st) != 0 ||
+        tmpfs_by_number(&mnt, st.ino, 0, &n, &dir, leaf) != 0) {
+        return 0;
+    }
+    found = n == node && !dir;
+    tmpfs_put(&mnt, n);
+    if (dir) {
+        tmpfs_put(&mnt, dir);
+    }
+    return found;
+}
+
 /**
  * Hard links to files with no name. A file whose last name went takes no
  * new one, ENOENT, as on Linux. An O_TMPFILE file has no name and no link
  * from the start; one made linkable takes one link, and after that link is
- * removed it takes no other; one made without is ENOENT at once. A
- * tmpfile in a removed directory is ENOENT.
+ * removed it takes no other; one made without is ENOENT at once. A removed
+ * directory makes one too. By its number each is found while it is held, from
+ * the list of such nodes, which is empty at the end.
  */
 static void unnamed_links(void)
 {
+    const struct tmpfs_mount *tm = (const struct tmpfs_mount *)mnt.priv;
     struct vfs_stat st;
-    void *d, *q, *t = NULL;
+    void *d, *q, *t = NULL, *u = NULL;
 
     CHECK(tmpfs_mkdir(&mnt, NULL, "tf", 0755) == 0);
     d = look(NULL, "tf");
     q = make(d, "q", 0644);
     CHECK(tmpfs_unlink(&mnt, d, "q") == 0);
     CHECK(tmpfs_link(&mnt, d, "q2", q) == -ENOENT);
-    tmpfs_put(&mnt, q);
     CHECK(tmpfs_tmpfile(&mnt, d, 0600, 1, &t) == 0);
+    CHECK(held_by_number(q) && held_by_number(t));
+    CHECK(tmpfs_getattr(&mnt, q, &st) == 0);
+    tmpfs_put(&mnt, q);
+    CHECK(tmpfs_by_number(&mnt, st.ino, 0, &q, &u, (char[VFS_NAME_MAX + 1]){0}) == -ESTALE);
     CHECK(tmpfs_getattr(&mnt, t, &st) == 0 && st.mode == (T_IFREG | 0600u) && st.nlink == 0);
     CHECK(tmpfs_link(&mnt, d, "t", t) == 0);
-    CHECK(tmpfs_getattr(&mnt, t, &st) == 0 && st.nlink == 1);
+    CHECK(tmpfs_getattr(&mnt, t, &st) == 0 && st.nlink == 1 && !tm->unnamed);
     CHECK(tmpfs_unlink(&mnt, d, "t") == 0);
+    CHECK(held_by_number(t));
     CHECK(tmpfs_link(&mnt, d, "t2", t) == -ENOENT);
     tmpfs_put(&mnt, t);
     CHECK(tmpfs_tmpfile(&mnt, d, 0600, 0, &t) == 0);
     CHECK(tmpfs_link(&mnt, d, "t3", t) == -ENOENT);
     tmpfs_put(&mnt, t);
     CHECK(tmpfs_rmdir(&mnt, NULL, "tf") == 0);
-    CHECK(tmpfs_tmpfile(&mnt, d, 0600, 1, &t) == -ENOENT);
+    CHECK(tmpfs_tmpfile(&mnt, d, 0600, 1, &t) == 0);
+    CHECK(held_by_number(d) && held_by_number(t));
+    CHECK(tmpfs_link(&mnt, NULL, "t4", t) == 0 && tmpfs_unlink(&mnt, NULL, "t4") == 0);
     tmpfs_put(&mnt, d);
+    CHECK(held_by_number(t));
+    tmpfs_put(&mnt, t);
+    CHECK(!tm->unnamed);
 }
 
 /** Write the access ACL user::rw-,user:200:P,group::r--,mask::M,other::---
