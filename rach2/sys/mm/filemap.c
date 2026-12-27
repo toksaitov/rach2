@@ -142,6 +142,9 @@ int32_t filemap_check(const fd_entry_t *e, int shared, uint32_t prot)
 struct dshare {
     struct dshare *next;
     struct vfs_mount *mnt; /* the base mount, never a bind */
+    /* That of the file system that has the file's bytes, another than `mnt`
+     * for an overlay's (`vfs_sync_base`): compared, never followed. */
+    const struct vfs_mount *volume;
     uint64_t ino;
     /* The record's number, one more than that of the last one made, by which
      * a walk of the buckets goes on from a record that has left its own
@@ -2725,6 +2728,7 @@ static struct dshare *dshare_join(struct vfs_mount *base, uint64_t ino, int shar
         shmem_init(&made->sh);
         made->sh.disk = 1;
         made->mnt = base;
+        made->volume = vfs_sync_base(base);
         made->ino = ino;
         made->refs = 1;             /* its bucket's */
         made->clean = tick_count(); /* no store is older than its first mapping */
@@ -3637,25 +3641,29 @@ static int dshare_by(const struct dshare *ds, const struct writeback_own *own)
     return (dev ? dev->own : NULL) == own;
 }
 
-/** Write the marked pages of every record, or of those of the flusher `*own`
- * when `own` is not NULL. One whose mount an unmount lets
- * nobody enter is, with `wait`, looked at again once that unmount has ended,
- * with neither the record nor any mount held meanwhile, and otherwise passed
- * over, as it is when a SIGKILL ends the wait. Returns whether one was. */
-static int dshare_write_all(int wait, const struct writeback_own *const *own)
+/** Write the marked pages of every record, or, when `volume` is not NULL, of
+ * those on the file system of that base mount alone, or, when `own` is not
+ * NULL, of those of the flusher `*own`. One whose mount an unmount lets nobody
+ * enter is, with `wait`, looked at again once that unmount has ended, with
+ * neither the record nor any mount held meanwhile, and otherwise passed over,
+ * as it is when a SIGKILL ends the wait. Returns whether one was, with the
+ * first failure of the writes, or 0, in `*rc`. */
+static int dshare_write_all(int wait, const struct vfs_mount *volume,
+                            const struct writeback_own *const *own, int *rc)
 {
     struct dshare_walk w = DSHARE_WALK_ALL;
     struct vfs_ending end;
     struct dshare *ds;
     int passed = 0;
 
+    *rc = 0;
     for (;;) {
         uint64_t made;
         int refused, mine;
 
         rcu_read_lock();
         ds = dshare_walk_next(&w);
-        mine = ds && (!own || dshare_by(ds, *own));
+        mine = ds && (!volume || ds->volume == volume) && (!own || dshare_by(ds, *own));
         refused = mine && vfs_enter_sync(ds->mnt, &end) != 0;
         rcu_read_unlock();
         if (!ds) {
@@ -3667,7 +3675,7 @@ static int dshare_write_all(int wait, const struct writeback_own *const *own)
         }
         made = ds->made;
         if (!refused) {
-            (void)dshare_sync(ds, 0, 0xFFFFFFFFu, NULL, 0);
+            *rc = vfs_sync_told(*rc, dshare_sync(ds, 0, 0xFFFFFFFFu, NULL, 0));
             vfs_leave_own(ds->mnt);
         }
         dshare_unref(ds);
@@ -3681,19 +3689,26 @@ static int dshare_write_all(int wait, const struct writeback_own *const *own)
     }
 }
 
-void filemap_sync_all(void)
+int filemap_sync_all(struct vfs_mount *asked)
 {
-    (void)dshare_write_all(1, NULL);
+    int rc;
+
+    (void)dshare_write_all(1, asked ? vfs_sync_base(asked) : NULL, NULL, &rc);
+    return rc;
 }
 
 int filemap_writeback_all(void)
 {
-    return dshare_write_all(0, NULL);
+    int rc;
+
+    return dshare_write_all(0, NULL, NULL, &rc);
 }
 
 int filemap_writeback_by(const struct writeback_own *own)
 {
-    return dshare_write_all(0, &own);
+    int rc;
+
+    return dshare_write_all(0, NULL, &own, &rc);
 }
 
 /**

@@ -21,6 +21,13 @@ int overlay_map_upper(const struct vfs_mount *mnt, const void *handle)
     return 0;
 }
 
+/** No mount of a fixture has an upper layer. */
+struct vfs_mount *overlay_upper_mount(const struct vfs_mount *mnt)
+{
+    (void)mnt;
+    return 0;
+}
+
 /** No file lies behind the model's. */
 struct fd_entry *overlay_behind(const struct vfs_mount *mnt, void *handle)
 {

@@ -1852,6 +1852,21 @@ int32_t inotify_watch(int fd, struct vfs_mount *mnt, uint64_t ino, int isdir, ui
     return -EINVAL;
 }
 
+/** No page of memory: a write-back goes out in pieces. */
+void *kalloc_pages_try(uint32_t count, uintptr_t *phys)
+{
+    (void)count;
+    (void)phys;
+    return NULL;
+}
+
+/** Not reached. */
+void kfree_pages(void *p, uint32_t count)
+{
+    (void)p;
+    (void)count;
+}
+
 /** Allocate through `kzalloc`, which counts and can fail. */
 void *kmalloc(size_t size)
 {
@@ -5099,6 +5114,12 @@ int vfs_mount_unseen(const struct vfs_mount *m)
 }
 
 const struct vfs_mount *vfs_mount_base(const struct vfs_mount *m)
+{
+    return m;
+}
+
+/** vfs.c's: no mount here is an overlay's. */
+struct vfs_mount *vfs_sync_base(struct vfs_mount *m)
 {
     return m;
 }

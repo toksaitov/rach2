@@ -409,15 +409,31 @@ static uint32_t sync_blocks; /* waits that slept until the pin was let go */
 static uint32_t sync_passes; /* the row's passes of `pc_sync` */
 static int sync_heal;        /* a blocked wait also lets page 2's writes pass */
 
-/** No file is mapped shared here, so the mapped pages have nothing to give
- *  the cache. */
-static void filemap_sync_all(void)
-{}
-
 struct vfs_mount;
 
+/** No file is mapped shared here, so the mapped pages have nothing to give
+ *  the cache. */
+static int filemap_sync_all(struct vfs_mount *asked)
+{
+    (void)asked;
+    return 0;
+}
+
+/** Every mount is in the window. */
+static int mount_in_window(struct vfs_mount *mnt)
+{
+    (void)mnt;
+    return 1;
+}
+
+/** The first failure of two. */
+static int vfs_sync_told(int rc, int next)
+{
+    return rc != 0 ? rc : next;
+}
+
 /** Count the sync of the mounts, of which none fails. */
-static int vfs_sync_all(const struct vfs_mount *asked)
+static int vfs_sync_all(struct vfs_mount *asked)
 {
     (void)asked;
     ++sync_mounts;

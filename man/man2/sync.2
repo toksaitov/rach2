@@ -57,15 +57,19 @@ all of a small file, count as its own, and a failed write of them makes the
 mount read-only.
 .Pp
 .Fn syncfs
-flushes everything
-.Fn sync
-does, where Linux flushes only the file system
+flushes the file system
 .Fa fd
-is on, and also writes back a
+is on, a
 .Cm fuse
-mount that
-.Fa fd
-is on.
+mount too, and no other, as on Linux.
+All that was written there before the call is on stable storage when it
+returns, the pages that shared mappings stored in among it, however much other
+programs write meanwhile.
+For a file of an overlay it flushes the file system of the upper layer, which
+has every change made through the overlay, and reports that system's errors.
+A descriptor of a device's node flushes the file system the node is on, not the
+device, and one of a pipe, a socket or another object on no file system
+flushes nothing and returns 0.
 A failure of the sync operation of a file system without a device is
 returned.
 For a descriptor of a file of a mounted file system it then reports a
@@ -315,6 +319,9 @@ For
 and
 .Fn fdatasync ,
 a write-back or device flush failed, or the mounted device was removed.
+For
+.Fn syncfs ,
+the device of the file system was removed.
 For all three, a write on the file system failed since the description
 last reported one; the failed write's own error is returned when it is
 not
@@ -338,6 +345,9 @@ and
 the write of the file's shared-mapping pages was refused for want of
 memory and nothing else failed; the pages stay dirty for a later
 write-back, and no later call reports the refusal.
+For
+.Fn syncfs ,
+the same of any page or change of the file system.
 .It Bq Er ESRCH
 There is no current process.
 .El
