@@ -4253,6 +4253,67 @@ static int walk_past_file(const struct walk *w)
     return synth_past_present(vfs_synth_vpath(w->cur.mnt, w->cur.node)) ? -ENOTDIR : -ENOENT;
 }
 
+/* The parents `dir_shown` reads at most, above which it takes a volume for a
+ * damaged one whose directories name each other as parents: many times the
+ * depth of a tree that a path reaches. */
+#define DIR_SHOWN_PARENTS 65536u
+
+/**
+ * Whether `mnt` shows its directory `node`, which a `..` found: 0; or -ENOENT
+ * when `mnt` is a bind of a part of its file system and the directory is
+ * neither the bind's root nor below it, as Linux's `path_connected` judges
+ * (fs/namei.c). Its parents are read from the type one by one, up to the bind's
+ * root or the file system's. The caller holds `node`, and asks after the call
+ * whether a name has changed since it began. The type's error, or -EIO for
+ * DIR_SHOWN_PARENTS parents. May sleep.
+ */
+static int dir_shown(struct vfs_mount *mnt, void *node)
+{
+    struct vfs_mount *base = mount_base(mnt);
+    void *at = node, *up;
+    uint32_t n = 0;
+    int part, rc = 0;
+
+    rcu_read_lock();
+    part = bind_of_part(mnt);
+    rcu_read_unlock();
+    if (!part) {
+        return 0;
+    }
+    node_hold(mnt, at);
+    while (rc == 0 && at != mnt->root) {
+        if (at == base->root) {
+            rc = -ENOENT;
+        } else if (++n > DIR_SHOWN_PARENTS) {
+            rc = -EIO;
+        } else if ((rc = base->type->ops->lookup(base, at, "..", &up)) == 0) {
+            node_put(mnt, at);
+            at = up;
+        }
+    }
+    node_put(mnt, at);
+    return rc;
+}
+
+/** `walk_lookup` of `comp`, and for a `..` whether the mount shows the
+ * directory it found (`dir_shown`): the error then, with nothing held, or
+ * WALK_AGAIN when a name has changed since the walk began. */
+static int walk_lookup_shown(struct walk *w, const char *comp, void **found)
+{
+    int rc = walk_lookup(w, comp, found);
+
+    if (rc != 0 || comp[0] != '.' || comp[1] != '.' || comp[2] != '\0') {
+        return rc;
+    }
+    rc = dir_shown(w->cur.mnt, *found);
+    if (rc != 0) {
+        walk_put(w, w->cur.mnt, *found);
+        *found = NULL;
+        rc = walk_seen_calm(w->seen) ? rc : WALK_AGAIN;
+    }
+    return rc;
+}
+
 /** Whether the walk is at the last name of a link's text with a slash after it,
  * for an open that may make a file. */
 static int walk_makes_dir(const struct walk *w)
@@ -4271,7 +4332,8 @@ static int walk_makes_dir(const struct walk *w)
  * link's text with a slash after it is -EISDIR for an open that may make a
  * file, whatever has the name, as Linux's `open_last_lookups` answers before it
  * looks (`trailing_slashes`, fs/namei.c). 0, WALK_ENDS, WALK_AGAIN, or a
- * negative errno.
+ * negative errno, -ENOENT for a `..` to a directory that the mount does not
+ * show (`dir_shown`).
  */
 static int walk_step(struct walk *w)
 {
@@ -4296,7 +4358,7 @@ static int walk_step(struct walk *w)
     if (rc != WALK_OTHER && !(rc == -EAGAIN && walk_tables(w))) {
         return rc;
     }
-    rc = rc == WALK_OTHER ? walk_lookup(w, comp, &found) : rc;
+    rc = rc == WALK_OTHER ? walk_lookup_shown(w, comp, &found) : rc;
     if (rc == 0 && walk_tables(w) && walk_leaves_link(w, found)) {
         walk_put(w, w->cur.mnt, found);
         rc = -EAGAIN;
