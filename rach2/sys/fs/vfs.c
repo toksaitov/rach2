@@ -12758,9 +12758,10 @@ static int unmount_target(const char *target, char *out)
  * The mount `target` names by its recorded path, for an unmount whose walk
  * met a removed device on the way: the one active mount the caller's mount
  * namespace sees with that path that has an ancestor whose device has gone.
- * 0 with it in `*out` and the tree lock held, or the walk's -EIO when there is
- * none or more than one. The copies other namespaces have of the mount record
- * the same path, and are theirs to unmount.
+ * 0 with it in `*out` and the tree lock held; -ENOMEM, by which the call waits
+ * and runs again; or the walk's -EIO when there is none or more than one. The
+ * copies other namespaces have of the mount record the same path, and are
+ * theirs to unmount.
  *
  * Without it, a child mount's reference on a parent whose device has gone
  * could never be dropped, since no lookup on the missing medium is possible.
@@ -12776,11 +12777,11 @@ static int unmount_below_gone(const char *target, struct vfs_mount **out)
     struct vfs_mount *found = NULL;
     struct vfs_mount *m;
     struct vfs_mount *parent;
-    int i, many = 0;
+    int i, many = 0, rc = want ? unmount_target(target, want) : -ENOMEM;
 
-    if (!want || unmount_target(target, want) != 0) {
+    if (rc != 0) {
         kfree(want);
-        return -EIO;
+        return rc == -ENOMEM ? -ENOMEM : -EIO;
     }
     vfs_tree_lock();
     for (i = VFS_PERMANENT; i < mount_slots; i++) {
