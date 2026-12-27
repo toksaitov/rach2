@@ -105,13 +105,13 @@ int ip_tx(uint32_t dst, uint8_t proto, const uint8_t *payload, uint16_t len, uin
         ip_tx_refuse--;
         return ip_tx_refuse_err;
     }
-    if (stream_on && proto == 6 && len > TCP_HDR_SIZE) {
+    if (stream_on && proto == 6) {
         uint32_t off = read32be(payload + 4) - stream_base;
-        uint32_t n = (uint32_t)len - TCP_HDR_SIZE;
+        uint32_t hdr = (uint32_t)(payload[12] >> 4) * 4u, n = (uint32_t)len - hdr;
 
         if (off + n <= STREAM_MAX) {
             for (i = 0; i < n; i++) {
-                stream_got[off + i] = payload[TCP_HDR_SIZE + i];
+                stream_got[off + i] = payload[hdr + i];
             }
         }
     }
@@ -417,11 +417,19 @@ static int fails;
 #define F_ACK 0x10
 #define F_URG 0x20
 
+/* Whether the peer sends timestamps, which reset_all ends, and those of its
+   next segment: its own clock, and the last value of this side's it echoes. */
+static int peer_ts;
+static uint32_t peer_tsval;
+static uint32_t peer_tsecr;
+
 /** Free every control block, forget every segment and callback, set the
  * clock to tick 1000, and have every segment acknowledged at once, which
  * the rows count on; the delayed acknowledgement's rows turn it on. */
 static void reset_all(void)
 {
+    peer_ts = 0;
+    tcp_timestamps = 1;
     tcp_delack = 0;
     tcp_ack_batch = 0;
     n_segs = 0;
@@ -458,8 +466,9 @@ static uint16_t peer_urg = 0;
  * A SYN has the MSS option of `peer_mss`, the window scale of `peer_wscale`
  * unless it is -1, and the SACK-permitted option when `peer_sack` is set;
  * any other segment has `peer_nops` words of NOP options, then the
- * `peer_sack_n` SACK blocks of `peer_sacks` behind two NOPs. F_URG gives it
- * the urgent pointer `peer_urg`.
+ * `peer_sack_n` SACK blocks of `peer_sacks` behind two NOPs. Every segment has
+ * the timestamps `peer_tsval` and `peer_tsecr` last when `peer_ts` is set.
+ * F_URG gives it the urgent pointer `peer_urg`.
  *
  * The checksum is computed as the sender computes it: the receiver verifies it
  * and drops a segment with a wrong one, and every case would then be checking
@@ -468,7 +477,7 @@ static uint16_t peer_urg = 0;
 static void rx(uint16_t sport, uint16_t dport, uint32_t seq, uint32_t ack, uint8_t flags,
                uint16_t window, const char *payload, uint16_t plen)
 {
-    uint8_t seg[48 + TCP_MSS];
+    uint8_t seg[60 + TCP_MSS];
     uint16_t hdr = 20;
     unsigned i;
 
@@ -520,6 +529,16 @@ static void rx(uint16_t sport, uint16_t dport, uint32_t seq, uint32_t ack, uint8
             write32be(seg + hdr + 4 + 4 * i, peer_sacks[i]);
         }
         hdr = (uint16_t)(hdr + 4 + 8 * peer_sack_n);
+        seg[12] = (uint8_t)((hdr / 4) << 4);
+    }
+    if (peer_ts) {
+        seg[hdr] = 1;
+        seg[hdr + 1] = 1;
+        seg[hdr + 2] = 8;
+        seg[hdr + 3] = 10;
+        write32be(seg + hdr + 4, peer_tsval);
+        write32be(seg + hdr + 8, peer_tsecr);
+        hdr = (uint16_t)(hdr + 12);
         seg[12] = (uint8_t)((hdr / 4) << 4);
     }
     for (i = 0; i < plen; i++) {
@@ -862,7 +881,7 @@ static void window_scale_rows(void)
         CHECK("a connection that scales its window can be opened",
               tcp_connect(&sock, net_addr4(PEER), 88) == 0);
         CHECK("and its SYN offers the scale of the 32 MiB its receive buffer may grow to",
-              segs[0].len == 32 && segs[0].data[25] == 3 && segs[0].data[27] == 10 &&
+              segs[0].len == 44 && segs[0].data[25] == 3 && segs[0].data[27] == 10 &&
                   read16be(segs[0].data + 14) == 65535);
         iss = read32be(segs[0].data + 4);
         lport = read16be(segs[0].data + 0);
@@ -4098,6 +4117,537 @@ static void urgent_receive_rows(void)
     reset_all();
 }
 
+/**
+ * Find the timestamps of the `i`th segment sent: 1 with this side's value in
+ * `*val` and its echo of the peer's in `*ecr`, or 0 when it has none.
+ */
+static int sent_ts(unsigned i, uint32_t *val, uint32_t *ecr)
+{
+    const uint8_t *opt;
+
+    if (i >= n_segs || i >= MAX_SEGS) {
+        return 0;
+    }
+    opt = sent_option(segs[i].data, segs[i].len, 8);
+    if (!opt || opt[1] != 10) {
+        return 0;
+    }
+    *val = read32be(opt + 2);
+    *ecr = read32be(opt + 6);
+    return 1;
+}
+
+/** Whether the last segment sent is an acknowledgement alone of `ack` that
+ * echoes `ecr`. */
+static int last_echoes(uint32_t ack, uint32_t ecr)
+{
+    uint32_t val, got;
+
+    return n_segs > 0 && last_flags() == F_ACK && last_ack() == ack &&
+           sent_ts(n_segs - 1, &val, &got) && got == ecr;
+}
+
+/**
+ * Open a connection to the peer's `port` as `open_conn` does, for a peer that
+ * sends timestamps, 5000 on its clock, when this side's SYN offered them, as a
+ * true peer does.
+ */
+static struct tcb *open_ts_conn(struct socket *sock, uint16_t port, uint32_t *peer_seq,
+                                uint16_t *lport)
+{
+    struct tcb *conn;
+    uint32_t none;
+
+    sock_clear(sock);
+    n_segs = 0;
+    CHECK("a connection can be opened", tcp_connect(sock, net_addr4(PEER), port) == 0);
+    conn = sock->tcb;
+    *lport = read16be(segs[0].data + 0);
+    peer_ts = sent_ts(0, &peer_tsecr, &none);
+    peer_tsval = 5000;
+    rx(port, *lport, *peer_seq, read32be(segs[0].data + 4) + 1, (uint8_t)(F_SYN | F_ACK), 65535,
+       (const char *)0, 0);
+    (*peer_seq)++;
+    n_segs = 0;
+    return conn;
+}
+
+/**
+ * Check who sends timestamps and what a segment with them holds: a SYN offers
+ * them with nothing to echo, and once the peer's has them every segment has,
+ * the peer's last echoed and this side's in milliseconds, twelve bytes less
+ * data in each and the data whole behind them, one sent again too, whether the
+ * peer, the path or a report that comes later bounds the segment. A peer whose
+ * SYN has none is sent none, and with `tcp_timestamps` at 0 neither end is
+ * offered them. Its 1 adds an offset to this side's, and its 2 none.
+ */
+static void timestamp_offer_rows(void)
+{
+    static uint8_t bytes[4000];
+    struct socket sock;
+    struct tcb *conn;
+    uint32_t peer_seq = 5000, val, ecr, was;
+    uint16_t lport;
+    unsigned i;
+
+    for (i = 0; i < sizeof(bytes); i++) {
+        bytes[i] = (uint8_t)(i * 7u + i / 256u);
+    }
+    reset_all();
+    sock_clear(&sock);
+    (void)tcp_connect(&sock, net_addr4(PEER), 80);
+    CHECK("a SYN offers timestamps and echoes none", sent_ts(0, &val, &ecr) && ecr == 0);
+    CHECK("which do not tell the time since the boot", val != (uint32_t)tick_msecs(kernel_ticks));
+
+    reset_all();
+    conn = open_ts_conn(&sock, 80, &peer_seq, &lport);
+    was = peer_tsecr;
+    CHECK("both have them, for twelve bytes of each segment",
+          peer_ts && conn->ts_ok && conn->snd_mss == TCP_MSS - 12);
+    kernel_ticks += 10;
+    stream_base = conn->snd_nxt;
+    stream_on = 1;
+    CHECK("two full segments go", tcp_send(&sock, bytes, 2896, TCP_SEND_PLAIN) == 2896 &&
+                                      n_segs == 2 && segs[0].len == 32 + TCP_MSS - 12);
+    CHECK("each with the peer's timestamp and the milliseconds since the SYN's",
+          sent_ts(0, &val, &ecr) && ecr == 5000 && val - was == 10u * 1000u / TICK_HZ &&
+              sent_ts(1, &val, &ecr) && ecr == 5000);
+    n_segs = 0;
+    (void)ticks_until_sent(2 * TCP_RTO_INIT);
+    CHECK("the first sent again has the time it is sent at",
+          n_segs == 1 && segs[0].len == 32 + TCP_MSS - 12 && sent_ts(0, &was, &ecr) && was != val);
+    stream_on = 0;
+    for (i = 0; i < 2896 && stream_got[i] == bytes[i]; i++) {
+    }
+    CHECK("and the bytes are whole behind them", i == 2896);
+    n_segs = 0;
+    tcp_path_mtu(net_ip_addr, PEER, lport, 80, conn->snd_una, 1480);
+    CHECK("a path of 1480 bytes leaves 1428", conn->snd_mss == 1428 && segs[0].len == 32 + 1428);
+
+    reset_all();
+    peer_mss = 1000;
+    conn = open_ts_conn(&sock, 80, &peer_seq, &lport);
+    CHECK("a peer that takes 1000 bytes is sent 988", conn->snd_mss == 988);
+    reset_all();
+    peer_mss = TCP_MSS;
+    model_path_mtu = 1400;
+    conn = open_ts_conn(&sock, 80, &peer_seq, &lport);
+    CHECK("and a path known to take 1400 is sent 1348", conn->snd_mss == 1348);
+    model_path_mtu = 0;
+
+    reset_all();
+    conn = open_conn(&sock, 80, &peer_seq, &lport);
+    CHECK("a peer with none in its SYN is sent none",
+          tcp_send(&sock, bytes, 10, TCP_SEND_PLAIN) == 10 && !sent_ts(0, &val, &ecr) &&
+              conn->snd_mss == TCP_MSS && segs[0].len == 30);
+
+    reset_all();
+    tcp_timestamps = 2;
+    sock_clear(&sock);
+    (void)tcp_connect(&sock, net_addr4(PEER), 80);
+    CHECK("a tcp_timestamps of 2 adds no offset",
+          sent_ts(0, &val, &ecr) && val == (uint32_t)tick_msecs(kernel_ticks));
+    reset_all();
+    tcp_timestamps = 0;
+    sock_clear(&sock);
+    (void)tcp_connect(&sock, net_addr4(PEER), 80);
+    CHECK("and with 0 a SYN offers none", n_segs == 1 && !sent_ts(0, &val, &ecr));
+    reset_all();
+}
+
+/**
+ * Check the timestamps of a passive handshake: the SYN-ACK answers a SYN that
+ * has them with the peer's, unless `tcp_timestamps` is 0, and one that has none
+ * with none. An ACK that echoes a timestamp no SYN-ACK had, counted in
+ * TSEcrRejected, or that is older than the SYN, in PAWSEstab, is acknowledged
+ * and ends no handshake, and a reset with either is ignored; the true ACK ends
+ * it.
+ */
+static void timestamp_passive_rows(void)
+{
+    struct socket lsock;
+    struct tcb *conn;
+    uint32_t val, ecr, iss, strays, old;
+    int on;
+
+    for (on = 2; on >= 0; on--) {
+        reset_all();
+        sock_pooled = 0;
+        tcp_timestamps = on != 0;
+        peer_ts = on != 1;
+        peer_tsval = 7000;
+        peer_tsecr = 0;
+        sock_clear(&lsock);
+        CHECK("a listener can be opened", tcp_listen(&lsock, 22) == 0);
+        rx(4000, 22, 900, 0, F_SYN, 65535, (const char *)0, 0);
+        CHECK("a SYN is answered", n_segs == 1 && last_flags() == (F_SYN | F_ACK));
+        CHECK("with timestamps when both ends have them",
+              on == 2 ? sent_ts(0, &val, &ecr) && ecr == 7000 : !sent_ts(0, &val, &ecr));
+    }
+
+    reset_all();
+    sock_pooled = 0;
+    peer_ts = 1;
+    peer_tsval = 7000;
+    peer_tsecr = 0;
+    sock_clear(&lsock);
+    (void)tcp_listen(&lsock, 22);
+    rx(4000, 22, 900, 0, F_SYN, 65535, (const char *)0, 0);
+    iss = read32be(segs[0].data + 4);
+    (void)sent_ts(0, &val, &ecr);
+    conn = tcp_find(net_addr4(net_ip_addr), 22, net_addr4(PEER), 4000);
+    strays = net_mib.tcp_tsecr_rejected;
+    old = net_mib.tcp_paws_estab;
+    peer_tsecr = val + 1u;
+    n_segs = 0;
+    rx(4000, 22, 901, iss + 1, F_ACK, 65535, (const char *)0, 0);
+    CHECK("an ACK that echoes no SYN-ACK is acknowledged and ends nothing",
+          conn->state == TCP_SYN_RCVD && last_echoes(901, 7000) &&
+              net_mib.tcp_tsecr_rejected == strays + 1);
+    rx(4000, 22, 901, 0, F_RST, 65535, (const char *)0, 0);
+    CHECK("nor does such a reset", conn->state == TCP_SYN_RCVD && conn->in_use);
+    kernel_ticks += TCP_INVALID_RATELIMIT;
+    peer_tsecr = val;
+    peer_tsval = 6999;
+    n_segs = 0;
+    rx(4000, 22, 901, iss + 1, F_ACK, 65535, (const char *)0, 0);
+    CHECK("an ACK older than the SYN is acknowledged and ends nothing",
+          conn->state == TCP_SYN_RCVD && last_echoes(901, 7000) &&
+              net_mib.tcp_paws_estab == old + 1);
+    rx(4000, 22, 901, 0, F_RST, 65535, (const char *)0, 0);
+    CHECK("nor does an old reset", conn->state == TCP_SYN_RCVD && conn->in_use);
+    peer_tsval = 7003;
+    rx(4000, 22, 901, iss + 1, F_ACK, 65535, (const char *)0, 0);
+    CHECK("the true ACK ends the handshake, and its timestamp is the next to echo",
+          conn->state == TCP_ESTABLISHED && conn->ts_recent == 7003);
+    tcb_put(conn);
+    reset_all();
+}
+
+/**
+ * Check a SYN-ACK's echo in SYN_SENT: of a timestamp no SYN had, it is of
+ * another connection, answered with a reset and counted in PAWSActive, and a
+ * reset with it is ignored; of the first of two SYNs, or of the second when
+ * `second` is set, it is the answer.
+ */
+static void timestamp_active_rows(int second)
+{
+    struct socket sock;
+    struct tcb *conn;
+    uint32_t iss, first, last, ecr, strays;
+    uint16_t lport;
+
+    reset_all();
+    sock_clear(&sock);
+    (void)tcp_connect(&sock, net_addr4(PEER), 80);
+    conn = sock.tcb;
+    iss = read32be(segs[0].data + 4);
+    lport = read16be(segs[0].data + 0);
+    (void)sent_ts(0, &first, &ecr);
+    (void)ticks_until_sent(2 * TCP_RTO_INIT);
+    CHECK("the SYN sent again has a later timestamp",
+          n_segs == 2 && sent_ts(1, &last, &ecr) && last - first >= 1000u);
+    strays = net_mib.tcp_paws_active;
+    peer_ts = 1;
+    peer_tsval = 5000;
+    peer_tsecr = first - 1u;
+    n_segs = 0;
+    rx(80, lport, 300, iss + 1, (uint8_t)(F_SYN | F_ACK), 65535, (const char *)0, 0);
+    CHECK("a SYN-ACK that echoes neither is answered with a reset",
+          conn->state == TCP_SYN_SENT && n_segs == 1 && last_flags() == F_RST &&
+              net_mib.tcp_paws_active == strays + 1);
+    rx(80, lport, 0, iss + 1, (uint8_t)(F_RST | F_ACK), 0, (const char *)0, 0);
+    CHECK("and such a reset is ignored", conn->state == TCP_SYN_SENT);
+    peer_tsecr = second ? last : first;
+    rx(80, lport, 300, iss + 1, (uint8_t)(F_SYN | F_ACK), 65535, (const char *)0, 0);
+    CHECK("one that echoes the first or the second is the answer",
+          conn->state == TCP_ESTABLISHED && last_echoes(301, 5000));
+    reset_all();
+}
+
+/**
+ * Check what an acknowledgement echoes: the timestamp of the first segment it
+ * covers when it was held for a second, so that the peer's round trip counts
+ * the hold, and none of a segment past a hole (RFC 7323, section 4.3). A held
+ * acknowledgement goes at the second segment of 1000 bytes in a row, which with
+ * the timestamps' header is a full one.
+ */
+static void timestamp_echo_rows(void)
+{
+    struct socket sock;
+    struct tcb *conn;
+    uint32_t peer_seq = 5000;
+    uint16_t lport;
+
+    reset_all();
+    tcp_delack = 1;
+    conn = open_ts_conn(&sock, 80, &peer_seq, &lport);
+    rx_data(conn, 80, lport, &peer_seq, F_ACK, TCP_MSS - 12);
+    rx_data(conn, 80, lport, &peer_seq, F_ACK, 1000);
+    rx_data(conn, 80, lport, &peer_seq, F_ACK, 1000);
+    CHECK("two segments of 1000 bytes in a row make that the size of a full one",
+          conn->rcv_mss == 1000);
+    spend_quick(conn, 80, lport, &peer_seq);
+    peer_tsval = 6000;
+    rx_data(conn, 80, lport, &peer_seq, F_ACK, 1000);
+    CHECK("the acknowledgement of one is held", n_segs == 0);
+    peer_tsval = 6030;
+    rx_data(conn, 80, lport, &peer_seq, F_ACK, 1000);
+    CHECK("that of two echoes the first's timestamp", n_segs == 1 && last_echoes(peer_seq, 6000));
+    peer_tsval = 6060;
+    rx(80, lport, peer_seq + 500u, conn->snd_nxt, F_ACK, 65535, full_seg, 100);
+    CHECK("that of a segment past a hole echoes the last before it",
+          n_segs == 2 && last_ack() == peer_seq && conn->ts_recent == 6000);
+    peer_tsval = 6090;
+    rx_data(conn, 80, lport, &peer_seq, F_ACK, 500);
+    CHECK("and the one that fills it is echoed",
+          n_segs == 3 && conn->ts_recent == 6090 && conn->rcv_nxt == peer_seq + 100u);
+    reset_all();
+}
+
+/**
+ * Have the connection `conn` stand where it stands once the peer has sent the
+ * rest of 4 GiB after its last `n` bytes, 34 s later on a line of 1 Gbit: its
+ * next byte has the number those began at.
+ */
+static void wrap_sequence(struct tcb *conn, uint32_t n)
+{
+    conn->rcv_nxt -= n;
+    conn->rcv_wup -= n;
+    conn->rcv_adv -= n;
+    conn->rcv_acked -= n;
+    kernel_ticks += 34u * TICK_HZ;
+}
+
+/**
+ * A segment the network kept while the sequence numbers went round comes when
+ * its number is the next expected again. Its timestamp tells it from the data
+ * sent now (RFC 7323, section 5): it is acknowledged, counted in PAWSEstab and
+ * not taken, and the true data is.
+ */
+static void timestamp_wrap_row(void)
+{
+    struct socket sock;
+    struct tcb *conn;
+    uint32_t peer_seq = 5000, first, old;
+    uint16_t lport;
+
+    reset_all();
+    conn = open_ts_conn(&sock, 80, &peer_seq, &lport);
+    first = peer_seq;
+    rx(80, lport, first, conn->snd_nxt, F_ACK | F_PSH, 65535, "old data", 8);
+    CHECK("a segment is taken", conn->rcv_nxt == first + 8u);
+    peer_tsval += 34000;
+    wrap_sequence(conn, 16);
+    rx(80, lport, first - 8u, conn->snd_nxt, F_ACK | F_PSH, 65535, "8 before", 8);
+    CHECK("4 GiB later its number is the next", conn->rcv_nxt == first);
+
+    old = net_mib.tcp_paws_estab;
+    delivered_bytes = 0;
+    peer_tsval -= 34000;
+    n_segs = 0;
+    rx(80, lport, first, conn->snd_nxt, F_ACK | F_PSH, 65535, "old data", 8);
+    CHECK("the segment that comes a second time is not taken",
+          conn->rcv_nxt == first && delivered_bytes == 0);
+    CHECK("but acknowledged and counted",
+          last_echoes(first, 39000) && net_mib.tcp_paws_estab == old + 1);
+    peer_tsval += 34001;
+    rx(80, lport, first, conn->snd_nxt, F_ACK | F_PSH, 65535, "new data", 8);
+    CHECK("and the data now sent at its number is",
+          conn->rcv_nxt == first + 8u && delivered_bytes == 8);
+    reset_all();
+}
+
+/**
+ * Check the segments with an old timestamp that are not such data. An
+ * acknowledgement alone from before rcv_nxt is counted in PAWSOldAck and draws
+ * none; duplicates that a later one overtook are counted as duplicates, and the
+ * third sends the lost segment again, unless they are older than 1.2 times the
+ * timeout, when the first is acknowledged and the others held back in
+ * TCPACKSkippedPAWS. A SYN draws its challenge, a segment one millisecond older
+ * is taken, and so is any once the last is 24 days old, and a reset ends the
+ * connection.
+ */
+static void timestamp_old_rows(void)
+{
+    static uint8_t bytes[4 * TCP_MSS];
+    struct socket sock;
+    struct tcb *conn;
+    uint32_t peer_seq = 5000, una, old, alone, skipped, syns;
+    uint16_t lport;
+    int i;
+
+    reset_all();
+    conn = open_ts_conn(&sock, 80, &peer_seq, &lport);
+    peer_tsval = 90000;
+    rx_data(conn, 80, lport, &peer_seq, F_ACK, 100);
+    CHECK("four segments go",
+          tcp_send(&sock, bytes, 4 * (TCP_MSS - 12), TCP_SEND_PLAIN) == 4 * (TCP_MSS - 12) &&
+              n_segs == 5);
+    una = conn->snd_una;
+    old = net_mib.tcp_paws_estab;
+    alone = net_mib.tcp_paws_old_ack;
+    skipped = net_mib.tcp_ack_skipped_paws;
+    n_segs = 0;
+    peer_tsval = 89990;
+    rx(80, lport, peer_seq - 100u, una, F_ACK, 65535, (const char *)0, 0);
+    CHECK("an old acknowledgement alone is counted and draws none",
+          n_segs == 0 && net_mib.tcp_paws_old_ack == alone + 1 && net_mib.tcp_paws_estab == old);
+    peer_tsval = 90000u - (conn->rto * 1200u / TICK_HZ + 1u);
+    for (i = 0; i < 3; i++) {
+        rx(80, lport, peer_seq, una, F_ACK, 65535, (const char *)0, 0);
+    }
+    CHECK("duplicates older than the timeout are acknowledged once and count for nothing",
+          n_segs == 1 && last_echoes(peer_seq, 90000) && net_mib.tcp_paws_estab == old + 3 &&
+              net_mib.tcp_ack_skipped_paws == skipped + 2 && conn->dup_acks == 0);
+    peer_tsval = 89990;
+    n_segs = 0;
+    for (i = 0; i < 3; i++) {
+        rx(80, lport, peer_seq, una, F_ACK, 65535, (const char *)0, 0);
+    }
+    CHECK("three that a later one overtook send the lost segment again",
+          n_segs == 1 && read32be(segs[0].data + 4) == una &&
+              conn->recovering == TCP_RECOVER_FAST && conn->ts_recent == 90000);
+
+    syns = net_mib.tcp_syn_challenge;
+    rx(80, lport, peer_seq, una, F_SYN, 65535, (const char *)0, 0);
+    CHECK("an old SYN draws the challenge of any other",
+          net_mib.tcp_syn_challenge == syns + 1 && net_mib.tcp_paws_estab == old + 3);
+    peer_tsval = 89999;
+    rx_data(conn, 80, lport, &peer_seq, F_ACK, 10);
+    CHECK("a segment a millisecond older is taken and leaves the timestamp",
+          conn->rcv_nxt == peer_seq && conn->ts_recent == 90000);
+    peer_tsval = 50000;
+    kernel_ticks += 24u * 86400u * TICK_HZ - 1u;
+    rx(80, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, full_seg, 10);
+    CHECK("an old one is not a tick before 24 days", conn->rcv_nxt == peer_seq);
+    kernel_ticks++;
+    rx_data(conn, 80, lport, &peer_seq, F_ACK, 10);
+    CHECK("and is then, with the clock it tells",
+          conn->rcv_nxt == peer_seq && conn->ts_recent == 50000);
+    peer_tsval = 40000;
+    rx(80, lport, peer_seq, 0, F_RST, 0, (const char *)0, 0);
+    CHECK("an old reset ends the connection", conn->state == TCP_CLOSED);
+    reset_all();
+}
+
+/**
+ * Check TIME_WAIT with timestamps, as Linux's tcp_timewait_state_process: a
+ * SYN before `rcv_nxt` with a newer one opens the pair again and one with an
+ * older does not, though past `rcv_nxt`, but is acknowledged, counted in
+ * PAWSTimewait, and starts the 60 s again; a reset with an older one is ignored
+ * for a minute after the last and ends the TIME_WAIT after it, and with a newer
+ * one at once.
+ */
+static void timestamp_time_wait_rows(void)
+{
+    struct socket sock, lsock;
+    struct tcb *tw, *conn;
+    uint32_t peer_seq = 44000, old;
+    uint16_t lport;
+    int newer;
+
+    for (newer = 1; newer >= 0; newer--) {
+        reset_all();
+        sock_pooled = 0;
+        conn = open_ts_conn(&sock, 88, &peer_seq, &lport);
+        tcp_close(&sock);
+        rx(88, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
+        rx(88, lport, peer_seq, conn->snd_nxt, (uint8_t)(F_FIN | F_ACK), 65535, (const char *)0, 0);
+        peer_seq++;
+        sock_clear(&lsock);
+        (void)tcp_listen(&lsock, lport);
+        n_segs = 0;
+        old = net_mib.tcp_paws_time_wait;
+        kernel_ticks += 100;
+        peer_tsval = newer ? 5001 : 4999;
+        rx(88, lport, newer ? peer_seq - 1000u : peer_seq + 1000u, 0, F_SYN, 65535, (const char *)0,
+           0);
+        if (newer) {
+            conn = tcp_find(net_addr4(net_ip_addr), lport, net_addr4(PEER), 88);
+            CHECK("a SYN before rcv_nxt with a newer timestamp opens the pair again",
+                  tw_count == 0 && conn && conn->state == TCP_SYN_RCVD && n_segs == 1 &&
+                      last_flags() == (F_SYN | F_ACK) && last_ack() == peer_seq - 999u);
+            tcb_put(conn);
+        } else {
+            tw = tw_first;
+            CHECK("one past it with an older is acknowledged and counted",
+                  tw_count == 1 && last_echoes(peer_seq, 5000) &&
+                      net_mib.tcp_paws_time_wait == old + 1 &&
+                      tw->timewait_until == (uint32_t)kernel_ticks + TCP_MS(60000));
+            tcp_close(&lsock);
+            rx(88, lport, peer_seq, 0, F_RST, 0, (const char *)0, 0);
+            CHECK("an old reset is ignored",
+                  tw_count == 1 && net_mib.tcp_paws_time_wait == old + 2);
+            kernel_ticks = tw->ts_recent_at + 60u * TICK_HZ;
+            rx(88, lport, peer_seq, 0, F_RST, 0, (const char *)0, 0);
+            CHECK("until a minute after the last timestamp", tw_count == 0);
+        }
+    }
+    reset_all();
+}
+
+/**
+ * Check that three SACK blocks go beside the timestamps, which with a fourth
+ * would pass the header's 60 bytes, and that an acknowledgement after a timeout
+ * sets the timeout by the round trip its echo gives, where the one without
+ * timestamps leaves it doubled.
+ */
+static void timestamp_room_rows(void)
+{
+    static uint8_t bytes[100];
+    struct socket sock;
+    struct tcb *conn;
+    uint32_t peer_seq = 5000, val, ecr, doubled;
+    uint16_t lport;
+    const uint8_t *sack;
+    int stamped;
+    unsigned i;
+
+    reset_all();
+    peer_sack = 1;
+    conn = open_ts_conn(&sock, 80, &peer_seq, &lport);
+    peer_sack = 0;
+    for (i = 1; i <= 5; i++) {
+        rx(80, lport, peer_seq + 200u * i, conn->snd_nxt, F_ACK, 65535, full_seg, 100);
+    }
+    sack = sent_option(segs[n_segs - 1].data, segs[n_segs - 1].len, 5);
+    CHECK("an acknowledgement names three of five ranges beside the timestamps",
+          n_segs == 5 && sent_ts(4, &val, &ecr) && sack && sack[1] == 26 && segs[4].len == 60 &&
+              read32be(sack + 2) == peer_seq + 1000u);
+
+    for (stamped = 1; stamped >= 0; stamped--) {
+        reset_all();
+        conn = stamped ? open_ts_conn(&sock, 80, &peer_seq, &lport)
+                       : open_conn(&sock, 80, &peer_seq, &lport);
+        (void)tcp_send(&sock, bytes, 100, TCP_SEND_PLAIN);
+        (void)ticks_until_sent(2 * TCP_RTO_INIT);
+        doubled = conn->rto;
+        CHECK("a timeout doubles the timeout", n_segs == 2 && doubled == 2 * TCP_RTO_INIT);
+        (void)sent_ts(1, &peer_tsecr, &ecr);
+        kernel_ticks += TCP_MS(20);
+        rx(80, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
+        CHECK("the echo of the data sent again sets it by the round trip, 20 ms",
+              stamped ? conn->rto == TCP_RTO_MIN && conn->srtt == TCP_MS(20) << 3
+                      : conn->rto == doubled);
+    }
+    reset_all();
+}
+
+/** Run the rows of timestamps (RFC 7323). */
+static void timestamp_rows(void)
+{
+    timestamp_offer_rows();
+    timestamp_passive_rows();
+    timestamp_active_rows(0);
+    timestamp_active_rows(1);
+    timestamp_echo_rows();
+    timestamp_wrap_row();
+    timestamp_old_rows();
+    timestamp_time_wait_rows();
+    timestamp_room_rows();
+}
+
 /** Check that a round trip is measured on one segment at a time, whose own
  * acknowledgement ends the sample and an earlier one does not. */
 static void rtt_sample_rows(void)
@@ -4782,6 +5332,7 @@ int main(void)
     }
 
     rtt_sample_rows();
+    timestamp_rows();
 
     {
         struct socket sock;

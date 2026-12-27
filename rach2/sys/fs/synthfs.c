@@ -426,7 +426,8 @@ static const struct {
                {21, "tcp_mem", ""},
                {21, "tcp_moderate_rcvbuf", ""},
                {21, "tcp_abort_on_overflow", ""},
-               {85, "somaxconn", ""}};
+               {85, "somaxconn", ""},
+               {21, "tcp_timestamps", ""}};
 
 /* The entries of the table. */
 #define SYNTH_SYS_TABLE ((int)(sizeof(sysents) / sizeof(sysents[0])))
@@ -658,7 +659,8 @@ static const int sys_writable_lone[] = {SYNTH_SYS_HOSTNAME,
                                         SYNTH_SYS_TCP_MEM,
                                         SYNTH_SYS_TCP_MODERATE_RCVBUF,
                                         SYNTH_SYS_TCP_ABORT_ON_OVERFLOW,
-                                        SYNTH_SYS_SOMAXCONN};
+                                        SYNTH_SYS_SOMAXCONN,
+                                        SYNTH_SYS_TCP_TIMESTAMPS};
 
 int synth_sys_writable(int entry)
 {

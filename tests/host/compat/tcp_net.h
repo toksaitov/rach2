@@ -345,11 +345,14 @@ int netdev_owns(uint32_t ip)
     return 0;
 }
 
-/** Report the card's MTU, which no fragmentation-needed report lowers. */
+/* The MTU a report has left the path, which a row sets, or 0 for the card's. */
+static uint32_t model_path_mtu;
+
+/** Report the path's MTU, the card's unless a row has lowered it. */
 uint32_t ip_path_mtu(const struct netdev *out, uint32_t dst)
 {
     (void)dst;
-    return out->mtu;
+    return model_path_mtu ? model_path_mtu : out->mtu;
 }
 
 /** Report Ethernet's MTU for the unused IPv6 output path. */

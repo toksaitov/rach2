@@ -150,6 +150,7 @@ int tcp_keepalive_probes = TCP_KEEPCNT_DEFAULT;
 int tcp_retries2 = TCP_RETRIES2_DEFAULT;
 int tcp_mtu_probing = TCP_MTU_PROBING_DEFAULT;
 int tcp_abort_on_overflow;
+int tcp_timestamps = 1;
 int tcp_delack = 1;
 int tcp_ack_batch = 1;
 
@@ -196,7 +197,8 @@ static void tcp_quiet(struct tcb *tcb)
 }
 
 /* The largest segment sent or taken in: a header with one word of options and
- * TCP_MSS bytes of data, or a header alone with more options. */
+ * TCP_MSS bytes of data, one with timestamps and as many bytes less, or a
+ * header alone with more options. */
 #define TCP_SEG_MAX (TCP_HDR_SIZE + 4 + TCP_MSS)
 
 /* The segment being sent, a buffer for each processor. */
@@ -210,6 +212,7 @@ static uint8_t tcp_tx_bufs[NR_CPUS][TCP_SEG_MAX];
 #define TCP_OPT_WS      3
 #define TCP_OPT_SACK_OK 4
 #define TCP_OPT_SACK    5
+#define TCP_OPT_TS      8
 
 static uint16_t tcp_checksum(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *seg,
                              uint16_t seg_len);
@@ -241,9 +244,11 @@ static void tcp_put_off(struct tcb *tcb, unsigned int work);
 
 /* A segment received, its checksum and lengths checked: the addresses and
  * ports it came with, its `len` bytes from the header on, of which the header
- * has `hdr_len`, and for a SYN that opens again the pair of a TIME_WAIT
+ * has `hdr_len`; for a SYN that opens again the pair of a TIME_WAIT
  * (`tcp_time_wait_reopen`), `reopens` and the initial sequence number `isn` the
- * new connection must take. */
+ * new connection must take; and, once `has_ts`, the peer's timestamp and the
+ * one of this side's it echoes, for a connection that has them or has offered
+ * them (`tcp_rx_tcb`). */
 struct tcp_seg {
     net_addr_t src_ip, dst_ip;
     uint16_t src_port, dst_port;
@@ -251,6 +256,8 @@ struct tcp_seg {
     uint16_t len, hdr_len;
     int reopens;
     uint32_t isn;
+    int has_ts;
+    uint32_t ts_val, ts_ecr;
 };
 
 /* The key the initial sequence numbers are hashed under, and whether it has
@@ -576,6 +583,118 @@ static uint32_t tcp_isn(const struct tcb *tcb)
            tcp_tuple_hash(&tcb->local_ip, &tcb->remote_ip, tcb->local_port, tcb->remote_port);
 }
 
+/** The timestamp a segment of `tcb` sent now has: the milliseconds since the
+ * boot, read to the tick, and the connection's offset. */
+static uint32_t tcp_ts_now(const struct tcb *tcb)
+{
+    return (uint32_t)tick_msecs(tick_count()) + tcb->ts_offset;
+}
+
+/**
+ * Begin the timestamps of `tcb`, whose addresses are set and which sends its
+ * first SYN next. The offset is a keyed hash of the two addresses and of no
+ * port, as Linux's secure_tcp_ts_off, so that a peer cannot tell how long the
+ * machine has run and yet sees one clock from it, by which it tells a new
+ * connection's SYN from an old one's in its TIME_WAIT.
+ */
+static void tcp_ts_begin(struct tcb *tcb)
+{
+    tcb->ts_offset =
+        tcp_timestamps == 1 ? tcp_tuple_hash(&tcb->local_ip, &tcb->remote_ip, 0, 0) : 0;
+    tcb->ts_syn = tcp_ts_now(tcb);
+    tcb->ts_syn_last = tcb->ts_syn;
+}
+
+/** The bytes the timestamps take in each segment `tcb` sends. */
+static uint32_t tcp_ts_space(const struct tcb *tcb)
+{
+    return tcb->ts_ok ? TCP_TS_SPACE : 0;
+}
+
+/** Write at `opt` the timestamps of a segment of `tcb` with `flags`, behind two
+ * NOPs that align them, TCP_TS_SPACE bytes. */
+static void tcp_ts_put(struct tcb *tcb, uint8_t flags, uint8_t *opt)
+{
+    uint32_t now = tcp_ts_now(tcb);
+
+    opt[0] = TCP_OPT_NOP;
+    opt[1] = TCP_OPT_NOP;
+    opt[2] = TCP_OPT_TS;
+    opt[3] = 10;
+    write32be(opt + 4, now);
+    write32be(opt + 8, tcb->ts_recent);
+    if (flags & TCP_SYN) {
+        tcb->ts_syn_last = now;
+    }
+}
+
+/** Take `val` as the peer's last timestamp on `tcb`. */
+static void tcp_ts_store(struct tcb *tcb, uint32_t val)
+{
+    tcb->ts_recent = val;
+    tcb->ts_recent_at = tick_count();
+}
+
+/** Find the timestamps of `seg` among its options: 1 when it has them, which
+ * are then in `ts_val` and `ts_ecr`. */
+static int tcp_ts_find(struct tcp_seg *seg)
+{
+    const uint8_t *data = seg->data;
+    uint16_t i = TCP_HDR_SIZE;
+
+    while (i < seg->hdr_len && data[i] != TCP_OPT_END) {
+        if (data[i] == TCP_OPT_NOP) {
+            i++;
+            continue;
+        }
+        if (i + 1u >= seg->hdr_len || data[i + 1] < 2 || i + data[i + 1] > seg->hdr_len) {
+            return 0;
+        }
+        if (data[i] == TCP_OPT_TS && data[i + 1] == 10) {
+            seg->ts_val = read32be(data + i + 2);
+            seg->ts_ecr = read32be(data + i + 6);
+            return 1;
+        }
+        i = (uint16_t)(i + data[i + 1]);
+    }
+    return 0;
+}
+
+/**
+ * Whether the timestamp of `seg` is more than `slack` milliseconds older than
+ * the last taken on `tcb`, so that the segment is one the network kept, whose
+ * sequence number may have come round (RFC 7323, section 5.3), as Linux's
+ * tcp_paws_check says. None is after TCP_PAWS_WRAP_TICKS without one, nor
+ * while the last is 0, which some peers send with their SYN and no clock.
+ */
+static int tcp_ts_old(const struct tcb *tcb, const struct tcp_seg *seg, int32_t slack)
+{
+    return seg->has_ts && (int32_t)(tcb->ts_recent - seg->ts_val) > slack && tcb->ts_recent != 0 &&
+           tick_count() - tcb->ts_recent_at < TCP_PAWS_WRAP_TICKS;
+}
+
+/** Whether `seg` echoes a timestamp that no SYN of `tcb` had, and so answers
+ * none of them. An echo of 0 is none. */
+static int tcp_ts_stray(const struct tcb *tcb, const struct tcp_seg *seg)
+{
+    return seg->has_ts && seg->ts_ecr != 0 &&
+           seg->ts_ecr - tcb->ts_syn > tcb->ts_syn_last - tcb->ts_syn;
+}
+
+/**
+ * Keep the timestamp of `seg`, taken on `tcb`, to echo, unless it is older than
+ * the last. Only a segment that starts no later than the last acknowledgement
+ * sent named gives it (RFC 7323, section 4.3), so that a held acknowledgement
+ * echoes the first segment it covers and the peer's round trip counts the hold.
+ */
+static void tcp_ts_take(struct tcb *tcb, const struct tcp_seg *seg)
+{
+    if (seg->has_ts && (int32_t)(read32be(seg->data + 4) - tcb->rcv_wup) <= 0 &&
+        !tcp_ts_old(tcb, seg, 0)) {
+        tcp_ts_store(tcb, seg->ts_val);
+    }
+}
+
 void tcp_init(void)
 {
     int i;
@@ -718,7 +837,7 @@ static int tcp_ring_alloc(struct tcb *tcb, const struct socket *s)
 
 /** Give a new, zeroed block the starting values of a connection: CLOSED,
  * the first window, threshold, congestion window, segment size and timeout,
- * and a SACK offer. */
+ * and the offers of SACK and, with `tcp_timestamps`, of timestamps. */
 static void tcb_init(struct tcb *tcb)
 {
     tcb->in_use = 1;
@@ -731,6 +850,7 @@ static void tcb_init(struct tcb *tcb)
     tcb->rcv_mss = TCP_MSS_DEFAULT;
     tcb->rto = TCP_RTO_INIT;
     tcb->sack_offer = 1;
+    tcb->ts_offer = tcp_timestamps != 0;
 }
 
 /**
@@ -808,18 +928,19 @@ static uint16_t tcp_mtu_to_mss(const struct tcb *tcb, uint32_t mtu)
     return (uint16_t)(mtu - hdrs);
 }
 
-/** The largest segment `tcb` may send on its path now, as `tcp_mtus` gives
- * the path's MTU. */
+/** The most data `tcb` may put in a segment on its path now, as `tcp_mtus`
+ * gives the path's MTU, beside the timestamps. */
 static uint16_t tcp_payload_limit(const struct tcb *tcb)
 {
     uint32_t link;
 
-    return tcp_mtu_to_mss(tcb, tcp_mtus(tcb, &link));
+    return (uint16_t)(tcp_mtu_to_mss(tcb, tcp_mtus(tcb, &link)) - tcp_ts_space(tcb));
 }
 
 /** The MSS a SYN of `tcb` offers: the interface's MTU less the headers, as
  * Linux offers it, whatever a report has lowered the path to, since the
- * offer says what this end of the path receives. */
+ * offer says what this end of the path receives. It counts no options, for
+ * which the sender of a segment leaves room (RFC 6691). */
 static uint16_t tcp_offer_mss(const struct tcb *tcb)
 {
     uint32_t link;
@@ -830,10 +951,11 @@ static uint16_t tcp_offer_mss(const struct tcb *tcb)
 
 /** The least segment size black-hole detection lowers a connection's to:
  * TCP_MSS_DEFAULT on IPv4, TCP_MSS_FLOOR6, IPv6's least MTU less its
- * headers, on IPv6. */
+ * headers, on IPv6, less the timestamps. */
 static uint16_t tcp_mss_floor(const struct tcb *tcb)
 {
-    return (uint16_t)(tcb->remote_ip.family == AF_INET6 ? TCP_MSS_FLOOR6 : TCP_MSS_DEFAULT);
+    return (uint16_t)((tcb->remote_ip.family == AF_INET6 ? TCP_MSS_FLOOR6 : TCP_MSS_DEFAULT) -
+                      tcp_ts_space(tcb));
 }
 
 /** Keep the segment size and the bounds of the search for a larger one
@@ -858,6 +980,34 @@ static uint32_t tcp_ms_ticks(uint32_t ms)
 }
 
 /**
+ * Start the segment sizes of `tcb` and its congestion window from `mss`, the
+ * most data the peer's options leave a segment, bounded by what this side's
+ * card and socket allow (`tcp_payload_limit`).
+ *
+ * That size is also the largest the search for a larger one may return to
+ * (`mss_max`); with `tcp_mtu_probing` 2 or more, as Linux's `tcp_mtup_init`
+ * reads it, the connection starts at TCP_BASE_MSS, or the floor when that is
+ * larger, and probes upward.
+ */
+static void tcp_mss_begin(struct tcb *tcb, uint16_t mss)
+{
+    if (mss > tcp_payload_limit(tcb))
+        mss = tcp_payload_limit(tcb);
+    tcb->snd_mss = mss;
+    tcb->mss_max = mss;
+    tcb->mss_hi = mss;
+    if (tcp_mtu_probing >= 2) {
+        uint16_t base = TCP_BASE_MSS < tcp_mss_floor(tcb) ? tcp_mss_floor(tcb) : TCP_BASE_MSS;
+
+        tcb->mtup_on = 1;
+        tcb->probe_after = TCP_NOW();
+        if (mss > base)
+            tcb->snd_mss = base;
+    }
+    tcb->cwnd = (uint32_t)TCP_INIT_SEGS * tcb->snd_mss;
+}
+
+/**
  * Take the peer's options from its SYN, `data` with a header of `hdr_len`
  * bytes.
  *
@@ -879,10 +1029,10 @@ static uint32_t tcp_ms_ticks(uint32_t ms)
  * side's SYN offers them always, and its answer to a SYN only when that
  * SYN did.
  *
- * The segment size is also the largest the search for a larger one may
- * return to (`mss_max`); with `tcp_mtu_probing` 2 or more, as Linux's
- * `tcp_mtup_init` reads it, the connection starts at
- * TCP_BASE_MSS, or the floor when that is larger, and probes upward.
+ * Timestamps are sent when both SYNs have them; this side's SYN does unless
+ * `tcp_timestamps` was 0 when the block was made, and its answer to a SYN
+ * only when that SYN did too. They come out of the segment size, since the
+ * peer's MSS counts no options.
  */
 static void tcp_take_options(struct tcb *tcb, const uint8_t *data, uint16_t hdr_len)
 {
@@ -890,6 +1040,8 @@ static void tcp_take_options(struct tcb *tcb, const uint8_t *data, uint16_t hdr_
     uint16_t mss = tcb->remote_ip.family == AF_INET6 ? 1220 : TCP_MSS_DEFAULT;
     int scaled = 0;
     int sack = 0;
+    int stamped = 0;
+    uint32_t stamp = 0;
     uint8_t shift = 0;
 
     while (i < hdr_len && data[i] != TCP_OPT_END) {
@@ -910,25 +1062,21 @@ static void tcp_take_options(struct tcb *tcb, const uint8_t *data, uint16_t hdr_
             shift = data[i + 2] > 14 ? 14 : data[i + 2];
         } else if (data[i] == TCP_OPT_SACK_OK && data[i + 1] == 2) {
             sack = 1;
+        } else if (data[i] == TCP_OPT_TS && data[i + 1] == 10) {
+            stamped = 1;
+            stamp = read32be(data + i + 2);
         }
         i = (uint16_t)(i + data[i + 1]);
     }
     tcb->sack_ok = (uint8_t)(sack && tcb->sack_offer);
     tcb->sack_offer = tcb->sack_ok;
-    if (mss > tcp_payload_limit(tcb))
-        mss = tcp_payload_limit(tcb);
-    tcb->snd_mss = mss;
-    tcb->mss_max = mss;
-    tcb->mss_hi = mss;
-    if (tcp_mtu_probing >= 2) {
-        uint16_t base = TCP_BASE_MSS < tcp_mss_floor(tcb) ? tcp_mss_floor(tcb) : TCP_BASE_MSS;
-
-        tcb->mtup_on = 1;
-        tcb->probe_after = TCP_NOW();
-        if (mss > base)
-            tcb->snd_mss = base;
+    tcb->ts_ok = (uint8_t)(stamped && tcb->ts_offer);
+    tcb->ts_offer = tcb->ts_ok;
+    if (tcb->ts_ok) {
+        tcp_ts_store(tcb, stamp);
+        mss = (uint16_t)(mss - TCP_TS_SPACE);
     }
-    tcb->cwnd = (uint32_t)TCP_INIT_SEGS * tcb->snd_mss;
+    tcp_mss_begin(tcb, mss);
     if (scaled && tcb->ws_offer) {
         tcb->snd_wscale = shift;
     } else {
@@ -1246,22 +1394,22 @@ static int tcp_ooo_range_of(const struct tcb *tcb, uint32_t seq)
  * Choose the kept ranges an acknowledgement from `tcb` names in its SACK
  * option, as indexes into `ooo_start` and `ooo_end` in `pick`: the ranges
  * of the last segments kept, the newest first, as RFC 2018 asks, and then
- * the other ranges in order, at most TCP_SACK_BLOCKS of them. Returns how
- * many.
+ * the other ranges in order, at most TCP_SACK_BLOCKS of them, or one less
+ * beside the timestamps. Returns how many.
  */
 static uint8_t tcp_sack_pick(const struct tcb *tcb, uint8_t *pick)
 {
-    uint8_t n = 0, i, used = 0;
+    uint8_t n = 0, i, used = 0, most = TCP_SACK_BLOCKS - (tcb->ts_ok != 0);
     int r;
 
-    for (i = 0; i < tcb->sack_recent_count && n < TCP_SACK_BLOCKS; i++) {
+    for (i = 0; i < tcb->sack_recent_count && n < most; i++) {
         r = tcp_ooo_range_of(tcb, tcb->sack_recent[i]);
         if (r >= 0 && !(used & (1u << r))) {
             used |= (uint8_t)(1u << r);
             pick[n++] = (uint8_t)r;
         }
     }
-    for (i = 0; i < tcb->ooo_count && n < TCP_SACK_BLOCKS; i++) {
+    for (i = 0; i < tcb->ooo_count && n < most; i++) {
         if (!(used & (1u << i))) {
             pick[n++] = i;
         }
@@ -1456,9 +1604,10 @@ static void tcp_put_urgent(const struct tcb *tcb, uint32_t seq)
 /**
  * Build and send a segment of `tcb` with no data, with the control `flags`
  * at sequence `seq`, without moving `snd_nxt` or arming a retransmission.
- * A SYN has the options this side offers, and an acknowledgement sent
- * while data past a hole is kept names that data in a SACK option. Returns
- * what `tcp_ip_tx` returned; an acknowledgement IP took clears `ack_owed`.
+ * A SYN has the options this side offers, any other segment the timestamps
+ * once both SYNs had them, and an acknowledgement sent while data past a hole
+ * is kept names that data in a SACK option. Returns what `tcp_ip_tx` returned;
+ * an acknowledgement IP took clears `ack_owed`.
  */
 static int tcp_emit_flags(struct tcb *tcb, uint8_t flags, uint32_t seq)
 {
@@ -1466,11 +1615,16 @@ static int tcp_emit_flags(struct tcb *tcb, uint8_t flags, uint32_t seq)
     uint16_t seg_len;
     int rc;
 
-    hdr_len = 20;
+    hdr_len = TCP_HDR_SIZE;
     if (flags & TCP_SYN) {
         hdr_len = (uint8_t)(24 + (tcb->ws_offer ? 4 : 0) + (tcb->sack_offer ? 4 : 0));
-    } else if ((flags & TCP_ACK) && !(flags & TCP_RST) && tcb->sack_ok && tcb->ooo_count > 0) {
-        hdr_len = (uint8_t)(20 + tcp_sack_option(tcb, tcp_tx_buf + 20));
+    }
+    if ((flags & TCP_SYN) ? tcb->ts_offer : tcb->ts_ok) {
+        tcp_ts_put(tcb, flags, tcp_tx_buf + hdr_len);
+        hdr_len = (uint8_t)(hdr_len + TCP_TS_SPACE);
+    }
+    if ((flags & TCP_ACK) && !(flags & (TCP_SYN | TCP_RST)) && tcb->sack_ok && tcb->ooo_count > 0) {
+        hdr_len = (uint8_t)(hdr_len + tcp_sack_option(tcb, tcp_tx_buf + hdr_len));
     }
 
     write16be(tcp_tx_buf + 0, tcb->local_port);
@@ -1928,6 +2082,27 @@ static int tcp_nagle_holds(struct tcb *tcb, uint32_t avail)
            (int32_t)(tcb->snd_sml - tcb->snd_nxt) <= 0;
 }
 
+/** Write in `tcp_tx_buf` the header of a segment of `tcb` with data that starts
+ * at `seq`, its checksum 0 as yet, and return its length. */
+static uint16_t tcp_data_header(struct tcb *tcb, uint32_t seq)
+{
+    uint16_t hdr_len = (uint16_t)(TCP_HDR_SIZE + tcp_ts_space(tcb));
+
+    write16be(tcp_tx_buf + 0, tcb->local_port);
+    write16be(tcp_tx_buf + 2, tcb->remote_port);
+    write32be(tcp_tx_buf + 4, seq);
+    write32be(tcp_tx_buf + 8, tcb->rcv_nxt);
+    tcp_tx_buf[12] = (uint8_t)((hdr_len >> 2) << 4);
+    tcp_tx_buf[13] = TCP_ACK | TCP_PSH;
+    write16be(tcp_tx_buf + 14, tcp_wnd_field(tcb, TCP_ACK));
+    write16be(tcp_tx_buf + 16, 0);
+    tcp_put_urgent(tcb, seq);
+    if (tcb->ts_ok) {
+        tcp_ts_put(tcb, TCP_ACK, tcp_tx_buf + TCP_HDR_SIZE);
+    }
+    return hdr_len;
+}
+
 /**
  * Send new data from the send ring: as many segments as the peer's and the
  * congestion windows allow, less the bytes already in flight, so that a
@@ -2008,19 +2183,9 @@ static int tcp_output(struct tcb *tcb)
             return 0;
         }
 
-        write16be(tcp_tx_buf + 0, tcb->local_port);
-        write16be(tcp_tx_buf + 2, tcb->remote_port);
-        write32be(tcp_tx_buf + 4, tcb->snd_nxt);
-        write32be(tcp_tx_buf + 8, tcb->rcv_nxt);
-        tcp_tx_buf[12] = (uint8_t)((TCP_HDR_SIZE >> 2) << 4);
-        tcp_tx_buf[13] = TCP_ACK | TCP_PSH;
-        write16be(tcp_tx_buf + 14, tcp_wnd_field(tcb, TCP_ACK));
-        write16be(tcp_tx_buf + 16, 0);
-        tcp_put_urgent(tcb, tcb->snd_nxt);
-
-        tcp_buf_get(&tcb->send, tcb->send_head, tcp_tx_buf + TCP_HDR_SIZE, send_len);
-
-        seg_len = (uint16_t)(TCP_HDR_SIZE + send_len);
+        seg_len = tcp_data_header(tcb, tcb->snd_nxt);
+        tcp_buf_get(&tcb->send, tcb->send_head, tcp_tx_buf + seg_len, send_len);
+        seg_len = (uint16_t)(seg_len + send_len);
         write16be(tcp_tx_buf + 16,
                   tcp_checksum(tcb->local_ip, tcb->remote_ip, tcp_tx_buf, seg_len));
         if (tcp_tcb_tx(tcb, seg_len) == -ENOBUFS) {
@@ -2106,19 +2271,9 @@ static int tcp_resend(struct tcb *tcb, uint32_t seq, uint32_t most)
         if (send_len > most)
             send_len = most;
 
-        write16be(tcp_tx_buf + 0, tcb->local_port);
-        write16be(tcp_tx_buf + 2, tcb->remote_port);
-        write32be(tcp_tx_buf + 4, seq);
-        write32be(tcp_tx_buf + 8, tcb->rcv_nxt);
-        tcp_tx_buf[12] = (uint8_t)((TCP_HDR_SIZE >> 2) << 4);
-        tcp_tx_buf[13] = TCP_ACK | TCP_PSH;
-        write16be(tcp_tx_buf + 14, tcp_wnd_field(tcb, TCP_ACK));
-        write16be(tcp_tx_buf + 16, 0);
-        tcp_put_urgent(tcb, seq);
-
-        tcp_buf_get(&tcb->send, from, tcp_tx_buf + TCP_HDR_SIZE, send_len);
-
-        seg_len = (uint16_t)(TCP_HDR_SIZE + send_len);
+        seg_len = tcp_data_header(tcb, seq);
+        tcp_buf_get(&tcb->send, from, tcp_tx_buf + seg_len, send_len);
+        seg_len = (uint16_t)(seg_len + send_len);
         write16be(tcp_tx_buf + 16,
                   tcp_checksum(tcb->local_ip, tcb->remote_ip, tcp_tx_buf, seg_len));
         rc = tcp_tcb_tx(tcb, seg_len);
@@ -2332,10 +2487,11 @@ int tcp_in_flight(net_addr_t local_ip, uint16_t local_port, net_addr_t remote_ip
  * bytes, as `tcp_path_mtu` describes. */
 static void tcp_take_mtu(struct tcb *tcb, uint16_t mtu)
 {
-    uint32_t mss = mtu > 40u ? mtu - 40u : 0;
+    uint32_t hdrs = IP_HDR_SIZE + TCP_HDR_SIZE + tcp_ts_space(tcb);
+    uint32_t mss = mtu > hdrs ? mtu - hdrs : 0;
 
-    if (mss < TCP_MSS_DEFAULT) {
-        mss = TCP_MSS_DEFAULT;
+    if (mss < tcp_mss_floor(tcb)) {
+        mss = tcp_mss_floor(tcb);
     }
     if (mss < tcb->mss_max) {
         tcb->mss_max = (uint16_t)mss;
@@ -3918,6 +4074,7 @@ int tcp_connect(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port)
         return rc;
     }
     tcb->iss = tcp_isn(tcb);
+    tcp_ts_begin(tcb);
     tcb->snd_nxt = tcb->iss;
     tcb->snd_una = tcb->iss;
     tcb->snd_up = tcb->iss;
@@ -4273,29 +4430,40 @@ static void tcp_time_wait_kill(struct tcb *tcb)
 }
 
 /**
- * Take a segment other than a reset that starts at `seq` and ends before
- * `end`, its SYN and FIN counted, for `tcb` in TIME_WAIT, as Linux 6.12's
- * tcp_timewait_state_process takes one without timestamps (RFC 1122,
- * 4.2.2.13). One at `rcv_nxt` that occupies nothing starts the 60 s again.
- * A SYN without ACK past `rcv_nxt` may open the pair again, which
- * `tcp_time_wait_reopen` does. Any other segment starts the 60 s again when
- * it has ACK and is acknowledged, as Linux's
+ * Take the segment `seg`, no reset, that starts at `seq` and ends before
+ * `end`, its SYN and FIN counted, for `tcb` in TIME_WAIT, as Linux 6.18's
+ * tcp_timewait_state_process takes one (RFC 1122, 4.2.2.13). One whose
+ * timestamp is older than the connection's last (`tcp_ts_old`), counted in
+ * PAWSTimewait, does neither of the next two things. One at `rcv_nxt` that
+ * occupies nothing starts the 60 s again. A SYN without ACK past `rcv_nxt`, or
+ * with a newer timestamp than the last, may open the pair again, which
+ * `tcp_time_wait_reopen` does. Any other segment starts the 60 s again when it
+ * has ACK or an old timestamp, and is acknowledged, as Linux's
  * tcp_timewait_check_oow_rate_limit answers it: one with data or a FIN and
  * no SYN always, a FIN sent again among them, and any other only when
  * `tcp_oow_limited` allows, counted in TCPACKSkippedTimeWait when not.
  * Returns 1 for the SYN that may open the pair again, or 0 when the
  * segment ends here.
  */
-static int tcp_rx_time_wait(struct tcb *tcb, uint8_t flags, uint32_t seq, uint32_t end)
+static int tcp_rx_time_wait(struct tcb *tcb, const struct tcp_seg *seg, uint32_t seq, uint32_t end)
 {
-    if (seq == tcb->rcv_nxt && end == seq) {
+    uint8_t flags = seg->data[13];
+    int old = tcp_ts_old(tcb, seg, 0);
+
+    if (!old && seq == tcb->rcv_nxt && end == seq) {
         tcp_time_wait_restart(tcb);
+        if (seg->has_ts) {
+            tcp_ts_store(tcb, seg->ts_val);
+        }
         return 0;
     }
-    if ((flags & (TCP_SYN | TCP_ACK)) == TCP_SYN && (int32_t)(seq - tcb->rcv_nxt) > 0) {
+    if (!old && (flags & (TCP_SYN | TCP_ACK)) == TCP_SYN &&
+        ((int32_t)(seq - tcb->rcv_nxt) > 0 ||
+         (seg->has_ts && (int32_t)(tcb->ts_recent - seg->ts_val) < 0))) {
         return 1;
     }
-    if (flags & TCP_ACK) {
+    net_mib.tcp_paws_time_wait += old;
+    if (old || (flags & TCP_ACK)) {
         tcp_time_wait_restart(tcb);
     }
     if (((flags & TCP_SYN) || end == seq) &&
@@ -4694,6 +4862,51 @@ static void tcp_rtt_us(struct tcb *tcb, uint32_t us)
     tcb->srtt_us = tcb->srtt_us - (tcb->srtt_us >> 3) + us;
 }
 
+/** Fold a round trip of `rtt` ticks into the smoothed one of `tcb` and its
+ * deviation, and set the retransmission timeout by them (RFC 6298). */
+static void tcp_rtt_ticks(struct tcb *tcb, uint32_t rtt)
+{
+    uint32_t delta;
+
+    if (rtt == 0)
+        rtt = 1;
+    if (tcb->srtt == 0) {
+        tcb->srtt = rtt << 3;
+        tcb->rttvar = rtt << 1;
+    } else {
+        delta = ((tcb->srtt >> 3) > rtt) ? (tcb->srtt >> 3) - rtt : rtt - (tcb->srtt >> 3);
+        tcb->rttvar = tcb->rttvar - (tcb->rttvar >> 2) + delta;
+        tcb->srtt = tcb->srtt - (tcb->srtt >> 3) + rtt;
+    }
+    tcb->rto = (tcb->srtt >> 3) + tcb->rttvar;
+    if (tcb->rto < TCP_RTO_MIN)
+        tcb->rto = TCP_RTO_MIN;
+    if (tcb->rto > TCP_RTO_MAX)
+        tcb->rto = TCP_RTO_MAX;
+}
+
+/* The oldest echo a round trip is timed by, as on Linux: 2^31 microseconds. */
+#define TCP_TS_AGE_MAX 2147483u
+
+/**
+ * Time a round trip of `tcb` by the timestamp of its own that `seg` echoes,
+ * when that acknowledges new data and no sample runs (`rtt_start`), as after a
+ * loss: the echo tells which send of the data it answers (RFC 7323, section 4),
+ * which the acknowledgement alone does not. The timeout the loss doubled so
+ * falls with the first acknowledgement after it, as Linux's
+ * tcp_ack_update_rtt has it, and not with that of data sent later.
+ */
+static void tcp_ts_rtt(struct tcb *tcb, const struct tcp_seg *seg)
+{
+    uint32_t ack_num = read32be(seg->data + 8), age = tcp_ts_now(tcb) - seg->ts_ecr;
+
+    if (seg->has_ts && seg->ts_ecr != 0 && tcb->rtt_start == 0 && age < TCP_TS_AGE_MAX &&
+        (seg->data[13] & TCP_ACK) && (int32_t)(ack_num - tcb->snd_una) > 0 &&
+        (int32_t)(ack_num - tcb->snd_nxt) <= 0) {
+        tcp_rtt_ticks(tcb, age * TICK_HZ / 1000u);
+    }
+}
+
 /**
  * Take an acknowledgement of new data, in any state where sent data awaits
  * one: the round-trip sample it ends, the ring and the sequence space, the
@@ -4719,24 +4932,7 @@ static void tcp_take_ack(struct tcb *tcb, uint32_t ack_num, uint32_t window)
     int was_fast = tcb->recovering == TCP_RECOVER_FAST;
 
     if (tcb->rtt_start != 0 && (int32_t)(ack_num - tcb->rtt_seq) >= 0) {
-        uint32_t rtt = TCP_NOW() - (tcb->rtt_start - 1);
-        uint32_t new_rto, delta;
-        if (rtt == 0)
-            rtt = 1;
-        if (tcb->srtt == 0) {
-            tcb->srtt = rtt << 3;
-            tcb->rttvar = rtt << 1;
-        } else {
-            delta = ((tcb->srtt >> 3) > rtt) ? (tcb->srtt >> 3) - rtt : rtt - (tcb->srtt >> 3);
-            tcb->rttvar = tcb->rttvar - (tcb->rttvar >> 2) + delta;
-            tcb->srtt = tcb->srtt - (tcb->srtt >> 3) + rtt;
-        }
-        new_rto = (tcb->srtt >> 3) + tcb->rttvar;
-        if (new_rto < TCP_RTO_MIN)
-            new_rto = TCP_RTO_MIN;
-        if (new_rto > TCP_RTO_MAX)
-            new_rto = TCP_RTO_MAX;
-        tcb->rto = new_rto;
+        tcp_rtt_ticks(tcb, TCP_NOW() - (tcb->rtt_start - 1));
         tcb->rtt_start = 0;
         tcp_rtt_us(tcb, timer_now_us() - tcb->rtt_start_us);
     }
@@ -5321,17 +5517,18 @@ static uint16_t tcp_seg_check(net_addr_t src_ip, net_addr_t dst_ip, const uint8_
  * Answer a segment outside the receive window of `tcb`, with no reset or
  * SYN, that starts at `seq` and ends before `end`, its FIN counted, with a
  * duplicate acknowledgement, as Linux's tcp_validate_incoming answers it
- * with tcp_send_dupack. One with neither data nor a FIN is answered only
- * when `tcp_oow_limited` allows, and counts in TCPACKSkippedSeq when not,
- * since two ends that each find the other's acknowledgements stale would
- * otherwise answer each other at once and for ever; data or a FIN, which
- * such a loop does not carry, is always answered (tcp_oow_rate_limited).
+ * with tcp_send_dupack; so is one whose timestamp is old (`tcp_rx_paws`). One
+ * with neither data nor a FIN is answered only when `tcp_oow_limited` allows,
+ * and counts in `*skipped` when not, since two ends that each find the other's
+ * acknowledgements stale would otherwise answer each other at once and for
+ * ever; data or a FIN, which such a loop does not carry, is always answered
+ * (tcp_oow_rate_limited).
  * Data that starts before rcv_nxt, a resend of what was taken, counts in
  * DelayedACKLost and enters quick mode (`tcp_enter_quickack`).
  */
-static void tcp_dupack(struct tcb *tcb, uint32_t seq, uint32_t end)
+static void tcp_dupack(struct tcb *tcb, uint32_t seq, uint32_t end, uint32_t *skipped)
 {
-    if (end == seq && tcp_oow_limited(tcb, &net_mib.tcp_ack_skipped_seq)) {
+    if (end == seq && tcp_oow_limited(tcb, skipped)) {
         return;
     }
     if (end != seq && (int32_t)(seq - tcb->rcv_nxt) < 0) {
@@ -5404,27 +5601,99 @@ static void tcp_rx_resent(struct tcb *tcb, uint8_t flags, uint32_t seq, uint32_t
 }
 
 /**
- * Judge a segment of `flags` that starts at `seq` with `len` bytes of data
- * and acknowledges `ack_num`, for a connection that `tcp_synced` says
- * judges it, before its acknowledgement or data is looked at, as Linux's
- * tcp_rcv_established and tcp_rcv_state_process judge it: one without ACK
- * is dropped; a SYN is dropped and answered with a challenge
- * acknowledgement (RFC 5961, section 4), counted in TCPSYNChallenge, and
- * in ESTABLISHED in InErrs; one outside the receive window
- * (`tcp_in_window`) is dropped and answered with a duplicate
- * acknowledgement (`tcp_dupack`); and one whose acknowledgement
+ * Whether `seg`, which ends before `end` and whose timestamp is old, is a
+ * duplicate acknowledgement that one sent after it overtook, and is taken all
+ * the same, as Linux's tcp_disordered_ack_check says, since a loss is found by
+ * counting them: it occupies nothing, at the next number expected,
+ * acknowledges `snd_una`, changes no window, and is older by no more than 1.2
+ * times the retransmission timeout.
+ */
+static int tcp_ts_overtaken(const struct tcb *tcb, const struct tcp_seg *seg, uint32_t end)
+{
+    return (seg->data[13] & TCP_ACK) && end == tcb->rcv_nxt && read32be(seg->data + 4) == end &&
+           read32be(seg->data + 8) == tcb->snd_una &&
+           (uint32_t)read16be(seg->data + 14) << tcb->snd_wscale == tcb->snd_wnd &&
+           tcb->ts_recent - seg->ts_val <= tcb->rto * 1200u / TICK_HZ;
+}
+
+/**
+ * Whether `seg`, neither a reset nor a SYN, which ends before `end`, is dropped
+ * on `tcb` for a timestamp older than the last (`tcp_ts_old`), before its
+ * sequence number is looked at, as the first step of Linux's
+ * tcp_validate_incoming drops it: after 4 GiB, 34 s on a line of 1 Gbit, that
+ * number may be one expected again, and the data of a segment the network kept
+ * so long would be taken for new. An acknowledgement alone from before
+ * rcv_nxt, which a later segment overtook, is counted in PAWSOldAck and no
+ * more; any other is counted in PAWSEstab and acknowledged (`tcp_dupack`), the
+ * answers held back in TCPACKSkippedPAWS.
+ */
+static int tcp_rx_paws(struct tcb *tcb, const struct tcp_seg *seg, uint32_t end)
+{
+    uint32_t seq = read32be(seg->data + 4);
+
+    if (!tcp_ts_old(tcb, seg, TCP_PAWS_SLACK) || tcp_ts_overtaken(tcb, seg, end)) {
+        return 0;
+    }
+    if ((seg->data[13] & TCP_ACK) && end == seq && (int32_t)(seq - tcb->rcv_nxt) < 0) {
+        net_mib.tcp_paws_old_ack++;
+        return 1;
+    }
+    net_mib.tcp_paws_estab++;
+    tcp_dupack(tcb, seq, end, &net_mib.tcp_ack_skipped_paws);
+    return 1;
+}
+
+/**
+ * Whether the reset `seg` is ignored on `tcb` for its timestamps, as Linux's
+ * tcp_rcv_synsent_state_process, tcp_check_req and tcp_timewait_state_process
+ * ignore one: in SYN_SENT and for a passive block in SYN_RCVD when it echoes a
+ * timestamp no SYN had (`tcp_ts_stray`), counted in PAWSActive and
+ * TSEcrRejected, and in the latter and TIME_WAIT when its own is older than the
+ * last, taken less than TCP_PAWS_MSL_TICKS ago, counted in PAWSEstab and
+ * PAWSTimewait. An open connection takes a reset whatever its timestamps, since
+ * a peer that started again may have another clock (RFC 7323, section 5.2).
+ */
+static int tcp_rx_reset_old(const struct tcb *tcb, const struct tcp_seg *seg)
+{
+    int half = tcb->state == TCP_SYN_RCVD && tcb->passive;
+
+    if (half || tcb->state == TCP_TIME_WAIT) {
+        if (tcp_ts_old(tcb, seg, 0) && tick_count() - tcb->ts_recent_at < TCP_PAWS_MSL_TICKS) {
+            net_mib.tcp_paws_estab += half;
+            net_mib.tcp_paws_time_wait += !half;
+            return 1;
+        }
+    }
+    if ((half || tcb->state == TCP_SYN_SENT) && tcp_ts_stray(tcb, seg)) {
+        net_mib.tcp_tsecr_rejected += half;
+        net_mib.tcp_paws_active += !half;
+        return 1;
+    }
+    return 0;
+}
+
+/**
+ * Judge the segment `seg` with `len` bytes of data for a connection that
+ * `tcp_synced` says judges it, before its acknowledgement or data is looked
+ * at, as Linux's tcp_rcv_established and tcp_rcv_state_process judge it: one
+ * without ACK is dropped; a SYN is dropped and answered with a challenge
+ * acknowledgement (RFC 5961, section 4), counted in TCPSYNChallenge, and in
+ * ESTABLISHED in InErrs; one with an old timestamp is dropped (`tcp_rx_paws`);
+ * one outside the receive window (`tcp_in_window`) is dropped and answered with
+ * a duplicate acknowledgement (`tcp_dupack`); and one whose acknowledgement
  * `tcp_ack_ok` refuses is dropped. This is Linux's order: the flags,
- * tcp_validate_incoming's sequence check and its check of a SYN, then
- * tcp_ack's checks. A SYN is judged before the window, since Linux takes
- * one outside the window and one inside it to the same challenge. A reset
- * never comes here; `tcp_rx_reset` judges it as tcp_validate_incoming's
- * first two steps do.
+ * tcp_validate_incoming's checks of the timestamp, the sequence and a SYN, then
+ * tcp_ack's checks. A SYN is judged before the timestamp and the window, since
+ * Linux takes one that fails either to the same challenge as one that passes
+ * both. A reset never comes here; `tcp_rx_reset` judges it as
+ * tcp_validate_incoming does.
  *
  * @return 1 when the segment goes on, 0 when it was dropped.
  */
-static int tcp_rx_check(struct tcb *tcb, uint8_t flags, uint32_t seq, uint32_t len,
-                        uint32_t ack_num)
+static int tcp_rx_check(struct tcb *tcb, const struct tcp_seg *seg, uint32_t len)
 {
+    uint8_t flags = seg->data[13];
+    uint32_t seq = read32be(seg->data + 4), ack_num = read32be(seg->data + 8);
     uint32_t end = seq + len + ((flags & TCP_FIN) != 0);
 
     if (!(flags & (TCP_ACK | TCP_SYN))) {
@@ -5438,8 +5707,11 @@ static int tcp_rx_check(struct tcb *tcb, uint8_t flags, uint32_t seq, uint32_t l
         tcp_challenge_ack(tcb);
         return 0;
     }
+    if (tcp_rx_paws(tcb, seg, end)) {
+        return 0;
+    }
     if (!tcp_in_window(tcb, seq, end)) {
-        tcp_dupack(tcb, seq, end);
+        tcp_dupack(tcb, seq, end, &net_mib.tcp_ack_skipped_seq);
         return 0;
     }
     return tcp_ack_ok(tcb, ack_num);
@@ -5556,7 +5828,8 @@ static int tcp_rx_after_fin(struct tcb *tcb, uint8_t flags, uint32_t seq, uint32
  * Begin the growth of the buffers of `tcb` as its handshake ends
  * (`tcp_buffers_begin`), by the size a segment of its path has on Linux: over
  * the loopback, whose segments here are no longer than a card's, its MTU less
- * the headers, so that a send buffer there holds as much as Linux's.
+ * the headers, so that a send buffer there holds as much as Linux's. The
+ * timestamps count in the size, as in Linux's mss_clamp.
  */
 static void tcp_buffers_start(struct tcb *tcb)
 {
@@ -5564,7 +5837,7 @@ static void tcp_buffers_start(struct tcb *tcb)
 
     (void)tcp_mtus(tcb, &link);
     tcb->loop = link >= NETDEV_LOOPBACK_MTU;
-    tcp_buffers_begin(tcb, tcb->loop ? link - 40u : tcb->mss_max);
+    tcp_buffers_begin(tcb, tcb->loop ? link - 40u : tcb->mss_max + tcp_ts_space(tcb));
 }
 
 /**
@@ -5619,11 +5892,11 @@ static void tcp_handshake_done(struct tcb *tcb, uint32_t ack_num, uint32_t windo
  * than TCP_MSS, and ends a write of the peer's when it has PSH. A shorter
  * one that is at least TCP_MSS_DEFAULT long with 20 bytes of header, its
  * header counted, or at least TCP_DELACK_TINY so with none of FIN, SYN, URG
- * and PSH, is a full segment of a smaller size, its length less 20, Linux's
- * fixed header with no option every segment carries: the second in a row
- * of one length becomes `rcv_mss`, which options that vary, such as SACK
- * blocks, do not upset. Any other shorter one ends a write, and a second
- * such counts twice (`ack_pushed`).
+ * and PSH, is a full segment of a smaller size, its length less 20 and the
+ * timestamps, which every segment carries, as Linux's tcp_header_len counts
+ * them: the second in a row of one length becomes `rcv_mss`, which options that
+ * vary, such as SACK blocks, do not upset. Any other shorter one ends a write,
+ * and a second such counts twice (`ack_pushed`).
  *
  * The first data, and data after a quiet time longer than the
  * retransmission timeout, grant quick acknowledgements (`tcp_delack_quick`),
@@ -5644,7 +5917,7 @@ static void tcp_delack_note(struct tcb *tcb, uint8_t flags, uint8_t hdr_len, uin
         len += hdr_len;
         if (len >= TCP_MSS_DEFAULT + 20u ||
             (len >= TCP_DELACK_TINY + 20u && !(flags & (TCP_FIN | TCP_SYN | TCP_URG | TCP_PSH)))) {
-            len -= 20u;
+            len -= 20u + tcp_ts_space(tcb);
             tcb->rcv_last_seg = len;
             if (len == lss) {
                 tcb->rcv_mss = len;
@@ -6021,33 +6294,78 @@ static void tcp_resend_syn_ack(struct tcb *tcb)
 }
 
 /**
- * Judge a segment of `flags`, not a reset, that starts at `seq`, ends
- * before `end`, its SYN and FIN counted, and acknowledges `ack_num`, for
- * the block `tcb` in SYN_RCVD, before it may end the handshake.
+ * Judge a segment for a passive block in SYN_RCVD, as `tcp_rx_syn_rcvd` says,
+ * in the order of Linux's tcp_check_req.
  *
- * A passive block judges it as Linux's tcp_check_req, in its order: a SYN
- * sent again at the peer's first number with no ACK is answered with the
- * SYN-ACK (`tcp_resend_syn_ack`); an ACK of anything but snd_nxt is
- * answered with a reset at that number, as the listener answers it, and
- * the block stays; a segment outside the window offered
- * (`tcp_syn_rcvd_in_window`) is answered with an acknowledgement, which a
- * segment with neither data nor a FIN, or with a SYN, gets at most once in
- * TCP_INVALID_RATELIMIT, counted in TCPACKSkippedSynRecv when held back,
- * and one with data or a FIN always gets (tcp_minisocks.c:790-804,
- * tcp_input.c:3781-3784); a SYN at any other number resets the handshake,
- * which frees the block with its socket and counts in AttemptFails; and
- * one at the peer's first number with the right ACK draws the challenge
- * Linux's new child socket answers it with (TCPSYNChallenge).
+ * A SYN sent again at the peer's first number with no ACK, and with no older
+ * timestamp than the first, is answered with the SYN-ACK
+ * (`tcp_resend_syn_ack`); an ACK of anything but snd_nxt is answered with a
+ * reset at that number, as the listener answers it, and the block stays; a
+ * segment with an older timestamp than the peer's SYN, counted in PAWSEstab,
+ * one that echoes a timestamp no SYN-ACK had, counted in TSEcrRejected, and one
+ * outside the window offered (`tcp_syn_rcvd_in_window`) is answered with an
+ * acknowledgement, which a segment with neither data nor a FIN, or with a SYN,
+ * gets at most once in TCP_INVALID_RATELIMIT, counted in TCPACKSkippedSynRecv
+ * when held back, and one with data or a FIN always gets
+ * (tcp_minisocks.c:790-804, tcp_input.c:3781-3784); a SYN at any other number
+ * resets the handshake, which frees the block with its socket and counts in
+ * AttemptFails; and one at the peer's first number with the right ACK draws the
+ * challenge Linux's new child socket answers it with (TCPSYNChallenge).
+ */
+static int tcp_rx_syn_rcvd_passive(struct tcb *tcb, const struct tcp_seg *seg, uint32_t seq,
+                                   uint32_t end, uint32_t ack_num)
+{
+    uint8_t flags = seg->data[13];
+    int old = tcp_ts_old(tcb, seg, 0), stray = tcp_ts_stray(tcb, seg);
+
+    if (!old && seq == tcb->irs && (flags & (TCP_SYN | TCP_ACK)) == TCP_SYN) {
+        tcp_resend_syn_ack(tcb);
+        return 0;
+    }
+    if ((flags & TCP_ACK) && ack_num != tcb->snd_nxt) {
+        tcp_send_rst_unmatched(tcb->ifindex, tcb->local_ip, tcb->remote_ip, tcb->local_port,
+                               tcb->remote_port, flags, seq, ack_num, end - seq);
+        return 0;
+    }
+    if (old || stray || !tcp_syn_rcvd_in_window(tcb, seq, end)) {
+        net_mib.tcp_paws_estab += old;
+        net_mib.tcp_tsecr_rejected += !old && stray;
+        if ((end != seq && !(flags & TCP_SYN)) ||
+            !tcp_oow_limited(tcb, &net_mib.tcp_ack_skipped_syn_recv)) {
+            tcp_send_flags(tcb, TCP_ACK);
+        }
+        return 0;
+    }
+    if (flags & TCP_SYN) {
+        if (seq != tcb->irs) {
+            tcp_send_rst_unmatched(tcb->ifindex, tcb->local_ip, tcb->remote_ip, tcb->local_port,
+                                   tcb->remote_port, flags, seq, ack_num, end - seq);
+            tcp_reset(tcb);
+            return 0;
+        }
+        net_mib.tcp_syn_challenge++;
+        tcp_challenge_ack(tcb);
+        return 0;
+    }
+    return (flags & TCP_ACK) != 0;
+}
+
+/**
+ * Judge the segment `seg`, not a reset, that starts at `seq`, ends
+ * before `end`, its SYN and FIN counted, and acknowledges `ack_num`, for
+ * the block `tcb` in SYN_RCVD, before it may end the handshake: for a passive
+ * block as `tcp_rx_syn_rcvd_passive` says.
  *
  * The block of a simultaneous open judges it as Linux's
  * tcp_rcv_state_process, in tcp_validate_incoming's order and then
  * tcp_ack's (tcp_input.c:6031-6114, :3988-4009, :6867-6878): a segment
  * with neither ACK nor SYN is dropped; a SYN draws a challenge, inside the
  * receive window or outside it, but for the peer's SYN-ACK at its first
- * number, with no data or FIN, that acknowledges snd_nxt; one outside the
- * receive window draws a duplicate acknowledgement (`tcp_dupack`); and an
- * acknowledgement outside [snd_una, snd_nxt] is answered with a reset. One
- * of snd_una, which leaves this side's SYN unacknowledged, ends the
+ * number, with no data or FIN and no old timestamp, that acknowledges snd_nxt;
+ * any other segment with an old timestamp is dropped (`tcp_rx_paws`); one
+ * outside the receive window draws a duplicate acknowledgement (`tcp_dupack`);
+ * and an acknowledgement outside [snd_una, snd_nxt] is answered with a reset.
+ * One of snd_una, which leaves this side's SYN unacknowledged, ends the
  * handshake as one of snd_nxt does (`tcp_handshake_done`).
  *
  * A segment with no ACK that gets this far is dropped.
@@ -6055,51 +6373,28 @@ static void tcp_resend_syn_ack(struct tcb *tcb)
  * @return 1 when the segment acknowledges what it must and goes on; 0 when
  * it was answered or dropped here, after which `tcb` may be gone.
  */
-static int tcp_rx_syn_rcvd(struct tcb *tcb, uint8_t flags, uint32_t seq, uint32_t end,
+static int tcp_rx_syn_rcvd(struct tcb *tcb, const struct tcp_seg *seg, uint32_t seq, uint32_t end,
                            uint32_t ack_num)
 {
-    if (tcb->passive) {
-        if (seq == tcb->irs && (flags & (TCP_SYN | TCP_ACK)) == TCP_SYN) {
-            tcp_resend_syn_ack(tcb);
-            return 0;
-        }
-        if ((flags & TCP_ACK) && ack_num != tcb->snd_nxt) {
-            tcp_send_rst_unmatched(tcb->ifindex, tcb->local_ip, tcb->remote_ip, tcb->local_port,
-                                   tcb->remote_port, flags, seq, ack_num, end - seq);
-            return 0;
-        }
-        if (!tcp_syn_rcvd_in_window(tcb, seq, end)) {
-            if ((end != seq && !(flags & TCP_SYN)) ||
-                !tcp_oow_limited(tcb, &net_mib.tcp_ack_skipped_syn_recv)) {
-                tcp_send_flags(tcb, TCP_ACK);
-            }
-            return 0;
-        }
-        if (flags & TCP_SYN) {
-            if (seq != tcb->irs) {
-                tcp_send_rst_unmatched(tcb->ifindex, tcb->local_ip, tcb->remote_ip, tcb->local_port,
-                                       tcb->remote_port, flags, seq, ack_num, end - seq);
-                tcp_reset(tcb);
-                return 0;
-            }
-            net_mib.tcp_syn_challenge++;
-            tcp_challenge_ack(tcb);
-            return 0;
-        }
-        return (flags & TCP_ACK) != 0;
-    }
+    uint8_t flags = seg->data[13];
 
+    if (tcb->passive) {
+        return tcp_rx_syn_rcvd_passive(tcb, seg, seq, end, ack_num);
+    }
     if (!(flags & (TCP_ACK | TCP_SYN))) {
         return 0;
     }
-    if ((flags & TCP_SYN) &&
-        (!(flags & TCP_ACK) || end != seq + 1u || end != tcb->rcv_nxt || ack_num != tcb->snd_nxt)) {
+    if ((flags & TCP_SYN) && (!(flags & TCP_ACK) || end != seq + 1u || end != tcb->rcv_nxt ||
+                              ack_num != tcb->snd_nxt || tcp_ts_old(tcb, seg, TCP_PAWS_SLACK))) {
         net_mib.tcp_syn_challenge++;
         tcp_challenge_ack(tcb);
         return 0;
     }
+    if (tcp_rx_paws(tcb, seg, end)) {
+        return 0;
+    }
     if (!tcp_in_window(tcb, seq, end)) {
-        tcp_dupack(tcb, seq, end);
+        tcp_dupack(tcb, seq, end, &net_mib.tcp_ack_skipped_seq);
         return 0;
     }
     if (!(flags & TCP_ACK)) {
@@ -6313,6 +6608,7 @@ static void tcp_rx_syn(struct tcb *tcb, const struct tcp_seg *seg, uint32_t wind
     tcp_take_wnd(conn, window);
     tcp_take_options(conn, seg->data, seg->hdr_len);
     conn->iss = seg->reopens ? seg->isn : tcp_isn(conn);
+    tcp_ts_begin(conn);
     conn->snd_nxt = conn->iss;
     conn->snd_una = conn->iss;
     conn->snd_up = conn->iss;
@@ -6480,16 +6776,23 @@ static struct tcb *tcp_rx_tcb(struct tcb *tcb, struct tcp_seg *seg)
     tcb->data_segs_in += len > hdr_len;
 
     end = seq + (uint32_t)(len - hdr_len) + ((flags & TCP_SYN) != 0) + ((flags & TCP_FIN) != 0);
+    seg->has_ts = tcb->ts_offer && tcp_ts_find(seg);
     if (flags & TCP_RST) {
-        tcp_rx_reset(tcb, seq, end, ack_num, flags);
+        if (!tcp_rx_reset_old(tcb, seg)) {
+            tcp_rx_reset(tcb, seq, end, ack_num, flags);
+        }
         return NULL;
     }
     if (tcb->state == TCP_TIME_WAIT) {
-        return tcp_rx_time_wait(tcb, flags, seq, end) ? tcp_time_wait_reopen(tcb, seg) : NULL;
+        return tcp_rx_time_wait(tcb, seg, seq, end) ? tcp_time_wait_reopen(tcb, seg) : NULL;
     }
     window = (flags & TCP_SYN) ? field : (uint32_t)field << tcb->snd_wscale;
-    if (tcp_synced(tcb) && !tcp_rx_check(tcb, flags, seq, (uint32_t)(len - hdr_len), ack_num)) {
-        return NULL;
+    if (tcp_synced(tcb)) {
+        if (!tcp_rx_check(tcb, seg, (uint32_t)(len - hdr_len))) {
+            return NULL;
+        }
+        tcp_ts_take(tcb, seg);
+        tcp_ts_rtt(tcb, seg);
     }
     tcp_rx_answers(tcb, flags, ack_num);
 
@@ -6499,9 +6802,10 @@ static struct tcb *tcp_rx_tcb(struct tcb *tcb, struct tcp_seg *seg)
         break;
 
     case TCP_SYN_RCVD:
-        if (!tcp_rx_syn_rcvd(tcb, flags, seq, end, ack_num) || tcp_rx_overflow(tcb, seg)) {
+        if (!tcp_rx_syn_rcvd(tcb, seg, seq, end, ack_num) || tcp_rx_overflow(tcb, seg)) {
             break;
         }
+        tcp_ts_take(tcb, seg);
         tcp_handshake_done(tcb, ack_num, window);
         if (!tcb->passive) {
             socket_tcp_connected(tcb->sock);
@@ -6527,6 +6831,12 @@ static struct tcb *tcp_rx_tcb(struct tcb *tcb, struct tcp_seg *seg)
         }
         if ((flags & TCP_ACK) && ack_num != tcb->snd_nxt) {
             tcp_syn_sent_stray(tcb, flags, seq, ack_num, end - seq);
+            break;
+        }
+        if (tcp_ts_stray(tcb, seg)) {
+            net_mib.tcp_paws_active++;
+            tcp_send_rst_unmatched(tcb->ifindex, tcb->local_ip, tcb->remote_ip, tcb->local_port,
+                                   tcb->remote_port, flags, seq, ack_num, end - seq);
             break;
         }
         if (!(flags & TCP_SYN) || !(flags & TCP_ACK)) {
@@ -6991,7 +7301,7 @@ void tcp_info_get(const struct socket *sock, uint8_t out[TCP_INFO_SIZE])
     out[2] = t->rto_backoff;
     out[3] = t->zwp_probes ? t->zwp_probes : t->ka_probes;
     out[4] = t->rto_backoff;
-    out[5] = (uint8_t)((t->sack_ok ? 2u : 0u) | (t->ws_offer ? 4u : 0u));
+    out[5] = (uint8_t)((t->ts_ok ? 1u : 0u) | (t->sack_ok ? 2u : 0u) | (t->ws_offer ? 4u : 0u));
     out[6] = (uint8_t)((t->snd_wscale & 15u) | (t->rcv_wscale & 15u) << 4);
     info32(out, 8, t->rto * TICK_US);
     info32(out, 12, TCP_DELACK_TICKS * TICK_US);

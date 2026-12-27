@@ -165,6 +165,16 @@ struct net_counts {
      * them. */
     uint32_t tcp_rcv_pruned; /* a segment's data dropped for want of memory */
     uint32_t tcp_delayed_ack_lost;
+    /* The segments refused for their timestamps (RFC 7323): a SYN-ACK that
+     * echoes no SYN sent, a segment older than the last, an ACK of a SYN-ACK
+     * that echoes none sent, an old acknowledgement alone, and a segment for
+     * a connection in TIME_WAIT; and the answers to them held back. */
+    uint32_t tcp_paws_active;
+    uint32_t tcp_paws_estab;
+    uint32_t tcp_tsecr_rejected;
+    uint32_t tcp_paws_old_ack;
+    uint32_t tcp_paws_time_wait;
+    uint32_t tcp_ack_skipped_paws;
     uint32_t tcp_listen_overflows; /* a SYN or a last ACK at a full accept queue */
     uint32_t tcp_listen_drops;     /* those, and the SYNs no memory was left for */
     uint32_t tcp_reno_recovery;
