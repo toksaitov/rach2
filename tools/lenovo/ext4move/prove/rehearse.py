@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """rehearse: the whole move, step by step, with a guest as the machine.
 
-Usage: rehearse.py [-g GIB] [-f FILES] [-m MEAN] [-z ZEROS] [-r ROOT] [-i KIB]
-                   [-l LEAST] [-4] GUEST DIRECTORY PHASE ...
+Usage: rehearse.py [-g GIB] [-f FILES] [-m MEAN] [-z ZEROS] [-b LARGE] [-r ROOT]
+                   [-i KIB] [-l LEAST] [-4] GUEST DIRECTORY PHASE ...
 
 DIRECTORY, in memory, keeps the state from one phase to the next:
 
@@ -10,7 +10,8 @@ DIRECTORY, in memory, keeps the state from one phase to the next:
             one inode for KIB KiB, a small NixOS on Rach2 with a root image of
             ROOT GiB, and FILES made-up names with a mean size of MEAN bytes,
             those of ZEROS directories in a hundred of zeros, which take no
-            memory. No kernel of ours has a part in it
+            memory, and LARGE GiB in large files of zeros. No kernel of ours has
+            a part in it
   machine   the loader, both kernels, recovery and the fallback of this tree
             on that disk, and its system installed, started and proved
   out       steps 1 to 6: recovery the only start, the partition out, the
@@ -55,6 +56,13 @@ from movelib import guest  # noqa: E402
 from movelib.image import PIECE, Seal, pieces_of  # noqa: E402
 
 PART = 5
+# What a person types in recovery after `in` and again after the trial start,
+# with the partition's own number: Readme.md has both lines.
+CHECK = f"e2fsck -fn /dev/disk0p{PART}"
+CHECK_ROOT = (
+    f"mkdir -p /tmp/v && mount -o ro /dev/disk0p{PART} /tmp/v && "
+    "{ e2fsck -fn /tmp/v/nixos/root.ext2; s=$?; umount /tmp/v && (exit $s); }"
+)
 PHASES = ("volume", "machine", "out", "in", "back", "stops", "upgrade")
 generations.NAMES, generations.SERVED = ("g1", "g2"), ("g2",)
 
@@ -87,10 +95,14 @@ class Installed(generations.Machine):
         self.plain.qemu = self.qemu
         self.plain.answers(asks=asks)
 
-    def quiet(self):
-        """Fail when the kernel has complained of a file system or its cache."""
+    def quiet(self, kind=None):
+        """Fail when the kernel has complained of a file system or its cache,
+        or has the data partition or the root image by another type than kind."""
         if wrong := guest.WRONG.search(self.do("dmesg -r")):
             raise Wrong(f"the system's kernel says: {wrong[0]}")
+        said = self.do("findmnt -rno TARGET,FSTYPE /; findmnt -rno TARGET,FSTYPE /data")
+        if kind and said.split() != ["/", kind, "/data", kind]:
+            raise Wrong(f"the system has not both volumes as {kind}: {said}")
 
 
 def dig(path):
@@ -201,7 +213,7 @@ class Bench:
         disk = generations.build_disk(self.top, gens, size=size, root=root)
         os.replace(disk, self.at("disk"))
         job = {"job": "madeup", "program": "madeup", "files": self.args.files}
-        job.update(mean=self.args.mean, zeros=self.args.zeros)
+        job.update(mean=self.args.mean, zeros=self.args.zeros, large=self.args.large)
         guest.start(
             *(self.guest, self.top, {**job, "far_mib": 5120}, [("old", self.at("disk"), True)]),
             extra={"old": self.partition()},
@@ -371,17 +383,18 @@ class Bench:
         m = self.booted()
         try:
             self.step("in", self.new)
-            self.timed("e2fsck -fn in recovery", lambda: m.run(f"/sbin/e2fsck -fn /dev/disk0p{PART}"))
+            self.timed("e2fsck -fn in recovery", lambda: m.run(CHECK))
         finally:
             m.cut()
         self.timed("Linux judges the partition", lambda: self.linux_list("new.list"))
         if self.args.ext4:
-            self.starts()
+            self.starts("ext4")
 
-    def starts(self):
-        """Steps 8 and 9, and that Linux finds the volume clean after them."""
-        self.timed("8: a trial start of the system, and recovery again", self.trial)
-        self.timed("9: the installed system starts", self.start_and_end)
+    def starts(self, kind):
+        """Steps 8 and 9 with volumes of this type, and that Linux finds the
+        volume clean after them."""
+        self.tried(kind)
+        self.timed("9: the installed system starts", lambda: self.start_and_end(kind))
         self.timed("Linux judges it after its system has run", lambda: self.linux_list(None))
 
     def back(self):
@@ -392,11 +405,23 @@ class Bench:
         finally:
             m.cut()
         self.timed("Linux judges the partition", lambda: self.linux_list("old.list"))
-        self.starts()
+        self.starts("ext2")
 
-    def trial(self):
+    def tried(self, kind=None):
+        """Step 8 and what step 9 does in recovery: both volumes are clean now
+        that our kernel has written them, and the system is the default."""
+        self.timed("8: a trial start of the system, and recovery again", lambda: self.trial(kind))
+        m = self.booted()
+        try:
+            self.timed("9: e2fsck -fn in recovery again", lambda: m.run(CHECK))
+            self.timed("9: e2fsck -fn of the root image", lambda: m.run(CHECK_ROOT))
+            self.normal(m)
+        finally:
+            m.cut()
+
+    def trial(self, kind):
         """Step 8: the system starts once, with recovery the saved default
-        still, and a restart leads there. Then the system is the default."""
+        still, and a restart leads there."""
         m = self.booted()
         try:
             m.run("bootctl trial candidate && sync")
@@ -404,19 +429,19 @@ class Bench:
             m.cut()
         m = self.installed()
         try:
-            m.quiet()
+            m.quiet(kind)
             m.type("systemctl reboot")
             m.answers()
-            self.normal(m.plain)
+            m.plain.run("sync")
         finally:
             m.cut()
             m.cache.stop()
 
-    def start_and_end(self):
+    def start_and_end(self, kind):
         """Step 9."""
         m = self.installed()
         try:
-            m.quiet()
+            m.quiet(kind)
             m.off()
         finally:
             m.cut()
@@ -605,7 +630,7 @@ class Bench:
     def upgrade(self):
         """The system on the partition fetches g2, starts it and keeps it."""
         if machine.saved_entry(self.at("disk")) == "recovery":
-            self.timed("8: a trial start of the system, and recovery again", self.trial)
+            self.tried()
         self.timed("9: the installed system starts, takes an upgrade and starts that", self.upgraded)
         self.timed("Linux judges the partition", lambda: self.linux_list(None))
 
@@ -646,6 +671,7 @@ def main():
     parser.add_argument("-f", dest="files", type=int, default=1_260_000)
     parser.add_argument("-m", dest="mean", type=int, default=6800)
     parser.add_argument("-z", dest="zeros", type=int, default=0)
+    parser.add_argument("-b", dest="large", type=int, default=0)
     parser.add_argument("-r", dest="root", type=int, default=1)
     parser.add_argument("-i", dest="kib", type=int, default=16)
     parser.add_argument("-l", dest="least", type=int, default=0)

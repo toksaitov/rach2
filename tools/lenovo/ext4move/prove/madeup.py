@@ -14,6 +14,7 @@ import voljob
 
 OLD = "none,ext_attr,resize_inode,filetype,sparse_super,large_file"
 EACH = 40  # files in an ordinary directory
+LARGE = 64 << 20  # bytes in each of the large files
 POOL = random.Random(6989).randbytes(1 << 20)
 TIMES = 1_700_000_000 * 10**9
 
@@ -204,9 +205,20 @@ def odd(top, far):
     os.makedirs(deep)
 
 
-def fill(top, files, mean, seed, far, zeros=0):
-    """Fill a mounted volume with some `files` names."""
+def large(top, count):
+    """Files of LARGE zeros each, count in all: the bytes of a PC's games and
+    films, which take the steps their time and a disk in memory no room."""
+    os.mkdir(top)
+    for n in range(count):
+        write(f"{top}/{n:05d}", bytes(LARGE))
+
+
+def fill(top, files, mean, seed, far, zeros=0, gib=0):
+    """Fill a mounted volume with some `files` names, and gib GiB in large
+    files."""
     odd(top + "/odd", far)
+    if gib:
+        large(top + "/large-files", (gib << 30) // LARGE)
     count = files // EACH
     step = max(count // 200, 1)
     fork = multiprocessing.get_context("fork")
@@ -234,15 +246,16 @@ def run(job):
     """Make the volume on the disk `old`: job["files"] names, with a mean size
     of job["mean"] bytes, one of job["far_mib"] MiB with holes, and a root
     image of job["root_mib"] MiB; job["zeros"] of a hundred directories have
-    files of zeros. With no root_mib the volume is there already,
-    and gets the names beside its own."""
+    files of zeros. job["large"] GiB more are in large files of zeros. With no
+    root_mib the volume is there already, and gets the names beside its own."""
     device, new = voljob.disk("old"), "root_mib" in job
     if new:
         make(device, "rach2-data", "69890000-1111-4222-8333-444455556666")
     with voljob.mounted(device, "/old", "rw,noatime") as top:
         if new:
             make_root(job, top + "/nixos")
-        fill(top, job["files"], job["mean"], 1, job["far_mib"] << 20, job.get("zeros", 0))
+        rest = job.get("zeros", 0), job.get("large", 0)
+        fill(top, job["files"], job["mean"], 1, job["far_mib"] << 20, *rest)
         voljob.run("sync")
         voljob.say(voljob.run("df", top).splitlines()[-1])
     voljob.judge(device)
