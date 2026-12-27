@@ -575,8 +575,9 @@ struct process {
     uint32_t psi_group_bits;
     uint32_t psi_group_gen;
     const struct cgroup *psi_group_in;
-    /* The frames charged past memory.high since the thread last returned to
-     * user mode, whose penalty that return takes (WORK_MEMHIGH,
+    /* The frames charged while the thread's group or one above it was past its
+     * memory.high or memory.swap.high, since the thread last returned to user
+     * mode, whose penalty that return takes (WORK_MEMHIGH,
      * `mem_high_return`); the memory controller adds, the thread clears. */
     uint32_t memcg_high;
     /* The pages left of the thread's last charge batch, which the memory

@@ -78,9 +78,10 @@
 #define EV_OOM_KILL       4
 #define EV_OOM_GROUP_KILL 5
 #define EV_FILE           6 /* the events of memory.events */
-#define EV_SWAP_MAX       6
-#define EV_SWAP_FAIL      7
-#define EV_COUNT          8
+#define EV_SWAP_HIGH      6
+#define EV_SWAP_MAX       7
+#define EV_SWAP_FAIL      8
+#define EV_COUNT          9
 
 /* The bits of a record's `changed`: memory.events, memory.events.local,
  * memory.swap.events. */
@@ -98,7 +99,8 @@
 #define V_SWAP_CURRENT 6
 #define V_SWAP_PEAK    7
 #define V_SWAP_MAX     8
-#define V_ZSWAP_MAX    9
+#define V_SWAP_HIGH    9
+#define V_ZSWAP_MAX    10
 
 /*
  * A group's charge, which outlives the group while frames or slots of swap are
@@ -123,9 +125,10 @@ struct memcg {
     uint64_t own_bytes;  /* of them, those of pages charged here */
     uint64_t pooled;     /* the slots whose pages the pool holds */
     uint64_t counts[MEM_SWAP_COUNTS];
-    uint64_t max, high, low, min, swap_max, zswap_max; /* CTL_MAX for none */
-    uint64_t events[EV_COUNT];                         /* here and below */
-    uint64_t local[EV_COUNT];                          /* here alone */
+    uint64_t max, high, low, min; /* CTL_MAX for none, and the three below */
+    uint64_t swap_max, swap_high, zswap_max;
+    uint64_t events[EV_COUNT]; /* here and below */
+    uint64_t local[EV_COUNT];  /* here alone */
     uint32_t oom_group;
     uint16_t id;
     /* Where the walk of its frames in mapped files' pages goes on, which
@@ -318,12 +321,12 @@ static void add(struct memcg *m, uint64_t pages)
     }
 }
 
-/** Whether `m` or a record above it is past its memory.high. Hold
- * `memcg_lock`. */
+/** Whether `m` or a record above it is past its memory.high or its
+ * memory.swap.high. Hold `memcg_lock`. */
 static int over_high(const struct memcg *m)
 {
     for (; m; m = m->parent) {
-        if (m->group && m->high != CTL_MAX && m->usage > m->high) {
+        if (m->group && (m->usage > m->high || m->swap > m->swap_high)) {
             return 1;
         }
     }
@@ -336,9 +339,9 @@ static int over_high(const struct memcg *m)
  * judged, and one they do not takes a new batch, of CHARGE_BATCH pages or
  * the charge when that is more, which gives the caller the batch to
  * reclaim and its penalty at its return to user mode when `m` or a record
- * above it is past its memory.high, as Linux's try_charge charges a batch
- * ahead into its per-processor stock and sets memcg_nr_pages_over_high
- * (`mc_high_delay`). Hold `memcg_lock`.
+ * above it is past its memory.high or memory.swap.high, as Linux's try_charge
+ * charges a batch ahead into its per-processor stock and sets
+ * memcg_nr_pages_over_high (`mc_high_delay`). Hold `memcg_lock`.
  */
 static void high_batch(struct memcg *m, uint32_t pages)
 {
@@ -1080,12 +1083,11 @@ static uint32_t reclaim_high(struct memcg *m, uint32_t want)
     return got;
 }
 
-/** Linux's calculate_high_delay for `pages` with the largest overage of
- * `m` and the records above it: its square scaled into ticks, times the
- * pages' share of a charge batch, at most two seconds. */
-static uint32_t high_penalty(const struct memcg *m, uint32_t pages)
+/** The largest overage of `m` and the records above it past their memory.high,
+ * Linux's mem_find_max_overage. */
+static uint64_t high_overage(const struct memcg *m)
 {
-    uint64_t worst = 0, over, ticks;
+    uint64_t worst = 0, over;
     uint32_t flags = spin_lock_irqsave(&memcg_lock);
 
     for (; m; m = m->parent) {
@@ -1093,9 +1095,37 @@ static uint32_t high_penalty(const struct memcg *m, uint32_t pages)
         worst = over > worst ? over : worst;
     }
     spin_unlock_irqrestore(&memcg_lock, flags);
-    ticks = (worst * worst * TICK_HZ) >> (DELAY_PRECISION_SHIFT + DELAY_SCALING_SHIFT);
-    ticks = tick_div64(ticks * pages, CHARGE_BATCH, NULL);
-    return ticks > HIGH_DELAY_MOST ? HIGH_DELAY_MOST : (uint32_t)ticks;
+    return worst;
+}
+
+/** The largest overage of `m` and the records above it past their
+ * memory.swap.high, with `high` of memory.swap.events counted at each that is
+ * past it, as Linux's swap_find_max_overage. The caller tells the watchers
+ * (`events_flush`). */
+static uint64_t swap_overage(struct memcg *m)
+{
+    uint64_t worst = 0, over;
+    uint32_t flags = spin_lock_irqsave(&memcg_lock);
+
+    for (; m; m = m->parent) {
+        over = m->group ? overage_of(m->swap, m->swap_high) : 0;
+        if (over) {
+            event(m, EV_SWAP_HIGH);
+        }
+        worst = over > worst ? over : worst;
+    }
+    spin_unlock_irqrestore(&memcg_lock, flags);
+    return worst;
+}
+
+/** Linux's calculate_high_delay for `pages` with the largest overage
+ * `worst`: its square scaled into ticks, times the pages' share of a charge
+ * batch. */
+static uint64_t high_penalty(uint64_t worst, uint32_t pages)
+{
+    uint64_t ticks = (worst * worst * TICK_HZ) >> (DELAY_PRECISION_SHIFT + DELAY_SCALING_SHIFT);
+
+    return tick_div64(ticks * pages, CHARGE_BATCH, NULL);
 }
 
 /**
@@ -1104,7 +1134,10 @@ static uint32_t high_penalty(const struct memcg *m, uint32_t pages)
  * memory.high, and go on reclaiming SWAP_CLUSTER_MAX pages at a time while
  * the penalty is worth a sleep and the reclaim frees frames, or until
  * sixteen reclaims in a row have freed none; then give the penalty, or 0
- * when it is a hundredth of a second or less, or the caller is to die.
+ * when it is a hundredth of a second or less, or the caller is to die. The
+ * penalty is the one for the worst overage past a memory.high and the one for
+ * the worst past a memory.swap.high, two seconds together at most; for the
+ * swap nothing is reclaimed.
  * Other threads run between two reclaims, and within
  * one, so the caller's group is held meanwhile, which keeps it and those
  * above it, and their records, though the caller moves to another.
@@ -1113,7 +1146,8 @@ static uint32_t mc_high_delay(uint32_t pages)
 {
     struct cgroup *group;
     struct memcg *m;
-    uint32_t ask = pages, got, ticks;
+    uint32_t ask = pages, got;
+    uint64_t ticks;
     int retries = RECLAIM_RETRIES;
 
     if (!ids) {
@@ -1128,7 +1162,7 @@ static uint32_t mc_high_delay(uint32_t pages)
         }
         stocks_drain();
         got = reclaim_high(m, ask);
-        ticks = high_penalty(m, pages);
+        ticks = high_penalty(high_overage(m), pages) + high_penalty(swap_overage(m), pages);
         if (ticks <= HIGH_DELAY_LEAST) {
             ticks = 0;
             break;
@@ -1139,8 +1173,9 @@ static uint32_t mc_high_delay(uint32_t pages)
         ask = HIGH_RETRY_PAGES;
         sched_give_way();
     }
+    events_flush();
     cgroup_put(group);
-    return ticks;
+    return ticks > HIGH_DELAY_MOST ? HIGH_DELAY_MOST : (uint32_t)ticks;
 }
 
 static const struct mem_charge_ops charge_ops = {
@@ -1163,7 +1198,7 @@ static int memory_online(struct cgroup *group, void *state)
     }
     m->group = group;
     m->parent = cgroup_parent(group) ? rec_of(cgroup_parent(group)) : NULL;
-    m->max = m->high = m->swap_max = m->zswap_max = CTL_MAX;
+    m->max = m->high = m->swap_max = m->swap_high = m->zswap_max = CTL_MAX;
     flags = spin_lock_irqsave(&memcg_lock);
     for (i = 0; i < MEMCG_IDS - 1u && ids[next_id]; i++) {
         next_id = next_id + 1u < MEMCG_IDS ? next_id + 1u : 1u;
@@ -1256,6 +1291,8 @@ static uint64_t *value_of(struct memcg *m, int which)
         return &m->swap_peak;
     case V_SWAP_MAX:
         return &m->swap_max;
+    case V_SWAP_HIGH:
+        return &m->swap_high;
     default:
         return &m->zswap_max;
     }
@@ -1327,6 +1364,13 @@ static int32_t swap_max_read(struct cgroup *g, void *s, void *buf, uint32_t n, u
 {
     (void)s;
     return value_read(g, buf, n, off, V_SWAP_MAX);
+}
+
+/** memory.swap.high. */
+static int32_t swap_high_read(struct cgroup *g, void *s, void *buf, uint32_t n, uint64_t off)
+{
+    (void)s;
+    return value_read(g, buf, n, off, V_SWAP_HIGH);
 }
 
 /** memory.swap.current. */
@@ -1494,6 +1538,14 @@ static int32_t swap_max_write(struct cgroup *g, void *s, const void *buf, uint32
     return rc;
 }
 
+/** Set memory.swap.high: past it the group's processes sleep at their charges
+ * (`mc_high_delay`), and no page is refused a slot. */
+static int32_t swap_high_write(struct cgroup *g, void *s, const void *buf, uint32_t n)
+{
+    (void)s;
+    return limit_write(g, buf, n, V_SWAP_HIGH);
+}
+
 /** Set memory.zswap.max: past it the group's pages go to the area. */
 static int32_t zswap_max_write(struct cgroup *g, void *s, const void *buf, uint32_t n)
 {
@@ -1545,18 +1597,19 @@ static int32_t events_text(struct cgroup *group, void *buf, uint32_t count, uint
     return (int32_t)t.used;
 }
 
-/** memory.swap.events; `high` stays 0, since there is no memory.swap.high. */
+/** memory.swap.events. */
 static int32_t swap_events_read(struct cgroup *g, void *s, void *buf, uint32_t n, uint64_t off)
 {
     const struct memcg *m = rec_of(g);
     uint32_t flags = spin_lock_irqsave(&memcg_lock);
-    uint64_t max = m->events[EV_SWAP_MAX], fail = m->events[EV_SWAP_FAIL];
+    uint64_t high = m->events[EV_SWAP_HIGH], max = m->events[EV_SWAP_MAX];
+    uint64_t fail = m->events[EV_SWAP_FAIL];
     struct ctl_text t;
 
     (void)s;
     spin_unlock_irqrestore(&memcg_lock, flags);
     ctl_text_init(&t, buf, n, off);
-    ctl_pair(&t, "high", 0);
+    ctl_pair(&t, "high", high);
     ctl_pair(&t, "max", max);
     ctl_pair(&t, "fail", fail);
     return (int32_t)t.used;
@@ -1663,6 +1716,7 @@ static const struct cgroup_file memory_files[] = {
     {"memory.stat", 0444, stat_read, NULL},
     {"memory.swap.current", 0444, swap_current_read, NULL},
     {"memory.swap.events", 0444, swap_events_read, NULL},
+    {"memory.swap.high", 0644, swap_high_read, swap_high_write},
     {"memory.swap.max", 0644, swap_max_read, swap_max_write},
     {"memory.swap.peak", 0444, swap_peak_read, NULL},
     {"memory.zswap.current", 0444, zswap_current_read, NULL},

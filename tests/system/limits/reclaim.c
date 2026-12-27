@@ -2,9 +2,10 @@
  * Prove memory.high's throttle and reclaim, the reclaim of a mapped file's
  * pages at memory.high and memory.max, the work of a program with a few pages
  * left for files, mappings that bring their pages in at memory.max, the end of
- * a runaway read from the disk, the swap of a group at memory.max and its
- * count, and memory.low's protection, as Linux's cgroup v2 gives them, in a
- * disposable RAM boot with swap off or on a partition, and power off.
+ * a runaway read from the disk, the swap of a group at memory.max, its count
+ * and its limits, and memory.low's protection, as Linux's cgroup v2 gives
+ * them, in a disposable RAM boot with swap off or on a partition, and power
+ * off.
  */
 
 #define _GNU_SOURCE
@@ -59,6 +60,12 @@
  * memory.swap.max with which it does not fit. */
 #define SWAP_NEED_MIB 16
 #define SWAP_MAX_MIB  4
+
+/* The memory.swap.high of a group of memory.max HIGH_MIB, what a program in it
+ * takes, and the stall, in microseconds, after which it is judged. */
+#define SWAP_HIGH_MIB 2
+#define SLOW_NEED_MIB 24
+#define SLOW_STALL    2000000
 
 /* The neighbour of the throttled groups: its file and anonymous memory. */
 #define NEAR_MIB 4
@@ -999,6 +1006,53 @@ static void check_swap_max(void)
     remove_group("/capped");
 }
 
+/**
+ * With swap on, a program that takes its group past memory.swap.high is slowed
+ * down, however much room there is in swap: once it has slept SLOW_STALL it has
+ * grown by no more than Linux's penalty lets it and is not ended, `high` alone
+ * is counted in memory.swap.events, and a higher limit lets it go on at its own
+ * pace, with its pages as it wrote them.
+ */
+static void check_swap_high(void)
+{
+    char limit[32], text[64];
+    struct kid k;
+    long long held;
+
+    group("/slow");
+    get("/slow", "memory.swap.high", text, sizeof(text));
+    check(strcmp(text, "max\n") == 0, "memory.swap.high is max in a new group");
+    check(put(CG "/slow/memory.swap.high", "2 M\n") == -EINVAL, "no size is EINVAL");
+    snprintf(limit, sizeof(limit), "%dM\n", HIGH_MIB);
+    set("/slow", "memory.max", limit);
+    snprintf(limit, sizeof(limit), "%dM\n", SWAP_HIGH_MIB);
+    set("/slow", "memory.swap.high", limit);
+    k = spawn("/slow", grower, SLOW_NEED_MIB * MIB / KIB);
+    while (stalled("/slow") < SLOW_STALL && alive(&k)) {
+        usleep(10000);
+    }
+    held = number("/slow", "memory.swap.current", NULL);
+    check(alive(&k), "a program past its group's memory.swap.high lives");
+    check(held > SWAP_HIGH_MIB * MIB && held < 2 * SWAP_HIGH_MIB * MIB,
+          "it goes on past memory.swap.high, slowly");
+    check(number("/slow", "memory.swap.events", "high ") >= 1 &&
+              number("/slow", "memory.swap.events", "\nmax ") == 0 &&
+              number("/slow", "memory.swap.events", "\nfail ") == 0,
+          "memory.swap.events counts high and refuses no page");
+    dprintf(1, "reclaim: past memory.swap.high of %d MiB %lld KiB are in swap, with high %lld\n",
+            SWAP_HIGH_MIB, held / KIB, number("/slow", "memory.swap.events", "high "));
+    set("/slow", "memory.swap.high", "max\n");
+    ready(&k, "it goes on once memory.swap.high is max");
+    check(number("/slow", "memory.swap.current", NULL) >= (SLOW_NEED_MIB - HIGH_MIB) * MIB,
+          "the rest of it is in swap");
+    say(k.to, 'v');
+    check(hear(k.from) == 'y', "its pages hold what it wrote");
+    check(no_oom("/slow"), "its group counts no OOM");
+    retire(&k);
+    swap_gone("/slow");
+    remove_group("/slow");
+}
+
 /** Take and lock another MiB or page in the load `k`. */
 static void step(const struct kid *k, char cmd)
 {
@@ -1136,6 +1190,7 @@ int main(int argc, char **argv)
     if (swapping) {
         check_swapped();
         check_swap_max();
+        check_swap_high();
     }
     dprintf(1, "reclaim: high passed\n");
     check_low();
