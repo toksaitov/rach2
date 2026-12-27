@@ -1757,6 +1757,15 @@ struct vfs_mount *inotify_desc_file(struct open_file *ofd, uint64_t *ino)
     return NULL;
 }
 
+/** Asked for no open here, since none is a watched file's. */
+int vfs_dir_name(struct vfs_mount *mnt, void *node, struct vfs_name **out)
+{
+    (void)mnt;
+    (void)node;
+    *out = NULL;
+    return -1;
+}
+
 /** No row's file system is watched. */
 int inotify_mount_watched(const struct vfs_mount *mnt)
 {
