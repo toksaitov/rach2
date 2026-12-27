@@ -220,10 +220,15 @@
  * at most. `reordering` starts at TCP_REORDERING segments and grows to
  * the distance a late segment was seen to come, TCP_MAX_REORDERING at
  * most, as tcp_reordering and tcp_max_reordering. The least round trip
- * is that of the last TCP_MIN_RTT_WLEN, as tcp_min_rtt_wlen. */
-#define TCP_REORDERING     3u
-#define TCP_MAX_REORDERING 300u
-#define TCP_MIN_RTT_WLEN   TCP_MS(300000)
+ * is that of the last TCP_MIN_RTT_WLEN, as tcp_min_rtt_wlen. A report
+ * that the peer received data twice (D-SACK, RFC 2883) on a path seen to
+ * reorder adds a step to the window, once a round trip, and the steps
+ * last TCP_RACK_RECOVERY_THRESH recoveries that end with nothing taken
+ * back. */
+#define TCP_REORDERING           3u
+#define TCP_MAX_REORDERING       300u
+#define TCP_MIN_RTT_WLEN         TCP_MS(300000)
+#define TCP_RACK_RECOVERY_THRESH 16u
 
 /* TCP connection states (RFC 793). */
 typedef enum {
@@ -618,6 +623,33 @@ struct tcb {
     uint8_t reo_steps;
     uint8_t sack_stale;
     uint8_t retx_ts_on;
+
+    /* The undo of a cut of the window that proves needless, as Linux's
+     * undo_marker, undo_retrans, prior_cwnd and prior_ssthresh. While
+     * `undo_on`, the windows as they were before the recovery are in
+     * `undo_cwnd` and `undo_ssthresh`, `undo_marker` is `snd_una` as the
+     * recovery began, and `undo_retrans` counts the segments sent again
+     * since that the peer has not reported as received twice, -1 before
+     * the first. The cut is taken back when all were, or when an
+     * acknowledgement in the recovery answers a first send, which
+     * `ack_original` says of the one being taken (`tcp_undo_ack`).
+     * `dsack_dups` counts the segments reported twice, as tcpi_dsack_dups.
+     * `dsack_seen` is 1 from such a report on a path seen to reorder until
+     * the reordering window takes its step; `reo_persist` is the
+     * recoveries the steps still last, and no report counts for a step
+     * until `snd_una` has passed `reo_adjust_end`, a round trip after the
+     * last (`reo_adjust_on`). */
+    uint32_t undo_marker;
+    uint32_t undo_cwnd;
+    uint32_t undo_ssthresh;
+    int32_t undo_retrans;
+    uint32_t dsack_dups;
+    uint32_t reo_adjust_end;
+    uint8_t undo_on;
+    uint8_t ack_original;
+    uint8_t dsack_seen;
+    uint8_t reo_persist;
+    uint8_t reo_adjust_on;
 
     /* Outstanding control segment to retransmit (SYN/SYN-ACK/FIN). */
     uint8_t retx_flags; /* 0 = none, else the control flags       */
