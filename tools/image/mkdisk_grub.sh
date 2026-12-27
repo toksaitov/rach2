@@ -11,8 +11,8 @@
 # Partition 2 is a FAT32 volume for the recovery kernel and its RAM image, in
 # a file system of its own so that a boot partition damaged by the writes an
 # install makes still leaves a way to repair the machine. Partition 3 is the
-# ext2 image RACH2_DISK_EXT2_IMAGE names, which both kernel entries boot as
-# their root.
+# image RACH2_DISK_EXT2_IMAGE names, of an ext2, ext3 or ext4 volume, which
+# both kernel entries boot as their root.
 #
 # On a GUID table, partition 1 is the EFI system partition, which UEFI
 # firmware starts \EFI\BOOT\BOOTX64.EFI from: GRUB's EFI image, which opens
@@ -892,7 +892,7 @@ if [ "$RECOVERY_MB" -gt 0 ]; then
     dd if="$TMPD/p3.img" of="$NEW" bs=1048576 \
         seek=$((GAP_MB + BOOT_MB)) conv=notrunc 2>/dev/null
 fi
-# Partition 3, when asked for: the ext2 root image, which must fit.
+# Partition 3, when asked for: the root image, which must fit.
 if [ "$EXT2_MB" -gt 0 ]; then
     EXT2_BYTES=$(wc -c < "$EXT2_IMAGE" | tr -d ' ')
     if [ "$EXT2_BYTES" -gt $((EXT2_MB * 1048576)) ]; then

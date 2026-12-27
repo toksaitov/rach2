@@ -1,6 +1,6 @@
 # Git after a loss of power
 
-`git` can miss what it has just written after a loss of power, but only on a volume without a journal, and only under a name that is new there. `/etc/gitconfig` of the GNU root and of the installed system now sets `core.fsync` to `committed`, and no cut finds the fault any more. The price is a sync for each object that Git writes on its own, which `git add` of many files feels. Taken on 2026-12-26 on the testing PC for task #7185, in QEMU with KVM, with Git 2.55.0 of the GNU root and Ubuntu's.
+`git` can miss what it has just written after a loss of power, but only on a volume without a journal, and only under a name that is new there. With `core.fsync` set to `committed` no cut finds the fault any more. The price is a sync for each object that Git writes on its own, which `git add` of many files feels. The release of this milestone, whose installed volumes were ext2, had the setting in `/etc/gitconfig` of the GNU root and of the installed system; #7285 took it out with the change of the two root images to ext4, which does not have the fault, and [the GNU root's Readme](../../vendor/gnu/Readme.md#git-and-a-loss-of-power) says who still needs it. Taken on 2026-12-26 on the testing PC for task #7185, in QEMU with KVM, with Git 2.55.0 of the GNU root and Ubuntu's.
 
 ## What the fault is
 
