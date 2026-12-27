@@ -9,6 +9,8 @@
  * host-deps: tests/host/compat/svctimer_host.c
  * host-deps: tests/host/compat/net_beside_none.c
  * host-deps: tests/host/compat/net_config_none.c
+ * host-deps: tests/host/compat/current_none.c
+ * host-deps: tests/host/compat/memory_wait_host.c
  * host-cflags: -DRACH2_HOST_CPU
  *
  * The model is a virtio network device as virtio 1.2, 5.1 describes one: a
@@ -39,6 +41,7 @@ extern int memcmp(const void *a, const void *b, unsigned long n);
 extern int strcmp(const char *a, const char *b);
 
 #include "network/driver/virtio_net.c"
+#include "compat/memory_wait_host.h"
 #include "compat/rx_pass.h"
 #include "compat/svctimer_host.h"
 #include "network/ethernet/ethernet.h"
@@ -53,6 +56,10 @@ extern int strcmp(const char *a, const char *b);
 #include "lib/krandom.h"
 #include "lib/kstring.h"
 #include "mm/kheap.h"
+#include "proc/percpu.h"
+#include "proc/process.h"
+
+extern long kheap_host_fail_in, kheap_host_blocks;
 
 /* The model's memory: page i at device address DEV_BASE + i * 4096. */
 #define ARENA_PAGES 512
@@ -385,39 +392,15 @@ static void m_irq_release(struct virtio_dev *d)
     (void)d;
 }
 
-/** A page of the arena at its device address, while the row allows. */
+/** A page of the arena at its device address, or a run of pages for a legacy
+ * queue's ring, counted as one allocation, while the row allows. */
 static void *m_dma_alloc(struct virtio_dev *d, uint32_t bytes, uint64_t *addr)
-{
-    int i;
-
-    (void)d;
-    if (m.dma_left == 0 || bytes == 0 || bytes > 4096u) {
-        return 0;
-    }
-    for (i = 0; i < ARENA_PAGES; i++) {
-        if (!arena_taken[i]) {
-            arena_taken[i] = 1;
-            k_memset(arena[i], 0, 4096);
-            *addr = DEV_BASE + (uint64_t)i * 4096u;
-            m.dma_out++;
-            if (m.dma_left > 0) {
-                m.dma_left--;
-            }
-            return arena[i];
-        }
-    }
-    return 0;
-}
-
-/** A ring of more than a page, as a legacy queue's, in consecutive pages
- * of the arena, counted as one allocation; one page from m_dma_alloc. */
-static void *m_ring_alloc(struct virtio_dev *d, uint16_t index, uint32_t bytes, uint64_t *addr)
 {
     int i, k, n = (int)((bytes + 4095u) / 4096u);
 
-    (void)index;
-    if (n <= 1) {
-        return m_dma_alloc(d, bytes, addr);
+    (void)d;
+    if (m.dma_left == 0 || bytes == 0) {
+        return 0;
     }
     for (i = 0; i + n <= ARENA_PAGES; i++) {
         for (k = 0; k < n && !arena_taken[i + k]; k++) {
@@ -429,13 +412,16 @@ static void *m_ring_alloc(struct virtio_dev *d, uint16_t index, uint32_t bytes, 
             }
             *addr = DEV_BASE + (uint64_t)i * 4096u;
             m.dma_out++;
+            if (m.dma_left > 0) {
+                m.dma_left--;
+            }
             return arena[i];
         }
     }
     return 0;
 }
 
-/** Give a page back, or the run m_ring_alloc gave for `bytes`, which only
+/** Give a page back, or the run m_dma_alloc gave for `bytes`, which only
  * a device that was reset allows. */
 static void m_dma_free(struct virtio_dev *d, void *p, uint32_t bytes)
 {
@@ -473,7 +459,7 @@ static const struct virtio_ops model_ops = {
     "model",      m_get_status,  m_set_status,   m_get_features, m_set_features,
     m_generation, m_config_read, m_config_write, m_queue_max,    m_queue_enable,
     m_notify,     m_irq_setup,   m_irq_start,    m_irq_release,  m_dma_alloc,
-    m_dma_free,   m_shm_region,  m_ring_alloc,   NULL,           NULL,
+    m_dma_free,   m_shm_region,  NULL,           NULL,           NULL,
     NULL,         m_put,         NULL,           NULL,           NULL,
     NULL};
 
@@ -1662,7 +1648,7 @@ static void row_rebind(void)
  * Binds after the first: a second unbind withdraws the bound interface, and
  * the next bind has a new index and the lowest free name. A bind with every
  * record busy, or whose registration fails, leaves no interface and gives
- * the device back untouched.
+ * the device back, reset.
  */
 static void row_rebind_again(void)
 {
@@ -1691,7 +1677,7 @@ static void row_rebind_again(void)
     m.puts = 0;
     check(virtio_net_bind(&m.dev) == -ENOSPC && m.puts == 1 && m.status == 0 && m.bound == 0 &&
               nlisted == 0,
-          "a registration that fails leaves the device untouched and given back");
+          "a registration that fails leaves the device reset and given back");
     ifc = &nd;
 }
 
@@ -1837,6 +1823,85 @@ static void row_polled(void)
     check(svc_timer_left(&vnet_timer) == -1, "a stopped device is polled no more");
 }
 
+/* The waits for memory a row has seen, and whether they end in memory. */
+static int waits, waits_end;
+
+/** A wait for memory: the second one of a row ends the shortage. */
+static int wait_a_while(void)
+{
+    waits++;
+    check(net_config_trylock(), "a wait for memory is made without the configuration's lock");
+    net_config_unlock();
+    if (waits_end && waits % 2 == 0) {
+        m.dma_left = -1;
+        kheap_host_fail_in = 0;
+    }
+    return waits_end;
+}
+
+/**
+ * A card added while there is no memory: whichever of its requests is refused
+ * first, it has its interface once there is some, which receives and sends, and
+ * its removal gives everything back. A wait given up, as a victim's of the OOM
+ * killer, leaves no interface and gives the device back.
+ */
+static void row_bind_waits(void)
+{
+    static process_t thread;
+    int pages, how, k, rc, heap = 4; /* the pairs' record and three queues' */
+    struct netdev *n;
+    long blocks;
+
+    cpu_table[0].current = &thread; /* a wait is a thread's */
+    memory_wait_host = wait_a_while;
+    fresh(QEMU_OFFER);
+    nlisted = 0;
+    blocks = kheap_host_blocks;
+    m.dev.dma_waits = 1;
+    waits = 0;
+    check(virtio_net_bind(&m.dev) == 0 && waits == 0, "with memory a bind waits for none");
+    pages = m.dma_out;
+    m.dev.removed(&m.dev);
+    check(m.dma_out == 0 && kheap_host_blocks == blocks, "and its removal gives its memory back");
+    for (how = 0; how < 2; how++) { /* the shortage ends, or the wait is given up */
+        for (k = 0; k < pages + heap; k++) {
+            fresh(QEMU_OFFER);
+            nlisted = 0;
+            m.dev.dma_waits = 1;
+            waits = 0;
+            waits_end = how == 0;
+            if (k < pages) {
+                m.dma_left = k;
+            } else {
+                kheap_host_fail_in = k - pages + 1;
+            }
+            rc = virtio_net_bind(&m.dev);
+            m.dma_left = -1;
+            kheap_host_fail_in = 0;
+            check(waits > 0, "a request refused is waited for");
+            n = bound_if();
+            if (how == 0) {
+                check(rc == 0 && n != 0 && m.dma_out == pages,
+                      "a card added with no memory comes up whole once there is some");
+                ifc = n;
+                check(n && dev_rx(frame_of(60, 1), 60, 1, 1) && rx_irq() && ngot == 1 &&
+                          n->ops->tx(n->dev, frame_of(60, 1), 60) == NETDEV_TX_OK && dev_tx(0, 0),
+                      "and receives and sends");
+                ifc = &nd;
+            }
+            if (rc == 0) {
+                m.dev.removed(&m.dev);
+            }
+            check(m.dma_out == 0 && kheap_host_blocks == blocks && nlisted == 0 && m.bound == 0 &&
+                      m.puts == 1 && m.status == 0,
+                  how == 0 ? "and keeps nothing when it is removed"
+                           : "a wait given up leaves no interface and nothing held");
+        }
+    }
+    memory_wait_host = 0;
+    cpu_table[0].current = 0;
+}
+
 int main(void)
 {
     row_bring_up();
@@ -1858,6 +1923,7 @@ int main(void)
     row_rebind_again();
     row_rebind_mtu();
     row_sysfs_failure();
+    row_bind_waits();
     row_polled();
     check(net_locks > 0, "the sends ran under net_lock");
     check(rx_pass_kept(), "each frame came inside a pass that ended");

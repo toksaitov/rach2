@@ -428,12 +428,12 @@ static void vnet_free(struct vnet *v)
     v->cmd = 0;
 }
 
-/** Take a page of `p` for the two buffers `a` and `b`; `b` is NULL for an
- * odd buffer's page. 0, or -ENOMEM. */
+/** Take a page of `p` for the two buffers `a` and `b`, waiting for it
+ * (`virtio_dma_wait`); `b` is NULL for an odd buffer's page. 0, or -ENOMEM. */
 static int vnet_page(struct vnet_pair *p, struct vnet_buf *a, struct vnet_buf *b)
 {
     uint64_t addr;
-    uint8_t *page = (uint8_t *)virtio_dma_alloc(p->v->vdev, 2u * VNET_BUF, &addr);
+    uint8_t *page = (uint8_t *)virtio_dma_wait(p->v->vdev, 2u * VNET_BUF, &addr);
 
     if (!page) {
         return -ENOMEM;
@@ -588,14 +588,15 @@ static int vnet_pairs_wanted(const struct vnet *v)
  * one for each processor online is used (`vnet_pairs_wanted`), and the
  * control queue when the device has one, with a page for its commands. The
  * transmit and control queues ask for no interrupt, and on a device
- * without interrupts the receive queues need none either. 0 or -errno;
- * -ENOMEM for no memory for the pairs' records.
+ * without interrupts the receive queues need none either. Each waits for its
+ * memory, as Linux's init_vqs does. 0 or -errno; -ENOMEM for a victim of the
+ * OOM killer.
  */
 static int vnet_queues(struct vnet *v)
 {
     int n = v->max_pairs < NR_CPUS ? v->max_pairs : NR_CPUS, k, rc = 0;
 
-    v->pairs = (struct vnet_pair *)kzalloc((size_t)n * sizeof(*v->pairs));
+    v->pairs = (struct vnet_pair *)sysfs_memory((size_t)n * sizeof(*v->pairs));
     if (!v->pairs) {
         return -ENOMEM;
     }
@@ -619,7 +620,7 @@ static int vnet_queues(struct vnet *v)
     if (rc != 0 || !virtio_has(v->vdev, VIRTIO_NET_F_CTRL_VQ)) {
         return rc;
     }
-    v->cmd = (uint8_t *)virtio_dma_alloc(v->vdev, 2u * VNET_BUF, &v->cmd_addr);
+    v->cmd = (uint8_t *)virtio_dma_wait(v->vdev, 2u * VNET_BUF, &v->cmd_addr);
     if (v->cmd && virtio_queue_setup(v->vdev, (uint16_t)VNET_Q_PAIR(v->max_pairs), vnet_ctrl_done,
                                      v, &v->ctrl) == 0) {
         (void)virtqueue_irq(v->ctrl, 0);
@@ -727,23 +728,28 @@ static int vnet_sysfs_link(struct vnet *v, struct netdev *nd)
     return 0;
 }
 
+/** Undo what `vnet_prepare` made: the device is reset, its memory given back
+ * and the binding taken away; the caller gives the device back. */
+static void vnet_unprepare(struct vnet *v)
+{
+    virtio_teardown(v->vdev);
+    vnet_free(v);
+    virtio_driver_unbind(v->vdev);
+}
+
 /**
- * Bring `v->vdev` up, Linux's virtnet_probe and virtnet_open: the device
- * shown bound to virtio_net, the features negotiated, the address read,
- * the queues set up and the receive queue filled, DRIVER_OK, the device
- * told of its buffers, the receive filter set and the link read. The
- * interface `nd` is given what the device says of itself before a frame
- * moves (`vnet_interface`), and its `device` in /sys once the device has
- * taken DRIVER_OK, before that (`vnet_sysfs_link`), whose failure fails
- * the bring-up. On an error the device is reset, its memory given back and
- * the binding taken away, with `nd` as it was; the caller gives the device
- * back. 0 or -errno, with the reason in `vnet_err`.
+ * The first half of bringing `v->vdev` up, Linux's virtnet_probe before
+ * register_netdev, with the receive buffers virtnet_open fills in: the device
+ * shown bound to virtio_net, the features negotiated, the address read, the
+ * queues set up and the receive queues filled. Each request for memory waits as
+ * long as there is none, so a bind runs this without the configuration's lock,
+ * while no one else knows of the device. On an error it is undone. 0 or -errno,
+ * with the reason in `vnet_err`. Process context.
  */
-static int vnet_start(struct vnet *v, struct netdev *nd)
+static int vnet_prepare(struct vnet *v)
 {
     struct virtio_dev *d = v->vdev;
-    uint32_t flags;
-    int rc, k;
+    int rc;
 
     d->priv = v;
     d->irq_lock = net_lock;
@@ -773,18 +779,35 @@ static int vnet_start(struct vnet *v, struct netdev *nd)
         vnet_err = "no memory for the virtio network device's buffers";
         rc = vnet_buffers(v);
     }
-    if (rc == 0) {
-        vnet_err = "the virtio network device did not take DRIVER_OK";
-        rc = virtio_ready(d);
+    if (rc != 0) {
+        vnet_unprepare(v);
     }
+    return rc;
+}
+
+/**
+ * The second half, after `vnet_prepare`, the rest of Linux's virtnet_probe and
+ * virtnet_open: DRIVER_OK, the device told of its buffers, the receive filter
+ * set and the link read. The interface `nd` is given what the device says of
+ * itself before a frame moves (`vnet_interface`), and its `device` in /sys once
+ * the device has taken DRIVER_OK, before that (`vnet_sysfs_link`), whose
+ * failure fails the bring-up. On an error `vnet_prepare` is undone, with `nd`
+ * as it was. 0 or -errno, with the reason in `vnet_err`.
+ */
+static int vnet_start(struct vnet *v, struct netdev *nd)
+{
+    struct virtio_dev *d = v->vdev;
+    uint32_t flags;
+    int rc, k;
+
+    vnet_err = "the virtio network device did not take DRIVER_OK";
+    rc = virtio_ready(d);
     if (rc == 0) {
         vnet_err = "the virtio network device's interface could not be linked to it in /sys";
         rc = vnet_sysfs_link(v, nd);
     }
     if (rc != 0) {
-        virtio_teardown(d);
-        vnet_free(v);
-        virtio_driver_unbind(d);
+        vnet_unprepare(v);
         return rc;
     }
     vnet_interface(v, nd);
@@ -1124,7 +1147,7 @@ static int vnet_init(struct netdev *nd, int nth)
     pci = virtio_pci_function(d);
     v->key = pci ? pci->bus << 8 | pci->device << 3 | pci->function : -1;
     v->vdev = d;
-    if (vnet_start(v, nd) != 0) {
+    if (vnet_prepare(v) != 0 || vnet_start(v, nd) != 0) {
         v->vdev = 0;
         virtio_put(d);
         return NETDEV_FAILED;
@@ -1135,28 +1158,38 @@ static int vnet_init(struct netdev *nd, int nth)
     return NETDEV_UP;
 }
 
-/** `virtio_net_bind` under the configuration's lock, but for the device, which
- * the caller gives back when this fails. */
-static int bind_locked(struct virtio_dev *vdev)
+/** The first free record, taken for the device `vdev`, or NULL when VNET_MAX
+ * devices are driven already. */
+static struct vnet *vnet_record(struct virtio_dev *vdev)
 {
     const pci_device_t *pci = virtio_pci_function(vdev);
     struct vnet *v = 0;
-    struct netdev *nd;
-    int i, rc;
+    int i;
 
+    net_config_lock();
     for (i = 0; i < VNET_MAX && !v; i++) {
         if (!vnets[i].vdev && !vnets[i].nd) {
             v = &vnets[i];
         }
     }
-    if (!v) {
-        klog(KLOG_WARN, "virtio_net", "refused: %s: %d devices are driven already", vdev->name,
-             VNET_MAX);
-        return -ENOSPC;
+    if (v) {
+        k_memset(v, 0, sizeof(*v));
+        v->key = pci ? pci->bus << 8 | pci->device << 3 | pci->function : -1;
+        v->vdev = vdev;
     }
-    k_memset(v, 0, sizeof(*v));
-    v->key = pci ? pci->bus << 8 | pci->device << 3 | pci->function : -1;
-    nd = &v->own;
+    net_config_unlock();
+    return v;
+}
+
+/** Make the interface of `v`, whose device is prepared, and start the device
+ * (`vnet_start`): 0, or -errno with the device undone and no interface. The
+ * caller has the configuration's lock. */
+static int bind_locked(struct vnet *v)
+{
+    struct virtio_dev *vdev = v->vdev;
+    struct netdev *nd = &v->own;
+    int rc;
+
     nd->ops = &virtio_net_netdev;
     nd->dev = v;
     nd->pci_key = -1;
@@ -1165,14 +1198,13 @@ static int bind_locked(struct virtio_dev *vdev)
     rc = netdev_register(nd);
     if (rc != 0) {
         klog(KLOG_WARN, "virtio_net", "refused: %s: no interface: error %d", vdev->name, rc);
+        vnet_unprepare(v);
         return rc;
     }
-    v->vdev = vdev;
     rc = vnet_start(v, nd);
     if (rc != 0) {
         klog(KLOG_WARN, "virtio_net", "refused: %s: %s", vdev->name, vnet_err);
         netdev_unregister(nd);
-        v->vdev = 0;
         return rc;
     }
     v->nd = nd;
@@ -1181,12 +1213,30 @@ static int bind_locked(struct virtio_dev *vdev)
     return 0;
 }
 
+/** No other bind and no removal comes while the lock is let go for the device's
+ * memory, since the caller has `pci_rescan_lock`. */
 int32_t virtio_net_bind(struct virtio_dev *vdev)
 {
+    struct vnet *v = vnet_record(vdev);
     int rc;
 
+    if (!v) {
+        klog(KLOG_WARN, "virtio_net", "refused: %s: %d devices are driven already", vdev->name,
+             VNET_MAX);
+        virtio_put(vdev);
+        return -ENOSPC;
+    }
+    rc = vnet_prepare(v);
+    if (rc != 0) {
+        klog(KLOG_WARN, "virtio_net", "refused: %s: %s", vdev->name, vnet_err);
+    }
     net_config_lock();
-    rc = bind_locked(vdev);
+    if (rc == 0) {
+        rc = bind_locked(v);
+    }
+    if (rc != 0) {
+        v->vdev = 0;
+    }
     net_config_unlock();
     if (rc != 0) {
         virtio_put(vdev);
