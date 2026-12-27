@@ -5,7 +5,8 @@
  * of the user's, what it reads of a menu with a block that is not whole, what
  * a loss of power leaves of an entry behind a block that is replaced, a slot
  * with a line joined to a block or the rest of one, which the next command
- * mends, and the end `bootctl config` gives a menu.
+ * mends, both on a disk with room for the menu's kept copy and on one without,
+ * and the end `bootctl config` gives a menu. bootmenu_hosttest.c has the copy.
  *
  * host-tools: mkfatfixture
  * host-deps: tests/host/compat/command_host.c tools/etude/capture.c
@@ -340,6 +341,32 @@ static int user_rows(const char *marked, int cr)
     close(devfd);
     devfd = -1;
     return bad;
+}
+
+/** Make the volume anew, and with `room` at 0 give it an empty /boot/boot.bak,
+ *  so that `bootctl` cannot make the menu's copy and writes the slot in
+ *  place. */
+static void volume_make(int room)
+{
+    const char *argv[] = {host_tool_path("mkfatfixture"), boot_partition, NULL};
+    uint8_t dir[BOOTSLOT_SECTOR];
+    off_t at;
+    int fd, i, done;
+
+    done = host_command(argv, NULL, NULL, NULL, 0) == 0 && open_volume() == 0;
+    at = (off_t)bs.menu_dir * BOOTSLOT_SECTOR;
+    close(devfd);
+    devfd = -1;
+    fd = open(boot_partition, O_RDWR);
+    done = done && pread(fd, dir, sizeof(dir), at) == (ssize_t)sizeof(dir);
+    for (i = 0; i + 32 < BOOTSLOT_SECTOR && dir[i] != 0; i += 32) {
+    }
+    memcpy(dir + i, "BOOT    BAK\x20", 12);
+    done = done && (room || pwrite(fd, dir, sizeof(dir), at) == (ssize_t)sizeof(dir));
+    if (close(fd) != 0 || !done) {
+        fprintf(stderr, "bootreturn_hosttest: the volume was not made\n");
+        exit(1);
+    }
 }
 
 /* The text of a row and its length, which a NUL in it does not end. */
@@ -806,7 +833,7 @@ static int word_rows(void)
 int main(void)
 {
     unsigned i;
-    int fails = 0;
+    int fails = 0, room;
 
     boot_partition = fix_path("boot.img");
     for (i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
@@ -817,8 +844,14 @@ int main(void)
         fails += user_rows(marked_menus[i / 2], (int)(i % 2));
     }
     fails += read_rows();
-    fails += mend_rows();
-    fails += behind_rows();
+    for (room = 0; room < 2; room++) {
+        volume_make(room);
+        fails += mend_rows();
+        fails += behind_rows();
+        fails += (open_volume() != 0) + (bs.have_spare != (room ? 1 : -1));
+        close(devfd);
+        devfd = -1;
+    }
     fails += word_rows();
     fails += full_rows();
     fails += config_rows();
