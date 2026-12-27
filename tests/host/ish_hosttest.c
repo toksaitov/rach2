@@ -195,13 +195,16 @@ static int check_long_path(void)
 }
 
 /** Run the rows in a new directory under build/, which holds the probe's
- * output files and is removed after; 0 when every row passed. */
+ * output files and is removed after; build/ may be a symbolic link. 0 when
+ * every row passed. */
 int main(void)
 {
     char directory[] = "build/ish-hosttest.XXXXXX";
+    char start[4096];
     int result;
 
-    if (mkdtemp(directory) == NULL || chdir(directory) != 0) {
+    if (getcwd(start, sizeof(start)) == NULL || mkdtemp(directory) == NULL ||
+        chdir(directory) != 0) {
         perror("ish_hosttest: temporary directory");
         return 1;
     }
@@ -211,7 +214,7 @@ int main(void)
     unlink("ishmusl.output");
     unlink("ishmusl.capture");
     unlink("ishmusl.environment");
-    if (chdir("../..") != 0 || rmdir(directory) != 0) {
+    if (chdir(start) != 0 || rmdir(directory) != 0) {
         perror("ish_hosttest: cleanup");
         return 1;
     }
