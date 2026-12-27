@@ -25204,6 +25204,7 @@ static uint64_t socket_file_id(const struct vfs_ref *ref, const struct vfs_stat 
 
 /** What a bind keeps of the socket file `ref` it made: the number that names
  * it, into `*id`, and a count on the mount, with which its unmount is -EBUSY.
+ * Its attributes wait for memory in place (`getattr_made`), as an open's do.
  * 0, or a negative errno with nothing kept. */
 static int32_t socket_file_keep(const struct vfs_ref *ref, uint64_t *id)
 {
