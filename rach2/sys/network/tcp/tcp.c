@@ -828,7 +828,7 @@ static void tcb_init(struct tcb *tcb)
     tcb->holds = 1;
     tcb->state = TCP_CLOSED;
     tcb->rcv_wnd = TCP_WINDOW_SIZE;
-    tcb->ssthresh = 65535;
+    tcb->ssthresh = TCP_SSTHRESH_NONE;
     tcb->cwnd = TCP_INIT_CWND;
     tcb->snd_mss = TCP_MSS_DEFAULT;
     tcb->rcv_mss = TCP_MSS_DEFAULT;
@@ -2192,7 +2192,7 @@ static uint16_t tcp_data_header(struct tcb *tcb, uint32_t seq)
  * reason: nothing queued, a window that allows no more, the bounds above, data
  * Nagle's algorithm or a cork holds, or a send history with no run free.
  */
-static int tcp_output(struct tcb *tcb)
+static int tcp_output_segs(struct tcb *tcb)
 {
     uint32_t avail, in_flight, window, usable, send_len, probe, most, from = tcb->send_head;
     uint32_t us = 0;
@@ -2282,6 +2282,39 @@ static int tcp_output(struct tcb *tcb)
             tcb->rtt_seq = tcb->snd_nxt;
         }
     }
+}
+
+/**
+ * Note, after an output of `tcb` that sent data, how far the congestion
+ * window is used, as Linux's tcp_cwnd_validate does: whether the output
+ * filled it, and otherwise the most bytes in flight, for the round that
+ * ends when what is in flight now is acknowledged. A round that was
+ * filled once stays so.
+ */
+static void tcp_cwnd_validate(struct tcb *tcb)
+{
+    uint32_t out = tcb->snd_nxt - tcb->snd_una;
+    int limited = tcp_pipe(tcb) >= tcb->cwnd;
+
+    if ((int32_t)(tcb->snd_una - tcb->cwnd_usage_seq) >= 0 || limited ||
+        (!tcb->cwnd_limited && out > tcb->flight_max)) {
+        tcb->cwnd_limited = (uint8_t)limited;
+        tcb->flight_max = out;
+        tcb->cwnd_usage_seq = tcb->snd_nxt;
+    }
+}
+
+/** Send new data from the send ring of `tcb` (`tcp_output_segs`), and note
+ * how far that used the congestion window when any went. */
+static int tcp_output(struct tcb *tcb)
+{
+    uint32_t nxt = tcb->snd_nxt;
+    int rc = tcp_output_segs(tcb);
+
+    if (tcb->snd_nxt != nxt) {
+        tcp_cwnd_validate(tcb);
+    }
+    return rc;
 }
 
 /**
@@ -5657,13 +5690,21 @@ static void tcp_take_ack(struct tcb *tcb, uint32_t ack_num, uint32_t window)
  * data: by those bytes in slow start, up to the threshold, and by a segment for
  * each window of them after it, as Linux's tcp_slow_start and
  * tcp_cong_avoid_ai count what is acknowledged and not the acknowledgements, of
- * which a peer that joins the segments it receives sends one for many. After a
+ * which a peer that joins the segments it receives sends one for many. It
+ * grows only while it is what holds the sender back, as Linux's
+ * tcp_is_cwnd_limited says: the last output filled it, or, in slow start,
+ * it is less than twice the most that was in flight, so that a program
+ * that sends little does not earn a window the path was never asked for.
+ * After a
  * timeout the caller counts no more than a segment, since such an
  * acknowledgement may cover data that arrived before the loss (RFC 3465,
  * section 2.3).
  */
 static void tcp_ack_grow(struct tcb *tcb, uint32_t acked)
 {
+    if (!tcb->cwnd_limited && (tcb->cwnd >= tcb->ssthresh || tcb->cwnd / 2u >= tcb->flight_max)) {
+        return;
+    }
     if (tcb->cwnd < tcb->ssthresh) {
         uint32_t room = tcb->ssthresh - tcb->cwnd;
 

@@ -42,6 +42,9 @@
 #define TCP_MSS            1460
 #define TCP_INIT_SEGS      4 /* initial congestion window, in segments (RFC 6928) */
 #define TCP_INIT_CWND      (TCP_INIT_SEGS * TCP_MSS)
+/* The slow-start threshold of a connection that has lost nothing yet: none,
+ * as Linux's TCP_INFINITE_SSTHRESH (RFC 5681, section 3.1). */
+#define TCP_SSTHRESH_NONE  0x7FFFFFFFu
 /* The segment size a peer gets when its SYN has no MSS option (RFC 9293),
  * and the least one may ask for: Linux's floor against a peer that asks
  * for tiny segments to make a sender do more work per byte. */
@@ -504,7 +507,17 @@ struct tcb {
     uint8_t rto_backoff; /* consecutive timeouts; retransmit count */
     uint32_t cwnd;       /* congestion window (bytes)              */
     uint32_t ssthresh;   /* slow-start threshold (bytes)           */
-    uint32_t send_ack;   /* send ring position of acknowledged data */
+    /* Whether the congestion window is what holds the sender back, as
+     * Linux's is_cwnd_limited, max_packets_out and cwnd_usage_seq
+     * (`tcp_cwnd_validate`): `cwnd_limited` is 1 when the last output of
+     * this round filled the window, `flight_max` is the most bytes that
+     * were in flight in the round, and the round lasts until `snd_una`
+     * reaches `cwnd_usage_seq`. The window grows only while it is used
+     * (`tcp_ack_grow`). */
+    uint32_t flight_max;
+    uint32_t cwnd_usage_seq;
+    uint8_t cwnd_limited;
+    uint32_t send_ack; /* send ring position of acknowledged data */
     /* The tick TIME_WAIT ends at, the limit of a detached FIN_WAIT_2, or
      * the limit of any other detached block, which each acknowledgement of
      * new data moves TCP_ORPHAN_TICKS ahead. */

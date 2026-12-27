@@ -4177,7 +4177,7 @@ static void tcp_info_of(const struct tcp_row *r, uint8_t *info)
     put32(info + 60, mss + 40);
     put32(info + 68, r->srtt_us >> 3);
     put32(info + 72, r->rttvar_us >> 2);
-    put32(info + 76, r->ssthresh / mss);
+    put32(info + 76, r->ssthresh >= 0x7FFFFFFFu ? 0x7FFFFFFFu : r->ssthresh / mss);
     put32(info + 80, r->cwnd / mss);
     put32(info + 84, TCP_MSS);
     put32(info + 100, r->retransmits);
