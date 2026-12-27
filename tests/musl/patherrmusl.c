@@ -20,6 +20,13 @@
  *   root           rename of the root, which another mount answers first
  *   sticky         rename in a sticky directory of a name that is not there
  *   link-order     link of a directory, and into a directory that was removed
+ *   object-links   an open of the /proc link of a socket or an anonymous object
+ *                  is ENXIO, and an O_PATH descriptor by it has the object's
+ *                  attributes and does not keep the object open
+ *   pipe-links     an open of a pipe's link is judged by the pipe's owner and
+ *                  mode, and a held pipe with no end left is empty
+ *   node-links     an O_PATH descriptor by the link of an open FIFO, a device
+ *                  or a file of /proc has the object's attributes and path
  *
  * The program needs CAP_SYS_ADMIN for its namespace. A mode it checks is not
  * the root's of a mount but the tmpfs's own. The uid 1000 is the NEW of
@@ -36,7 +43,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/mount.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -319,6 +328,151 @@ static void row_link_order(void)
     close(fd);
 }
 
+/** An open with `flags` of the link of the descriptor `fd` in /proc/self/fd. */
+static int open_link(int fd, int flags)
+{
+    char path[40];
+
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    return open(path, flags);
+}
+
+/** Check that the descriptor `a`, of the kind `what`, and one opened with
+ * O_PATH by its link, which is returned, have one identity, mode and link text,
+ * the path `text` unless that is NULL. */
+static int same_by_path(const char *what, int a, const char *text)
+{
+    char link[2][80], path[40];
+    struct stat st[2];
+    int i, fd[2];
+    ssize_t n;
+
+    fd[0] = a;
+    fd[1] = open_link(a, O_PATH);
+    want(what, fd[1], 0);
+    for (i = 0; i < 2; i++) {
+        snprintf(path, sizeof(path), "/proc/self/fd/%d", fd[i]);
+        n = readlink(path, link[i], sizeof(link[i]) - 1);
+        link[i][n > 0 ? n : 0] = '\0';
+        if (fstat(fd[i], &st[i]) != 0) {
+            check(what, 0, errno);
+            return fd[1];
+        }
+    }
+    check(what, st[0].st_dev == st[1].st_dev && st[0].st_ino == st[1].st_ino, 0);
+    check(what, st[0].st_mode == st[1].st_mode && st[0].st_uid == st[1].st_uid, 0);
+    check(link[1], strcmp(link[0], text ? text : link[1]) == 0 && !strcmp(link[0], link[1]), 0);
+    return fd[1];
+}
+
+/** `object-links`: a socket whose peer is `sv[1]`, and an eventfd. */
+static void row_object_links(void)
+{
+    char byte;
+    int sv[2], fd, held;
+
+    report_part("object-links");
+    want("socketpair", socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv), 0);
+    want("open of a socket's link", open_link(sv[0], O_RDWR), ENXIO);
+    want("open of a socket's link as a directory", open_link(sv[0], O_RDONLY | O_DIRECTORY),
+         ENOTDIR);
+    held = same_by_path("a socket by O_PATH", sv[0], NULL);
+    want("read of a socket by O_PATH", read(held, &byte, 1), EBADF);
+    want("send to a socket by O_PATH", send(held, "x", 1, 0), EBADF);
+    want("open of a held socket's link", open_link(held, O_RDWR), ENXIO);
+    close(sv[0]);
+    check("the peer of a held socket reads its end", read(sv[1], &byte, 1) == 0, errno);
+    close(held);
+    close(sv[1]);
+
+    fd = eventfd(0, 0);
+    want("open of an eventfd's link", open_link(fd, O_RDWR), ENXIO);
+    held = same_by_path("an eventfd by O_PATH", fd, "anon_inode:[eventfd]");
+    close(held);
+    close(fd);
+    fd = socket(AF_INET, SOCK_DGRAM, 0);
+    want("open of a network socket's link", open_link(fd, O_RDWR), ENXIO);
+    close(same_by_path("a network socket by O_PATH", fd, NULL));
+    close(fd);
+}
+
+/** `pipe-links`: a pipe of the caller's, which the uid 1000 may not open, may
+ * once it owns the pipe, and may only read at mode 0400. */
+static void row_pipe_links(void)
+{
+    uid_t uid = (uid_t)probe_id(1000);
+    struct stat st;
+    char bytes[4];
+    pid_t pid;
+    int p[2], fd, held, status = -1;
+
+    report_part("pipe-links");
+    want("pipe", pipe(p), 0);
+    check("a pipe's mode and owner",
+          fstat(p[0], &st) == 0 && st.st_mode == (S_IFIFO | 0600) && st.st_uid == geteuid(), 0);
+    fflush(stdout);
+    pid = fork();
+    if (pid == 0) {
+        failed = setgroups(0, NULL) != 0 || setgid((gid_t)uid) != 0 || setuid(uid) != 0;
+        want("open of another's pipe to read", open_link(p[0], O_RDONLY), EACCES);
+        want("open of another's pipe to write", open_link(p[0], O_WRONLY), EACCES);
+        want("fchmod of another's pipe", fchmod(p[0], 0666), EPERM);
+        want("another's pipe by O_PATH", open_link(p[0], O_PATH), 0);
+        _exit(failed);
+    }
+    check("the uid 1000 and another's pipe",
+          pid > 0 && waitpid(pid, &status, 0) == pid && status == 0, 0);
+    want("fchown of a pipe", fchown(p[0], uid, (gid_t)uid), 0);
+    want("fchmod of a pipe", fchmod(p[1], 0400), 0);
+    check("a pipe's new mode and owner",
+          fstat(p[1], &st) == 0 && st.st_mode == (S_IFIFO | 0400) && st.st_uid == uid, 0);
+    fflush(stdout);
+    status = -1;
+    pid = fork();
+    if (pid == 0) {
+        failed = setgroups(0, NULL) != 0 || setgid((gid_t)uid) != 0 || setuid(uid) != 0;
+        want("open of one's own pipe to read", open_link(p[1], O_RDONLY), 0);
+        want("open to write at mode 0400", open_link(p[1], O_WRONLY), EACCES);
+        _exit(failed);
+    }
+    check("the uid 1000 and its own pipe",
+          pid > 0 && waitpid(pid, &status, 0) == pid && status == 0, 0);
+
+    held = same_by_path("a pipe by O_PATH", p[0], NULL);
+    want("write", write(p[1], "abc", 3), 0);
+    close(p[0]);
+    close(p[1]);
+    fd = open_link(held, O_RDWR | O_NONBLOCK);
+    want("open of a pipe that O_PATH alone holds", fd, 0);
+    want("read of it", read(fd, bytes, sizeof(bytes)), EAGAIN);
+    check("write and read of it",
+          write(fd, "xy", 2) == 2 && read(fd, bytes, sizeof(bytes)) == 2 && bytes[1] == 'y', 0);
+    close(fd);
+    close(held);
+}
+
+/** `node-links`: a FIFO, /dev/null and a file of /proc. */
+static void row_node_links(void)
+{
+    char path[80];
+    int fd;
+
+    report_part("node-links");
+    want("mkfifo", mkfifo("fifo", 0640), 0);
+    fd = open("fifo", O_RDWR);
+    snprintf(path, sizeof(path), "%s/fifo", inside);
+    close(same_by_path("a FIFO by O_PATH", fd, path));
+    check("fstat of a FIFO gives its file's mode", mode_at(fd, "") == 0640, 0);
+    close(fd);
+    want("unlink", unlink("fifo"), 0);
+    fd = open("/dev/null", O_RDWR);
+    close(same_by_path("a device by O_PATH", fd, "/dev/null"));
+    close(fd);
+    fd = open("/proc/uptime", O_RDONLY);
+    close(same_by_path("a file of /proc by O_PATH", fd, "/proc/uptime"));
+    close(fd);
+}
+
 /** Leave the tmpfs, which goes with the program's namespace, and remove the
  * directory it was on. */
 static void clean(void)
@@ -358,6 +512,9 @@ int main(int argc, char **argv)
     row_mount_points();
     row_sticky();
     row_link_order();
+    row_object_links();
+    row_pipe_links();
+    row_node_links();
     report_finish();
     if (!failed) {
         printf("PATHERRMUSL OK\n");

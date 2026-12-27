@@ -7869,7 +7869,10 @@
         {"assertion_id": "mount-points", "checks": "unlink, rmdir and rename of a directory or a file with a mount on it are EBUSY only where nothing else refuses them.", "source": "program"},
         {"assertion_id": "root", "checks": "A rename from or to the root is EXDEV when the other name is on another mount, and EBUSY when both are the root's.", "source": "program"},
         {"assertion_id": "sticky", "checks": "A rename of a name that is not there over another user's file in a sticky directory is ENOENT, and of one that is there EPERM.", "source": "program"},
-        {"assertion_id": "link-order", "checks": "A link into a removed directory is ENOENT whatever its source, one of a directory to another EPERM, and one over a name that exists EEXIST.", "source": "program"}
+        {"assertion_id": "link-order", "checks": "A link into a removed directory is ENOENT whatever its source, one of a directory to another EPERM, and one over a name that exists EEXIST.", "source": "program"},
+        {"assertion_id": "object-links", "checks": "An open of the /proc link of a socket or an eventfd is ENXIO, and an O_PATH descriptor by it has the object's attributes and link text, takes no read or send, and leaves the peer of a closed socket at its end.", "source": "program"},
+        {"assertion_id": "pipe-links", "checks": "A pipe has its maker's uid and mode 0600, which fchown and fchmod change and an open of its /proc link is judged by, and one that an O_PATH descriptor alone holds is empty and opens again.", "source": "program"},
+        {"assertion_id": "node-links", "checks": "An O_PATH descriptor by the /proc link of an open FIFO, /dev/null and /proc/uptime has the attributes and the path of the descriptor, a FIFO's those of its file.", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},
