@@ -8,7 +8,7 @@
  * fuzz-deps: tests/host/compat/svctimer_host.c
  * fuzz-deps: tests/host/compat/kirq_none.c tests/host/compat/spinlock_host.c
  * fuzz-deps: rach2/sys/network/net_hook.c rach2/sys/network/socket/address.c
- * fuzz-deps: rach2/sys/network/ip6/addr6.c
+ * fuzz-deps: rach2/sys/network/ip6/addr6.c tests/host/compat/tcpjoin_none.c
  * fuzz-deps: rach2/sys/network/socket/address_route.c
  * fuzz-deps: tests/host/compat/hrtimer_host.c
  * fuzz-deps: tests/host/compat/net_beside_none.c
