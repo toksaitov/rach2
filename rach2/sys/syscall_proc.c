@@ -9573,6 +9573,23 @@ static uint32_t mmap_charge(uint32_t flags, const struct map_source *src)
     return src->type != VM_SHARED && (src->prot & VM_PROT_WRITE) ? VM_PROT_ACCOUNT : 0u;
 }
 
+/** Whether a new mapping of `len` bytes with the VM_PROT_LOCKS bits `locks`
+ * keeps the caller's locked pages within its RLIMIT_MEMLOCK
+ * (`mem_lock_room`); one that is not locked does. */
+static int mmap_lock_room(uint32_t locks, uintptr_t len)
+{
+    struct mm *mm = current_proc->mm;
+    int room;
+
+    if (!(locks & VM_PROT_LOCKED)) {
+        return 1;
+    }
+    mmap_read_lock(mm);
+    room = mem_lock_room(vm_locked(&mm->vm) / PAGE_SIZE, len / PAGE_SIZE);
+    mmap_unlock(mm);
+    return room;
+}
+
 /**
  * The core of mmap(2) and mmap2(2): map memory. Its arguments are addr,
  * length, prot, flags, fd and pgoff, the offset in the file in pages, which
@@ -9645,16 +9662,8 @@ long ksys_mmap_pgoff(uintptr_t addr, uintptr_t length, uint32_t prot, uint32_t f
         }
         locks = VM_PROT_LOCKED;
     }
-    if (locks & VM_PROT_LOCKED) {
-        struct mm *mm = current_proc->mm;
-        int room;
-
-        mmap_read_lock(mm);
-        room = mem_lock_room(vm_locked(&mm->vm) / PAGE_SIZE, len / PAGE_SIZE);
-        mmap_unlock(mm);
-        if (!room) {
-            return -EAGAIN;
-        }
+    if (!mmap_lock_room(locks, len)) {
+        return -EAGAIN;
     }
     regions_balance();
     src.prot = vm_prot_of(prot);
@@ -9706,17 +9715,24 @@ long mmap_shm(struct open_file *ofd, uintptr_t addr, uintptr_t len, uint32_t acc
                     ((access & SHM_MAP_EXEC) ? PROT_EXEC : 0u);
     struct map_source src;
     fd_entry_t e;
+    uint32_t locks;
     int writable;
+    long base;
 
     if (!current_proc || !current_proc->mm) {
         kfree(path);
         return -ESRCH;
     }
+    locks = current_proc->mm->vm.def_prot;
+    if (!mmap_lock_room(locks, PAGE_UP(len))) {
+        kfree(path);
+        return -EAGAIN;
+    }
     k_memset(&e, 0, sizeof(e));
     e.type = FD_TYPE_FILE;
     e.ofd = ofd;
     e.flags = FD_FLAG_READ | FD_FLAG_WRITE;
-    src.prot = vm_prot_of(prot) | ((prot & PROT_WRITE) ? 0u : VM_PROT_NOWRITE);
+    src.prot = vm_prot_of(prot) | ((prot & PROT_WRITE) ? 0u : VM_PROT_NOWRITE) | locks;
     src.pgoff = 0;
     src.type = VM_SHARED;
     src.thp = MAP_THP_NONE;
@@ -9735,7 +9751,11 @@ long mmap_shm(struct open_file *ofd, uintptr_t addr, uintptr_t len, uint32_t acc
     }
     src.file->path = path;
     mem_balance();
-    return mmap_install(addr, PAGE_UP(len), places[place], 0, &src);
+    base = mmap_install(addr, PAGE_UP(len), places[place], 0, &src);
+    if ((unsigned long)base < (unsigned long)-4095L && (locks & VM_PROT_LOCKS) == VM_PROT_LOCKED) {
+        (void)populate_wait((uintptr_t)base, (uintptr_t)base + PAGE_UP(len), POPULATE_PAST);
+    }
+    return base;
 }
 
 long mmap_device(uintptr_t len, uint32_t prot, int32_t (*map)(vma_t *vma, void *arg), void *arg)

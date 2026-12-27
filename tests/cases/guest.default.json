@@ -6750,6 +6750,7 @@
         {"assertion_id": "shm-removed-kept", "checks": "A segment removed while attached is kept and marked SHM_DEST.", "source": "program"},
         {"assertion_id": "shm-last-detach", "checks": "Its last detach frees it, and it is then EINVAL.", "source": "program"},
         {"assertion_id": "shm-direct-readonly", "checks": "The direct calls agree with ipc, and a read-only attachment cannot be made writable by mprotect.", "source": "program"},
+        {"assertion_id": "shm-locked", "checks": "An attachment after mlockall(MCL_FUTURE) is counted in VmLck and has its pages in memory, with MCL_ONFAULT has none there, and past RLIMIT_MEMLOCK is EAGAIN.", "source": "program"},
         {"assertion_id": "sem-values", "checks": "semget, SETVAL and GETALL work.", "source": "program"},
         {"assertion_id": "sem-stat", "checks": "IPC_STAT of a set of two gives its count and its change time.", "source": "program"},
         {"assertion_id": "sem-nowait", "checks": "A decrement past 0 with IPC_NOWAIT is EAGAIN.", "source": "program"},

@@ -63,6 +63,12 @@ maps it read-only, and
 then refuses to make it writable;
 .Dv SHM_EXEC
 maps it executable.
+After
+.Xr mlockall 2
+with
+.Dv MCL_FUTURE
+the attachment is locked and its pages are in memory at the return, as those of a
+new mapping are.
 .Pa /proc/ Ns Ar pid Ns Pa /maps
 names an attachment
 .Pa /SYSV Ns Ar key No (deleted) ,
@@ -169,6 +175,11 @@ The caller may not read the segment, or write it without
 or its bits do not give what
 .Fa shmflg
 asks.
+.It Bq Er EAGAIN
+An attachment that
+.Dv MCL_FUTURE
+locks would take the locked bytes past
+.Dv RLIMIT_MEMLOCK .
 .It Bq Er EEXIST
 .Dv IPC_CREAT
 and
