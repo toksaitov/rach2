@@ -164,13 +164,13 @@ struct fd_kept {
 };
 
 /**
- * Whether what belongs to a file of `mnt`, its locks, its FIFO's pipe or the
- * socket bound to it, is found by the file's node, on a type whose inode number
- * does not stay with the file, but which has one record per file while it is
- * held: KRFFS, the boot root or a mounted volume, where the number is the
- * file's place or made from its name, FAT32 and exFAT, where it is the file's
- * directory entry, and FUSE's, where the program that serves the mount may give
- * a new file the number of a removed one that is still open.
+ * Whether what belongs to a file of `mnt`, its locks or its FIFO's pipe, is
+ * found by the file's node, on a type whose inode number does not stay with the
+ * file, but which has one record per file while it is held: KRFFS, the boot
+ * root or a mounted volume, where the number is the file's place or made from
+ * its name, FAT32 and exFAT, where it is the file's directory entry, and
+ * FUSE's, where the program that serves the mount may give a new file the
+ * number of a removed one that is still open.
  */
 static int mnt_files_by_node(const struct vfs_mount *mnt)
 {
@@ -25213,27 +25213,29 @@ static int32_t bind_name_check(const char *path, int end)
     return rc;
 }
 
-/** The number that names the socket file `ref`, of attributes `st`, alone on
- * its mount for as long as somebody holds it (`mnt_files_by_node`). */
-static uint64_t socket_file_id(const struct vfs_ref *ref, const struct vfs_stat *st)
+/** The number that names the socket file `ref` alone on its mount while
+ * somebody holds it: the address of its node, of which every type that makes
+ * such a file has one for a file that is held, as Linux finds the socket by
+ * the inode (`unix_find_socket_byinode`, net/unix/af_unix.c). An overlay has a
+ * node for each name, so there it is the node of the layer, which two links
+ * share. It asks for no memory, since a bind reads it once its file is made. */
+static uint64_t socket_file_id(const struct vfs_ref *ref)
 {
-    return mnt_files_by_node(ref->mnt) ? (uint64_t)(uintptr_t)ref->node : st->ino;
+    struct vfs_ref file = *ref, behind;
+
+    while (overlay_shown(file.mnt, file.node, &behind)) {
+        file = behind;
+    }
+    return (uint64_t)(uintptr_t)file.node;
 }
 
 /** What a bind keeps of the socket file `ref` it made: the number that names
  * it, into `*id`, and a count on the mount, with which its unmount is -EBUSY.
- * Its attributes wait for memory in place (`getattr_made`), as an open's do.
- * 0, or a negative errno with nothing kept. */
-static int32_t socket_file_keep(const struct vfs_ref *ref, uint64_t *id)
+ * It cannot fail, so that a bind that fails leaves no file. */
+static void socket_file_keep(const struct vfs_ref *ref, uint64_t *id)
 {
-    struct vfs_stat st;
-    int rc = getattr_made(ref, &st, 1);
-
-    if (rc == 0) {
-        *id = socket_file_id(ref, &st);
-        vfs_mount_get(ref->mnt);
-    }
-    return rc;
+    *id = socket_file_id(ref);
+    vfs_mount_get(ref->mnt);
 }
 
 /** Make the socket file that `w` names, as `fs_socket_bind` says: 0 with it in
@@ -25256,10 +25258,7 @@ static int32_t socket_make_in(const struct name_walk *w, uint32_t mode, struct v
     ref->mnt = w->dir.mnt;
     rc = create_in(w, O_EXCL, S_IFSOCK | (mode & 07777u), &ref->node, NULL);
     if (rc == 0) {
-        rc = socket_file_keep(ref, id);
-        if (rc != 0) {
-            vfs_ref_put(ref);
-        }
+        socket_file_keep(ref, id);
     }
     return rc;
 }
@@ -25324,12 +25323,8 @@ again:
             goto again;
         }
         if (rc == 0) {
-            rc = socket_file_keep(ref, id);
-            if (rc == 0) {
-                vfs_leave(ref->mnt);
-            } else {
-                vfs_ref_release(ref);
-            }
+            socket_file_keep(ref, id);
+            vfs_leave(ref->mnt);
         }
     }
     path_buf_put(buf);
@@ -25346,7 +25341,8 @@ again:
  * Linux: -ENOENT after a slash for a name nothing has, and -EADDRINUSE, which a
  * name that exists answers, for one that does, for a last "." or "..", and for
  * the root, before a read-only mount's -EROFS. A path the one cached walk does
- * not finish has a second try. May sleep.
+ * not finish has a second try. All the memory it asks for comes before the file
+ * is made, so an error leaves none and the call may run again. May sleep.
  */
 int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uint64_t *id)
 {
@@ -25385,7 +25381,7 @@ static int32_t socket_file_check(const struct vfs_ref *ref, uint64_t *id)
         rc = cred_access_ref(ref, CRED_W, 0);
     }
     if (rc == 0) {
-        *id = socket_file_id(ref, &st);
+        *id = socket_file_id(ref);
     }
     return rc;
 }

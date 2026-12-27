@@ -279,8 +279,8 @@ struct vfs_ref;
 /**
  * Make the socket file `path` with the permission bits `mode`, and hold it in
  * `ref`; `*id` is a number that names the file alone on its mount for as long
- * as somebody holds it. EADDRINUSE when the name exists. Needs no lock and may
- * sleep.
+ * as somebody holds it. EADDRINUSE when the name exists. An error, ENOMEM among
+ * them, leaves no file. Needs no lock and may sleep.
  */
 int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uint64_t *id);
 

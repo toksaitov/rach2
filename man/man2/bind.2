@@ -182,7 +182,10 @@ four seconds at most.
 The packet address names an interface index other than zero or an
 existing interface.
 .It Er ENOMEM
-Memory for the binding of a nonzero UDP port cannot be allocated.
+Memory for the binding of a nonzero UDP port or for the socket file of a
+path cannot be allocated; no file is left.
+The call waits first, as for
+.Er ENOBUFS .
 .It Er ENOTSOCK
 .Fa fd
 does not refer to a socket.

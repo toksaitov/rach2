@@ -6800,13 +6800,15 @@ static uint32_t watched_isdir(const struct vfs_stat *st)
 }
 
 /** Tell inotify, while a watch exists, that the entry `name` was made in
- * `dir`; `isdir` is IN_ISDIR for a directory, else 0. */
+ * `dir`; `isdir` is IN_ISDIR for a directory, else 0. A program that serves the
+ * mount is not asked for the directory's number (`vfs_node_ino`), since the
+ * request would need memory after the entry is made. */
 static void watch_made(struct vfs_mount *mnt, void *dir, const char *name, uint32_t isdir)
 {
-    struct vfs_stat st;
+    uint64_t ino;
 
-    if (inotify_watches && watched_node(mnt, dir, &st) == 0) {
-        inotify_child(mnt, st.ino, name, IN_CREATE | isdir, 0);
+    if (inotify_watches && vfs_node_ino(mnt, dir, &ino) == 0) {
+        inotify_child(mnt, ino, name, IN_CREATE | isdir, 0);
     }
 }
 
