@@ -40,8 +40,9 @@ cut `git fsck` must find each object the branch reaches and `git log` the
 commits from the first to the branch's, at a cut after each write too. The case
 `tags` has git pack the branch before each commit and tag the commit, so that
 the names of both are new and nothing on the disk orders them behind their
-objects: there git has the configuration of our systems, which syncs both. The
-case `runtime` sets up a runtime four times as Steam's container does at each start:
+objects: there git has `core.fsync=committed`, which syncs both, the setting
+that the GNU root's Readme gives for a volume without a journal. The case
+`runtime` sets up a runtime four times as Steam's container does at each start:
 it removes the last copy, links 120 synced files into a new one, makes files
 and a directory there and removes them, and then removes names of the copy,
 renames them out of it, or removes the file's older name first, while another
@@ -236,8 +237,9 @@ import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
-# What the GNU root and the installed system give git as /etc/gitconfig.
-GITCONFIG = os.path.join(REPO, "vendor/gnu/etc/gitconfig")
+# The configuration that has git sync each object before the name that leads to
+# it, which a volume without a journal needs.
+GITCONFIG = "[core]\n\tfsync = committed\n"
 sys.dont_write_bytecode = True
 sys.path.insert(0, HERE)
 sys.path.insert(1, os.path.join(REPO, "tools/setup"))
@@ -309,7 +311,7 @@ CASES = {
     "places-flusher": ("cut.places=600 cut.flusher", {}, True),
     "closed": ("cut.closed=192", {"mib": 16}, True),
     "commits": ("cut.commits=12", {"mib": 16, "git": 32}, True),
-    "tags": ("cut.commits=12 cut.tags cut.shipped", {"mib": 16, "git": 32}, True),
+    "tags": ("cut.commits=12 cut.tags cut.synced", {"mib": 16, "git": 32}, True),
     "runtime": ("cut.runtime=4", {"volume": "data"}, True),
     "again": ("cut.again=40", {"mib": 16}, "every"),
     "locks": ("cut.n=1000 cut.rounds=2 cut.every=50 cut.locks", {}, False),
@@ -423,15 +425,16 @@ def make_volume(work, path, shape):
 
 def make_git(path, mib):
     """Make at `path` a volume of `mib` MiB with the host's git, the
-    libraries it asks for, their loader and the configuration our systems give
-    git, all in its root, for the load `commits`."""
+    libraries it asks for, their loader and GITCONFIG, all in its root, for the
+    load `commits`."""
     git = shutil.which("git")
     if git is None:
         raise Failed("there is no git on this host")
     with tempfile.TemporaryDirectory(dir=os.path.dirname(path)) as top:
         shutil.copyfile(git, os.path.join(top, "git"))
         os.chmod(os.path.join(top, "git"), 0o755)
-        shutil.copyfile(GITCONFIG, os.path.join(top, "gitconfig"))
+        with open(os.path.join(top, "gitconfig"), "w", encoding="ascii") as f:
+            f.write(GITCONFIG)
         for name, lib in re.findall(r"^\s*(\S+)(?: => (\S+))? \(0x", run(["ldd", git]), re.M):
             if (lib or name).startswith("/"):
                 shutil.copyfile(lib or name, os.path.join(top, os.path.basename(name)))

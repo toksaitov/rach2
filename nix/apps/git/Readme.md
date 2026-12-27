@@ -10,9 +10,9 @@ Run `git` from a terminal, with the same arguments as on the GNU root, or from a
 
 Git comes from the root, as `gh` and `git-lfs` do, and not from nixpkgs, since each of the three names the others by their paths in the root: `gh` writes its own path there, `/usr/bin/gh`, as Git's credential helper, and Git LFS runs the root's `git`. A `git` of the system would find no `/usr/bin/gh`.
 
-`/etc/gitconfig` has Git sync each object before the name that leads to it (`core.fsync`, [the GNU root's Readme](../../../vendor/gnu/Readme.md#git-and-a-loss-of-power)). The root's `git` reads the root's file, and the module gives the system the same one, for a Git of nixpkgs that a program brings or an account adds. A machine whose configuration has a file of its own there keeps that one.
+Neither the root nor the module sets anything in `/etc/gitconfig`. Git leaves the order of its objects and of the names that lead to them to the volume, and the journal of an ext4 one keeps it through a loss of power. A machine whose `/data` is still ext2 needs a setting for that, which [the GNU root's Readme](../../../vendor/gnu/Readme.md#git-and-a-loss-of-power) gives.
 
 ## Limits
 
-* What `git` starts is the root's: its hooks, `!` aliases, `ssh` and editor, with the root's `/etc/gitconfig`.
+* What `git` starts is the root's: its hooks, `!` aliases, `ssh` and editor. Its `/etc` is the root's too, which has no `gitconfig`, so a setting goes in an account's `~/.gitconfig` and never in the system's `/etc`.
 * Started under `/etc` or a directory of the root, such as `/usr` or `/opt`, it starts in the home, as the launcher says on stderr.
