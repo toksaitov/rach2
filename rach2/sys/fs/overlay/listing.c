@@ -333,20 +333,23 @@ static int pass_over(void *arg, const struct vfs_dirent *ent, uint32_t next)
 
 /** The `iterate` of `vfs_ops`. The cursor counts the names given, after "." and
  * "..". The listing goes on from its last place, or for one before that from
- * the start. The description's lock keeps it to one reader, and `fs->tree`
- * keeps what the layers show still for the length of a call. */
+ * the start. A removed directory has no entries, not even the two, and is
+ * -ENOENT, as Linux's `iterate_dir` answers. The description's lock keeps it to
+ * one reader, and `fs->tree` keeps what the layers show still for the length of
+ * a call. */
 static int ovl_iterate(struct vfs_mount *mnt, void *handle, uint32_t *cursor, vfs_dirent_put put,
                        void *arg)
 {
     struct ovl_fs *fs = mnt->priv;
     struct ovl_file *f = handle;
-    int rc = 0;
+    int rc;
 
     down_read(&fs->tree);
     if (*cursor < f->dir_pos || *cursor == 0) {
         ovl_dir_reset(fs, f);
     }
-    if (*cursor != f->dir_pos) {
+    rc = mnt->type->ops->dir_removed(f->node) ? -ENOENT : 0;
+    if (rc == 0 && *cursor != f->dir_pos) {
         rc = give(fs, f, pass_over, cursor);
     }
     if (rc == 0) {
