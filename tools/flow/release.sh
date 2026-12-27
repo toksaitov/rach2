@@ -131,7 +131,8 @@
 #   `build/worktrees/prepare` of the owner's, which it keeps between runs and
 #   syncs from a worktree of SHA here, so that the copy is checked out at SHA in
 #   place and keeps its build, it builds both architectures incrementally as the
-#   full run does and then runs `tests/run style host` on both. windows:
+#   full run does and then runs `tests/run style host` on both, or the command
+#   that RACH2_PREPARE_TESTS holds. windows:
 #   Windows' preparation as the release makes it, in its copy and under its
 #   claim in WSL's admission, with `routine-prepare`. mac: the Mac's run as the
 #   release makes it, with `routine-prepare` in place of `routine-sequence`,
@@ -3160,8 +3161,9 @@ failing()
 # at SHA, over the copy's tracked files and its .git and leaves its build/
 # in place, so the copy is checked out at SHA where it stands and make
 # rebuilds only what SHA changed, with -j16, since a make without -j runs one
-# job on that host. Run in the background; it ends as testing.sh, whose status
-# is the command's.
+# job on that host. RACH2_PREPARE_TESTS names another command in place of the
+# two suites, for a release whose changes reach few of the host tests. Run in
+# the background; it ends as testing.sh, whose status is the command's.
 prepare_wsl()
 {
     cd "$pdir/wt" || exit 1
@@ -3171,7 +3173,7 @@ prepare_wsl()
     ! new_system || nixos=$(nix_release)
     exec sh tools/dev/testing.sh run "$WAD && $(owner_list krffs/machine_authorized_keys) &&
         ARCH=i686 make -j16 && ARCH=x86_64 make -j16 && $nixos
-        ARCH='i686 x86_64' tests/run style host"
+        ARCH='i686 x86_64' ${RACH2_PREPARE_TESTS:-tests/run style host}"
 }
 
 # prepare_host: stop what of prepare_wsl still runs in its copy on the testing
