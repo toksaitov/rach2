@@ -190,39 +190,32 @@ static struct krffs_inode *inode_add(struct krffs_volume *vol, struct krffs_inod
     return other;
 }
 
-/** Make `n`, cleared memory that this takes over, the record of the node at
- * `at`, unless it has one, and give the one that stands, held, into `*node`: 0,
- * or -EIO for a header that cannot be read. Under `ring`, shared or alone. */
-static int inode_fill(struct krffs_volume *vol, uint64_t at, struct krffs_inode *n, void **node)
-{
-    krffs_node_t head;
-
-    if (krffs_head(vol->fs, at, &head) != 0) {
-        kfree(n);
-        return -EIO;
-    }
-    n->vol = vol;
-    n->refs = 1;
-    n->offset = at;
-    sleep_lock_init(&n->write, &write_record, 0);
-    inode_attrs(n, &head);
-    *node = inode_add(vol, n);
-    return 0;
-}
-
 /** The record of the node at `at`, made when it has none, held, into `*node`:
  * 0, -ENOMEM, or -EIO for a header that cannot be read. Under `ring`, shared
  * or alone. */
 static int inode_for(struct krffs_volume *vol, uint64_t at, void **node)
 {
     struct krffs_inode *n = inode_find(vol, at);
+    krffs_node_t head;
 
-    if (n) {
-        *node = n;
-        return 0;
+    if (!n) {
+        n = kzalloc(sizeof(*n));
+        if (!n) {
+            return -ENOMEM;
+        }
+        if (krffs_head(vol->fs, at, &head) != 0) {
+            kfree(n);
+            return -EIO;
+        }
+        n->vol = vol;
+        n->refs = 1;
+        n->offset = at;
+        sleep_lock_init(&n->write, &write_record, 0);
+        inode_attrs(n, &head);
+        n = inode_add(vol, n);
     }
-    n = kzalloc(sizeof(*n));
-    return n ? inode_fill(vol, at, n, node) : -ENOMEM;
+    *node = n;
+    return 0;
 }
 
 /** Take the record `n` off the list. Under `lock`. */
@@ -1307,7 +1300,7 @@ static void maker_gid(const struct krffs_inode *d, uint32_t *gid, uint32_t *bit)
 /**
  * Make the node `name` in `d` with the type bits and the permission bits of
  * `mode`, already masked by the caller's umask, owned by the caller, and with
- * `made` not NULL give its place. Under `ring` held alone.
+ * `node` not NULL give its record, held. Under `ring` held alone.
  *
  * On a volume the mode and the owner are on the medium before the name. The
  * boot root makes the node root's, with 0644, or 0755 for a directory, and
@@ -1321,14 +1314,14 @@ static void maker_gid(const struct krffs_inode *d, uint32_t *gid, uint32_t *bit)
  * answer for a creation that failed in the core, or -EIO when the new node
  * cannot be found or its owner or its id stored.
  */
-static int add_node(struct krffs_inode *d, const char *name, uint32_t mode, uint64_t *made)
+static int make_node(struct krffs_inode *d, const char *name, uint32_t mode, void **node)
 {
     struct krffs_volume *vol = d->vol;
     int root = is_boot_root(vol);
     uint32_t type = mode & KRFFS_S_IFMT;
     char path[256];
     krffs_attrs_t set;
-    uint64_t at;
+    uint64_t made;
     uint32_t gid, bit;
     int rc = join(d, name, path, sizeof(path));
 
@@ -1360,38 +1353,15 @@ static int add_node(struct krffs_inode *d, const char *name, uint32_t mode, uint
     if (rc != 0) {
         return made_errno(rc);
     }
-    if (!root && !made) {
+    if (!root && !node) {
         return 0;
     }
-    at = krffs_child_at(vol->fs, d->offset, name);
-    if (at == KRFFS_NO_NODE ||
-        (root && (krffs_set_new_owner(vol->fs, at, &set) != 0 || number_apart(vol, at) != 0))) {
+    made = krffs_child_at(vol->fs, d->offset, name);
+    if (made == KRFFS_NO_NODE ||
+        (root && (krffs_set_new_owner(vol->fs, made, &set) != 0 || number_apart(vol, made) != 0))) {
         return -EIO;
     }
-    if (made) {
-        *made = at;
-    }
-    return 0;
-}
-
-/** Make a node as `add_node` does, and with `node` not NULL give its record,
- * held. The record's memory is had before the name is made, so that -ENOMEM
- * has made nothing and the call may run again. Under `ring` held alone. */
-static int make_node(struct krffs_inode *d, const char *name, uint32_t mode, void **node)
-{
-    struct krffs_inode *room = node ? kzalloc(sizeof(*room)) : NULL;
-    uint64_t at = 0;
-    int rc;
-
-    if (node && !room) {
-        return -ENOMEM;
-    }
-    rc = add_node(d, name, mode, node ? &at : NULL);
-    if (rc == 0 && node) {
-        return inode_fill(d->vol, at, room, node);
-    }
-    kfree(room);
-    return rc;
+    return node ? inode_for(vol, made, node) : 0;
 }
 
 /** Create the regular file `name` in `dir`, made by `make_node`, with its

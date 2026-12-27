@@ -6613,7 +6613,7 @@ int vfs_numbers_move(const struct vfs_mount *m)
 static int watched_entry(struct vfs_mount *mnt, void *dir, const char *name, struct vfs_stat *st,
                          void **held)
 {
-    void *found;
+    void *found = NULL;
     int rc;
 
     if (held) {

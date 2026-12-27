@@ -521,18 +521,17 @@ uint32_t fuse_handle_flags(int flags)
 
 /** Keep a handle for the open of the thread that makes the file, if a row has
  * one run. */
-void fuse_made_keep(struct fuse_node *n, struct fuse_file *f, int flags,
-                    const struct fuse_open_out *out)
+int fuse_made_keep(struct fuse_node *n, int flags, const struct fuse_open_out *out)
 {
     static struct fuse_file made;
 
     (void)flags;
     (void)out;
-    kfree(f);
     if (current_proc) {
         n->made = &made;
         n->made_by = current_proc->serial;
     }
+    return 0;
 }
 
 /** Let the handle go. */

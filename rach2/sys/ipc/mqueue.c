@@ -630,24 +630,12 @@ static int mq_lookup_allowed(const struct mq_root *r, const char *name)
     return n > MQ_NAME_MAX ? -ENAMETOOLONG : 0;
 }
 
-/** Give the description of the reserved descriptor `fd` the record of the
- * queue `name` of `mnt`, whether the queue is there yet or not. Under the lock
- * of the namespace, which keeps the name. 0, or -ENOMEM. */
-static int mq_name_keep(struct vfs_mount *mnt, const char *name, int fd)
-{
-    struct vfs_ref root;
-
-    root.mnt = mnt;
-    root.node = mnt->root;
-    return vfs_name_capture(&root, name, &fd_slot(current_proc->fds, fd)->ofd->name);
-}
-
 /** A descriptor open on `q` for the access mode of `oflag`, with its
  * O_NONBLOCK and O_CLOEXEC; it takes a reference to `q`. Inotify hears of the
- * open and, by the record of the queue's name that `mq_name_keep` gave the
- * description, of what is done through the descriptor until its close, as of an
- * open of the queue's file. Under the lock of the namespace. Returns the
- * descriptor, or a negative errno. */
+ * open and, by the record of the queue's name, of what is done through the
+ * descriptor until its close, as of an open of the queue's file. Under the lock
+ * of the namespace, which keeps the name. Returns the descriptor, or -ENOMEM or
+ * `fd_alloc`'s error. */
 static int32_t mq_install(int fd, struct mqueue *q, uint32_t oflag)
 {
     int acc = (int)(oflag & O_ACCMODE);
@@ -656,6 +644,11 @@ static int32_t mq_install(int fd, struct mqueue *q, uint32_t oflag)
     int rc;
 
     file.mnt = q->mnt;
+    file.node = q->root;
+    rc = vfs_name_capture(&file, q->name, &e->ofd->name);
+    if (rc != 0) {
+        return rc;
+    }
     file.node = q;
     if (acc == 1 || acc == 2) {
         rc = fd_ofd_access(e->ofd, &file, 1);
@@ -684,8 +677,7 @@ static int32_t mq_install(int fd, struct mqueue *q, uint32_t oflag)
 
 /** Reserve a descriptor before lookup and release it if the open fails; a
  * queue made makes its name inside a change of the walk sequence, as the
- * VFS's create does. The descriptor has its record of the name before the queue
- * is made, so that -ENOMEM has made none and the call may run again. */
+ * VFS's create does. */
 static int mq_open_named(const char *name, uint32_t oflag, uint32_t mode,
                          const struct mq_attr *attr)
 {
@@ -701,9 +693,6 @@ static int mq_open_named(const char *name, uint32_t oflag, uint32_t mode,
     }
     vfs_ns_lock(mnt);
     rc = mq_lookup_allowed(r, name);
-    if (rc == 0) {
-        rc = mq_name_keep(mnt, name, fd);
-    }
     if (rc != 0) {
         vfs_ns_unlock(mnt);
         fd_free(current_proc->fds, fd);
