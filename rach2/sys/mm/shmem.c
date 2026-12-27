@@ -1067,6 +1067,19 @@ uintptr_t shmem_resident(struct shmem *sh, uint32_t pgoff)
     return v;
 }
 
+uint32_t shmem_resident_run(struct shmem *sh, uint32_t first, uint32_t count)
+{
+    uint32_t i, have = 0, flags = spin_lock_irqsave(&sh->lock);
+    const uintptr_t *e = NULL;
+
+    for (i = 0; i < count; i++) {
+        e = e && (first + i) % SHMEM_LEAF != 0 ? e + 1 : slot(sh, first + i);
+        have |= (uint32_t)(e && *e && !IS_SWAP(*e)) << i;
+    }
+    spin_unlock_irqrestore(&sh->lock, flags);
+    return have;
+}
+
 int shmem_incore(struct shmem *sh, uint32_t pgoff)
 {
     uint32_t flags = spin_lock_irqsave(&sh->lock);
@@ -1256,11 +1269,12 @@ uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
     return phys;
 }
 
-int shmem_take(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
+int shmem_take(struct shmem *sh, uint32_t pgoff, uintptr_t phys,
+               int (*may)(void *arg, uint32_t pgoff, uintptr_t phys), void *arg)
 {
     uint32_t flags = spin_lock_irqsave(&sh->lock);
     uintptr_t *e = slot(sh, pgoff), *nodes = NULL;
-    int took = e && phys && UNMARKED(*e) == phys;
+    int took = e && phys && UNMARKED(*e) == phys && may(arg, pgoff, phys);
 
     if (took) {
         (void)clear_entry(sh, e);

@@ -1823,12 +1823,11 @@ static int files_turned(uint64_t *until)
  * turned. Each batch after one that gave nothing divides its frames between the
  * kinds by their sizes alone (`lru_file_share`'s `equal`), as Linux scans at
  * its last priority, until a batch gives frames again. But a batch that passed
- * over pages that a short wait gives, those of a file whose lock somebody held
- * or of one still to be written (`mem_reclaim_busy`), does not say that the
- * files have nothing, so batches go on as before until the file lists have
- * turned once (`files_turned`): beside four readers that share a mapped file,
- * whose lock is held at half of reclaim's tries, such batches sent a program's
- * memory to swap while the file's old pages stood. A batch that gave nothing
+ * over pages that a short wait gives, those still being read or still to be
+ * written (`mem_reclaim_busy`), does not say that the files have nothing, so
+ * batches go on as before until the file lists have turned once
+ * (`files_turned`): else a program's memory goes to swap while the files' old
+ * pages stand. A batch that gave nothing
  * while pages wait for the swap writer waits for its next run instead (Linux's
  * VMSCAN_THROTTLE_WRITEBACK) and counts toward no depth, since the frames
  * come back once written. A turn that has looked at everything and passed over

@@ -1907,6 +1907,29 @@ uintptr_t shmem_resident(struct shmem *sh, uint32_t pgoff)
     return 0;
 }
 
+/** Which pages of a run have a frame, a bit each. */
+uint32_t shmem_resident_run(struct shmem *sh, uint32_t first, uint32_t count)
+{
+    uint32_t i, have = 0;
+
+    for (i = 0; i < count; i++) {
+        have |= (uint32_t)(shmem_resident(sh, first + i) != 0) << i;
+    }
+    return have;
+}
+
+/** The size of the file's pages. */
+uint64_t shmem_size(const struct shmem *sh)
+{
+    return sh->size;
+}
+
+/** Set it. */
+void shmem_size_set(struct shmem *sh, uint64_t size)
+{
+    sh->size = size;
+}
+
 /** Whether page `pgoff` of the file has a frame. */
 int shmem_incore(struct shmem *sh, uint32_t pgoff)
 {
@@ -5455,7 +5478,21 @@ void sleep_lock_take(struct sleep_lock *l)
     fl_note("R");
 }
 
-/** Reclaim's try of a lock: refused, as no row reclaims. */
+/** Fail the row: no fault shares a file's lock. */
+void sleep_lock_share(struct sleep_lock *l)
+{
+    (void)l;
+    check(0, "unexpected share of a file's lock");
+}
+
+/** Fail it too. */
+void sleep_lock_unshare(struct sleep_lock *l)
+{
+    (void)l;
+    check(0, "unexpected end of a share of a file's lock");
+}
+
+/** A try of a lock: refused, as no row makes one. */
 int sleep_lock_try(struct sleep_lock *l)
 {
     (void)l;

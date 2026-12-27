@@ -429,10 +429,9 @@ struct mem_shrinker {
     {(shrink), NULL, (name), (scan), (changes), {0, 0}, {0, 0}, {0, 0, 0, 0, 0, 0, 0}, NULL, 0}
 
 /**
- * Sleep until the next tick, for a thread that takes a lock again and again
- * which reclaim takes only when it is free, a file's in a long write-back, and
- * has let it go: kswapd and the threads that reclaim for themselves then find
- * it free. No signal ends the sleep. The caller holds no lock that reclaim
+ * Sleep until the next tick, for a thread that found no memory to take and
+ * leaves the processor to kswapd and to those who write pages out, before it
+ * looks again. No signal ends the sleep. The caller holds no lock that reclaim
  * needs and no spinlock; with interrupts off it returns at once.
  */
 void mem_reclaim_turn(void);
@@ -633,10 +632,9 @@ void mem_reclaim_sent(uint32_t pages);
 
 /**
  * Note that the calling thread's reclaim passed over a page that a short wait
- * gives: one of a file whose lock somebody holds, which reclaim only tries, one
- * that is being read, or one that the flusher has been asked to write. A turn
- * of kswapd and a reclaim at a group's memory.max that found nothing else rest
- * and look again before they give up. Any context.
+ * gives: one that is being read, or one that the flusher has been asked to
+ * write. A turn of kswapd and a reclaim at a group's memory.max that found
+ * nothing else rest and look again before they give up. Any context.
  */
 void mem_reclaim_busy(void);
 

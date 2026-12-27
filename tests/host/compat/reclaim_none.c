@@ -165,11 +165,15 @@ __attribute__((weak)) uint32_t paging_frame_refs(uintptr_t phys)
 }
 
 /** No page leaves a table. */
-__attribute__((weak)) int shmem_take(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
+__attribute__((weak)) int shmem_take(struct shmem *sh, uint32_t pgoff, uintptr_t phys,
+                                     int (*may)(void *arg, uint32_t pgoff, uintptr_t phys),
+                                     void *arg)
 {
     (void)sh;
     (void)pgoff;
     (void)phys;
+    (void)may;
+    (void)arg;
     return 0;
 }
 

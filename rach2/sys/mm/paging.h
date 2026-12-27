@@ -1237,8 +1237,8 @@ int paging_take_clean(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
 /**
  * `paging_take_clean` for a page of a disk file's pages in memory (filemap.c),
  * which a private or a shared region of an ext2 file maps, for the
- * `rmap_unmap_as` of `filemap_reclaim`, which holds the file's lock and has
- * found the page clean: the entry must not be writable, and the frame no
+ * `rmap_unmap_as` of `filemap_reclaim`, which has a reference on the page and
+ * has found it clean: the entry must not be writable, and the frame no
  * private copy, not pinned, in an unlocked region of a space no driver
  * mirrors. `arg` is unused. Answers as `paging_take_clean`.
  */

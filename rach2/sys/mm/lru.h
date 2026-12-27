@@ -177,11 +177,10 @@ size_t lru_file_frames(void);
 
 /* What `lru_shadow_bits` gives: a swap-backed page; one that was in the working
  * set, on an active list, since it was last mapped; and a file page that a scan
- * came to in its turn and could not take, for its file's lock or a space's was
- * held, so that it went a turn of the inactive list later. Such a page came
- * back early only because it went late: four readers of one mapped file larger
- * than memory hold its lock at half of reclaim's tries, and the return of each
- * ended the rule that takes file pages alone (`lru_file_share`) for 2 s. */
+ * came to in its turn and could not take, for a space's lock was held, so that
+ * it went a turn of the inactive list later. Such a page comes back early only
+ * because it went late, and its return must not end the rule that takes file
+ * pages alone (`lru_file_share`) for 2 s. */
 #define LRU_SHADOW_ANON       1u
 #define LRU_SHADOW_WORKINGSET 2u
 #define LRU_SHADOW_LATE       4u
