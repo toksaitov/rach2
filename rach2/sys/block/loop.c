@@ -300,7 +300,7 @@ static int loop_put_off(struct loop_device *loop, const struct loop_file *f, int
  */
 static int loop_on_loop(const struct loop_device *loop)
 {
-    return loop->dev.backing && (block_flags(loop->dev.backing) & BLOCK_CALLER_SYNC) != 0;
+    return loop->dev.backing && (loop->dev.backing->flags & BLOCK_CALLER_SYNC) != 0;
 }
 
 /**

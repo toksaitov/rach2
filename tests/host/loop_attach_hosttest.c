@@ -42,6 +42,8 @@ void kfree(void *p)
 static uint8_t image[IMAGE_BYTES];
 static struct vfs_mount mount, other_mount;
 static block_device_t disk;
+/* What a loop device has below it when its file is on another's volume. */
+static block_device_t under_loop;
 /* A file as a mount's operations are given it, whatever the place its node has
    in the image now. */
 struct file_record {
@@ -132,6 +134,32 @@ void vfs_stamp_get(struct vfs_stamp *st)
 int vfs_stamp_still(const struct vfs_stamp *st)
 {
     return st->seq == seq_now;
+}
+
+/* Another thread has the file's lock; and the times reclaim was told that a
+   short wait may give it what it passed by. */
+static int taken, passes;
+
+/** Take the lock of the file for reclaim, unless another has it. */
+int vfs_node_trylock(const struct vfs_ref *ref)
+{
+    if (taken) {
+        return 0;
+    }
+    vfs_ns_lock(ref->mnt);
+    return 1;
+}
+
+/** Give back the hold of `vfs_node_trylock`. */
+void vfs_node_untry(const struct vfs_ref *ref)
+{
+    vfs_ns_unlock(ref->mnt);
+}
+
+/** Count what reclaim passed by. */
+void mem_reclaim_busy(void)
+{
+    passes++;
 }
 
 /** Finish the waiting writer before granting the attachment's lock. */
@@ -1017,6 +1045,54 @@ static void memory_end_row(void)
     check(loop_detach(0) == 0 && !opened && !refs, "memory's end: the attachment detaches whole");
 }
 
+/** A write or a flush of reclaim's (`device_try`) that would wait, for the
+ * file's lock or for memory, or that is to a device over another loop device's
+ * volume, is put off with -EAGAIN; the same from anybody else, or from reclaim
+ * inside another device's transfer, is made. */
+static void reclaim_row(void)
+{
+    static uint8_t out[4096];
+    block_device_t *loop = memory_loop("reclaim: the image attaches");
+    uint32_t writes = loops[0].writes;
+
+    passes = 0;
+    thread.device_try = 1;
+    taken = 1;
+    check(loop->write(loop, 0, 8, out) == -EAGAIN && passes == 1 && loops[0].writes == writes &&
+              loop_file_busy(loop),
+          "reclaim: a write is put off while another has the file's lock");
+    thread.device_io = 1;
+    check(loop->write(loop, 0, 8, out) == 0 && passes == 1,
+          "reclaim: but not one inside another device's transfer");
+    thread.device_io = 0;
+    taken = 0;
+    check(loop->write(loop, 0, 8, out) == 0 && passes == 1 && !loop_file_busy(loop),
+          "reclaim: with the lock free it is made");
+    refusals = 1;
+    check(loop->write(loop, 0, 8, out) == -EAGAIN && passes == 2 && loop->unflushed,
+          "reclaim: a write that finds no memory is put off, a part of it made");
+    refusals = 0;
+    sync_refusals = 1;
+    check(loop->flush(loop, NULL) == -EAGAIN && passes == 3 && loop->unflushed,
+          "reclaim: so is a flush");
+    mount_syncs = sync_refusals = 1;
+    check(loop->write(loop, 0, 1, out) == -EAGAIN && passes == 4,
+          "reclaim: and a write whose sync finds none");
+    mount_syncs = 0;
+    under_loop.flags = BLOCK_CALLER_SYNC;
+    loop->backing = &under_loop;
+    check(loop->write(loop, 0, 8, out) == -EAGAIN && loop->flush(loop, NULL) == -EAGAIN &&
+              passes == 6,
+          "reclaim: a device over another loop device's volume is left to the flusher");
+    thread.device_try = 0;
+    check(loop->write(loop, 0, 8, out) == 0 && loop->flush(loop, NULL) == 0 && passes == 6,
+          "reclaim: which writes it");
+    loop->backing = &disk;
+    check(memory_waits == 0 && turns == 0 && loops[0].in_flight == 0,
+          "reclaim: nothing waited, and no transfer is left in flight");
+    check(loop_detach(0) == 0 && !opened && !refs, "reclaim: the attachment detaches whole");
+}
+
 /** A device over a file whose syncs have come to fail, as those of a volume
  * that stopped at an error do for good, is detached all the same, and lets go
  * of the file. */
@@ -1353,6 +1429,7 @@ int main(void)
     sync_mount_row();
     memory_row();
     memory_end_row();
+    reclaim_row();
     failed_file_row();
     held_gone_row();
     held_detach_row();
