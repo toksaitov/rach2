@@ -6,7 +6,7 @@
  * host-deps: tests/host/compat/svctimer_host.c
  * host-deps: tests/host/compat/kirq_none.c tests/host/compat/spinlock_host.c
  * host-deps: rach2/sys/network/net_hook.c rach2/sys/network/socket/address.c
- * host-deps: rach2/sys/network/ip6/addr6.c
+ * host-deps: rach2/sys/network/ip6/addr6.c tests/host/compat/tcpjoin_none.c
  * host-deps: rach2/sys/network/socket/address_route.c
  * host-deps: tests/host/compat/hrtimer_host.c
  * host-deps: tests/host/compat/net_beside_none.c
@@ -89,6 +89,21 @@ extern int memcmp(const void *a, const void *b, unsigned long n);
 /* The frames or datagrams each layer above was given. */
 static unsigned to_arp, to_icmp, to_udp, to_tcp, to_raw, to_packet, to_ip6;
 
+/* The frame `test_pass` is delivering, and how many of its frames each place
+ * has seen as they were on the wire: the packet sockets, a hook at PRE_ROUTING
+ * and one at LOCAL_IN, TCP, and a bridge. */
+enum pass_place { PASS_PACKET, PASS_PRE, PASS_IN, PASS_TCP, PASS_BRIDGE, PASS_PLACES };
+static const uint8_t *pass_frame;
+static unsigned pass_len, pass_seen[PASS_PLACES];
+
+/** Count at `place` the `len` bytes at `data` when they are those of the frame
+ * under way from `off` on. */
+static void pass_saw(enum pass_place place, const uint8_t *data, unsigned len, unsigned off)
+{
+    pass_seen[place] +=
+        pass_frame && len + off == pass_len && memcmp(data, pass_frame + off, len) == 0;
+}
+
 uint8_t net_mac[6] = {0x52, 0x54, 0x00, 0x12, 0x34, 0x56};
 uint32_t net_ip_addr = 0x0A00020Fu; /* 10.0.2.15 */
 uint32_t net_ip_mask = 0xFFFFFF00u;
@@ -119,8 +134,7 @@ void packet_rx(struct netdev *nd, uint16_t etype, const uint8_t *data, uint16_t 
 {
     (void)nd;
     (void)etype;
-    (void)data;
-    (void)len;
+    pass_saw(PASS_PACKET, data, len, 0);
     to_packet++;
 }
 
@@ -433,8 +447,7 @@ void tcp_rx(uint32_t src, uint32_t dst, const uint8_t *data, uint16_t len)
 {
     (void)src;
     (void)dst;
-    (void)data;
-    (void)len;
+    pass_saw(PASS_TCP, data, len, 14 + 20);
     to_tcp++;
 }
 
@@ -2352,6 +2365,123 @@ static void test_handed_fragments(void)
               kheap_host_blocks == blocks);
 }
 
+/**
+ * Check `ip_checksum` against the sum of RFC 1071 taken a word of 16 bits at a
+ * time, over every length up to 200 and one of a full segment, from every
+ * alignment of eight, for bytes of no pattern and for all ones, whose every
+ * addition carries.
+ */
+static void test_checksum(void)
+{
+    static uint8_t bytes[2048];
+    unsigned kind, at, len, i, bad = 0;
+    uint32_t next = 1;
+
+    for (kind = 0; kind < 2; kind++) {
+        for (i = 0; i < sizeof(bytes); i++) {
+            next = next * 1103515245u + 12345u;
+            bytes[i] = (uint8_t)(kind ? 0xFF : next >> 16);
+        }
+        for (at = 0; at < 8; at++) {
+            for (len = 0; len <= 201; len++) {
+                unsigned n = len == 201 ? 1481 : len;
+                const uint8_t *p = bytes + at;
+                uint32_t sum = 0;
+
+                for (i = 0; i + 1 < n; i += 2) {
+                    sum += (uint32_t)p[i] << 8 | p[i + 1];
+                }
+                sum += i < n ? (uint32_t)p[i] << 8 : 0;
+                while (sum >> 16) {
+                    sum = (sum & 0xFFFFu) + (sum >> 16);
+                }
+                bad += ip_checksum(p, (uint16_t)n) != (uint16_t)~sum;
+            }
+        }
+    }
+    CHECK("the checksum is RFC 1071's at every length and alignment", bad == 0);
+}
+
+/** Count a datagram at a hook, and let it go on. */
+static int pass_hook(void *priv, struct net_pkt *pkt, int point)
+{
+    (void)priv;
+    pass_saw(point == NET_HOOK_PRE_ROUTING ? PASS_PRE : PASS_IN, pkt->data, pkt->len, 14);
+    return NET_ACCEPT;
+}
+
+/** Count a frame a bridge's port received. */
+static void pass_bridge(struct netdev *nd, struct netdev *port, const uint8_t *frame, uint16_t len)
+{
+    (void)nd;
+    (void)port;
+    pass_saw(PASS_BRIDGE, frame, len, 0);
+}
+
+/**
+ * Deliver three full segments of a stream, which TCP may join, in one pass of a
+ * driver: the packet sockets, the hooks nftables and the tracking use, a bridge
+ * and the forwarding have each frame when it comes and as it was on the wire,
+ * and TCP each segment. A hook once registered stays, so it runs late.
+ */
+static void test_pass(void)
+{
+    static struct net_hook_ops pre = {pass_hook, NULL, NET_HOOK_IPV4, NET_HOOK_PRE_ROUTING,
+                                      0,         NULL};
+    static struct net_hook_ops in = {pass_hook, NULL, NET_HOOK_IPV4, NET_HOOK_LOCAL_IN, 0, NULL};
+    static const struct netdev_link_kind kind = {.port_rx = pass_bridge};
+    static struct netdev bridge = {.name = "br0", .index = 3, .up = 1, .link_kind = &kind};
+    static const char *const ways[] = {"to TCP", "to a bridge", "forwarded"};
+    static uint8_t f[1514];
+    unsigned way, i, k, n;
+
+    reset();
+    net_hook_register(&pre);
+    net_hook_register(&in);
+    arp_known = 1;
+    tx_answer = NETDEV_TX_OK;
+    for (way = 0; way < 3; way++) {
+        unsigned whole = 0;
+
+        memset(pass_seen, 0, sizeof(pass_seen));
+        tx_frames = 0;
+        forwarding = way == 2;
+        the_iface.master = way == 1 ? &bridge : 0;
+        ethernet_rx_begin();
+        for (k = 0; k < 3; k++) {
+            n = build_eth(f, 0x0800);
+            memcpy(f, the_iface.mac, 6);
+            n += build_ip(f + n, IP_PROTO_TCP, 1480);
+            f[14 + 19] = way == 2 ? 99 : 15;
+            restamp(f + 14);
+            for (i = 0; i < 1480; i++) {
+                f[n + i] = (uint8_t)(k + i * 7u);
+            }
+            pass_frame = f;
+            pass_len = n + 1480;
+            tx_len = 0;
+            deliver(f, pass_len);
+            whole += pass_seen[PASS_PACKET] == k + 1 &&
+                     pass_seen[PASS_PRE] == (way == 1 ? 0 : k + 1) &&
+                     pass_seen[PASS_IN] == (way == 0 ? k + 1 : 0) &&
+                     pass_seen[PASS_TCP] == (way == 0 ? k + 1 : 0) &&
+                     pass_seen[PASS_BRIDGE] == (way == 1 ? k + 1 : 0) &&
+                     tx_frames == (way == 2 ? k + 1 : 0) &&
+                     (way != 2 || (tx_len == pass_len && memcmp(tx_whole, f + 34, 1480) == 0));
+        }
+        ethernet_rx_end();
+        if (whole != 3) {
+            dprintf(2, "  FAIL: %u of 3 frames of a pass seen as on the wire, %s\n", whole,
+                    ways[way]);
+            fails++;
+        }
+    }
+    pass_frame = 0;
+    the_iface.master = 0;
+    forwarding = 0;
+    arp_known = 0;
+}
+
 /** Deliver packets while the heap refuses their copies: each is kept in the
  * block it came in (core/rxblock.h), which is freed once. */
 static void test_handed(void)
@@ -2544,6 +2674,8 @@ int main(void)
     test_tx_group_lo();
     test_tx_group_ttl0();
     test_handed();
+    test_pass();
+    test_checksum();
 
     if (fails == 0) {
         printf("packet_hosttest: PASS\n");

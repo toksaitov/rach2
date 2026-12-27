@@ -9,6 +9,7 @@
  * host-deps: rach2/sys/network/driver/netdev.c
  * host-deps: rach2/sys/network/driver/netdev_room.c
  * host-deps: rach2/sys/network/ethernet/ethernet.c
+ * host-deps: tests/host/compat/tcpjoin_none.c
  * host-deps: rach2/sys/network/socket/packet.c
  * host-deps: rach2/sys/network/socket/dgq.c
  * host-deps: rach2/sys/network/socket/address.c

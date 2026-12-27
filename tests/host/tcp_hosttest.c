@@ -3,6 +3,7 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/network/tcp/rcvwnd.c rach2/sys/network/tcp/tcpbuf.c
+ * host-deps: rach2/sys/network/tcp/tcpjoin.c
  * host-deps: rach2/sys/network/socket/address.c rach2/sys/network/ip6/addr6.c
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: tests/host/compat/pressure_host.c
@@ -33,6 +34,7 @@ extern int printf(const char *fmt, ...);
 extern void *malloc(unsigned long n);
 extern unsigned long kheap_host_largest; /* kheap_host.c: the largest kmalloc granted */
 extern long kheap_host_pages_left;       /* and the page requests granted, or -1 */
+extern long kheap_host_fail_in;          /* and the kmalloc that fails, counted down, or 0 */
 
 /* The kernel headers define the fixed-width types themselves. */
 #include "../../rach2/sys/lib/kerrno.h"
@@ -459,6 +461,9 @@ static uint32_t peer_sacks[6];
 static unsigned peer_sack_n = 0;
 /* The urgent pointer of a segment with F_URG. */
 static uint16_t peer_urg = 0;
+/* Whether the next segment's last byte is changed on the way, after its
+   checksum was computed. */
+static int peer_spoiled = 0;
 
 /**
  * Give this stack a segment from the peer's port `sport` to `dport`, with the
@@ -468,7 +473,8 @@ static uint16_t peer_urg = 0;
  * any other segment has `peer_nops` words of NOP options, then the
  * `peer_sack_n` SACK blocks of `peer_sacks` behind two NOPs. Every segment has
  * the timestamps `peer_tsval` and `peer_tsecr` last when `peer_ts` is set.
- * F_URG gives it the urgent pointer `peer_urg`.
+ * F_URG gives it the urgent pointer `peer_urg`. `peer_spoiled` changes its last
+ * byte on the way, for this segment alone.
  *
  * The checksum is computed as the sender computes it: the receiver verifies it
  * and drops a segment with a wrong one, and every case would then be checking
@@ -546,6 +552,8 @@ static void rx(uint16_t sport, uint16_t dport, uint32_t seq, uint32_t ack, uint8
     }
     write16be(seg + 16,
               tcp_checksum(net_addr4(PEER), net_addr4(net_ip_addr), seg, (uint16_t)(hdr + plen)));
+    seg[hdr + plen - 1] ^= (uint8_t)peer_spoiled;
+    peer_spoiled = 0;
     tcp_rx(PEER, net_ip_addr, seg, (uint16_t)(hdr + plen));
 }
 
@@ -3920,6 +3928,159 @@ static void batch_rows(void)
 }
 
 /**
+ * Check what a segment of the joining (`tcp_join_begin`) is to a connection:
+ * ten segments of one pass are delivered in one call and acknowledged once, at
+ * the pass's end, count as ten in TCP_INFO and leave the receive MSS the length
+ * of one; one whose checksum is wrong is not joined to the good ones beside
+ * it, and what comes after it is past a hole.
+ */
+static void joined_rows(void)
+{
+    struct socket sock;
+    struct tcb *conn;
+    uint32_t peer_seq = 48000, segs_in, bad;
+    uint16_t lport;
+    unsigned i;
+
+    reset_all();
+    tcp_delack = 1;
+    conn = open_conn(&sock, 129, &peer_seq, &lport);
+    spend_quick(conn, 129, lport, &peer_seq);
+    segs_in = conn->segs_in;
+    cb_deliver = delivered_bytes = 0;
+    tcp_join_begin();
+    for (i = 0; i < 10; i++) {
+        rx_data(conn, 129, lport, &peer_seq, F_ACK, 1200);
+    }
+    CHECK("joined: nothing is acknowledged in the pass", n_segs == 0 && cb_deliver == 0);
+    tcp_join_end();
+    CHECK("its end delivers ten segments at once", cb_deliver == 1 && delivered_bytes == 12000u);
+    CHECK("and acknowledges them once", n_segs == 1 && last_ack() == peer_seq);
+    CHECK("they count as ten", conn->segs_in == segs_in + 10u);
+    CHECK("and the receive MSS is a segment's", conn->rcv_mss == 1200);
+
+    n_segs = 0;
+    held_bytes = delivered_bytes = 0;
+    tcp_join_begin();
+    for (i = 0; i < 6; i++) {
+        peer_spoiled = i == 2;
+        rx_data(conn, 129, lport, &peer_seq, F_ACK, TCP_MSS);
+    }
+    tcp_join_end();
+    bad = peer_seq - 4u * TCP_MSS;
+    CHECK("a wrong checksum is judged before the joining",
+          delivered_bytes == 2u * TCP_MSS && last_ack() == bad);
+    CHECK("and the segments after it are kept past the hole", held_bytes == 3u * TCP_MSS);
+    rx(129, lport, bad, conn->snd_nxt, F_ACK, 65535, full_seg, TCP_MSS);
+    CHECK("which the segment sent again fills", last_ack() == peer_seq);
+    reset_all();
+}
+
+/**
+ * Check a joined segment left to the call that has the socket: whole when the
+ * heap has a run for it, and otherwise as the segments it came in, of which
+ * those that find no room are dropped, counted once.
+ */
+static void joined_late_rows(void)
+{
+    struct socket sock;
+    struct tcb *conn;
+    uint32_t peer_seq = 49000, next, segs_in;
+    uint64_t drops = net_mib.tcp_backlog_drop;
+    uint16_t lport;
+    int row;
+
+    reset_all();
+    conn = open_conn(&sock, 130, &peer_seq, &lport);
+    for (row = 0; row < 3; row++) {
+        unsigned i, records = 0;
+        const struct sock_late *late;
+
+        n_segs = 0;
+        delivered_bytes = 0;
+        next = peer_seq;
+        segs_in = conn->segs_in;
+        tcp_join_begin();
+        for (i = 0; i < 5; i++) {
+            uint8_t flags = i == 4 ? F_ACK | F_PSH : F_ACK;
+
+            model_owned = 1;
+            kheap_host_largest = row > 0 ? 4096 : 0;
+            kheap_host_fail_in = row == 2 && i == 4 ? 4 : 0; /* the whole, and the third part */
+            rx_data(conn, 130, lport, &peer_seq, flags, (uint16_t)(i == 4 ? 700 : TCP_MSS));
+        }
+        tcp_join_end();
+        kheap_host_largest = 0;
+        kheap_host_fail_in = 0;
+        for (late = model_late; late; late = late->next) {
+            const struct tcp_seg *seg = &((const struct tcp_late_seg *)(const void *)late)->seg;
+
+            CHECK("late: the parts follow each other", read32be(seg->data + 4) == next);
+            next += (uint32_t)(seg->len - seg->hdr_len);
+            CHECK("and only the last is pushed", !(seg->data[13] & F_PSH) == (next != peer_seq));
+            records++;
+        }
+        CHECK("nothing is taken while a call has the socket", delivered_bytes == 0 && n_segs == 0);
+        model_release(&sock);
+        if (row == 2) {
+            CHECK("the parts before the one without room are kept",
+                  records == 2 && delivered_bytes == 2u * TCP_MSS && last_ack() == next &&
+                      conn->segs_in == segs_in + 2u);
+            CHECK("and the drop is counted once", net_mib.tcp_backlog_drop == drops + 1u);
+            break;
+        }
+        CHECK("one record holds five segments, or each its own", records == (row == 0 ? 1u : 5u));
+        CHECK("all of it is taken after the call",
+              delivered_bytes == 4u * TCP_MSS + 700u && last_ack() == peer_seq);
+        CHECK("as five segments, with none dropped",
+              conn->segs_in == segs_in + 5u && net_mib.tcp_backlog_drop == drops);
+    }
+    reset_all();
+}
+
+/**
+ * Check that the congestion window grows by what is acknowledged, so that a
+ * peer that acknowledges ten segments at once opens it as one that acknowledges
+ * each: by the bytes in slow start, up to the threshold, by a segment for a
+ * window of them after it, and by a segment at most while a timeout's recovery
+ * lasts.
+ */
+static void window_growth_rows(void)
+{
+    static uint8_t bytes[40000];
+    struct socket sock;
+    struct tcb *conn;
+    uint32_t peer_seq = 50000;
+    uint16_t lport;
+
+    reset_all();
+    conn = open_conn(&sock, 131, &peer_seq, &lport);
+    conn->cwnd = 10u * TCP_MSS;
+    CHECK("growth: ten segments go out",
+          tcp_send(&sock, bytes, 10 * TCP_MSS, TCP_SEND_PLAIN) == 10 * TCP_MSS &&
+              conn->snd_nxt - conn->snd_una == 10u * TCP_MSS);
+    rx(131, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
+    CHECK("slow start grows by the bytes one acknowledgement covers", conn->cwnd == 20u * TCP_MSS);
+
+    conn->ssthresh = 22u * TCP_MSS;
+    (void)tcp_send(&sock, bytes, 10 * TCP_MSS, TCP_SEND_PLAIN);
+    rx(131, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
+    CHECK("up to the threshold", conn->cwnd == 22u * TCP_MSS);
+    (void)tcp_send(&sock, bytes, 11 * TCP_MSS, TCP_SEND_PLAIN);
+    rx(131, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
+    CHECK("and then by half a segment for half a window", conn->cwnd == 22u * TCP_MSS + 730u);
+
+    (void)tcp_send(&sock, bytes, 10 * TCP_MSS, TCP_SEND_PLAIN);
+    (void)ticks_until_sent(2 * TCP_RTO_MAX);
+    CHECK("a timeout takes the window to a segment",
+          conn->cwnd == TCP_MSS && conn->recovering == TCP_RECOVER_RTO);
+    rx(131, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, (const char *)0, 0);
+    CHECK("which one acknowledgement of all that was sent grows by one",
+          conn->cwnd == 2u * TCP_MSS);
+    reset_all();
+}
+
+/**
  * Check that the receive MSS is learned from two shorter segments of one
  * length with their headers counted, as Linux's tcp_measure_rcv_mss counts
  * them, when the options vary between them: the second, 12 bytes of NOPs
@@ -3988,6 +4149,9 @@ static void ack_rows(void)
     quick_space_rows();
     window_update_rows();
     batch_rows();
+    joined_rows();
+    joined_late_rows();
+    window_growth_rows();
 }
 
 /** The urgent pointer of the segment this stack sent last, or -1. */

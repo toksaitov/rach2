@@ -35,6 +35,8 @@
 /* The stubs the driver links against.                                 */
 /* ------------------------------------------------------------------ */
 
+#include "compat/rx_pass.h"
+
 /* The last frame the driver's receive path delivered, and the deliveries. */
 static unsigned char rx_last[2048];
 static unsigned rx_last_len;
@@ -50,6 +52,7 @@ void ethernet_rx(struct netdev *nd, const unsigned char *data, unsigned short le
     (void)nd;
     unsigned i;
 
+    rx_pass_frame();
     rx_calls++;
     rx_last_len = len;
     for (i = 0; i < len && i < sizeof(rx_last); i++) {
@@ -1292,6 +1295,7 @@ int main(void)
 
     CHECK(lock_depth == 0 && !lock_ever_negative,
           "every interrupt bracket the driver took, it released");
+    CHECK(rx_pass_kept(), "each frame came inside a pass that ended");
 
     return fails > 255 ? 255 : fails;
 }

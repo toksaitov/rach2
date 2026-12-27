@@ -39,6 +39,7 @@ extern int memcmp(const void *a, const void *b, unsigned long n);
 extern int strcmp(const char *a, const char *b);
 
 #include "network/driver/virtio_net.c"
+#include "compat/rx_pass.h"
 #include "compat/svctimer_host.h"
 #include "network/ethernet/ethernet.h"
 #include "network/net.h"
@@ -669,6 +670,7 @@ void ethernet_rx(struct netdev *from, const uint8_t *data, uint16_t len)
 {
     static const uint8_t reply[20] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 2, 0, 0, 0, 0, 1, 8, 6};
 
+    rx_pass_frame();
     check(from == ifc, "a frame names the interface it came in on");
     if (ngot < 8 && len <= VNET_FRAME_MAX) {
         k_memcpy(got[ngot], data, len);
@@ -1858,6 +1860,7 @@ int main(void)
     row_sysfs_failure();
     row_polled();
     check(net_locks > 0, "the sends ran under net_lock");
+    check(rx_pass_kept(), "each frame came inside a pass that ended");
     drop_bound();
     if (failures) {
         printf("virtio-net-hosttest: %d failed\n", failures);
