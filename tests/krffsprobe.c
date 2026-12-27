@@ -52,7 +52,6 @@
 #define EPERM   1
 #define ENOENT  2
 #define ENOMEM  12
-#define EBUSY   16
 #define ENOTDIR 20
 #define EISDIR  21
 #define EINVAL  22
@@ -549,6 +548,34 @@ static void refused_names(void)
     }
 }
 
+/** Remove a directory of the volume that a descriptor has: its name goes, for
+ * another to take, and the descriptor lists nothing but -ENOENT. */
+static void busy_directory(void)
+{
+    static char list[256];
+    int dirfd, rc;
+
+    if (syscall2(SYS_MKDIR, (long)"k/busydir", 0755) != 0) {
+        fail("the directory to hold open");
+    }
+    dirfd = syscall3(SYS_OPEN, (long)"k/busydir", O_RDONLY, 0);
+    if (dirfd < 0) {
+        fail_with("opening a directory of the volume", dirfd);
+    }
+    if (syscall1(SYS_RMDIR, (long)"k/busydir") != 0) {
+        fail("removing a directory somebody has open");
+    }
+    if (syscall2(SYS_MKDIR, (long)"k/busydir", 0755) != 0 ||
+        syscall1(SYS_RMDIR, (long)"k/busydir") != 0) {
+        fail("another directory of the name of one somebody has open");
+    }
+    rc = syscall3(SYS_GETDENTS64, dirfd, (long)list, (int)sizeof(list));
+    if (rc != -ENOENT) {
+        fail_with("a list of a directory that was removed is not ENOENT", rc);
+    }
+    syscall1(SYS_CLOSE, dirfd);
+}
+
 /**
  * What a write boot leaves behind, which the boot after it checks: a file
  * written and read back, a grow and a truncate, a directory, a rename and
@@ -694,24 +721,7 @@ static void write_rows(void)
     }
     syscall1(SYS_CLOSE, fd);
 
-    {
-        int dirfd;
-
-        if (syscall2(SYS_MKDIR, (long)"k/busydir", 0755) != 0) {
-            fail("the directory to hold open");
-        }
-        dirfd = syscall3(SYS_OPEN, (long)"k/busydir", O_RDONLY, 0);
-        if (dirfd < 0) {
-            fail_with("opening a directory of the volume", dirfd);
-        }
-        if (syscall1(SYS_RMDIR, (long)"k/busydir") != -EBUSY) {
-            fail("a directory somebody had open was removed");
-        }
-        syscall1(SYS_CLOSE, dirfd);
-        if (syscall1(SYS_RMDIR, (long)"k/busydir") != 0) {
-            fail("removing the directory after its holder let go");
-        }
-    }
+    busy_directory();
     fd = syscall3(SYS_OPEN, (long)"k/over.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) {
         fail_with("creating the file to be renamed over", fd);

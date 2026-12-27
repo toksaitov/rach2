@@ -95,14 +95,10 @@
  * the condition on the orphan is judged by, since an orphan taken at either
  * call site with no holder is one nobody is left to close.
  *
- * KRFFS refuses rmdir with -EBUSY while a descriptor, including O_PATH,
- * or a working directory refers to the directory. A descriptor finds its
- * directory by the node's place, so freeing it would leave the descriptor
- * on whatever node the allocator put there next. The descriptor must still
- * list the directory, and rmdir must succeed once nothing refers to it.
- * Ext2 removes the name and keeps the inode until its last reference goes;
- * getdents64 through the descriptor then returns -ENOENT. Each kind of
- * reference is tested on a separate directory on ext2.
+ * An rmdir takes the name of a directory that a descriptor, one of O_PATH
+ * among them, or a working directory has, and the directory stays until the
+ * last of them goes: getdents64 through the descriptor then returns -ENOENT,
+ * and `.` still opens. Each kind of reference has a directory of its own.
  *
  * Every wait checks WIFEXITED before WEXITSTATUS: a signal death has the
  * signal in the low bits and would otherwise decode as exit 0, scoring a
@@ -113,9 +109,8 @@
  * Prints "FDSTALE OK" and exits 0 only when every case passed; any failure
  * names the step and the answer it got, and exits 1. Writes etude's report
  * records (probe_report.h) for the case ETUDE_CASE names, an assertion for
- * each check `checks` lists, with the branch `root` krffs or ext2; a failure,
- * a child's included, leaves the checks after it not run. Freestanding;
- * direct system calls (probe.h).
+ * each check `checks` lists; a failure, a child's included, leaves the checks
+ * after it not run. Freestanding; direct system calls (probe.h).
  */
 
 #include "probe.h"
@@ -129,7 +124,6 @@ typedef unsigned int u32;
 #define ENOTDIR 20
 #define ENOENT  2
 #define EBADF   9
-#define EBUSY   16
 #define EISDIR  21
 
 #define O_RDONLY    0
@@ -231,8 +225,7 @@ static void putd(int v)
  * the step each prints when it fails. A step of `mint`, `fill_round` or a
  * leak loop is not here: it belongs to the check after the last one that
  * held, a row whose text no step prints. A child's checks come before the
- * reap that waits for it. `root` is 'K' for a check that only KRFFS makes,
- * 'E' for one that only ext2 makes, and 0 for the rest. */
+ * reap that waits for it. */
 enum {
     MINT_CONTROL,
     CONTROL_OPEN,
@@ -358,7 +351,6 @@ enum {
     MKDIR_DDIR,
     OPEN_DDIR,
     RMDIR_UNDER_FD,
-    GETDENTS_HELD,
     RELATIVE_HELD,
     CLOSE_RELATIVE,
     GETDENTS_REMOVED,
@@ -380,7 +372,6 @@ enum {
     CHDIR_INTO,
     RMDIR_OWN_CWD,
     CHDIR_ROOT,
-    RMDIR_UNREFERENCED,
     CLOSE_UP_READ,
     CLOSE_UP_WRITE,
     CLOSE_DOWN_READ,
@@ -417,192 +408,186 @@ enum {
 static const struct {
     const char *id;
     const char *text;
-    char root;
 } checks[CHECKS] = {
-    {"mint-control", "mint the control", 0},
-    {"control-open", "the control open", 0},
-    {"control-read", "the control read", 0},
-    {"control-close", "the control close", 0},
-    {"remove-control", "remove the control", 0},
-    {"mint-held", "mint the file to be unlinked", 0},
-    {"open-unlinked", "open the file to be unlinked", 0},
-    {"unlink-under", "unlink under the descriptor", 0},
-    {"read-unlinked", "read through the unlinked descriptor", 0},
-    {"lseek-unlinked", "lseek SEEK_END through the unlinked descriptor", 0},
-    {"llseek-unlinked", LLSEEK_NAME " SEEK_END through the unlinked descriptor", 0},
-    {"llseek-result", LLSEEK_NAME "'s result through the unlinked descriptor", 0},
-    {"fstat-unlinked", "fstat64 through the unlinked descriptor", 0},
-    {"fchmod-unlinked", "fchmod through the unlinked descriptor", 0},
-    {"open-unlinked-name", "open the unlinked name", 0},
-    {"close-unlinked", "close the unlinked descriptor", 0},
-    {"open-after-close", "open the unlinked name after the last close", 0},
-    {"create-orphan", "create orphan truncate file", 0},
-    {"seed-orphan", "seed orphan truncate file", 0},
-    {"orphan-neighbour", "allocate orphan truncate neighbour", 0},
-    {"orphan-independent", "independent orphan truncate open", 0},
-    {"orphan-duplicate", "duplicate orphan truncate open", 0},
-    {"unlink-before-truncate", "unlink before truncate", 0},
-    {"shrink-orphan", "shrink orphan", 0},
-    {"sees-shrink", "independent open sees orphan shrink", 0},
-    {"shrink-keeps-offset", "shrink preserves shared offset", 0},
-    {"shrink-keeps-byte", "orphan shrink preserves first byte", 0},
-    {"grow-orphan", "grow orphan", 0},
-    {"sees-relocated", "independent open sees relocated orphan", 0},
-    {"duplicate-sees", "duplicate sees relocated orphan", 0},
-    {"growth-keeps-offset", "growth preserves shared offset", 0},
-    {"rewind-relocated", "rewind relocated orphan", 0},
-    {"read-relocated", "read relocated orphan", 0},
-    {"relocated-first-byte", "relocated orphan retains first byte", 0},
-    {"growth-zero", "orphan growth is zero filled", 0},
-    {"stays-nameless", "truncate keeps orphan nameless", 0},
-    {"close-orphan-writer", "close orphan writer", 0},
-    {"close-orphan-duplicate", "close orphan duplicate", 0},
-    {"last-open-retains", "last open retains relocated orphan", 0},
-    {"close-last-holder", "close last orphan holder", 0},
-    {"close-neighbour", "close orphan neighbour", 0},
-    {"remove-neighbour", "remove orphan neighbour", 0},
-    {"mkdir-orphan-dir", "mkdir the orphan's directory", 0},
-    {"mint-kid", "mint the child file", 0},
-    {"list-dir", "list the directory", 0},
-    {"count-children", "count the directory's children", 0},
-    {"open-child", "open the child", 0},
-    {"unlink-child", "unlink the child under the descriptor", 0},
-    {"list-past-orphan", "list past the orphan", 0},
-    {"count-past-orphan", "count the children past the orphan", 0},
-    {"rmdir-over-orphan", "rmdir over the orphan", 0},
-    {"read-orphan", "read the orphan after its directory went", 0},
-    {"close-orphan", "close the orphan", 0},
-    {"mint-keep", "mint the file a rename spares", 0},
-    {"mkdir-refused", "mkdir the refused source", 0},
-    {"open-destination", "open the refused rename's destination", 0},
-    {"rename-dir-onto-held", "rename a directory onto a held name", 0},
-    {"read-spared-held", "read the spared file through the held descriptor", 0},
-    {"read-spared-name", "read the spared file by name", 0},
-    {"open-dir-destination", "open the directory destination", 0},
-    {"rename-file-onto-dir", "rename a file onto a held directory", 0},
-    {"open-spared-dir", "open the spared directory by name", 0},
-    {"close-reopened-dir", "close the re-opened directory", 0},
-    {"close-dir-destination", "close the directory destination", 0},
-    {"close-spared", "close the spared file", 0},
-    {"remove-refused", "remove the refused source", 0},
-    {"remove-spared", "remove the spared file", 0},
-    {"pipe-up", "pipe for the child's signal", 0},
-    {"pipe-down", "pipe for the parent's signal", 0},
-    {"mint-reader-files", "mint the reader's two files", 0},
-    {"fork-reader", "fork the reader", 0},
-    {"parent-waits-opens", "the parent waits for the child's opens", 0},
-    {"mint-replacement", "mint the replacement", 0},
-    {"rename-onto-held", "rename the replacement onto the held name", 0},
-    {"unlink-recreated", "unlink the re-created name", 0},
-    {"mint-fresh", "mint the re-created name", 0},
-    {"parent-releases", "the parent releases the child", 0},
-    {"child-signals", "the child signals its opens", 0},
-    {"child-opens-old", "the child opens the renamed-over name", 0},
-    {"child-opens-gone", "the child opens the re-created name", 0},
-    {"child-waits", "the child waits for the replacement", 0},
-    {"child-reads-renamed", "the child reads across a rename onto its name", 0},
-    {"child-reads-recreated", "the child reads across a re-created name", 0},
-    {"child-closes-old", "the child closes the renamed-over file", 0},
-    {"child-closes-gone", "the child closes the re-created file", 0},
-    {"reader-child", "the reader child", 0},
-    {"renamed-has-replacement", "the renamed-onto name has the replacement", 0},
-    {"recreated-has-new", "the re-created name has the new file", 0},
-    {"remove-renamed", "remove the renamed-onto name", 0},
-    {"remove-recreated", "remove the re-created name", 0},
-    {"mint-exit", "mint the file the holder keeps", 0},
-    {"fork-holder", "fork the holder", 0},
-    {"parent-waits-holder", "the parent waits for the holder's open", 0},
-    {"unlink-under-holder", "unlink under the holder", 0},
-    {"parent-releases-holder", "the parent releases the holder", 0},
-    {"holder-signals", "the holder signals its open", 0},
-    {"holder-opens", "the holder opens the file", 0},
-    {"holder-waits", "the holder waits for the unlink", 0},
-    {"holder-reads", "the holder reads the file whose name went", 0},
-    {"holder-child", "the holder child", 0},
-    {"name-let-go", "open the name the holder let go", 0},
-    {"mint-xgrow", "mint the file another process moves", 0},
-    {"close-xgrow", "close the file another process moves", 0},
-    {"mint-xwall", "mint the wall behind the shared file", 0},
-    {"close-xwall", "close the wall behind the shared file", 0},
-    {"fork-moved", "fork the moved-file reader", 0},
-    {"parent-waits-moved", "the parent waits for the moved-file child's open", 0},
-    {"open-mover", "open the writer that moves the file", 0},
-    {"write-moves-shared", "the write that must move the file under another process", 0},
-    {"close-mover", "close the writer that moved the file", 0},
-    {"parent-releases-moved", "the parent releases the moved-file child", 0},
-    {"moved-signals", "the moved-file child signals its open", 0},
-    {"moved-opens", "the moved-file child opens the file", 0},
-    {"moved-waits", "the moved-file child waits for the write", 0},
-    {"moved-seeks-end", "the moved-file child seeks to the new end", 0},
-    {"moved-rewinds", "the moved-file child rewinds", 0},
-    {"moved-reads", "the moved-file child reads what another process grew", 0},
-    {"moved-closes", "the moved-file child closes the moved file", 0},
-    {"moved-child", "the moved-file child", 0},
-    {"remove-shared-moved", "remove the shared moved file", 0},
-    {"remove-shared-wall", "remove the wall behind it", 0},
-    {"mkdir-ddir", "mkdir the directory to be removed", 0},
-    {"open-ddir", "open the directory", 0},
-    {"rmdir-under-fd", "rmdir under the directory descriptor", 0},
-    {"getdents-held", "getdents64 through the held directory", 'K'},
-    {"relative-held", "a relative path through the held directory", 'K'},
-    {"close-relative", "close what the relative path opened", 'K'},
-    {"getdents-removed", "getdents64 through the removed directory", 'E'},
-    {"close-held-dir", "close the held directory", 0},
-    {"mkdir-opath", "mkdir for the O_PATH descriptor", 'E'},
-    {"open-opath", "open the directory with O_PATH", 0},
-    {"rmdir-under-opath", "rmdir under the O_PATH descriptor", 0},
-    {"close-opath", "close the O_PATH descriptor", 0},
-    {"mkdir-child-cwd", "mkdir for the child's working directory", 'E'},
-    {"fork-cwd-child", "fork the working-directory child", 0},
-    {"parent-waits-chdir", "the parent waits for the child's chdir", 0},
-    {"rmdir-under-cwd", "rmdir under a working directory", 0},
-    {"parent-releases-cwd", "the parent releases the working-directory child", 0},
-    {"cwd-signals", "the working-directory child signals its chdir", 0},
-    {"cwd-enters", "the child enters the directory", 0},
-    {"cwd-waits", "the working-directory child waits for the rmdir", 0},
-    {"cwd-child", "the working-directory child", 0},
-    {"mkdir-own-cwd", "mkdir for the caller's working directory", 'E'},
-    {"chdir-into", "chdir into the directory", 0},
-    {"rmdir-own-cwd", "rmdir under the caller's own working directory", 0},
-    {"chdir-root", "chdir back to the root", 0},
-    {"rmdir-unreferenced", "rmdir once nothing refers to the directory", 'K'},
-    {"close-up-read", "close the child's signal read end", 0},
-    {"close-up-write", "close the child's signal write end", 0},
-    {"close-down-read", "close the parent's signal read end", 0},
-    {"close-down-write", "close the parent's signal write end", 0},
-    {"mint-dup", "mint the file to be dup'd", 0},
-    {"open-dup", "open the file to be dup'd", 0},
-    {"dup-fd", "dup the descriptor", 0},
-    {"unlink-dup-pair", "unlink under the dup'd pair", 0},
-    {"close-one", "close one of the pair", 0},
-    {"read-survivor", "read through the surviving descriptor", 0},
-    {"close-survivor", "close the survivor", 0},
-    {"mint-grow", "mint the file to be moved", 0},
-    {"close-grow", "close the file to be moved", 0},
-    {"mint-wall", "mint the wall behind it", 0},
-    {"close-wall", "close the wall", 0},
-    {"open-reader", "open the reader before the move", 0},
-    {"open-writer", "open the writer", 0},
-    {"write-moves", "the write that must move the file", 0},
-    {"lseek-moved-from", "lseek SEEK_END through the moved-from descriptor", 0},
-    {"rewind-moved-from", "rewind the moved-from descriptor", 0},
-    {"read-moved-from", "read through the moved-from descriptor", 0},
-    {"fstat-moved-from", "fstat64 through the moved-from descriptor", 0},
-    {"close-reader", "close the reader", 0},
-    {"close-writer", "close the writer", 0},
-    {"remove-moved", "remove the moved file", 0},
-    {"remove-wall", "remove the wall", 0},
-    {"leak-by-close", "the unlink leak loop", 0},
-    {"leak-by-unlink", "the unheld unlink loop", 0},
-    {"leak-by-rename", "the rename leak loop", 0},
-    {"remove-replaced", "remove the replaced name", 0},
+    {"mint-control", "mint the control"},
+    {"control-open", "the control open"},
+    {"control-read", "the control read"},
+    {"control-close", "the control close"},
+    {"remove-control", "remove the control"},
+    {"mint-held", "mint the file to be unlinked"},
+    {"open-unlinked", "open the file to be unlinked"},
+    {"unlink-under", "unlink under the descriptor"},
+    {"read-unlinked", "read through the unlinked descriptor"},
+    {"lseek-unlinked", "lseek SEEK_END through the unlinked descriptor"},
+    {"llseek-unlinked", LLSEEK_NAME " SEEK_END through the unlinked descriptor"},
+    {"llseek-result", LLSEEK_NAME "'s result through the unlinked descriptor"},
+    {"fstat-unlinked", "fstat64 through the unlinked descriptor"},
+    {"fchmod-unlinked", "fchmod through the unlinked descriptor"},
+    {"open-unlinked-name", "open the unlinked name"},
+    {"close-unlinked", "close the unlinked descriptor"},
+    {"open-after-close", "open the unlinked name after the last close"},
+    {"create-orphan", "create orphan truncate file"},
+    {"seed-orphan", "seed orphan truncate file"},
+    {"orphan-neighbour", "allocate orphan truncate neighbour"},
+    {"orphan-independent", "independent orphan truncate open"},
+    {"orphan-duplicate", "duplicate orphan truncate open"},
+    {"unlink-before-truncate", "unlink before truncate"},
+    {"shrink-orphan", "shrink orphan"},
+    {"sees-shrink", "independent open sees orphan shrink"},
+    {"shrink-keeps-offset", "shrink preserves shared offset"},
+    {"shrink-keeps-byte", "orphan shrink preserves first byte"},
+    {"grow-orphan", "grow orphan"},
+    {"sees-relocated", "independent open sees relocated orphan"},
+    {"duplicate-sees", "duplicate sees relocated orphan"},
+    {"growth-keeps-offset", "growth preserves shared offset"},
+    {"rewind-relocated", "rewind relocated orphan"},
+    {"read-relocated", "read relocated orphan"},
+    {"relocated-first-byte", "relocated orphan retains first byte"},
+    {"growth-zero", "orphan growth is zero filled"},
+    {"stays-nameless", "truncate keeps orphan nameless"},
+    {"close-orphan-writer", "close orphan writer"},
+    {"close-orphan-duplicate", "close orphan duplicate"},
+    {"last-open-retains", "last open retains relocated orphan"},
+    {"close-last-holder", "close last orphan holder"},
+    {"close-neighbour", "close orphan neighbour"},
+    {"remove-neighbour", "remove orphan neighbour"},
+    {"mkdir-orphan-dir", "mkdir the orphan's directory"},
+    {"mint-kid", "mint the child file"},
+    {"list-dir", "list the directory"},
+    {"count-children", "count the directory's children"},
+    {"open-child", "open the child"},
+    {"unlink-child", "unlink the child under the descriptor"},
+    {"list-past-orphan", "list past the orphan"},
+    {"count-past-orphan", "count the children past the orphan"},
+    {"rmdir-over-orphan", "rmdir over the orphan"},
+    {"read-orphan", "read the orphan after its directory went"},
+    {"close-orphan", "close the orphan"},
+    {"mint-keep", "mint the file a rename spares"},
+    {"mkdir-refused", "mkdir the refused source"},
+    {"open-destination", "open the refused rename's destination"},
+    {"rename-dir-onto-held", "rename a directory onto a held name"},
+    {"read-spared-held", "read the spared file through the held descriptor"},
+    {"read-spared-name", "read the spared file by name"},
+    {"open-dir-destination", "open the directory destination"},
+    {"rename-file-onto-dir", "rename a file onto a held directory"},
+    {"open-spared-dir", "open the spared directory by name"},
+    {"close-reopened-dir", "close the re-opened directory"},
+    {"close-dir-destination", "close the directory destination"},
+    {"close-spared", "close the spared file"},
+    {"remove-refused", "remove the refused source"},
+    {"remove-spared", "remove the spared file"},
+    {"pipe-up", "pipe for the child's signal"},
+    {"pipe-down", "pipe for the parent's signal"},
+    {"mint-reader-files", "mint the reader's two files"},
+    {"fork-reader", "fork the reader"},
+    {"parent-waits-opens", "the parent waits for the child's opens"},
+    {"mint-replacement", "mint the replacement"},
+    {"rename-onto-held", "rename the replacement onto the held name"},
+    {"unlink-recreated", "unlink the re-created name"},
+    {"mint-fresh", "mint the re-created name"},
+    {"parent-releases", "the parent releases the child"},
+    {"child-signals", "the child signals its opens"},
+    {"child-opens-old", "the child opens the renamed-over name"},
+    {"child-opens-gone", "the child opens the re-created name"},
+    {"child-waits", "the child waits for the replacement"},
+    {"child-reads-renamed", "the child reads across a rename onto its name"},
+    {"child-reads-recreated", "the child reads across a re-created name"},
+    {"child-closes-old", "the child closes the renamed-over file"},
+    {"child-closes-gone", "the child closes the re-created file"},
+    {"reader-child", "the reader child"},
+    {"renamed-has-replacement", "the renamed-onto name has the replacement"},
+    {"recreated-has-new", "the re-created name has the new file"},
+    {"remove-renamed", "remove the renamed-onto name"},
+    {"remove-recreated", "remove the re-created name"},
+    {"mint-exit", "mint the file the holder keeps"},
+    {"fork-holder", "fork the holder"},
+    {"parent-waits-holder", "the parent waits for the holder's open"},
+    {"unlink-under-holder", "unlink under the holder"},
+    {"parent-releases-holder", "the parent releases the holder"},
+    {"holder-signals", "the holder signals its open"},
+    {"holder-opens", "the holder opens the file"},
+    {"holder-waits", "the holder waits for the unlink"},
+    {"holder-reads", "the holder reads the file whose name went"},
+    {"holder-child", "the holder child"},
+    {"name-let-go", "open the name the holder let go"},
+    {"mint-xgrow", "mint the file another process moves"},
+    {"close-xgrow", "close the file another process moves"},
+    {"mint-xwall", "mint the wall behind the shared file"},
+    {"close-xwall", "close the wall behind the shared file"},
+    {"fork-moved", "fork the moved-file reader"},
+    {"parent-waits-moved", "the parent waits for the moved-file child's open"},
+    {"open-mover", "open the writer that moves the file"},
+    {"write-moves-shared", "the write that must move the file under another process"},
+    {"close-mover", "close the writer that moved the file"},
+    {"parent-releases-moved", "the parent releases the moved-file child"},
+    {"moved-signals", "the moved-file child signals its open"},
+    {"moved-opens", "the moved-file child opens the file"},
+    {"moved-waits", "the moved-file child waits for the write"},
+    {"moved-seeks-end", "the moved-file child seeks to the new end"},
+    {"moved-rewinds", "the moved-file child rewinds"},
+    {"moved-reads", "the moved-file child reads what another process grew"},
+    {"moved-closes", "the moved-file child closes the moved file"},
+    {"moved-child", "the moved-file child"},
+    {"remove-shared-moved", "remove the shared moved file"},
+    {"remove-shared-wall", "remove the wall behind it"},
+    {"mkdir-ddir", "mkdir the directory to be removed"},
+    {"open-ddir", "open the directory"},
+    {"rmdir-under-fd", "rmdir under the directory descriptor"},
+    {"relative-held", "a relative path through the held directory"},
+    {"close-relative", "close what the relative path opened"},
+    {"getdents-removed", "getdents64 through the removed directory"},
+    {"close-held-dir", "close the held directory"},
+    {"mkdir-opath", "mkdir for the O_PATH descriptor"},
+    {"open-opath", "open the directory with O_PATH"},
+    {"rmdir-under-opath", "rmdir under the O_PATH descriptor"},
+    {"close-opath", "close the O_PATH descriptor"},
+    {"mkdir-child-cwd", "mkdir for the child's working directory"},
+    {"fork-cwd-child", "fork the working-directory child"},
+    {"parent-waits-chdir", "the parent waits for the child's chdir"},
+    {"rmdir-under-cwd", "rmdir under a working directory"},
+    {"parent-releases-cwd", "the parent releases the working-directory child"},
+    {"cwd-signals", "the working-directory child signals its chdir"},
+    {"cwd-enters", "the child enters the directory"},
+    {"cwd-waits", "the working-directory child waits for the rmdir"},
+    {"cwd-child", "the working-directory child"},
+    {"mkdir-own-cwd", "mkdir for the caller's working directory"},
+    {"chdir-into", "chdir into the directory"},
+    {"rmdir-own-cwd", "rmdir under the caller's own working directory"},
+    {"chdir-root", "chdir back to the root"},
+    {"close-up-read", "close the child's signal read end"},
+    {"close-up-write", "close the child's signal write end"},
+    {"close-down-read", "close the parent's signal read end"},
+    {"close-down-write", "close the parent's signal write end"},
+    {"mint-dup", "mint the file to be dup'd"},
+    {"open-dup", "open the file to be dup'd"},
+    {"dup-fd", "dup the descriptor"},
+    {"unlink-dup-pair", "unlink under the dup'd pair"},
+    {"close-one", "close one of the pair"},
+    {"read-survivor", "read through the surviving descriptor"},
+    {"close-survivor", "close the survivor"},
+    {"mint-grow", "mint the file to be moved"},
+    {"close-grow", "close the file to be moved"},
+    {"mint-wall", "mint the wall behind it"},
+    {"close-wall", "close the wall"},
+    {"open-reader", "open the reader before the move"},
+    {"open-writer", "open the writer"},
+    {"write-moves", "the write that must move the file"},
+    {"lseek-moved-from", "lseek SEEK_END through the moved-from descriptor"},
+    {"rewind-moved-from", "rewind the moved-from descriptor"},
+    {"read-moved-from", "read through the moved-from descriptor"},
+    {"fstat-moved-from", "fstat64 through the moved-from descriptor"},
+    {"close-reader", "close the reader"},
+    {"close-writer", "close the writer"},
+    {"remove-moved", "remove the moved file"},
+    {"remove-wall", "remove the wall"},
+    {"leak-by-close", "the unlink leak loop"},
+    {"leak-by-unlink", "the unheld unlink loop"},
+    {"leak-by-rename", "the rename leak loop"},
+    {"remove-replaced", "remove the replaced name"},
 };
 
 /* The last check that held, an index of `checks`, or -1 before the first. */
 static int at = -1;
-
-/* Whether the root is KRFFS, which decides the branch `root`. */
-static int krffs_root;
 
 /* In a child, the write end of the pipe on which it tells its parent the
  * check it reached; -1 in the parent. */
@@ -658,16 +643,9 @@ static void pass_to(int check)
     at = check - 1;
 }
 
-/** Whether the check `i` is one that the root, KRFFS or not, does not make. */
-static int other_root(int i)
-{
-    return checks[i].root == (krffs_root ? 'E' : 'K');
-}
-
-/** In the process that began the report, report the branch of the group
- * `root`, every check of it before `check` as held, `check` as failed with
- * `why`, those after it as not run, and the report's end; with `check`
- * CHECKS, every check held. */
+/** In the process that began the report, report every check before `check` as
+ * held, `check` as failed with `why`, those after it as not run, and the
+ * report's end; with `check` CHECKS, every check held. */
 static void report_at(int check, const char *why)
 {
     int i;
@@ -675,11 +653,7 @@ static void report_at(int check, const char *why)
     if (report_ended || report_getpid() != report_owner) {
         return;
     }
-    report_branch("root", krffs_root ? "krffs" : "ext2");
     for (i = 0; i < CHECKS; i++) {
-        if (other_root(i)) {
-            continue;
-        }
         if (i < check) {
             report_pass(checks[i].id);
         } else if (i == check) {
@@ -1109,7 +1083,7 @@ static void orphan_scan_case(void)
 /**
  * Read whether the root is KRFFS by `statfs` of `/`, whose magic is
  * 0x4B524646 on the boot root and 0x4B52 on a KRFFS volume mounted by
- * mount(2). The rename and rmdir rows need different results on KRFFS and
+ * mount(2). The row of a refused rename needs different results on KRFFS and
  * ext2. Assume KRFFS if the call fails. `statfs` gives the type of the root
  * the probe sees, a private root inside a chroot among them, where
  * /proc/mounts would name the machine's.
@@ -1462,68 +1436,54 @@ static void cwd_child(void)
     child_done();
 }
 
+/** Make the directory to be removed, for the check `what`. */
+static void dir_made(const char *what)
+{
+    want_eq(what, syscall3(SYS_MKDIR, (long)DDIR, 0755, 0), 0);
+}
+
 /**
- * Check rmdir with a reading descriptor, an O_PATH descriptor, a child's
- * working directory and the caller's working directory. KRFFS refuses each
- * removal with -EBUSY and removes the directory after the last reference
- * goes. Ext2 removes each name immediately, so each case needs a new
- * directory; the open reading descriptor then lists it with -ENOENT.
+ * Check that rmdir removes a directory that a reading descriptor, an O_PATH
+ * descriptor, a child's working directory or the caller's working directory
+ * has, each a new one of the one name. The reading descriptor then lists it
+ * with -ENOENT, and opens `.` of it.
  */
 static void directory_case(void)
 {
     static char dbuf[256];
-    int krffs = root_is_krffs();
-    int result = krffs ? -EBUSY : 0;
     int fd;
     int dot;
     int pid;
 
-    want_eq("mkdir the directory to be removed", syscall3(SYS_MKDIR, (long)DDIR, 0755, 0), 0);
+    dir_made("mkdir the directory to be removed");
     fd = syscall3(SYS_OPEN, (long)DDIR, O_RDONLY | O_DIRECTORY, 0);
     want_ok("open the directory", fd);
-    want_eq("rmdir under the directory descriptor", syscall3(SYS_RMDIR, (long)DDIR, 0, 0), result);
-    if (krffs) {
-        want_ok("getdents64 through the held directory",
-                syscall3(SYS_GETDENTS64, fd, (long)dbuf, (int)sizeof(dbuf)));
-        dot = syscall4(SYS_OPENAT, fd, (long)".", O_RDONLY | O_DIRECTORY, 0);
-        want_ok("a relative path through the held directory", dot);
-        want_eq("close what the relative path opened", syscall3(SYS_CLOSE, dot, 0, 0), 0);
-    } else {
-        want_eq("getdents64 through the removed directory",
-                syscall3(SYS_GETDENTS64, fd, (long)dbuf, (int)sizeof(dbuf)), -ENOENT);
-    }
+    want_eq("rmdir under the directory descriptor", syscall3(SYS_RMDIR, (long)DDIR, 0, 0), 0);
+    dot = syscall4(SYS_OPENAT, fd, (long)".", O_RDONLY | O_DIRECTORY, 0);
+    want_ok("a relative path through the held directory", dot);
+    want_eq("close what the relative path opened", syscall3(SYS_CLOSE, dot, 0, 0), 0);
+    want_eq("getdents64 through the removed directory",
+            syscall3(SYS_GETDENTS64, fd, (long)dbuf, (int)sizeof(dbuf)), -ENOENT);
     want_eq("close the held directory", syscall3(SYS_CLOSE, fd, 0, 0), 0);
 
-    if (!krffs) {
-        want_eq("mkdir for the O_PATH descriptor", syscall3(SYS_MKDIR, (long)DDIR, 0755, 0), 0);
-    }
+    dir_made("mkdir for the O_PATH descriptor");
     fd = syscall3(SYS_OPEN, (long)DDIR, O_PATH, 0);
     want_ok("open the directory with O_PATH", fd);
-    want_eq("rmdir under the O_PATH descriptor", syscall3(SYS_RMDIR, (long)DDIR, 0, 0), result);
+    want_eq("rmdir under the O_PATH descriptor", syscall3(SYS_RMDIR, (long)DDIR, 0, 0), 0);
     want_eq("close the O_PATH descriptor", syscall3(SYS_CLOSE, fd, 0, 0), 0);
 
-    if (!krffs) {
-        want_eq("mkdir for the child's working directory", syscall3(SYS_MKDIR, (long)DDIR, 0755, 0),
-                0);
-    }
+    dir_made("mkdir for the child's working directory");
     pid = spawn(cwd_child, "fork the working-directory child");
     wait_for("the parent waits for the child's chdir", up[0]);
-    want_eq("rmdir under a working directory", syscall3(SYS_RMDIR, (long)DDIR, 0, 0), result);
+    want_eq("rmdir under a working directory", syscall3(SYS_RMDIR, (long)DDIR, 0, 0), 0);
     notify("the parent releases the working-directory child", down[1]);
     reap(pid, "the working-directory child");
 
-    if (!krffs) {
-        want_eq("mkdir for the caller's working directory",
-                syscall3(SYS_MKDIR, (long)DDIR, 0755, 0), 0);
-    }
+    dir_made("mkdir for the caller's working directory");
     want_eq("chdir into the directory", syscall1(SYS_CHDIR, (long)DDIR), 0);
     want_eq("rmdir under the caller's own working directory", syscall3(SYS_RMDIR, (long)DDIR, 0, 0),
-            result);
+            0);
     want_eq("chdir back to the root", syscall1(SYS_CHDIR, (long)"/"), 0);
-    if (krffs) {
-        want_eq("rmdir once nothing refers to the directory", syscall3(SYS_RMDIR, (long)DDIR, 0, 0),
-                0);
-    }
 }
 
 void probe_main(unsigned long *sp);
@@ -1538,7 +1498,6 @@ void probe_main(unsigned long *sp)
     int i;
 
     report_begin(report_case((char **)(sp + 1) + sp[0] + 1, "guest.default.fdstale"));
-    krffs_root = root_is_krffs();
     for (i = 0; i < LEAK_CHUNK; i++) {
         blob[i] = (char)('a' + (i % 26));
     }

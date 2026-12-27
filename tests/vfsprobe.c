@@ -336,7 +336,7 @@ static const struct row rows[] = {
     {"a bind that a rename came between after its walks runs again and covers the new name",
      "walk-handoffs", STATFS_MAGIC_EXT2},
     {"remove the files of the gated rows", "walk-handoffs", STATFS_MAGIC_EXT2},
-    {"an rmdir of a directory that a stopped chmod's walk found succeeds, and the chmod is ENOENT",
+    {"an rmdir of a directory that a stopped chmod's walk found succeeds, and the chmod changes it",
      "krffs-keep", STATFS_MAGIC_KRFFS},
     {"a chmod of a file that moves after its walk sets the moved file's mode and no other's",
      "krffs-relocate", STATFS_MAGIC_KRFFS},
@@ -2559,18 +2559,18 @@ static int keep_relocate_row(int gone, int held, int last)
 
 /**
  * On a KRFFS root, which moves a file that grows and gives its old place to
- * the next file made, a walk's answer is the file and not its place, and is
- * no use of a directory that an rmdir refuses: the walk gate stops a chmod
- * between its walk and its change (`keep_start`), the directory it found is
- * removed, and the chmod is ENOENT; and a file it found moves
- * (`keep_relocate_row`), in at most KEEP_TRIES tries of each kind. A root of
- * another type, `magic`, has no such rows. A failure undoes them
- * (`keep_undo`).
+ * the next file made, a walk's answer is the file and not its place: the walk
+ * gate stops a chmod between its walk and its change (`keep_start`), the
+ * directory it found is removed, and the chmod is of that directory, which has
+ * no name now, or ENOENT once it heard of the removal and walked again; and a
+ * file it found moves (`keep_relocate_row`), in at most KEEP_TRIES tries of
+ * each kind. A root of another type, `magic`, has no such rows. A failure
+ * undoes them (`keep_undo`).
  */
 static void keep_rows(unsigned magic)
 {
     const char *why = "an rmdir of a directory that a stopped chmod's walk found succeeds, and the "
-                      "chmod is ENOENT";
+                      "chmod changes it";
     int i;
 
     if (magic != STATFS_MAGIC_KRFFS) {
@@ -2591,7 +2591,7 @@ static void keep_rows(unsigned magic)
     if (syscall1(SYS_RMDIR, (long)"/vp/k/d") != 0) {
         fail(why);
     }
-    keep_end(ENOENT, ENOENT, why);
+    keep_end(0, ENOENT, why);
     for (i = 1; keep_relocate_row(0, 0, i == KEEP_TRIES); i++) {
     }
     for (i = 1; keep_relocate_row(1, 0, i == KEEP_TRIES); i++) {

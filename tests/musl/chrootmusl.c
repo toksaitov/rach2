@@ -21,10 +21,9 @@
  * from the inner root. In a tmpfs jail an absolute symbolic link and one that
  * climbs past the root by ".." both resolve inside, and the working directory
  * has its path from the root there too. While a process has its root in a
- * directory, rmdir of the directory fails with EBUSY on KRFFS and succeeds
- * once the process is gone. On tmpfs it succeeds at once, as on Linux, and
- * the process keeps a root that is empty, takes no new name and still holds
- * the tmpfs, whose umount2 fails with EBUSY until the process ends.
+ * directory, on KRFFS and on tmpfs, rmdir of the directory succeeds, as on
+ * Linux, and the process keeps a root that is empty, takes no new name and
+ * still holds the tmpfs, whose umount2 fails with EBUSY until the process ends.
  *
  * Prints "CHROOTMUSL OK" on success and "CHROOTMUSL FAIL (detail)" otherwise.
  * etude's report (probe_report.h), for the case ETUDE_CASE names, has an
@@ -442,11 +441,10 @@ static void removed_root(void)
 
 /**
  * Check what becomes of `dir` while a child has its root and its working
- * directory there. With `mnt` NULL, on KRFFS, rmdir of `dir` is EBUSY and
- * succeeds after the child ends. Otherwise `mnt` is the mount that holds
- * `dir`: the rmdir succeeds, the child keeps its root (`removed_root`), and
- * umount2 of `mnt` is EBUSY. Two pipes hold the child in place while the
- * parent tries. Returns 0, or 1 after printing the failure.
+ * directory there: the rmdir succeeds, the child keeps its root
+ * (`removed_root`), and umount2 of `mnt`, the mount that holds `dir` when it is
+ * not NULL, is EBUSY. Two pipes hold the child in place while the parent
+ * tries. Returns 0, or 1 after printing the failure.
  */
 static int rooted(const char *dir, const char *mnt)
 {
@@ -468,23 +466,17 @@ static int rooted(const char *dir, const char *mnt)
         if (write(ready[1], &c, 1) != 1 || read(go[0], &c, 1) != 1) {
             _exit(3);
         }
-        if (mnt) {
-            removed_root();
-        }
-        _exit(0);
+        removed_root();
     }
     close(ready[1]);
     close(go[0]);
-    held = read(ready[0], &c, 1) == 1 &&
-           (mnt ? rmdir(dir) == 0 && refused(umount2(mnt, 0), EBUSY) : refused(rmdir(dir), EBUSY));
+    held =
+        read(ready[0], &c, 1) == 1 && rmdir(dir) == 0 && (!mnt || refused(umount2(mnt, 0), EBUSY));
     if (write(go[1], &c, 1) != 1 || child_status(pid) != 0 || !held) {
         return fail(dir);
     }
     close(ready[0]);
     close(go[1]);
-    if (!mnt && rmdir(dir) != 0) {
-        return fail("the rmdir after the process ended");
-    }
     return 0;
 }
 
@@ -517,9 +509,9 @@ static int held(int failed)
  */
 int main(int argc, char **argv)
 {
-    static const char *const ids[] = {"jail",          "refusals",     "proc-root",  "chroot-root",
-                                      "eperm-nonroot", "private-root", "krffs-root", "moved-cwd",
-                                      "tmpfs-root",    "busy-krffs",   "busy-tmpfs", "cleanup"};
+    static const char *const ids[] = {"jail",          "refusals",      "proc-root",  "chroot-root",
+                                      "eperm-nonroot", "private-root",  "krffs-root", "moved-cwd",
+                                      "tmpfs-root",    "removed-krffs", "busy-tmpfs", "cleanup"};
     unsigned i;
 
     probe_args(argc, argv);

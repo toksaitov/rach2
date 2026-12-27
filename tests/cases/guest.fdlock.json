@@ -680,27 +680,22 @@
         },
         {
           "assertion_id": "rmdir-under-fd",
-          "checks": "Rmdir under its descriptor is EBUSY on KRFFS and succeeds on ext2.",
-          "source": "program"
-        },
-        {
-          "assertion_id": "getdents-held",
-          "checks": "On KRFFS, getdents64 through the held directory succeeds.",
+          "checks": "Rmdir under its descriptor succeeds.",
           "source": "program"
         },
         {
           "assertion_id": "relative-held",
-          "checks": "On KRFFS, openat of . through the held directory succeeds.",
+          "checks": "Openat of . through the removed directory succeeds.",
           "source": "program"
         },
         {
           "assertion_id": "close-relative",
-          "checks": "On KRFFS, what it opened closes.",
+          "checks": "What it opened closes.",
           "source": "program"
         },
         {
           "assertion_id": "getdents-removed",
-          "checks": "On ext2, getdents64 through the removed directory is ENOENT.",
+          "checks": "Getdents64 through the removed directory is ENOENT.",
           "source": "program"
         },
         {
@@ -710,7 +705,7 @@
         },
         {
           "assertion_id": "mkdir-opath",
-          "checks": "On ext2, the directory is made again.",
+          "checks": "The directory is made again.",
           "source": "program"
         },
         {
@@ -720,7 +715,7 @@
         },
         {
           "assertion_id": "rmdir-under-opath",
-          "checks": "Rmdir under the O_PATH descriptor is EBUSY on KRFFS and succeeds on ext2.",
+          "checks": "Rmdir under the O_PATH descriptor succeeds.",
           "source": "program"
         },
         {
@@ -730,7 +725,7 @@
         },
         {
           "assertion_id": "mkdir-child-cwd",
-          "checks": "On ext2, the directory is made again.",
+          "checks": "The directory is made again.",
           "source": "program"
         },
         {
@@ -745,7 +740,7 @@
         },
         {
           "assertion_id": "rmdir-under-cwd",
-          "checks": "Rmdir of the child's working directory is EBUSY on KRFFS and succeeds on ext2.",
+          "checks": "Rmdir of the child's working directory succeeds.",
           "source": "program"
         },
         {
@@ -775,7 +770,7 @@
         },
         {
           "assertion_id": "mkdir-own-cwd",
-          "checks": "On ext2, the directory is made again.",
+          "checks": "The directory is made again.",
           "source": "program"
         },
         {
@@ -785,17 +780,12 @@
         },
         {
           "assertion_id": "rmdir-own-cwd",
-          "checks": "Rmdir of the caller's working directory is EBUSY on KRFFS and succeeds on ext2.",
+          "checks": "Rmdir of the caller's working directory succeeds.",
           "source": "program"
         },
         {
           "assertion_id": "chdir-root",
           "checks": "Chdir / succeeds.",
-          "source": "program"
-        },
-        {
-          "assertion_id": "rmdir-unreferenced",
-          "checks": "On KRFFS, rmdir succeeds once nothing refers to the directory.",
           "source": "program"
         },
         {
@@ -949,34 +939,7 @@
           "source": "program"
         }
       ],
-      "branches": [
-        {
-          "group_id": "root",
-          "decided_by": "report",
-          "alternatives": [
-            {
-              "alternative_id": "krffs",
-              "when": null,
-              "assertions": [
-                "getdents-held",
-                "relative-held",
-                "close-relative",
-                "rmdir-unreferenced"
-              ]
-            },
-            {
-              "alternative_id": "ext2",
-              "when": null,
-              "assertions": [
-                "getdents-removed",
-                "mkdir-opath",
-                "mkdir-child-cwd",
-                "mkdir-own-cwd"
-              ]
-            }
-          ]
-        }
-      ],
+      "branches": [],
       "termination": {
         "end": "exited",
         "value": 0

@@ -100,7 +100,7 @@ static const char *const assertion_id[] = {
     "shm-cwd",        "shm-pts-dotdot",  "shm-busy",       "bind-source",   "bind",
     "bind-same-file", "bind-flock",      "bind-dotdot",    "bind-readonly", "bind-mountinfo",
     "bind-outlives",  "rbind-devices",   "rbind-dotdot",   "rbind-umount",  "kbind",
-    "kbind-grown",    "kbind-fstat",     "kbind-busy",     "kbind-umount",  "krbind",
+    "kbind-grown",    "kbind-fstat",     "kbind-removed",  "kbind-umount",  "krbind",
     "krbind-stat",    "krbind-umount"};
 
 #define ASSERTIONS (sizeof(assertion_id) / sizeof(assertion_id[0]))
@@ -671,12 +671,12 @@ static int kbound(void)
     }
     row_held();
     close(fd);
-    if (rmdir("/tmp/kbsrc") != -1 || errno != EBUSY) {
-        return fail("the root of a bind of KRFFS is busy to rmdir");
+    if (unlink("/tmp/kbsrc/f") != 0 || rmdir("/tmp/kbsrc") != 0 || stat("/tmp/kbdst", &a) != 0 ||
+        a.st_nlink != 0 || mkdir("/tmp/kbdst/d", 0755) != -1 || errno != ENOENT) {
+        return fail("an rmdir of the directory a bind of KRFFS shows leaves the bind empty");
     }
     row_held();
-    if (umount2("/tmp/kbdst", 0) != 0 || unlink("/tmp/kbsrc/f") != 0 || rmdir("/tmp/kbsrc") != 0 ||
-        rmdir("/tmp/kbdst") != 0) {
+    if (umount2("/tmp/kbdst", 0) != 0 || rmdir("/tmp/kbdst") != 0) {
         return fail("the bind of KRFFS unmounts and its directories go");
     }
     row_held();

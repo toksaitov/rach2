@@ -1350,8 +1350,8 @@ static const char *const ns_whys[] = {
     "the child's descriptor of its read-only copy",
     "a file made through the child's copy",
     "the child still sees its copy after the parent's unmount",
-    "an rmdir through the child's copy of the root of a directory a descriptor holds is EBUSY",
-    "an rmdir through the child's copy of the root of its working directory is EBUSY",
+    "an rmdir through the child's copy of the root of a directory a descriptor holds",
+    "an rmdir through the child's copy of the root of its working directory",
     "a file made 0600 through the child's copy of the root is 0600",
     "a directory made through the child's copy in a setgid directory takes its group and setgid "
     "bit",
@@ -1739,9 +1739,8 @@ static long path_statfs_flags(const char *path)
 }
 
 /** The child of `copy_root_row`, in a namespace of its own; its exit
- * status, a reason of `ns_whys`. With `krffs`, the directory the rows make
- * in is on the KRFFS root, which refuses to remove a directory in use. */
-static int copy_root_child(int krffs)
+ * status, a reason of `ns_whys`. */
+static int copy_root_child(void)
 {
     unsigned mode = 0, gid = 0;
     int fd;
@@ -1749,12 +1748,11 @@ static int copy_root_child(int krffs)
     if (syscall1(SYS_UNSHARE, CLONE_NEWNS) != 0) {
         return 1;
     }
-    if (krffs && syscall1(SYS_RMDIR, (long)at_top("nsheld")) != -EBUSY) {
+    if (syscall1(SYS_RMDIR, (long)at_top("nsheld")) != 0) {
         return 10;
     }
-    if (krffs &&
-        (syscall1(SYS_CHDIR, (long)at_top("nscwd")) != 0 ||
-         syscall1(SYS_RMDIR, (long)"../nscwd") != -EBUSY || syscall1(SYS_CHDIR, (long)"..") != 0)) {
+    if (syscall1(SYS_CHDIR, (long)at_top("nscwd")) != 0 ||
+        syscall1(SYS_RMDIR, (long)"../nscwd") != 0 || syscall1(SYS_CHDIR, (long)"..") != 0) {
         return 11;
     }
     syscall1(SYS_UMASK, 0);
@@ -1773,19 +1771,15 @@ static int copy_root_child(int krffs)
 /**
  * A child that has made a namespace, and so a copy of the root mount,
  * makes and removes in the root's directories through the copy as through
- * the root: on the KRFFS root an rmdir of a directory a descriptor of the
- * parent's holds, or of the child's working directory, is EBUSY, and both
- * directories are still there for the parent to remove; a file made 0600
- * with no umask is 0600; and a directory made in a setgid directory takes
- * its group, 7, and its setgid bit.
+ * the root: an rmdir removes a directory that a descriptor of the parent's
+ * holds, and the child's working directory; a file made 0600 with no umask is
+ * 0600; and a directory made in a setgid directory takes its group, 7, and its
+ * setgid bit.
  */
 static void copy_root_row(void)
 {
-    long st[KSTATFS_SIZE / sizeof(long) + 1];
-    int pid, held, krffs;
+    int pid, held;
 
-    krffs = probe_statfs(at_top("."), st) == 0 &&
-            word_at((const unsigned char *)st) == STATFS_MAGIC_KRFFS;
     if (syscall2(SYS_MKDIR, (long)at_top("nsheld"), 0755) != 0 ||
         syscall2(SYS_MKDIR, (long)at_top("nscwd"), 0755) != 0 ||
         syscall2(SYS_MKDIR, (long)at_top("nssg"), 0775) != 0 ||
@@ -1799,19 +1793,19 @@ static void copy_root_row(void)
     }
     pid = syscall0(SYS_FORK);
     if (pid == 0) {
-        sys_exit(copy_root_child(krffs));
+        sys_exit(copy_root_child());
     }
     if (pid < 0) {
         fail("the child of the root's copy row");
     }
     ns_child_done(pid);
     syscall1(SYS_CLOSE, held);
-    if (syscall1(SYS_RMDIR, (long)at_top("nsheld")) != 0 ||
-        syscall1(SYS_RMDIR, (long)at_top("nscwd")) != 0 ||
+    if (syscall1(SYS_RMDIR, (long)at_top("nsheld")) != -ENOENT ||
+        syscall1(SYS_RMDIR, (long)at_top("nscwd")) != -ENOENT ||
         syscall1(SYS_UNLINK, (long)at_top("nsmode")) != 0 ||
         syscall1(SYS_RMDIR, (long)at_top("nssg/d")) != 0 ||
         syscall1(SYS_RMDIR, (long)at_top("nssg")) != 0) {
-        fail("the directories and the file the child made are there to remove");
+        fail("what the child made is there to remove, and what it removed is not");
     }
 }
 
