@@ -15,12 +15,11 @@ What is done on the day, in its order: for each step what it does, what stops it
 
 ## Where the figures come from
 
-* **R:** the rehearsal of `/data` at its full size on 25 December 2026, [Results](../../tools/lenovo/ext4move/Readme.md#results) in the tools' Readme: 137 GiB with 1,474,282 made-up names, 12.6 GiB in use before and 18.1 after, a root image of 4 GiB, all of it in memory, the machine in QEMU.
-* **S:** the small rehearsal from the Mac on the same day, #7009: 6 GiB, with the guests by emulation, as the Mac must run them.
+* **R:** the rehearsal of `/data` at its full size and with the LENOVO's bytes in use on 27 December 2026, [Results](../../tools/lenovo/ext4move/Readme.md#results) in the tools' Readme: 137 GiB with 1,475,867 made-up names, 111.7 GiB in use before and 117.1 after, a root image of 4 GiB, the released kernel, recovery and programs, all of it in memory, the machine in QEMU.
+* **S:** the small rehearsal from the Mac on 25 December, #7009: 6 GiB with 182,584 names, the volumes on the external disk, our kernel by emulation, as the Mac must run it.
 * **P:** a reading on the LENOVO itself, [Time and writes](plan.md#time-and-writes) in the plan.
-* **Not measured:** nobody has a figure. A figure marked *reckoned* follows from a measured speed and a size.
-
-The bytes in use on the LENOVO are several times R's, so every step that goes by them takes longer there. A step that goes by the partition's length or by its names is at its real size in R.
+* **Not measured:** nobody has a figure.
+* **L:** reckoned for the LENOVO from these. The network gives 83 MiB/s (P). The external disk reads 307 MiB/s (S, 6 GiB in 20 s). For the names of `list` and `new` the Mac takes 2.7 times R's PC, and for `ours` 3.7 times its emulation (S beside the same volume there). Where a step has two figures, the lower is right when the disk is read while the names are worked on, and the higher when one waits for the other.
 
 ## Before the first step
 
@@ -33,7 +32,7 @@ The bytes in use on the LENOVO are several times R's, so every step that goes by
 | e | Nobody is signed in, and no loop holds the LENOVO's lock. The lock is taken before step 1 and held to the end | the lock's own command. It lies on `/data`: recovery cannot read it, and other loops take that for held. The copy has it too, so its holder frees it after step 9 | the step waits |
 | f | The installed system has been restarted once and has passed its checks. After a loss of power this is what mends its root image | the checks of the boot; `out` refuses an image that is not clean | the restart is done again |
 
-Time: a restart of the installed system is 15 s in R, on a made-up small system. The LENOVO's own is not in these records.
+Time: a restart of the installed system is 10 s in R, on a made-up small system. The LENOVO's own is not in these records.
 
 ## The steps for `/data`
 
@@ -44,7 +43,7 @@ OLD is the first copy of the old volume and COPY the second; ROOT and NEW are th
 * **Does:** `volmove boot recovery` on the installed system makes recovery the saved default and clears a pending entry; the machine is restarted; `volmove boot` sees that recovery runs, that every start leads to it and that its kernel reads ext4.
 * **Stops it:** a recovery whose kernel does not read ext4; a boot block that does not read back.
 * **Way back:** `bootctl env saved_entry candidate`, and a restart. Nothing was written but the boot block.
-* **Time:** 15 s (R), 90 s by emulation (S). On the LENOVO not measured in these records.
+* **Time:** 22 s (R), 90 s by emulation (S). On the LENOVO not measured in these records.
 
 ### 2. Out, its seal and the second copy
 
@@ -52,22 +51,22 @@ OLD is the first copy of the old volume and COPY the second; ROOT and NEW are th
 * **Marks:** `out.record`, a line for each piece that is safe; `old.seal`; `copy.mark`, there only once the comparison has ended well. `in` asks for all three.
 * **Stops it:** a volume or a root image that is not clean, a disk, a partition or a UUID that is not `target`'s, a system other than recovery, a second reading that differs, a full disk. A lost network does not: the piece is tried again, and after four minutes the program says so.
 * **Way back:** as step 1. When `out` refused the volume or the image, the restart and the checks of (f) mend it.
-* **Time:** `out` 1,868 s, of them 530 for the second reading; `seal` and `copy` together 42 s (R). R's speed was 88 MiB/s and the LENOVO's network gave 83 (P), so the first reading takes there some 28 minutes, reckoned. `seal` and `copy` go by the bytes in use: not measured at the LENOVO's size.
-* **Size:** the first copy is as long as the partition, 137 GiB. The second has the blocks in use.
+* **Time:** `out` 1,889 s, of them 272 for the second reading, `seal` 40 s, `copy` 113 s (R). L: 28 minutes for the first reading; 5 to 9 for the second, which goes by the machine's own disk and took 9 on 25 December; 8 for `seal`, which reads the file at its whole length; 8 for `copy`.
+* **Size:** the first copy is as long as the partition, 137 GiB. The second has the blocks in use, compressed, and is refused unless the Mac's own disk has 113 GiB free.
 
 ### 3. The list
 
 * **Does:** `volmake list OLD` has a Linux without a network list every name with its rights, owner, times, attributes, flags and the SHA-256 of its bytes. The lists stay in NOTES and go nowhere else.
 * **Stops it:** a guest whose tools do not show an attribute of each kind; a name that cannot be read.
 * **Way back:** as step 1.
-* **Time:** 172 s (R), 118 s for 6 GiB by emulation (S). The hashing goes by the bytes in use: not measured at the LENOVO's size.
+* **Time:** 179 s (R), 118 s for 6 GiB (S). L: 8 to 14 minutes.
 
 ### 4. The root image
 
 * **Does:** `volmake root OLD ROOT` makes the image of the installed system anew as ext4, compares its list with the old image's and notes its sum in `lists/root.sum`.
 * **Stops it:** a list that differs, or `e2fsck -fn` with a complaint.
 * **Way back:** as step 1.
-* **Time:** 2 s for the 240 names of R's made-up system. The LENOVO's image has more names: not measured.
+* **Time:** 24 s, of them 20 for the sum of its 4 GiB (R). R's image has 238 names. The LENOVO's has more: not measured, and some minutes at most, since `list` takes 8,000 a second.
 * **Size:** 4 GiB, every block written, so that a write into it never needs room on `/data`.
 
 ### 5. The new volume
@@ -75,15 +74,15 @@ OLD is the first copy of the old volume and COPY the second; ROOT and NEW are th
 * **Does:** `volmake new OLD ROOT NEW` makes an ext4 volume of the partition's exact size with the old label and UUID, copies every file into it, puts ROOT there under the old name and compares the lists. `volmove seal new NEW` seals it.
 * **Stops it:** a ROOT whose sum is not `lists/root.sum`; a name, a right, an attribute or a byte that differs; `e2fsck -fn` with a complaint.
 * **Way back:** as step 1. NEW is made again.
-* **Time:** `new` 464 s, of them 294 for the copying; `seal` 25 s (R). `new` reads, writes and lists the bytes in use: not measured at the LENOVO's size.
-* **Size:** 137 GiB long. In R 5.5 GiB more were in use than before: the inode tables, the journal and the root image in full.
+* **Time:** `new` 518 s, of them 344 for the copying; `seal` 35 s (R). L: 24 to 43 minutes for `new`, which passes the bytes in use three times, and 7 for `seal`.
+* **Size:** 137 GiB long, and refused unless the external disk has 120 GiB free beside OLD and ROOT. In R 5.4 GiB more were in use than before: the inode tables, the journal and the root image in full.
 
 ### 6. The starts in a guest
 
 * **Does:** `volmake start OLD` starts the system from the old volume, which proves the way back before it is needed. `volmake ours NEW` has our own kernel write the list of the new volume. `volmake start NEW` starts the system from the new one. All on a layer that is thrown away, without a network.
 * **Stops it:** a list of ours that is not Linux's; a boot whose checks do not end well; a warning of a file system or of the block cache.
 * **Way back:** as step 1. Partition 6 is still unwritten.
-* **Time:** 36 s and 35 s for the starts, 46 by emulation; `ours` 34 s, 459 by emulation (R).
+* **Time:** 35 s for each start and 34 s for `ours` (R); 78 and 82 s, and 371 for 182,584 names (S). L: 3 minutes for both starts and 28 for `ours`, which by emulation took 459 s on R's PC.
 
 ### 7. In, and the first whole check
 
@@ -92,7 +91,7 @@ OLD is the first copy of the old volume and COPY the second; ROOT and NEW are th
 * **Stops it before the first write:** one of the three files missing or changed; a partition that changed since `out`; a disk or a partition that is not `target`'s; a saved default other than recovery; a kernel in recovery that does not read ext4; something mounted.
 * **Stops it later:** a lost network or a cut. **The partition is no volume from the first write to the last,** and nothing takes it for one. The machine starts recovery by itself, and the same command goes on.
 * **Way back, from the first write on:** `volmove back OLD`; or from the second copy `volmove uncopy COPY IMAGE` and `volmove back -u IMAGE`. The partition then has the old volume. After `back OLD` it has every byte it had.
-* **Time:** `in` 863 s for 18.1 GiB, 36 MiB/s with the reading back, and `e2fsck -fn` 31 s (R). `back` 989 s (R). Both now read the files they judge first, which R did not: not measured. For the LENOVO's bytes in use the plan reckons 22 minutes for the sending alone: not measured.
+* **Time:** `in` 1,502 s (R): 156 for the three files, 261 for the partition, 854 for the sending of 117 GiB at 142 MiB/s, 232 for the reading back. `e2fsck -fn` 30 s. L: 6 minutes for OLD, 2 for COPY and 7 for NEW, 5 to 9 for the partition, 24 for the sending if an upload is as fast as the download that P measured, 4 to 9 for the reading back.
 
 ### 8. The trial start
 
@@ -100,21 +99,36 @@ OLD is the first copy of the old volume and COPY the second; ROOT and NEW are th
 * **What is looked at:** the login window, the checks of the boot, no complaint in the log, `/data` and `/` as ext4 in `/proc/mounts`.
 * **Stops it:** a check that fails or a system that does not come up. A restart leads to recovery.
 * **Way back:** as in step 7. The old volume lacks only what the trial wrote.
-* **Time:** 29 s with the restart into recovery (R).
+* **Time:** 28 s with the restart into recovery (R).
 
 ### 9. The second whole check and the normal start
 
 * **Does:** in recovery `e2fsck -fn` runs once more on the partition, now that our kernel has written it, and on the root image in it. Then `bootctl env saved_entry candidate && sync` and a restart.
 * **Stops it:** a complaint of `e2fsck`. The volume is then not mended by hand; the way back is taken, or the fault is read first with the machine in recovery.
 * **Way back:** up to the restart as in step 7. **After the normal start a fault is mended and no longer undone,** since the old volume lacks what was done since. The fallback on partition 3 starts without `/data`'s system.
-* **Time:** the normal start 15 s (R). The check is 31 s for the volume in R after step 7. In R nobody ran it at this place, and for the image nobody took its time: not measured.
+* **Time:** the check 28 s for the volume and 0.1 s for the image, the normal start 10 s (R).
 
 The lock is freed when the system has passed its checks.
 
 ### All of it
 
-* **R took 3,631 s for the nine steps,** 4,178 s for steps 1 to 7 with 20 stops, 989 s for the way back, and 57 s for a trial start with an upgrade of the system.
-* **For the LENOVO the plan reckons two to two and a half hours** for `/data`. Not measured.
+* **R took 4,522 s for the nine steps,** 75 minutes, every one with the end it should have.
+* **For the LENOVO `/data` takes three to three and a half hours (L),** and the machine is needed for all of it. By their steps, in minutes:
+
+| Step | From | To |
+|---|---:|---:|
+| 1 | 1 | 2 |
+| 2 | 49 | 53 |
+| 3 | 8 | 14 |
+| 4 | 1 | 3 |
+| 5 | 31 | 50 |
+| 6 | 31 | 31 |
+| 7 | 49 | 58 |
+| 8 and 9 | 3 | 5 |
+| **All** | **173** | **216** |
+
+* **Until step 7 the partition is only read.** The time in which it is no volume is that of the sending and the reading back, some half an hour.
+* **What can change it most** is the speed of an upload into recovery, [point 4](#what-is-still-missing), and the speed of the external disk.
 
 ## Partition 3
 
