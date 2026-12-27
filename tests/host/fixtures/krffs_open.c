@@ -24,6 +24,7 @@
 #include "lib/kerrno.h"
 #include "lib/ksignal.h"
 #include "proc/tgroup.h"
+#include "proc/refusal.h"
 #include "fs/permission.h"
 #include "../fs_caps_first.h"
 
@@ -1535,6 +1536,13 @@ static void open_copy_up_ino(const struct vfs_ref *ref, struct open_file *ofd)
 {
     (void)ref;
     (void)ofd;
+}
+
+/** No call of the fixture waits for memory. */
+int mem_call_wait(uint64_t *since)
+{
+    (void)since;
+    return 0;
 }
 
 static int32_t handle_check(struct vfs_ref *ref, const struct handle_want *want);
