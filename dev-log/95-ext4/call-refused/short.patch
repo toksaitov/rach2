@@ -1,0 +1,15 @@
+--- a/rach2/sys/mm/paging.c
++++ b/rach2/sys/mm/paging.c
+@@ -134,10 +134,10 @@
+             return 0;
+         }
+     } while (arch_atomic_cmpxchg(&_framefail_left, left, left - 1u) != left);
+-    if (left != 1u) {
++    if (left > 12u) { /* the last twelve, not the last alone */
+         return 0;
+     }
+-    klog(KLOG_WARN, "vm", "frame allocation failed on purpose (rach2.framefail)");
++    mem_no_frame(1);
+     return 1;
+ }
+ 
