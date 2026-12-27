@@ -183,6 +183,7 @@ struct hub_port {
     uint16_t status;        /* the port status word as last read */
     int known;              /* the status has been read at least once */
     uint32_t connect_ms;    /* when the connection was first seen */
+    uint32_t connects;      /* the readings that differed or had the change bit */
     int reset;              /* one of the RESET_ values */
     uint32_t reset_ms;      /* how long the reset has run */
     uint32_t poll_ms;       /* until the next status read in a reset */
@@ -585,6 +586,7 @@ static void port_read(struct hub *h, int port)
     if (!p->known || was != now) {
         p->connect_ms = hub_ms;
     }
+    p->connects += was != now || (change & C_PORT_CONNECTION_BIT) != 0;
     p->known = 1;
     if (h->state == HUB_SCAN) {
         p->to_clear = change & change_mask(h);
@@ -1167,6 +1169,15 @@ int hub_port_status(struct xhci_ctrl *hc, int owner, int port, struct usb_port_s
                  : (p->status & PORT_STAT_HIGH_SPEED) ? USB_SPEED_HIGH
                                                       : USB_SPEED_FULL;
     return 0;
+}
+
+uint32_t hub_port_connects(struct xhci_ctrl *hc, int owner, int port)
+{
+    const struct hub *h = by_index(owner);
+
+    (void)hc; /* a hub is reached through its own device */
+
+    return h != 0 && port >= 0 && port < h->ports ? h->port[port].connects : 0;
 }
 
 /** A scanning hub cannot reset a port, so a port settles only once the hub

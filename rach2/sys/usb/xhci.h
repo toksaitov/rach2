@@ -270,6 +270,11 @@ int xhci_port_status(struct xhci_ctrl *hc, int port, struct usb_port_status *out
  * have. */
 int xhci_port_connected(struct xhci_ctrl *hc, int port);
 
+/** How many connection changes root port `port` has had, modulo 2^32, one that
+ * the scan has not come to among them: two answers that are equal had one
+ * device there between them. 0 for a port the controller does not have. */
+uint32_t xhci_port_connects(struct xhci_ctrl *hc, int port);
+
 /**
  * Whether root port `port` has been connected long enough to reset.
  *

@@ -66,7 +66,8 @@ int hub_starting(void);
  * a hub is reached through its own device. `hub_port_status` fills `out` from
  * the last status read and returns 0, or -1 for a port that is not there or
  * not yet read; a port powered off, waiting to be powered on again or in a
- * warm reset reads as empty. `hub_port_settled` is 1 once the hub runs and
+ * warm reset reads as empty. `hub_port_connects` counts the connection changes
+ * read, a change at least once. `hub_port_settled` is 1 once the hub runs and
  * the port has been connected for the debounce time. `hub_port_reset_begin`
  * asks for a reset and returns 0, or -1 when the hub is not running;
  * `hub_port_reset_done` returns 1 when the reset finished, 0 while it runs
@@ -74,6 +75,7 @@ int hub_starting(void);
  */
 
 int hub_port_status(struct xhci_ctrl *hc, int owner, int port, struct usb_port_status *out);
+uint32_t hub_port_connects(struct xhci_ctrl *hc, int owner, int port);
 int hub_port_settled(struct xhci_ctrl *hc, int owner, int port);
 int hub_port_reset_begin(struct xhci_ctrl *hc, int owner, int port);
 int hub_port_reset_done(struct xhci_ctrl *hc, int owner, int port);

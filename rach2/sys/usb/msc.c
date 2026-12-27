@@ -151,6 +151,7 @@
 #define MSC_STATE_SERIAL     11 /* INQUIRY's unit serial page, asked once */
 #define MSC_STATE_START      12 /* a unit that waits to be told to start */
 #define MSC_STATE_MODE_SENSE 13 /* the sense of a MODE SENSE that failed */
+#define MSC_STATE_AWAY       14 /* its port is being reset, its requests kept (`port_reset`) */
 
 /*
  * Recovery, which the class defines as three things in this order: the reset
@@ -237,6 +238,8 @@ struct msc_lun {
                       * is in it */
     int write_lost;  /* a write answered as done has failed since
                       * (`deferred_noted`): the next flush fails */
+    int prove;       /* the port was reset since it last showed its medium, which
+                      * can be taken out: the next request asks for it first */
     char serial[64]; /* the unit's serial page, or empty when it has none */
     block_device_t block;
 };
@@ -252,8 +255,10 @@ struct msc_device {
      * the block device, so neither the record nor anything in it may be
      * reused until the disk layer says the last hold is gone. */
     int closing;
-    int device;    /* the controller's handle */
-    int interface; /* for the two class requests */
+    int device;             /* the controller's handle */
+    struct usb_known known; /* what it was when its port was reset, MSC_STATE_AWAY */
+    int port_resets;        /* its port's resets since a served command last ended well */
+    int interface;          /* for the two class requests */
     int ep_in;
     int ep_out;
 
@@ -336,7 +341,7 @@ struct msc_device {
      * only after; a record is reclaimed only when the disk layer has let go
      * and the slot has been closed. */
     int owned;
-    int slot_closed;
+    int slot_closed; /* and of a stick whose port is reset, until it is back */
     int disk_released;
     uint32_t data_gen;   /* the data transfer's generation, held in the controller driver */
     uint32_t expect_gen; /* the generation a completion must have */
@@ -397,6 +402,7 @@ static void queue_drain(struct msc_device *m, int status);
 static void publish(struct msc_device *m, int lun);
 static void refuse(struct msc_device *m, const char *why);
 static void refuse_to_core(struct msc_device *m, const char *why);
+static void port_reset(struct msc_device *m, const char *why);
 
 /**
  * The stick in use and not closing at slot `device` of `hc`, or NULL. Slot
@@ -408,7 +414,7 @@ static struct msc_device *by_device(struct xhci_ctrl *hc, int device)
     int i;
 
     for (i = 0; i < MSC_MAX_DEVICES; i++) {
-        if (sticks[i].used && !sticks[i].closing && sticks[i].hc == hc &&
+        if (sticks[i].used && !sticks[i].closing && !sticks[i].slot_closed && sticks[i].hc == hc &&
             sticks[i].device == device) {
             return &sticks[i];
         }
@@ -433,6 +439,13 @@ static struct msc_device *by_device_any(struct xhci_ctrl *hc, int device)
         }
     }
     return 0;
+}
+
+/** Whether the slot of `m` is being given back: the stick has gone, or its port
+ * is being reset. */
+static int slot_closing(const struct msc_device *m)
+{
+    return m->closing || m->state == MSC_STATE_AWAY;
 }
 
 /**
@@ -553,7 +566,7 @@ static uint32_t transfer_ms(const struct msc_device *m)
  * periods from now: the driver bounds its tries itself (`out_of_time`). */
 static void time_begins(struct msc_device *m)
 {
-    if (m->state == MSC_STATE_READY && m->request != 0) {
+    if ((m->state == MSC_STATE_READY || m->state == MSC_STATE_AWAY) && m->request != 0) {
         block_request_sent(m->request);
     }
 }
@@ -702,7 +715,7 @@ static void recover_with_code(struct msc_device *m, const char *why, int code);
  * which `served_done` has it sent again.
  *
  * Only the reset is sent here; its completion and `step_recovery` take the
- * rest. A stick whose reset cannot be sent is handed to the core.
+ * rest. A stick whose reset cannot be sent has its port reset (`port_reset`).
  */
 static void recover_begin(struct msc_device *m, const char *why)
 {
@@ -717,7 +730,7 @@ static void recover_begin(struct msc_device *m, const char *why)
         transfer.length = 0;
         transfer.direction = USB_DIR_OUT;
         if (submit_expected(m, 1, &transfer) != 0) {
-            refuse_to_core(m, "the class reset could not be sent");
+            port_reset(m, "the class reset could not be sent");
             return;
         }
     }
@@ -741,10 +754,9 @@ static void recover_with_code(struct msc_device *m, const char *why, int code)
  * Each clear has the controller's half first, the endpoint stopped and moved
  * on through the core, then the device's half, a CLEAR_FEATURE(ENDPOINT_HALT)
  * request. A controller half that fails leaves an endpoint that moves nothing
- * again, so the stick is refused and handed to the core, whose port reset
- * brings it back as a new device. The class reset and the device's half of
- * each clear are requests, whose completions `msc_completion` acts on; here
- * they are only waited for.
+ * again, so the stick's port is reset (`port_reset`). The class reset and the
+ * device's half of each clear are requests, whose completions `msc_completion`
+ * acts on; here they are only waited for.
  */
 static int step_recovery(struct msc_device *m)
 {
@@ -769,11 +781,11 @@ static int step_recovery(struct msc_device *m)
             return 1;
         }
         if (answer < 0) {
-            refuse_to_core(m, "an endpoint would not clear");
+            port_reset(m, "an endpoint would not clear");
             return 1;
         }
         if (send_clear_halt(m, dci) != 0) {
-            refuse_to_core(m, "the clear of a halt could not be sent");
+            port_reset(m, "the clear of a halt could not be sent");
             return 1;
         }
         m->recover = m->recover == RECOVER_CLEAR_IN    ? RECOVER_CLEAR_IN_DEV
@@ -794,7 +806,7 @@ static int step_recovery(struct msc_device *m)
         }
         m->recover = RECOVER_NONE;
         if (answer < 0) {
-            refuse_to_core(m, "the control endpoint would not clear");
+            port_reset(m, "the control endpoint would not clear");
             return 1;
         }
         command_end(m, CSW_FAILED);
@@ -827,7 +839,7 @@ static void step_command_done(struct msc_device *m);
  * well, short or whole, by its own event, and one that failed by a quiesce
  * of its endpoint, which `step_finish` runs. Until then nothing is completed
  * and no command starts, so the request's pages and the stick's record are
- * never reused while the controller can reach them. The stick is refused
+ * never reused while the controller can reach them. The stick's port is reset
  * when the controller driver has no record of the transfer.
  */
 static void serve_finish(struct msc_device *m, int status, int then_sense)
@@ -855,7 +867,7 @@ static int step_finish(struct msc_device *m)
         int retired = xhci_td_retired(m->hc, m->device, m->data_gen);
 
         if (retired < 0) {
-            refuse_to_core(m, "the controller driver holds no record of its transfer");
+            port_reset(m, "the controller driver holds no record of its transfer");
             return 1;
         }
         if (retired == 0) {
@@ -865,7 +877,7 @@ static int step_finish(struct msc_device *m)
                 return 1;
             }
             if (q < 0) {
-                refuse_to_core(m, "its endpoint would not stop");
+                port_reset(m, "its endpoint would not stop");
                 return 1;
             }
         }
@@ -898,7 +910,7 @@ static int step_finish(struct msc_device *m)
  *
  * Bulk IN first, then bulk OUT, each a stop and a dequeue answered with
  * success; only then is the request's transfer retired and the class reset
- * sent. A stop refused refuses the stick with the request kept. A stop
+ * sent. A stop refused has the port reset with the request kept. A stop
  * answered at once goes on to the next endpoint in the same pass, so a pass
  * never charges its whole elapsed time to a deadline it has just set.
  */
@@ -915,7 +927,7 @@ static int step_quiesce(struct msc_device *m)
             return 1;
         }
         if (q < 0) {
-            refuse_to_core(m, "its endpoint would not stop after a transfer never answered");
+            port_reset(m, "its endpoint would not stop after a transfer never answered");
             return 1;
         }
         if (m->quiescing != 1) {
@@ -946,12 +958,53 @@ static void request_end(struct msc_device *m, int status)
     block_request_complete(r, r->generation, status);
 }
 
+/**
+ * Take a stick up again whose port was reset (`port_reset`) and that the core
+ * has enumerated as `device`: 1 when it is one of those. Its request goes on as
+ * one whose answer was lost, so the unit is asked first whether it still has
+ * its medium and its writes (`served_done`), and each other unit is asked for
+ * its medium by the first request that comes to it (`prove`).
+ */
+static int came_back(struct xhci_ctrl *hc, int device, int interface, int ep_in, int ep_out)
+{
+    int i, lun;
+
+    for (i = 0; i < MSC_MAX_DEVICES; i++) {
+        struct msc_device *m = &sticks[i];
+        uint32_t flags;
+
+        if (!m->used || m->state != MSC_STATE_AWAY || !m->slot_closed ||
+            m->interface != interface || m->ep_in != ep_in || m->ep_out != ep_out ||
+            !usb_core_again(&m->known, hc, device)) {
+            continue;
+        }
+        flags = spin_lock_irqsave(&msc_lock);
+        m->device = device;
+        m->slot_closed = 0;
+        m->state = MSC_STATE_READY;
+        for (lun = 0; lun < MSC_MAX_LUNS; lun++) {
+            m->luns[lun].prove = !m->luns[lun].fixed;
+        }
+        spin_unlock_irqrestore(&msc_lock, flags);
+        klog(KLOG_INFO, "usbdisk", "back: device %d: its port was reset", device);
+        if (m->request != 0) {
+            command_end(m, CSW_PHASE_ERROR);
+        }
+        return 1;
+    }
+    return 0;
+}
+
 int msc_attach(struct xhci_ctrl *hc, int device, int interface, int ep_in, int ep_out)
 {
     int i;
     struct msc_device *m = 0;
-    uint32_t flags = spin_lock_irqsave(&msc_lock);
+    uint32_t flags;
 
+    if (came_back(hc, device, interface, ep_in, ep_out)) {
+        return 0;
+    }
+    flags = spin_lock_irqsave(&msc_lock);
     for (i = 0; i < MSC_MAX_DEVICES; i++) {
         if (!sticks[i].used) {
             m = &sticks[i];
@@ -983,6 +1036,8 @@ int msc_attach(struct xhci_ctrl *hc, int device, int interface, int ep_in, int e
 }
 
 /**
+ * The stick `m` has gone.
+ *
  * A request whose pages the controller may still reach is kept until Disable
  * Slot is answered, which `msc_slot_closed` reports; the rest fail now. The
  * record line names the stage the kept request is in, which `tests/run usb`
@@ -994,20 +1049,16 @@ int msc_attach(struct xhci_ctrl *hc, int device, int interface, int ep_in, int e
  * the last of those has gone (`msc_release`), and its own buffers are the
  * controller's until the slot has been given back.
  */
-void msc_detach(struct xhci_ctrl *hc, int device)
+static void gone(struct msc_device *m)
 {
-    struct msc_device *m = by_device(hc, device);
     uint32_t flags;
 
-    if (m == 0) {
-        return;
-    }
     m->recover = RECOVER_NONE;
     m->quiescing = 0;
     if (!m->owned) {
         request_end(m, -EIO);
     } else if (m->request != 0) {
-        klog(KLOG_INFO, "usbdisk", "device %d: its request is kept, its %s in flight", device,
+        klog(KLOG_INFO, "usbdisk", "device %d: its request is kept, its %s in flight", m->device,
              m->stage == STAGE_DATA ? "data stage" : "status wrapper");
     }
     queue_drain(m, -EIO);
@@ -1016,8 +1067,18 @@ void msc_detach(struct xhci_ctrl *hc, int device)
     flags = spin_lock_irqsave(&msc_lock);
     m->closing = 1;
     spin_unlock_irqrestore(&msc_lock, flags);
-    klog(KLOG_INFO, "usbdisk", "gone: device %d", device);
+    klog(KLOG_INFO, "usbdisk", "gone: device %d", m->device);
     usbdisk_left((int)(m - sticks));
+}
+
+/** A stick whose port is to be reset stays: `msc_step` waits for it. */
+void msc_detach(struct xhci_ctrl *hc, int device)
+{
+    struct msc_device *m = by_device(hc, device);
+
+    if (m != 0 && m->state != MSC_STATE_AWAY) {
+        gone(m);
+    }
 }
 
 /**
@@ -1033,10 +1094,10 @@ void msc_slot_closed(struct xhci_ctrl *hc, int device)
     if (m == 0) {
         return;
     }
-    if (m->request != 0) {
+    m->owned = 0;
+    if (m->request != 0 && m->state != MSC_STATE_AWAY) {
         klog(KLOG_INFO, "usbdisk", "device %d: its request is failed with the slot given back",
              device);
-        m->owned = 0;
         request_end(m, -EIO);
     }
     flags = spin_lock_irqsave(&msc_lock);
@@ -1180,7 +1241,7 @@ static void residue_take(struct msc_device *m)
  * endpoint tell it apart.
  *
  * A class reset that fails leaves the control endpoint halted and the stick in
- * a state this driver cannot read, so the stick is handed to the core; one
+ * a state this driver cannot read, so its port is reset (`port_reset`); one
  * that succeeds is followed by the two clears, since an endpoint left halted
  * moves nothing again. The controller's half of each clear is a command,
  * which `msc_step` turns, so a completion that arrives during it is taken and
@@ -1205,7 +1266,7 @@ int msc_completion(const struct usb_completion *completion)
         completion->endpoint != 1) {
         return 0;
     }
-    if (m->closing) {
+    if (slot_closing(m)) {
         return m->slot_closed ? 0 : 1;
     }
     if (completion->generation != m->expect_gen || completion->endpoint != m->expect_ep) {
@@ -1216,7 +1277,7 @@ int msc_completion(const struct usb_completion *completion)
 
     if (m->recover == RECOVER_RESET) {
         if (completion->status != USB_XFER_OK) {
-            refuse_to_core(m, "the class reset was refused");
+            port_reset(m, "the class reset was refused");
             return 1;
         }
         m->recover = RECOVER_CLEAR_IN;
@@ -1228,7 +1289,7 @@ int msc_completion(const struct usb_completion *completion)
         int which = m->recover;
 
         if (completion->status != USB_XFER_OK) {
-            refuse_to_core(m, "the device would not clear its halt");
+            port_reset(m, "the device would not clear its halt");
             return 1;
         }
         if (which == RECOVER_CLEAR_IN_DEV) {
@@ -1572,8 +1633,8 @@ static void refuse(struct msc_device *m, const char *why)
 }
 
 /**
- * Refuse a stick whose transport is dead and hand it to the core, whose
- * port reset enumerates it again as a replug would. Its waiting requests
+ * Refuse a stick that cannot go on as the disk it was, and hand it to the core,
+ * whose port reset enumerates it again as a replug would. Its waiting requests
  * fail now. The request in flight is left to the core's close of the device:
  * `msc_detach`, reached through `usb_core_device_drop`, fails it at once when
  * the controller cannot reach its pages and otherwise keeps it until the slot
@@ -1595,6 +1656,36 @@ static void refuse_to_core(struct msc_device *m, const char *why)
     }
     queue_drain(m, -EIO);
     usb_core_device_drop(hc, device, why);
+}
+
+/**
+ * Have the core reset the port of the stick `m`, which its class reset did not
+ * recover, or could not, with the reason in the record, and keep its requests
+ * until the same stick is there again (`came_back`) or cannot come any more
+ * (`msc_step`). So does Linux, which resets the port before anything else
+ * (`usb_stor_invoke_transport`, drivers/usb/storage/transport.c). The core
+ * closes the device and enumerates its port again, and the disk layer hears of
+ * nothing. A stick that is being brought up has no holder yet and is refused,
+ * and so is one whose port was reset MSC_TRIES times with no command done well
+ * between them, as Linux takes a disk out of service that its resets do not
+ * bring back (`scsi_eh_offline_sdevs`, drivers/scsi/scsi_error.c).
+ */
+static void port_reset(struct msc_device *m, const char *why)
+{
+    if (m->state != MSC_STATE_READY || m->port_resets == MSC_TRIES ||
+        usb_core_known(m->hc, m->device, &m->known) != 0) {
+        refuse_to_core(m, why);
+        return;
+    }
+    m->port_resets++;
+    klog(KLOG_WARN, "usbdisk", "device %d: %s: its port is reset", m->device, why);
+    m->state = MSC_STATE_AWAY;
+    m->stage = STAGE_IDLE;
+    m->recover = RECOVER_NONE;
+    m->quiescing = 0;
+    m->finish_command = 0;
+    m->finish_then = 0;
+    usb_core_device_drop(m->hc, m->device, why);
 }
 
 static void ready(struct msc_device *m);
@@ -1995,11 +2086,11 @@ static int same_size(const struct msc_device *m)
 }
 
 /**
- * Take the good end of the command by which a unit proves, after a lost answer,
- * that it has the medium it had (`proof`), and go on to the next one, or to the
- * request's own command, which this pass or the next one sends. A unit of
- * another size has another medium. An answer that came in part proves nothing
- * and is asked for again, as one of the request's tries.
+ * Take the good end of the command by which a unit proves, after a lost answer
+ * or a reset of the port, that it has the medium it had (`proof`), and go on to
+ * the next one, or to the request's own command, which this pass or the next
+ * one sends. A unit of another size has another medium. An answer that came in
+ * part proves nothing and is asked for again, as one of the request's tries.
  */
 static void proof_given(struct msc_device *m)
 {
@@ -2012,6 +2103,7 @@ static void proof_given(struct msc_device *m)
         }
     } else if (same_size(m)) {
         m->proof = PROOF_NONE;
+        m->luns[m->lun].prove = 0;
     } else {
         unit_lost(m);
     }
@@ -2033,6 +2125,9 @@ static void served_done(struct msc_device *m, int status)
 
     if (m->request == 0) {
         return;
+    }
+    if (status == CSW_GOOD) {
+        m->port_resets = 0;
     }
     if (m->sensing) {
         sense_done(m, status);
@@ -2378,10 +2473,17 @@ static void msc_start_next(struct msc_device *m)
     m->spent = 0;
     m->refused = 0;
     m->unanswered = 0;
-    m->proof = PROOF_NONE;
+    m->proof = m->luns[m->lun].prove ? PROOF_READY : PROOF_NONE;
     if (m->luns[m->lun].lost || send_served(m) != 0) {
         serve_end(m, -EIO);
     }
+}
+
+/** Whether `m` takes requests: it is ready, or its port is being reset, when
+ * they wait. */
+static int served_or_away(const struct msc_device *m)
+{
+    return m->state == MSC_STATE_READY || m->state == MSC_STATE_AWAY;
 }
 
 /**
@@ -2410,7 +2512,7 @@ static void msc_admit(struct msc_device *m)
         if (!r) {
             break;
         }
-        if (!m->used || m->state != MSC_STATE_READY || !m->luns[lun].present ||
+        if (!m->used || !served_or_away(m) || !m->luns[lun].present ||
             queue_put(m, r, flush, lun) != 0) {
             block_request_complete(r, r->generation, -EIO);
         }
@@ -2443,12 +2545,12 @@ static void step_stage(struct msc_device *m, uint32_t elapsed_ms)
  * A command that ended with its data transfer still held has that transfer
  * retired and released before its end is acted on, so no buffer is reused
  * while the controller can reach it. The deadline runs through a stop, a
- * retirement and a recovery as well: past it the stick is refused and handed
- * to the core rather than left here for ever, and the request in flight is
- * kept while the controller may still reach its pages.
+ * retirement and a recovery as well: past it the stick's port is reset
+ * (`port_reset`), and the request in flight is kept meanwhile.
  * The next waiting request goes out once the stick is idle, after a command
  * ended and after a timeout alike, so nothing a process submitted meanwhile
- * goes out ahead of it.
+ * goes out ahead of it. A stick whose port is being reset is waited for as long
+ * as the core may bring it back, and that time is not its request's.
  */
 void msc_step(uint32_t elapsed_ms)
 {
@@ -2461,6 +2563,13 @@ void msc_step(uint32_t elapsed_ms)
             continue;
         }
         msc_admit(m);
+        if (m->state == MSC_STATE_AWAY) {
+            time_begins(m);
+            if (!usb_core_coming(&m->known)) {
+                gone(m);
+            }
+            continue;
+        }
         if (m->test_gap != 0) {
             m->test_gap = (m->test_gap > elapsed_ms) ? m->test_gap - elapsed_ms : 0;
         }
@@ -2480,7 +2589,7 @@ void msc_step(uint32_t elapsed_ms)
             if (m->deadline == 0 && (m->stage == STAGE_QUIESCE || m->stage == STAGE_FINISH)) {
                 klog(KLOG_WARN, "usbdisk", "device %d: its endpoint never stopped", m->device);
                 m->quiescing = 0;
-                refuse_to_core(m, "its endpoint never stopped");
+                port_reset(m, "its endpoint never stopped");
             }
         } else if (step_recovery(m)) {
             m->deadline = (m->deadline > elapsed_ms) ? m->deadline - elapsed_ms : 0;
@@ -2488,7 +2597,7 @@ void msc_step(uint32_t elapsed_ms)
                 klog(KLOG_WARN, "usbdisk", "device %d: recovery never finished", m->device);
                 m->recover = RECOVER_NONE;
                 m->stage = STAGE_IDLE;
-                refuse_to_core(m, "its recovery never finished");
+                port_reset(m, "its recovery never finished");
             }
         } else {
             step_stage(m, elapsed_ms);
@@ -2571,7 +2680,7 @@ static int msc_take(block_device_t *device, struct block_request *r, int flush)
     uint32_t flags;
     int rc = 0;
 
-    if (m == 0 || !m->used || m->state != MSC_STATE_READY || !u->present || u->lost) {
+    if (m == 0 || !m->used || !served_or_away(m) || !u->present || u->lost) {
         return -EIO;
     }
     if (!flush && r->write && u->write_protect) {

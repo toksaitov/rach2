@@ -481,6 +481,14 @@ int xhci_port_connected(struct xhci_ctrl *hc, int port)
     return port == 0 && model.root_connected;
 }
 
+/** Return 0: the hub stays on its root port. */
+uint32_t xhci_port_connects(struct xhci_ctrl *hc, int port)
+{
+    (void)hc;
+    (void)port;
+    return 0;
+}
+
 /** Return 1: a root port is settled at once. */
 int xhci_port_settled(struct xhci_ctrl *hc, int port)
 {
@@ -1812,16 +1820,26 @@ static void address_retries(void)
  * device and enumerates the new one in its place. */
 static void swap_rows(void)
 {
-    int kbd;
+    int kbd, hub;
+    uint32_t connects;
 
     model_reset();
     model.port_kind[1] = KIND_KBD;
     pump(2000);
     kbd = slot_of_kind(KIND_KBD);
     CHECK("a keyboard is running on port 2", kbd != 0);
+    for (hub = 0; hub < USB_MAX_DEVICES - 1 && hub_port_connects(the_ctrl, hub, 1) == 0; hub++) {
+    }
+    connects = hub_port_connects(the_ctrl, hub, 1);
+    CHECK("whose connection the hub counted", connects != 0);
+    pump(2000);
+    CHECK("once", hub_port_connects(the_ctrl, hub, 1) == connects);
     model.port_change[1] |= 1u;
     model_change(2);
     pump(2000);
+    CHECK("a connection change is counted, and the reset after it is not",
+          hub_port_connects(the_ctrl, hub, 1) == connects + 1 &&
+              hub_port_connects(the_ctrl, hub, 1000) == 0);
     CHECK("a connection change with the device still there closes the old device",
           closes == 1 && close_order[0] == kbd);
     CHECK("before a new one is enumerated in its place",

@@ -53,8 +53,9 @@ struct xhci_ctrl;
  * `device` is the controller's handle, `interface` the interface number the
  * class requests are addressed to, and the two endpoint handles are the
  * controller's indexes for the bulk pair. The stick is brought up by
- * `msc_step` from here. Returns 0 when the stick was taken and -1 when it was
- * refused, which is recorded by name.
+ * `msc_step` from here, but for one whose port was reset to recover it, which
+ * goes on with its requests. Returns 0 when the stick was taken and -1 when it
+ * was refused, which is recorded by name.
  */
 int msc_attach(struct xhci_ctrl *hc, int device, int interface, int ep_in, int ep_out);
 
@@ -65,8 +66,10 @@ int msc_attach(struct xhci_ctrl *hc, int device, int interface, int ep_in, int e
  * unless the controller may still reach its pages, in which case it is kept
  * until `msc_slot_closed`. The block device stops answering, the disk layer
  * is told (`usbdisk_left`), and nothing of the stick is reused until the
- * disk layer has let go (`msc_release`) and the slot has been given back.
- * Safe to call for a device this driver never took.
+ * disk layer has let go (`msc_release`) and the slot has been given back. A
+ * stick that this driver itself has the core close, to reset its port, is kept
+ * with its requests, and `msc_attach` takes it up again. Safe to call for a
+ * device this driver never took.
  */
 void msc_detach(struct xhci_ctrl *hc, int device);
 
@@ -95,9 +98,10 @@ struct usb_completion;
  */
 int msc_completion(const struct usb_completion *completion);
 
-/** How many sticks are being brought up: from `msc_attach` until each unit
- * has answered or been passed over, or the stick is refused or gone. In a
- * pass, or with the passes kept out (`usb_busy`). */
+/** How many sticks are being brought up, from `msc_attach` until each unit
+ * has answered or been passed over, or the stick is refused or gone, or are
+ * waited for while their port is reset. In a pass, or with the passes kept out
+ * (`usb_busy`). */
 int msc_starting(void);
 
 /** Whether a stick has a command under way, or a request that waits for one.

@@ -418,6 +418,7 @@ struct usb_device_state {
     uint32_t deadline; /* the `core_ms` at which the step in progress fails */
     uint32_t ready_at; /* the `core_ms` at which a reset's recovery ends */
     int address_tries; /* the Address Device commands that failed */
+    uint32_t connects; /* a stick's: its port's connection changes when it was configured */
     /* Disable Slot has been asked for; on a running hub, the command of
      * `usb_core_hub_tell` is in flight. */
     int closing_asked;
@@ -667,6 +668,13 @@ static int hub_connected(struct xhci_ctrl *hc, int owner, int port)
     return hub_port_status(hc, owner, port, &status) == 0 && status.connected;
 }
 
+/** A root port's connection changes; `owner` is not used. */
+static uint32_t root_connects(struct xhci_ctrl *hc, int owner, int port)
+{
+    (void)owner;
+    return xhci_port_connects(hc, port);
+}
+
 /** Whether a root port's connection has settled; `owner` is not used. */
 static int root_settled(struct xhci_ctrl *hc, int owner, int port)
 {
@@ -688,10 +696,11 @@ static int root_reset_done(struct xhci_ctrl *hc, int owner, int port)
     return xhci_port_reset_done(hc, port);
 }
 
-static const struct usb_port_ops root_ops = {root_status, root_connected, root_settled,
-                                             root_reset_begin, root_reset_done};
+static const struct usb_port_ops root_ops = {root_status,  root_connected,   root_connects,
+                                             root_settled, root_reset_begin, root_reset_done};
 
-static const struct usb_port_ops hub_ops = {hub_port_status, hub_connected, hub_port_settled,
+static const struct usb_port_ops hub_ops = {hub_port_status,      hub_connected,
+                                            hub_port_connects,    hub_port_settled,
                                             hub_port_reset_begin, hub_port_reset_done};
 
 /* The entry that has each controller's command turn, or -1: the device
@@ -4431,6 +4440,7 @@ static void configured(struct usb_device_state *d)
     int rc;
 
     if (d->interface.kind == USB_KIND_STORAGE) {
+        d->connects = d->ops->connects(d->hc, d->owner, d->port);
         if (msc_attach(d->hc, d->slot, d->interface.number, d->ep_dci, d->ep_out_dci) != 0) {
             fail(d, "this kernel drives no more sticks at once");
             return;
@@ -5043,6 +5053,84 @@ void usb_core_device_drop(struct xhci_ctrl *hc, int device, const char *why)
             return;
         }
     }
+}
+
+/** The entry of slot `device` of `hc`, or NULL. */
+static const struct usb_device_state *by_slot(const struct xhci_ctrl *hc, int device)
+{
+    int i;
+
+    for (i = 0; i < USB_MAX_DEVICES; i++) {
+        const struct usb_device_state *d = dev_at(i);
+
+        if (d->state != ST_FREE && d->state != ST_TOMBSTONE && d->hc == hc && d->slot == device) {
+            return d;
+        }
+    }
+    return 0;
+}
+
+int usb_core_known(struct xhci_ctrl *hc, int device, struct usb_known *out)
+{
+    const struct usb_device_state *d = by_slot(hc, device);
+
+    if (d == 0 || d->state != ST_RUNNING) {
+        return -1;
+    }
+    out->hc = hc;
+    out->owner = d->owner;
+    out->port = d->port;
+    out->connects = d->connects;
+    out->vendor = d->vendor;
+    out->product = d->product;
+    out->release = d->release;
+    k_memcpy(out->serial, d->serial, sizeof(out->serial));
+    return 0;
+}
+
+int usb_core_again(const struct usb_known *was, struct xhci_ctrl *hc, int device)
+{
+    const struct usb_device_state *d = by_slot(hc, device);
+    unsigned i;
+
+    if (d == 0 || hc != was->hc || d->owner != was->owner || d->port != was->port ||
+        d->ops->connects(hc, d->owner, d->port) != was->connects || d->vendor != was->vendor ||
+        d->product != was->product || d->release != was->release) {
+        return 0;
+    }
+    for (i = 0; i < sizeof(was->serial) && d->serial[i] == was->serial[i]; i++) {
+        if (d->serial[i] == '\0') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int usb_core_coming(const struct usb_known *was)
+{
+    uint32_t bit = (uint32_t)1u << (was->port & 31);
+    int i;
+
+    if (was->owner >= 0) {
+        const struct usb_device_state *hub = dev_at(was->owner);
+
+        if (hub->state != ST_RUNNING || hub->interface.kind != USB_KIND_HUB ||
+            (hub->refused & bit) || !hub_connected(was->hc, was->owner, was->port)) {
+            return 0;
+        }
+    } else if ((port_refused[xhci_number(was->hc)] & bit) ||
+               !xhci_port_connected(was->hc, was->port)) {
+        return 0;
+    }
+    for (i = 0; i < USB_MAX_DEVICES; i++) {
+        const struct usb_device_state *d = dev_at(i);
+
+        if (d->hc == was->hc && d->owner == was->owner && d->port == was->port &&
+            (d->state == ST_RUNNING || d->state == ST_HALTED || d->state == ST_TOMBSTONE)) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 void usb_core_hub_port(int hub, int port, int connected)
