@@ -20,10 +20,11 @@
  * `last` keeps a handshake half open with a socket filter that drops what the
  * client receives, fills the queue by a smaller backlog, and lets the filter
  * go. The last three write files under /proc/sys and are not run without the
- * privilege; each file is put back on every way out. The program prints
- * "LISTENFULLMUSL OK" and exits 0 when every row passes, else a line for each
- * row that fails, and exits 1. On Linux it passes as it stands:
- * `cc tests/musl/listenfullmusl.c`.
+ * privilege; each file is put back on every way out. Each row is the assertion
+ * of its name in the report of guest.default.listenfullmusl (probe_report.h).
+ * The program prints "LISTENFULLMUSL OK" and exits 0 when every row passes,
+ * else a line for each check that fails, and exits 1. On Linux it passes as it
+ * stands: `cc tests/musl/listenfullmusl.c`.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -54,7 +55,8 @@ static const char *files[2] = {SOMAXCONN_FILE, ABORT_FILE};
 static char kept[2][32]; /* what each said at first */
 static int failed;
 
-/** Report the row `what`, passed if `ok`, with what it saw, `got`. */
+/** Print the check `what` of the row that runs, passed if `ok`, with what it
+ * saw, `got`; a failure is the row's in the report. */
 static void row(const char *what, int ok, long got)
 {
     char line[160];
@@ -68,10 +70,12 @@ static void row(const char *what, int ok, long got)
     fflush(stdout);
 }
 
-/** End the program for the call `what`, which no row is about. */
+/** End the report and the program for the call `what`, which no row is about,
+ * as a failure of the row that runs. */
 static void broken(const char *what)
 {
     row(what, 0, errno);
+    report_finish();
     exit(1);
 }
 
@@ -398,26 +402,40 @@ int main(void)
     int i;
 
     signal(SIGPIPE, SIG_IGN);
+    report_begin(report_case(environ, "guest.default.listenfullmusl"));
+    report_part("length");
     row_length();
+    report_part("again");
     row_again();
+    report_part("full");
     row_full();
+    report_part("last");
     row_last();
+    report_part("counts");
     row("ListenOverflows counts the SYN and the last ACK",
         over >= 0 && counter("ListenOverflows") >= over + 2, counter("ListenOverflows") - over);
     row("ListenDrops counts them too", drops >= 0 && counter("ListenDrops") >= drops + 2,
         counter("ListenDrops") - drops);
     for (i = 0; i < 2; i++) {
         if (file_read(files[i], kept[i], sizeof(kept[i])) <= 0) {
-            row(files[i], 0, errno);
-            return 1;
+            broken(files[i]);
         }
     }
     atexit(put_back);
     if (file_write(ABORT_FILE, kept[1]) == 0 && file_write(SOMAXCONN_FILE, kept[0]) == 0) {
+        report_part("bound");
         row_bound();
+        report_part("abort");
         row_abort();
+        report_part("files");
         row_files();
+    } else {
+        report_part_end();
+        report_notrun("bound", "the files of /proc/sys cannot be written");
+        report_notrun("abort", "the files of /proc/sys cannot be written");
+        report_notrun("files", "the files of /proc/sys cannot be written");
     }
+    report_finish();
     if (!failed) {
         printf("LISTENFULLMUSL OK\n");
     }
