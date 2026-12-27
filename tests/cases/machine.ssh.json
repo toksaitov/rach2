@@ -5,7 +5,7 @@
   "cases": [
     {
       "case_id": "machine.ssh.logins",
-      "behavior": "logins to os-real's dropbear over the virtio network device with nobody at the keyboard: root by key and the test account by password, the logins that must be refused, and root's console login under a flood of connections",
+      "behavior": "logins to os-real's dropbear over the virtio network device with nobody at the keyboard: root by key and the test account by password, the logins that must be refused, transfers under ChaCha20-Poly1305 by OpenSSH and by dbclient judged by their SHA-256, and root's console login under a flood of connections",
       "units": ["ssh", "tests/system/ssh_flood_test.sh"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],
@@ -55,6 +55,16 @@
           "step_id": "refusals",
           "stage": "execute",
           "does": "try a login with no credentials, the test account with a wrong password and root with its password"
+        },
+        {
+          "step_id": "cipher-openssh",
+          "stage": "execute",
+          "does": "send 64 MiB to the server, fetch 64 MiB from it and send eleven lengths through its cat, by OpenSSH under ChaCha20-Poly1305 alone"
+        },
+        {
+          "step_id": "cipher-dbclient",
+          "stage": "execute",
+          "does": "make a key in the guest, let it in as root, and send 64 MiB and the eleven lengths through the server's cat by dbclient under ChaCha20-Poly1305 alone"
         },
         {
           "step_id": "flood",
@@ -151,6 +161,16 @@
         {
           "assertion_id": "root-password-refused",
           "checks": "root's right password is refused by the server, which dropbear's -g makes it, and runs no command",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "cipher-openssh",
+          "checks": "every transfer by OpenSSH that offers ChaCha20-Poly1305 alone has the SHA-256 of the bytes sent: 64 MiB as the server received them, 64 MiB as the server sent them, and eleven lengths from 1 byte to 40001 sent and returned",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "cipher-dbclient",
+          "checks": "64 MiB and the eleven lengths that dbclient sends to the guest's own server under ChaCha20-Poly1305 alone return with the SHA-256 of the bytes sent",
           "source": "scenario"
         },
         {
