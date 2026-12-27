@@ -4559,6 +4559,51 @@ static void sack_many_rows(void)
 }
 
 /**
+ * Check that the threshold is cut once for a window of data: a timeout
+ * inside a fast recovery, which cut it for the same loss, leaves it, and
+ * so does a second timeout in a row.
+ */
+static void timeout_in_recovery_rows(void)
+{
+    static uint8_t bytes[10 * TCP_MSS];
+    struct socket sock;
+    struct tcb *conn;
+    uint32_t peer_seq = 55000, s0, b[2], ss;
+    uint16_t lport;
+    unsigned j, backoff;
+
+    reset_all();
+    peer_sack = 1;
+    conn = open_conn(&sock, 137, &peer_seq, &lport);
+    peer_sack = 0;
+    conn->cwnd = 12u * TCP_MSS;
+    forget_rtt(conn);
+    s0 = conn->snd_una;
+    (void)tcp_send(&sock, bytes, (int)sizeof(bytes), TCP_SEND_PLAIN);
+    kernel_ticks += TCP_MS(20);
+    b[0] = s0 + 2 * TCP_MSS;
+    b[1] = s0 + 10 * TCP_MSS;
+    rx_sacks(137, lport, peer_seq, s0, b, 1);
+    ss = conn->ssthresh;
+    CHECK("a loss begins a fast recovery, which halves the threshold",
+          conn->recovering == TCP_RECOVER_FAST && ss == 5u * TCP_MSS);
+    for (j = 0; j < 5000 && conn->recovering != TCP_RECOVER_RTO; j++) {
+        kernel_ticks++;
+        svc_timers_pass();
+    }
+    CHECK("a timeout inside that recovery leaves the threshold it set",
+          conn->recovering == TCP_RECOVER_RTO && conn->cwnd == TCP_MSS && conn->ssthresh == ss);
+    backoff = conn->rto_backoff;
+    for (j = 0; j < 20000 && conn->rto_backoff == backoff; j++) {
+        kernel_ticks++;
+        svc_timers_pass();
+    }
+    CHECK("and so does a second timeout in a row",
+          conn->rto_backoff == backoff + 1 && conn->ssthresh == ss);
+    reset_all();
+}
+
+/**
  * Check that the receive MSS is learned from two shorter segments of one
  * length with their headers counted, as Linux's tcp_measure_rcv_mss counts
  * them, when the options vary between them: the second, 12 bytes of NOPs
@@ -4635,6 +4680,7 @@ static void ack_rows(void)
     hystart_train_rows(2000);
     hystart_train_rows(7000);
     sack_many_rows();
+    timeout_in_recovery_rows();
 }
 
 /** The urgent pointer of the segment this stack sent last, or -1. */
