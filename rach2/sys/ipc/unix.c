@@ -4096,12 +4096,28 @@ static int send_ready(const struct unix_sock *s, struct unix_sock *p)
     return !full;
 }
 
-/** Whether a send on `s`, whose state lock the caller holds, would not
- * wait. A datagram socket whose sends each give the receiver's name cannot
- * tell and says yes, as Linux does; so does a stream socket that is not
- * connected, whose send fails at once. A listener is never writable. When a
- * connected datagram socket's send would wait and the poll `asks` for room,
- * the next room in the peer's queue wakes `s`'s pollers (`full_join`). */
+/** Whether the queue of `p`, the peer of a stream socket, has at most a
+ * quarter of its bytes taken, as Linux's unix_writable asks of the sender's
+ * buffer (af_unix.c:591-595 in 6.18): a send of some KiB on a blocking socket
+ * then does not wait for room while the other direction fills. */
+static int stream_roomy(struct unix_sock *p)
+{
+    int roomy;
+
+    spin_lock(&p->queue_lock);
+    roomy = p->rq_charge <= p->rcvbuf / 4u;
+    spin_unlock(&p->queue_lock);
+    return roomy;
+}
+
+/** Whether a poll calls `s`, whose state lock the caller holds, writable: a
+ * send would not wait, and a stream's peer has read all but a quarter of its
+ * queue (`stream_roomy`). A datagram socket whose sends each give the
+ * receiver's name cannot tell and says yes, as Linux does; so does a stream
+ * socket that is not connected, whose send fails at once. A listener is never
+ * writable. When a connected datagram socket's send would wait and the poll
+ * `asks` for room, the next room in the peer's queue wakes `s`'s pollers
+ * (`full_join`). */
 static int writable(struct unix_sock *s, int asks)
 {
     struct unix_sock *p = s->peer;
@@ -4109,8 +4125,11 @@ static int writable(struct unix_sock *s, int asks)
     if (s->state == US_LISTENING) {
         return 0;
     }
-    if (!p || send_ready(s, p)) {
+    if (!p) {
         return 1;
+    }
+    if (send_ready(s, p)) {
+        return s->type != SOCK_STREAM || send_stopped(s, p) || stream_roomy(p);
     }
     if (s->type != SOCK_DGRAM || !asks) {
         return 0;

@@ -1014,6 +1014,19 @@ static int send_space_ready(void *arg)
     return !send_open(tcb) || tcp_send_room(tcb) > 0;
 }
 
+/** Whether a poll calls the connection `tcb`, which sends, writable: the room
+ * in its send ring is at least half of what is queued, a third of the whole,
+ * as Linux's sk_stream_is_writeable has it (include/net/sock.h:1401-1405 in
+ * 6.18). A program that sends some KiB after the poll on a blocking socket so
+ * does not wait for room in the send while the other direction fills, where
+ * one free byte would have it wait for the rest. */
+static int send_roomy(const struct tcb *tcb)
+{
+    uint32_t room = tcp_send_room(tcb);
+
+    return room != 0 && room >= (tcb->send_tail - tcb->send_ack) / 2u;
+}
+
 /** The wait predicate of a send on a connection still in its handshake:
  * the connection has left SYN_SENT and SYN_RCVD, or has an error, as
  * Linux's sk_stream_wait_connect (net/core/stream.c:75-78) waits. */
@@ -1594,8 +1607,7 @@ static uint32_t stream_ready(const struct socket *sock)
         if (tcb->state != TCP_SYN_SENT && tcb->state != TCP_SYN_RCVD) {
             ready |= POLLOUT;
         }
-    } else if ((tcb->state == TCP_ESTABLISHED || tcb->state == TCP_CLOSE_WAIT) &&
-               tcp_send_room(tcb) > 0) {
+    } else if ((tcb->state == TCP_ESTABLISHED || tcb->state == TCP_CLOSE_WAIT) && send_roomy(tcb)) {
         ready |= POLLOUT;
     }
     if (tcb->so_error != 0) {

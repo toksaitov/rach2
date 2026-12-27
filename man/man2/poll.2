@@ -134,8 +134,10 @@ It is readable with buffered data, and readable with requested
 .Dv POLLRDHUP
 once its receiving half is shut, by the peer's FIN or by
 .Dv SHUT_RD .
-It is writable in the established or close-wait state while its send
-buffer has space, and once its sending half is shut by
+It is writable in the established or close-wait state while the free part
+of its send buffer is at least half of what is queued there, so that a
+blocking send of some KiB after the poll does not wait, and once its
+sending half is shut by
 .Dv SHUT_WR ,
 since a send then fails at once.
 A pending connection error reports
