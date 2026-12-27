@@ -2745,7 +2745,9 @@ the link, with
 once the file's last name is gone; a file of a type that keeps no names
 by the path it was opened by; a device by its
 .Pa /dev
-path, a pipe or a FIFO as
+path, a pipe of
+.Xr pipe 2
+as
 .Ql pipe:[INODE] ,
 a socket as
 .Ql socket:[INODE] ,
@@ -2782,12 +2784,24 @@ name, as Linux follows the descriptor's path; an end of a pipe that
 .Xr pipe 2
 made gives a new end of the same pipe, with a description of its own, for
 reading, writing or both as the open asks, whichever end the descriptor is,
-as on Linux; a FIFO's end, a socket or a terminal gets
+if the pipe's owner, group and mode, which
+.Xr fstat 2
+gives, allow the access; a FIFO's end or a terminal gets
 the descriptor's own description, shared as
 .Xr dup 2
 shares it, when the descriptor has the access asked for, and the open is
 .Er EACCES
 otherwise.
+A socket, an eventfd, an epoll, a timerfd and the like have no open of their
+own, and the open of their link is
+.Er ENXIO ,
+or
+.Er EACCES
+for a caller the object's mode refuses, as on Linux.
+With
+.Dv O_PATH
+the open of a link to any object gives a descriptor of it that is no user of
+the object: the peer of a socket sees its end while one is open.
 Another process's descriptor needs a privileged caller or one with the
 process's effective user ID.
 An

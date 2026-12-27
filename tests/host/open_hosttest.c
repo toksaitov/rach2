@@ -799,12 +799,55 @@ int pipe_anonymous(const struct fd_entry *e)
 }
 
 /** No row opens a pipe again through its descriptor's link. */
-int32_t pipe_reopen(struct fd_entry *e, const struct fd_entry *src, int flags)
+int32_t pipe_reopen(struct fd_entry *e, pipe_t *p, int flags)
 {
     (void)e;
-    (void)src;
+    (void)p;
     (void)flags;
     check(0, "unexpected pipe reopen");
+    return -ENXIO;
+}
+
+/** No row opens the link of a pidfd. */
+int pidfd_is(const struct fd_entry *e)
+{
+    (void)e;
+    return 0;
+}
+
+/** No row opens a node of /dev, /proc or /sys by a descriptor's link. */
+int procfs_fd_text(struct fd_entry *e, char *buf, int cap)
+{
+    (void)e;
+    (void)buf;
+    (void)cap;
+    return -ENOMEM;
+}
+
+/** No row holds an object that no file system has with O_PATH: NULL. */
+struct path_object *path_object_of(const struct fd_entry *e)
+{
+    (void)e;
+    return NULL;
+}
+
+/** No row opens such an object. */
+struct path_object *path_object_make(const struct path_object_attrs *attrs, uint32_t magic,
+                                     const char *text, struct pipe *pipe)
+{
+    (void)attrs;
+    (void)magic;
+    (void)text;
+    (void)pipe;
+    check(0, "unexpected O_PATH open of an object");
+    return NULL;
+}
+
+/** No row opens such an object. */
+int32_t path_object_open(struct path_object *o, int cloexec)
+{
+    (void)o;
+    (void)cloexec;
     return -ENXIO;
 }
 
@@ -4459,6 +4502,7 @@ static void proc_fd_stat_closed(void)
             e->priv = sp;
         } else {
             stat_pipe.inode = 77;
+            stat_pipe.mode = 0620;
             e->type = FD_TYPE_PIPE;
             e->flags = FD_FLAG_READ;
             e->ops = &stat_pipe_ops;
@@ -4470,7 +4514,7 @@ static void proc_fd_stat_closed(void)
         held = allocations_held();
         before = allocations;
         rc = followed_stat(fd, &st);
-        check(failing ? rc == -ENOENT : rc == 0 && st.st_mode == 010666 && st.st_ino == 77,
+        check(failing ? rc == -ENOENT : rc == 0 && st.st_mode == 010620 && st.st_ino == 77,
               failing ? "a followed stat of a gone process's fd directory is ENOENT"
                       : "a followed stat reports the pipe");
         check(stat_closed_fd < 0 && stat_closed_allocations == before,

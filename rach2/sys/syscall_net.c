@@ -327,12 +327,12 @@ static void raw_count_sent(const struct socket *sock, int r, const uint8_t *msg,
 #define IPPROTO_RAW 255
 
 /** The answer of a socket call on a descriptor that is no socket: EBADF for
- * one that is not open, as Linux gives it, and ENOTSOCK for another kind of
- * file. gnulib's tests of accept, bind, connect, listen and setsockopt
- * expect the first of each. */
+ * one that is not open or was opened with O_PATH, as Linux gives it, and
+ * ENOTSOCK for another kind of file. gnulib's tests of accept, bind, connect,
+ * listen and setsockopt expect the first of each. */
 static int32_t not_a_socket(const fd_entry_t *entry)
 {
-    return entry ? -ENOTSOCK : -EBADF;
+    return entry && !(entry->flags & FD_FLAG_PATH) ? -ENOTSOCK : -EBADF;
 }
 
 #define IPPROTO_ICMP 1

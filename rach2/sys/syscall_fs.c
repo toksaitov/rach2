@@ -102,6 +102,8 @@
 #include "network/ip/icmp.h"
 #include "network/net.h"
 #include "io/inotify.h"
+#include "io/pathobj.h"
+#include "proc/pidfd.h"
 #include "ipc/unix.h"
 #include "mm/filecache.h"
 #include "mm/filemap.h"
@@ -4326,13 +4328,52 @@ static int synth_is_link(const struct vpath *vp);
 static int32_t proc_fd_open_from(fd_entry_t *src, int flags);
 static int32_t synth_path_reopen(const fd_entry_t *src, int flags);
 
+/** The pipe of pipe(2) that the descriptor `e` is an end of, or that it names
+ * with O_PATH; NULL for any other descriptor. */
+static pipe_t *fd_pipe(const fd_entry_t *e)
+{
+    const struct path_object *o = path_object_of(e);
+
+    return o ? o->pipe : pipe_anonymous(e) ? (pipe_t *)e->priv : NULL;
+}
+
+/** Whether an open of the object of the descriptor `e` by its link fails, as
+ * Linux's does for an inode with no open of its own (`no_open`, fs/inode.c): a
+ * socket or an anonymous object, but not a namespace or a pidfd. */
+static int fd_opens_never(const fd_entry_t *e)
+{
+    return e->type == FD_TYPE_SOCKET || e->type == FD_TYPE_UNIX ||
+           (e->type == FD_TYPE_ANON && !nsfs_ns(e) && !pidfd_is(e));
+}
+
+static int32_t object_attrs(fd_entry_t *e, struct path_object_attrs *at);
+
+/** `proc_fd_open` of `src`, one of `fd_opens_never`: -ENOTDIR for O_DIRECTORY,
+ * -EACCES for an access the object's mode does not give the caller, and
+ * -ENXIO. */
+static int32_t proc_fd_no_open(fd_entry_t *src, int flags)
+{
+    struct path_object_attrs at;
+    int32_t rc;
+
+    if (flags & O_DIRECTORY) {
+        return -ENOTDIR;
+    }
+    rc = object_attrs(src, &at);
+    if (rc == 0) {
+        rc = cred_access_bits(at.uid, at.gid, at.mode & 0777u, open_want(flags), 0);
+    }
+    return rc != 0 ? rc : -ENXIO;
+}
+
 /**
- * `proc_fd_open` of `src`, an end of a pipe that pipe(2) made, which the
- * caller holds: a new descriptor of a new end of the pipe (`pipe_reopen`).
- * Returns the descriptor, or a negative errno: -ENOTDIR for O_DIRECTORY,
- * -EMFILE or -ENOMEM from the table, or -EINVAL for the access mode 3.
+ * `proc_fd_open` of the pipe `p`, one of pipe(2)'s, which the caller holds: a
+ * new descriptor of a new end of the pipe (`pipe_reopen`). Returns the
+ * descriptor, or a negative errno: -ENOTDIR for O_DIRECTORY, -EACCES for an
+ * access the pipe's mode does not give the caller, -EMFILE or -ENOMEM from the
+ * table, or -EINVAL for the access mode 3.
  */
-static int32_t proc_fd_pipe(const fd_entry_t *src, int flags)
+static int32_t proc_fd_pipe(pipe_t *p, int flags)
 {
     int fd;
     int32_t rc;
@@ -4340,11 +4381,15 @@ static int32_t proc_fd_pipe(const fd_entry_t *src, int flags)
     if (flags & O_DIRECTORY) {
         return -ENOTDIR;
     }
+    rc = cred_access_bits(p->uid, p->gid, p->mode, open_want(flags), 0);
+    if (rc != 0) {
+        return rc;
+    }
     fd = fd_alloc(current_proc->fds);
     if (fd < 0) {
         return fd;
     }
-    rc = pipe_reopen(fd_slot(current_proc->fds, fd), src, flags);
+    rc = pipe_reopen(fd_slot(current_proc->fds, fd), p, flags);
     if (rc != 0) {
         fd_free(current_proc->fds, fd);
         return rc;
@@ -4363,12 +4408,13 @@ static int32_t proc_fd_pipe(const fd_entry_t *src, int flags)
  * O_PATH descriptor names (`synth_path_reopen`). An end of a pipe that pipe(2)
  * made gives a new end of the pipe for the access asked (`pipe_reopen`), as
  * Linux opens the pipe's inode, so that the read end opens for writing too, as
- * glibc's freopen of a stream on a pipe does. Anything else, a FIFO's end, a
- * socket or a terminal, has the descriptor's own description shared with the
+ * glibc's freopen of a stream on a pipe does. A socket or an anonymous object
+ * does not open (`proc_fd_no_open`). Anything else, a FIFO's end, a terminal or
+ * a namespace, has the descriptor's own description shared with the
  * new one (`proc_fd_share`), when the descriptor has the access asked for. An
  * O_DIRECTORY open of what is not a directory is ENOTDIR. Returns the new
  * descriptor, or a negative errno: an error of `proc_fd_entry`, -EACCES,
- * -ENOTDIR, or the open's.
+ * -ENOTDIR, -ENXIO, or the open's.
  */
 static int32_t proc_fd_open(const struct vpath *vp, int flags)
 {
@@ -4422,8 +4468,11 @@ static int32_t proc_fd_open_from(fd_entry_t *src, int flags)
     if (src->type == FD_TYPE_SYNTH_PATH && src->priv && src->ofd && src->ofd->synth_mnt) {
         return synth_path_reopen(src, flags);
     }
-    if (pipe_anonymous(src)) {
-        return proc_fd_pipe(src, flags);
+    if (fd_pipe(src)) {
+        return proc_fd_pipe(fd_pipe(src), flags);
+    }
+    if (fd_opens_never(src)) {
+        return proc_fd_no_open(src, flags);
     }
     if ((src->flags & FD_FLAG_PATH) || (acc != 1 && !(src->flags & FD_FLAG_READ)) ||
         (acc != 0 && !(src->flags & FD_FLAG_WRITE))) {
@@ -4443,20 +4492,25 @@ static int fd_names_file(const fd_entry_t *e)
            (e->type == FD_TYPE_FILE || e->type == FD_TYPE_DIR || mq_fd_ref(e, NULL));
 }
 
-/** The file of the description `held`, which the caller holds, into `ref` as a
+/** Hold the file `ref`, which a description that the caller holds keeps, as a
  * walk that found it leaves it: held, its mount entered. 0, or -ENOENT for a
  * mount being unmounted. */
-static int32_t held_file_ref(const struct open_file *held, struct vfs_ref *ref)
+static int32_t held_ref_enter(const struct vfs_ref *ref)
 {
-    struct vfs_mount *mnt = held->vmnt;
-
-    if (vfs_enter_held(mnt) != 0) {
+    if (vfs_enter_held(ref->mnt) != 0) {
         return -ENOENT;
     }
-    ref->mnt = mnt;
-    ref->node = held->vnode;
     vfs_ref_hold(ref);
     return 0;
+}
+
+/** The file of the description `held`, which the caller holds, into `ref` as
+ * `held_ref_enter` leaves it: 0 or -ENOENT. */
+static int32_t held_file_ref(const struct open_file *held, struct vfs_ref *ref)
+{
+    ref->mnt = held->vmnt;
+    ref->node = held->vnode;
+    return held_ref_enter(ref);
 }
 
 /** `proc_fd_file` once its descriptor's copy is taken: the same, for the file
@@ -13633,12 +13687,20 @@ static int32_t path_install(struct vfs_ref *ref, struct vfs_name *name_entry, co
 }
 
 static int32_t proc_fd_open_path_from(fd_entry_t *src, int flags);
+static int32_t object_open_path(fd_entry_t *src, int flags);
+static int fd_node_file(const fd_entry_t *entry, struct vfs_ref *file);
+static int32_t fstat_fill_attrs(fd_entry_t *entry, struct kstat *kst);
+static uint32_t object_magic(const fd_entry_t *e);
 
 /**
- * Open the object of a proc descriptor link with O_PATH and no device open.
- * Mounted files keep their inode through path_install; synthetic objects
- * keep the source description, which O_PATH cannot read or advance.
- * Return a descriptor or a negative errno.
+ * Open the object of a proc descriptor link with O_PATH and no device open. A
+ * file of a mounted type keeps its inode through `path_install`, a FIFO and the
+ * node a device was opened by among them, and a node of /dev, /proc or /sys is
+ * opened as by its path (`synth_path_install`), but a directory there and what
+ * is open with O_PATH itself keep the source description, which O_PATH cannot
+ * read or advance. An object no file system has gets a record of its own
+ * (`object_open_path`). Returns a descriptor or a negative errno: -ENOENT for
+ * what has no node, the first process's console or the framebuffer.
  */
 static int32_t proc_fd_open_path(const struct vpath *vp, int flags)
 {
@@ -13651,6 +13713,26 @@ static int32_t proc_fd_open_path(const struct vpath *vp, int flags)
     }
     rc = proc_fd_open_path_from(&src, flags);
     fd_peek_drop(&src);
+    return rc;
+}
+
+/** `proc_fd_open_path_from` of `src`, on a node of /dev, /proc or /sys, whose
+ * link's text, the path the caller has for it, is the new descriptor's. */
+static int32_t node_open_path(fd_entry_t *src, int flags)
+{
+    struct vfs_ref ref;
+    char *text = path_buf_get();
+    int32_t rc = text ? procfs_fd_text(src, text, VFS_PATH_MAX) : -ENOMEM;
+
+    if (rc >= 0) {
+        ref.mnt = src->ofd->synth_mnt;
+        ref.node = src->ofd->synth_node;
+        rc = held_ref_enter(&ref);
+    }
+    if (rc == 0) {
+        rc = synth_path_install(&ref, vfs_synth_vpath(ref.mnt, ref.node), path_name(text), flags);
+    }
+    path_buf_put(text);
     return rc;
 }
 
@@ -13675,13 +13757,66 @@ static int32_t proc_fd_open_path_from(fd_entry_t *src, int flags)
         path_buf_put(page);
         return fd;
     }
-    if (src->type != FD_TYPE_SYNTH_DIR && src->type != FD_TYPE_SYNTH_PATH) {
+    if (src->type == FD_TYPE_SYNTH_DIR || src->type == FD_TYPE_SYNTH_PATH) {
+        return (flags & O_DIRECTORY) && src->type != FD_TYPE_SYNTH_DIR
+                   ? -ENOTDIR
+                   : proc_fd_share(src, flags | PROC_FD_SHARE_PATH);
+    }
+    if (src->type == FD_TYPE_SOCKET || src->type == FD_TYPE_UNIX || src->type == FD_TYPE_ANON ||
+        fd_pipe(src)) {
+        return object_open_path(src, flags);
+    }
+    if (fd_node_file(src, &ref)) {
+        rc = held_ref_enter(&ref);
+        if (rc == 0) {
+            rc = path_install(&ref, vfs_name_ref(src->ofd->name), opened_name(src->ofd, &page),
+                              flags);
+            path_buf_put(page);
+        }
+        return rc;
+    }
+    if (!src->ofd || !src->ofd->synth_mnt) {
         return -ENOENT;
     }
-    if ((flags & O_DIRECTORY) && src->type != FD_TYPE_SYNTH_DIR) {
-        return -ENOTDIR;
+    return node_open_path(src, flags);
+}
+
+/** The attributes of `e`, a descriptor on an object that no file system has,
+ * into `at`: 0 or the error of `fstat_fill_attrs`. */
+static int32_t object_attrs(fd_entry_t *e, struct path_object_attrs *at)
+{
+    struct kstat ks;
+    int32_t rc = fstat_fill_attrs(e, &ks);
+
+    if (rc == 0) {
+        at->dev = ks.st_dev;
+        at->ino = ks.st_ino;
+        at->size = (uint64_t)ks.st_size;
+        at->mode = ks.st_mode;
+        at->uid = ks.st_uid;
+        at->gid = ks.st_gid;
     }
-    return proc_fd_share(src, flags | PROC_FD_SHARE_PATH);
+    return rc;
+}
+
+/** `proc_fd_open_path_from` of `src`, on an object that no file system has: a
+ * new O_PATH descriptor on a record of it (io/pathobj.h). Returns the
+ * descriptor, -ENOTDIR for O_DIRECTORY, or another negative errno. */
+static int32_t object_open_path(fd_entry_t *src, int flags)
+{
+    struct path_object_attrs at;
+    struct path_object *o;
+    char text[80];
+    int32_t rc = (flags & O_DIRECTORY) ? -ENOTDIR : object_attrs(src, &at);
+
+    if (rc == 0) {
+        rc = procfs_fd_text(src, text, (int)sizeof(text));
+    }
+    if (rc < 0) {
+        return rc;
+    }
+    o = path_object_make(&at, object_magic(src), text, fd_pipe(src));
+    return o ? path_object_open(o, (flags & O_CLOEXEC) != 0) : -ENOMEM;
 }
 
 /** `path_install` for the node `ref` of /dev, /proc or /sys, whose meaning
@@ -14410,6 +14545,24 @@ long ksys_statfs(const char __user *upath, struct user_statfs __user *out)
     return rc;
 }
 
+/** statfs's type of the internal file system of `e`, a descriptor on an object
+ * that no mount has. */
+static uint32_t object_magic(const fd_entry_t *e)
+{
+    const struct path_object *o = path_object_of(e);
+
+    if (o) {
+        return o->magic;
+    }
+    if (e->type == FD_TYPE_SOCKET || e->type == FD_TYPE_UNIX) {
+        return STATFS_MAGIC_SOCKFS;
+    }
+    if (e->type == FD_TYPE_PIPE) {
+        return STATFS_MAGIC_PIPEFS;
+    }
+    return nsfs_ns(e) ? STATFS_MAGIC_NSFS : STATFS_MAGIC_ANON;
+}
+
 /** `ksys_fstatfs` of the open descriptor `e`, which the call holds: it answers
  * from what the description holds, or by the type's `statfs`
  * (`statfs_of_mount`). */
@@ -14425,7 +14578,7 @@ static long fstatfs_entry(fd_entry_t *e, struct user_statfs __user *out)
         if (ofd && ofd->vmnt) {
             return statfs_fill_mount(out, ofd->vmnt);
         }
-        return e->type == FD_TYPE_PIPE ? statfs_fill(out, STATFS_MAGIC_PIPEFS, 0) : -EBADF;
+        return e->type == FD_TYPE_PIPE ? statfs_fill(out, object_magic(e), 0) : -EBADF;
     case FD_TYPE_PROC:
         return statfs_fill(out, procfs_fd_is_sys(e) ? STATFS_MAGIC_SYSFS : STATFS_MAGIC_PROC,
                            statfs_flags(ofd ? ofd->synth_mnt : NULL));
@@ -14443,12 +14596,12 @@ static long fstatfs_entry(fd_entry_t *e, struct user_statfs __user *out)
     }
     case FD_TYPE_SOCKET:
     case FD_TYPE_UNIX:
-        return statfs_fill(out, STATFS_MAGIC_SOCKFS, 0);
+        return statfs_fill(out, object_magic(e), 0);
     case FD_TYPE_ANON:
         if (mq_fd_statfs(e, &vs)) {
             return statfs_put(out, &vs, 0);
         }
-        return statfs_fill(out, nsfs_ns(e) ? STATFS_MAGIC_NSFS : STATFS_MAGIC_ANON, 0);
+        return statfs_fill(out, object_magic(e), 0);
     case FD_TYPE_CONSOLE:
     case FD_TYPE_FRAMEBUFFER:
     case FD_TYPE_MOUSE:
@@ -14658,12 +14811,46 @@ long sys_sysfs(isr_params_t *params)
     }
 }
 
+/** Whether `entry` is open on a file of a mounted type, whose attributes fstat
+ * gives: a file, a directory, or an end of a FIFO that has a name. */
+static int fd_on_mounted_type(const fd_entry_t *entry)
+{
+    return (entry->type == FD_TYPE_FILE || entry->type == FD_TYPE_DIR ||
+            entry->type == FD_TYPE_PIPE) &&
+           entry->ofd && entry->ofd->vmnt;
+}
+
+/** The number, the mode and the owner of the pipe `p` into `kst`; of none,
+ * NULL, a FIFO of mode 0600 and number 0. */
+static void fstat_pipe(const pipe_t *p, struct kstat *kst)
+{
+    kst->st_mode = 010000u | (p ? p->mode : 0600u); /* S_IFIFO */
+    kst->st_ino = p ? p->inode : 0u;
+    kst->st_uid = p ? p->uid : 0u;
+    kst->st_gid = p ? p->gid : 0u;
+}
+
+/** What the record `o` of an object opened with O_PATH keeps of it into `kst`,
+ * and of a pipe what the pipe has now. */
+static void fstat_path_object(const struct path_object *o, struct kstat *kst)
+{
+    kst->st_dev = o->attrs.dev;
+    kst->st_ino = o->attrs.ino;
+    kst->st_size = (int64_t)o->attrs.size;
+    kst->st_mode = o->attrs.mode;
+    kst->st_uid = o->attrs.uid;
+    kst->st_gid = o->attrs.gid;
+    if (o->pipe) {
+        fstat_pipe(o->pipe, kst);
+    }
+}
+
 /**
  * Fill `kst`, which has the boot times, with the stat of the anonymous
  * descriptor `entry`, for `fstat_fill`: a message queue's is its file's, a
  * namespace's nsfs's file of the namespace, a dma-buf's size and distinct
- * inode, and any other's Linux's anonymous inode. Returns 0, or the error
- * of the queue's getattr.
+ * inode, that of an object opened with O_PATH the object's own, and any other's
+ * Linux's anonymous inode. Returns 0, or the error of the queue's getattr.
  */
 static int32_t fstat_anon(fd_entry_t *entry, struct kstat *kst)
 {
@@ -14675,7 +14862,9 @@ static int32_t fstat_anon(fd_entry_t *entry, struct kstat *kst)
     kst->st_nlink = 1;
     kst->st_blksize = 4096;
     kst->st_dev = ANONFS_DEV;
-    if (is_dma_buf_file(entry)) {
+    if (path_object_of(entry)) {
+        fstat_path_object(path_object_of(entry), kst);
+    } else if (is_dma_buf_file(entry)) {
         struct dma_buf *buf = entry->priv;
         kst->st_mode = S_IFREG | 0600;
         kst->st_ino = buf->ino;
@@ -14795,17 +14984,17 @@ static void fstat_console(fd_entry_t *entry, struct kstat *kst)
  * descriptor's /proc/PID/fd link shows, so that a program can match the two.
  * An object without times of its own reports the boot time.
  *
- * A file or a directory of a mounted type is `vfs_fill_stat64`'s.
+ * A file, a directory or a FIFO of a mounted type is `vfs_fill_stat64`'s.
  *
- * A network socket is a socket of mode 0666 whose inode is the socket's
- * own, the number /proc/net/tcp shows, and an AF_UNIX socket one of mode
- * 0777. A namespace descriptor is nsfs's file of the namespace, whose inode
+ * A network socket is a socket of mode 0777 whose inode is the socket's
+ * own, the number /proc/net/tcp shows, and an AF_UNIX socket one of the same
+ * mode. A namespace descriptor is nsfs's file of the namespace, whose inode
  * is the namespace's, and a message queue's descriptor the queue's file in
  * the mqueue file system (`mq_fd_ref`), which a stat of /dev/mqueue/NAME
  * gives; any other anonymous descriptor, an eventfd, an epoll or a timerfd
  * among them, is Linux's anonymous inode, mode 0600 with no type bits
- * (`fstat_anon`). A pipe end is a FIFO of mode 0666 with the pipe's own
- * inode.
+ * (`fstat_anon`). An end of a pipe of pipe(2) is a FIFO with the pipe's own
+ * inode, mode and owner.
  *
  * A devfs device reports the identity a stat of its /dev path gives, the
  * mode included, and the console that of /dev/console, which ttyname
@@ -14835,8 +15024,7 @@ static void fstat_console(fd_entry_t *entry, struct kstat *kst)
  */
 static int32_t fstat_fill_attrs(fd_entry_t *entry, struct kstat *kst)
 {
-    if ((entry->type == FD_TYPE_FILE || entry->type == FD_TYPE_DIR) && entry->ofd &&
-        entry->ofd->vmnt) {
+    if (fd_on_mounted_type(entry)) {
         struct vfs_ref r;
 
         r.mnt = entry->ofd->vmnt;
@@ -14846,7 +15034,7 @@ static int32_t fstat_fill_attrs(fd_entry_t *entry, struct kstat *kst)
     k_memset(kst, 0, sizeof(*kst));
     stat64_boot_times(kst);
     if (entry->type == FD_TYPE_SOCKET) {
-        kst->st_mode = 0140666; /* S_IFSOCK | 0666 */
+        kst->st_mode = 0140777; /* S_IFSOCK | 0777 */
         kst->st_nlink = 1;
         kst->st_blksize = 4096;
         kst->st_dev = SOCKFS_DEV;
@@ -14860,12 +15048,10 @@ static int32_t fstat_fill_attrs(fd_entry_t *entry, struct kstat *kst)
     } else if (entry->type == FD_TYPE_ANON) {
         return fstat_anon(entry, kst);
     } else if (entry->type == FD_TYPE_PIPE) {
-        pipe_t *pp = (pipe_t *)entry->priv;
-        kst->st_mode = 010666; /* S_IFIFO | 0666 */
         kst->st_nlink = 1;
         kst->st_blksize = 4096;
         kst->st_dev = PIPEFS_DEV;
-        kst->st_ino = pp ? pp->inode : 0u;
+        fstat_pipe((const pipe_t *)entry->priv, kst);
     } else if (entry->type == FD_TYPE_DEVICE) {
         kst->st_mode = devfs_fd_mode(entry);
         devfs_fd_owner(entry, &kst->st_uid, &kst->st_gid);
@@ -14920,7 +15106,8 @@ static int32_t fstat_fill_attrs(fd_entry_t *entry, struct kstat *kst)
 
 /**
  * Fill `kst` as `fstat_fill_attrs` does, with the id of the mount the object is
- * on: the description's mount for a file or a directory of a mounted type, the
+ * on: the description's mount for a file, a directory or a FIFO of a mounted
+ * type, the
  * /dev, /proc or /sys mount held by a synthetic description, falling back to
  * its device when no mount was recorded, and none for a pipe, a socket or an
  * anonymous descriptor, which Linux keeps on internal mounts that no mountinfo
@@ -14933,8 +15120,7 @@ static int32_t fstat_fill(fd_entry_t *entry, struct kstat *kst)
     if (rc != 0) {
         return rc;
     }
-    if ((entry->type == FD_TYPE_FILE || entry->type == FD_TYPE_DIR) && entry->ofd &&
-        entry->ofd->vmnt) {
+    if (fd_on_mounted_type(entry)) {
         kstat_mount(kst, entry->ofd->vmnt);
     } else if (entry->ofd && entry->ofd->synth_mnt) {
         kst->st_mnt_id = procfs_mount_id(entry->ofd->synth_mnt);
@@ -17221,9 +17407,9 @@ long sys_fchmodat2(isr_params_t *params)
  * fchmod of the descriptor `entry` when it is on no file of a file system:
  * a pty slave stores the bits on the pty under the owner-or-root rule
  * (-EBADF when the pty is gone), a directory made under /dev on the entry
- * (`chmod_made`), a device on its node (`chmod_dev`), and any other has
- * fixed metadata, which root's request leaves as it is and anyone else's is
- * -EPERM.
+ * (`chmod_made`), a device on its node (`chmod_dev`), a pipe of pipe(2) on the
+ * pipe, and any other has fixed metadata, which root's request leaves as it is
+ * and anyone else's is -EPERM.
  */
 static int32_t fchmod_synth(fd_entry_t *entry, uint32_t mode)
 {
@@ -17238,6 +17424,13 @@ static int32_t fchmod_synth(fd_entry_t *entry, uint32_t mode)
     }
     if (entry->type == FD_TYPE_PTS) {
         return chmod_pty(pty_slave_index(entry), mode, -EBADF);
+    }
+    if (fd_pipe(entry)) {
+        if (!inode_owner_or_capable(fd_pipe(entry)->uid)) {
+            return -EPERM;
+        }
+        fd_pipe(entry)->mode = mode & 07777u;
+        return 0;
     }
     return current_fsuid() == 0 ? 0 : -EPERM;
 }
@@ -17498,8 +17691,8 @@ long sys_fchown(isr_params_t *params)
  * node opened with O_PATH by `chown_synth`, a /proc/PID/fd/N link so opened
  * by `chown_proc_link`, a directory made under /dev by `chown_made`, a
  * device by `chown_dev`, a pty slave on the pty (`chown_pty`), -EBADF when
- * the pty is gone, and every other kind with the fixed owner its fstat gives
- * (`chown_fixed`).
+ * the pty is gone, a pipe of pipe(2) on the pipe, and every other kind with the
+ * fixed owner its fstat gives (`chown_fixed`).
  */
 static int32_t chown_fd_synth(fd_entry_t *entry, uint32_t uid, uint32_t gid)
 {
@@ -17528,6 +17721,16 @@ static int32_t chown_fd_synth(fd_entry_t *entry, uint32_t uid, uint32_t gid)
     }
     if (entry->type == FD_TYPE_PTS) {
         return chown_pty(pty_slave_index(entry), uid, gid, -EBADF);
+    }
+    if (fd_pipe(entry)) {
+        pipe_t *p = fd_pipe(entry);
+
+        rc = chown_rule(p->uid, p->gid, uid, gid);
+        if (rc == 0) {
+            p->uid = uid == (uint32_t)-1 ? p->uid : uid;
+            p->gid = gid == (uint32_t)-1 ? p->gid : gid;
+        }
+        return rc;
     }
     rc = fstat_fill_attrs(entry, &ks);
     return rc != 0 ? rc : chown_fixed((uint32_t)ks.st_uid, (uint32_t)ks.st_gid, uid, gid);

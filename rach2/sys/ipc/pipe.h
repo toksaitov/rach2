@@ -77,6 +77,13 @@ typedef struct pipe {
     int in_use;        /* 1 from allocation on; no code reads it */
     uint32_t inode;    /* nonzero, unlike every other live pipe's */
     uint32_t user;     /* the real user charged with its pages */
+    /* The owner and the permission bits of its inode, the maker's file-system
+     * ids and 0600 as Linux's `get_pipe_inode` gives them, which fchown and
+     * fchmod of an end change and an open by /proc/PID/fd/N is judged by. A
+     * FIFO's are its file's. */
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t mode;
     /* The open file descriptions of the pipe's ends, one open for reading
      * and writing counting once, and the opens of a FIFO that have counted
      * themselves and not yet finished: Linux's `pipe->files`. The last to
@@ -178,14 +185,22 @@ int32_t fifo_attach(struct fd_entry *e, const void *mnt, uint64_t ino, int flags
 int pipe_anonymous(const struct fd_entry *e);
 
 /**
- * Make the fresh descriptor `e` a new end of the pipe whose end `src` is,
- * one of pipe(2)'s, as an open of /proc/PID/fd/N opens it on Linux: a new
- * description, for reading, writing or both as `flags` asks, whatever end
- * `src` is, with O_NONBLOCK and O_CLOEXEC as `flags` ask, and with no wait
- * for the other end. The caller holds `src`'s description, which keeps the
- * pipe. Returns 0, or -EINVAL for the access mode 3 with `e` as it was.
+ * Make the fresh descriptor `e` a new end of the pipe `p`, one of pipe(2)'s, as
+ * an open of /proc/PID/fd/N opens it on Linux: a new description, for reading,
+ * writing or both as `flags` asks, whatever end the link's descriptor is, with
+ * O_NONBLOCK and O_CLOEXEC as `flags` ask, and with no wait for the other end.
+ * The caller holds a description of the pipe, or a hold of `pipe_ref`. A pipe
+ * whose ends had all gone is empty again. Returns 0, or -EINVAL for the access
+ * mode 3 with `e` as it was.
  */
-int32_t pipe_reopen(struct fd_entry *e, const struct fd_entry *src, int flags);
+int32_t pipe_reopen(struct fd_entry *e, pipe_t *p, int flags);
+
+/** Hold the pipe `p`, which the caller has an end of, without being an end of
+ * it, until `pipe_unref`. */
+void pipe_ref(pipe_t *p);
+
+/** Let go of a hold of `pipe_ref`; the last hold and end frees the pipe. */
+void pipe_unref(pipe_t *p);
 
 /* The operations splice(2), tee(2) and sendfile(2) use on a pipe end, in
  * pipe.c. */

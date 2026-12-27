@@ -169,6 +169,11 @@ static void pidfd_close(fd_entry_t *e)
 static const struct file_ops pidfd_ops = {pidfd_read,  pidfd_write, pidfd_poll, NULL,
                                           pidfd_close, NULL,        NULL,       0};
 
+int pidfd_is(const struct fd_entry *e)
+{
+    return e->ops == &pidfd_ops;
+}
+
 struct pidfd *pidfd_new(process_t *p, int thread)
 {
     struct ns_common *ns = ns_of(p, NS_PID);

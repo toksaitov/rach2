@@ -4131,11 +4131,12 @@ static void procfs_file_target(struct procfs_text *t, const fd_entry_t *e)
  * Append to `t` the /proc link target of the anonymous descriptor `e`: for
  * a message queue /NAME, the path of its file within the mqueue file
  * system, with " (deleted)" once mq_unlink has taken the name; for a
- * namespace "KIND:[INUM]", as nsfs's; and anon_inode:NAME for any other.
+ * namespace "KIND:[INUM]", as nsfs's; for an object opened with O_PATH the
+ * text of its own link (`whole`); and anon_inode:NAME for any other.
  */
 static void anon_target(struct procfs_text *t, const fd_entry_t *e)
 {
-    if (!nsfs_ns(e)) {
+    if (!nsfs_ns(e) && !(e->priv && ((const struct anon_obj *)e->priv)->whole)) {
         ap_str(t, "anon_inode:");
     }
     ap_str(t, e->priv ? ((const struct anon_obj *)e->priv)->name : "[unknown]");
@@ -4367,18 +4368,24 @@ static void proc_file_target(struct procfs_text *t, const fd_entry_t *e)
  */
 int procfs_readlink_fd(int pid, int fd, char *buf, int cap)
 {
-    struct procfs_text text;
-    struct procfs_text *t = &text;
-    fd_entry_t copy, *e = &copy;
-    int n;
+    fd_entry_t copy;
+    int n = procfs_fd_hold(pid, fd, 0, &copy);
 
-    procfs_text_init(t);
-
-    n = procfs_fd_hold(pid, fd, 0, &copy);
     if (n != 0) {
         return n;
     }
+    n = procfs_fd_text(&copy, buf, cap);
+    fd_peek_drop(&copy);
+    return n;
+}
 
+int procfs_fd_text(struct fd_entry *e, char *buf, int cap)
+{
+    struct procfs_text text;
+    struct procfs_text *t = &text;
+    int n;
+
+    procfs_text_init(t);
     switch (e->type) {
     case FD_TYPE_CONSOLE:
         ap_str(t, "/dev/console");
@@ -4389,6 +4396,11 @@ int procfs_readlink_fd(int pid, int fd, char *buf, int cap)
         break;
     case FD_TYPE_PIPE: {
         pipe_t *pp = (pipe_t *)e->priv;
+
+        if (e->ofd && e->ofd->vmnt) {
+            vfs_target(t, e->ofd); /* a FIFO's name */
+            break;
+        }
         ap_str(t, "pipe:[");
         ap_u32(t, pp ? pp->inode : 0u);
         ap_ch(t, ']');
@@ -4434,7 +4446,6 @@ int procfs_readlink_fd(int pid, int fd, char *buf, int cap)
         ap_str(t, "anon_inode:[device]");
         break;
     }
-    fd_peek_drop(&copy);
     if (t->nomem || t->err) {
         kfree(t->buf);
         return t->nomem ? -ENOMEM : t->err;

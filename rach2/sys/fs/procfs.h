@@ -201,6 +201,11 @@ int procfs_fd_hold(int pid, int fd, int use_real, struct fd_entry *out);
  */
 int procfs_readlink_fd(int pid, int fd, char *buf, int cap);
 
+/** The text of the link in /proc/PID/fd of the descriptor `e`, which the caller
+ * holds, into `buf`, as `procfs_readlink_fd` makes it of a descriptor's number:
+ * its length, with the text and its NUL cut at `cap` bytes, or -ENOMEM. */
+int procfs_fd_text(struct fd_entry *e, char *buf, int cap);
+
 /**
  * The target of the link of the descriptor `e`, which the caller holds, into
  * `buf` of `cap` bytes, when `e` is a node of /dev or an anonymous object,

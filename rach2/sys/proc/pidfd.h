@@ -127,6 +127,9 @@ void pidfd_ref_put(struct pidfd_ref *ref);
  */
 int pidfd_fdinfo_ids(const struct fd_entry *e, uint32_t pidns_ino, int32_t *ids);
 
+/** Whether the descriptor `e` is a pidfd. */
+int pidfd_is(const struct fd_entry *e);
+
 /** pidfd_open(2) takes a pid and the flags PIDFD_NONBLOCK and
  * PIDFD_THREAD: a close-on-exec pidfd of the process, or with PIDFD_THREAD
  * of the thread with that id, -EINVAL for another flag, a pid not above

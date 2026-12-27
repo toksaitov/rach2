@@ -365,7 +365,16 @@ and
 keeps them while the descriptor it names is closed or replaced, until a
 lookup of its path sets them again.
 .Pp
-A socket or pipe descriptor reports the object's own inode.
+A socket or pipe descriptor reports the object's own inode, a socket mode
+0777, and a pipe of
+.Xr pipe 2
+the owner, the group and the mode that its maker gave it, 0600 at first,
+which
+.Xr fchown 2
+and
+.Xr fchmod 2
+change.
+An end of a FIFO reports the FIFO's file.
 A descriptor opened with
 .Dv O_PATH
 reports what a path to its file reports, and under

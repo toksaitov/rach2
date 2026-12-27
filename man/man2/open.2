@@ -340,12 +340,9 @@ a reader does not wait and a writer with no reader fails with
 .Er ENXIO .
 .Dv O_RDWR
 opens both ends and never waits.
-The description holds the file and its mount as a regular file's does;
+The description holds the file and its mount as a regular file's does, and
 .Xr fstat 2
-of the descriptor reports the pipe:
-.Dv S_IFIFO ,
-mode 0666 and the pipe's own inode number, where Linux reports the
-FIFO file.
+of the descriptor reports the file.
 .Pp
 A socket file returns
 .Er ENXIO ,
@@ -841,7 +838,10 @@ or
 .It Bq Er ENXIO
 .Pa /dev/tty
 was opened without a controlling terminal, the requested
-pseudo-terminal has no open master, a socket file was opened, a device
+pseudo-terminal has no open master, a socket file was opened, or the link
+of a socket or an anonymous object in
+.Pa /proc/PID/fd ,
+a device
 node names no device present, or a FIFO was opened for writing with
 .Dv O_NONBLOCK
 and no reader.

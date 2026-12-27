@@ -221,6 +221,7 @@ C_SRC_SHARED = kernel.c \
     sys/io/poll.c \
     sys/io/poll_select.c \
     sys/io/eventfd.c \
+    sys/io/pathobj.c \
     sys/io/inotify.c \
     sys/io/epoll.c \
     sys/io/timerfd.c \

@@ -143,6 +143,9 @@ static pipe_t *pipe_alloc(void)
     }
     p->in_use = 1;
     p->user = current_proc ? current_proc->cred->ruid : 0;
+    p->uid = current_proc ? current_fsuid() : 0;
+    p->gid = current_proc ? current_fsgid() : 0;
+    p->mode = 0600;
     p->read_open = 1;
     p->write_open = 1;
     p->files = 2;
@@ -2207,6 +2210,12 @@ static int32_t pipe_attach(fd_entry_t *e, pipe_t *p, int flags)
     int writes = acc != 0;
 
     pipe_lock(p, NULL);
+    if (!p->fifo && !p->read_open && !p->write_open) {
+        pipe_ring_consume(p, pipe_available(p));
+        while (p->bufs > 0) {
+            pipe_buf_shift(p);
+        }
+    }
     p->read_open += reads;
     p->write_open += writes;
     if (p->fifo && acc == 1 && nonblock && p->read_open == 0) {
@@ -2268,17 +2277,25 @@ int pipe_anonymous(const fd_entry_t *e)
     return pipe_is(e) && !((const pipe_t *)e->priv)->fifo;
 }
 
-int32_t pipe_reopen(fd_entry_t *e, const fd_entry_t *src, int flags)
+void pipe_ref(pipe_t *p)
 {
-    pipe_t *p = (pipe_t *)src->priv;
-    uint32_t irq;
+    uint32_t irq = spin_lock_irqsave(&pipes_lock);
 
+    p->files++;
+    spin_unlock_irqrestore(&pipes_lock, irq);
+}
+
+void pipe_unref(pipe_t *p)
+{
+    pipe_info_put(p);
+}
+
+int32_t pipe_reopen(fd_entry_t *e, pipe_t *p, int flags)
+{
     if ((flags & 3) == 3) {
         return -EINVAL;
     }
-    irq = spin_lock_irqsave(&pipes_lock);
-    p->files++;
-    spin_unlock_irqrestore(&pipes_lock, irq);
+    pipe_ref(p);
     return pipe_attach(e, p, flags);
 }
 

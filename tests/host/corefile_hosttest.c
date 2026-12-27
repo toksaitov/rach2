@@ -2659,11 +2659,38 @@ int pipe_anonymous(const struct fd_entry *e)
 
 /** Open a pipe again through its descriptor's link, which no row does:
  * -ENXIO. */
-int32_t pipe_reopen(struct fd_entry *e, const struct fd_entry *src, int flags)
+int32_t pipe_reopen(struct fd_entry *e, pipe_t *p, int flags)
 {
     (void)e;
-    (void)src;
+    (void)p;
     (void)flags;
+    return -ENXIO;
+}
+
+/** No row holds an object that no file system has with O_PATH: NULL. */
+struct path_object *path_object_of(const struct fd_entry *e)
+{
+    (void)e;
+    return NULL;
+}
+
+/** No row opens such an object. */
+struct path_object *path_object_make(const struct path_object_attrs *attrs, uint32_t magic,
+                                     const char *text, struct pipe *pipe)
+{
+    (void)attrs;
+    (void)magic;
+    (void)text;
+    (void)pipe;
+    check(0, "unexpected O_PATH open of an object");
+    return NULL;
+}
+
+/** No row opens such an object. */
+int32_t path_object_open(struct path_object *o, int cloexec)
+{
+    (void)o;
+    (void)cloexec;
     return -ENXIO;
 }
 

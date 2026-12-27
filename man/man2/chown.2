@@ -216,13 +216,16 @@ or
 node named by a descriptor opened with
 .Dv O_PATH
 follows the rules of its path.
-On Linux a pipe or a socket has an owner of its own, which
+A pipe of
+.Xr pipe 2
+has an owner of its own, the caller that made it at first, which
 .Fn fchown
 and
 .Dv AT_EMPTY_PATH
-change; here both keep the owner
+change.
+On Linux a socket has one too; here it keeps the owner
 .Xr fstat 2
-gives them.
+gives it.
 .Pp
 A successful chown sets the change time, even when both IDs are -1.
 Modification time stays as it was.
