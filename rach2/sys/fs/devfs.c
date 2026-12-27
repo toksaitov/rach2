@@ -12,6 +12,7 @@
 #include "posixacl.h"
 #include "procfs.h"
 #include "synthfs.h"
+#include "sysfs.h"
 #include "sysfs_dev.h"
 #include "devtree.h"
 #include "vfs.h"
@@ -3764,11 +3765,12 @@ static int reg_taken(const char *name, uint16_t major, uint16_t minor, int alias
 
 /**
  * The slot a node named `name` takes: a free one of that name, else, while
- * fewer than DEVFS_SLOTS_SPARE are free, a new one, else the first free
- * one; or NULL when none is free and the heap has no room or
- * DEVFS_SLOTS_MAX slots are made. A slot is free once its node is gone and
- * no open of that is under way. A new slot is linked at the list's tail, its
- * index and mark set, before it is returned. Under `reg_making`.
+ * fewer than DEVFS_SLOTS_SPARE are free, a new one, else the first free one;
+ * or NULL when none is free and the heap has no room, which is waited for
+ * (`sysfs_memory`), or DEVFS_SLOTS_MAX slots are made. A slot is free once its
+ * node is gone and no open of that is under way. A new slot is linked at the
+ * list's tail, its index and mark set, before it is returned. Under
+ * `reg_making`.
  */
 static struct reg_slot *reg_slot_take(const char *name)
 {
@@ -3788,7 +3790,7 @@ static struct reg_slot *reg_slot_take(const char *name)
     if (spares >= DEVFS_SLOTS_SPARE) {
         return spare;
     }
-    slot = reg_slot_count < DEVFS_SLOTS_MAX ? kzalloc(sizeof(*slot)) : NULL;
+    slot = reg_slot_count < DEVFS_SLOTS_MAX ? sysfs_memory(sizeof(*slot)) : NULL;
     if (!slot) {
         return spare;
     }
