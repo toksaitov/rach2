@@ -54,6 +54,18 @@ struct netdev;
  */
 void ethernet_rx(struct netdev *nd, const uint8_t *data, uint16_t len);
 
+/**
+ * Bracket the frames a driver found on its card together, one pass over its
+ * receive ring: of those it gives `ethernet_rx` between the two calls, TCP may
+ * take the segments of a stream as one (`tcp_join_rx`), which it has done when
+ * `ethernet_rx_end` returns. Every layer below TCP takes each frame as it
+ * comes, and a frame's bytes are the driver's again when `ethernet_rx` returns.
+ * Both are called inside one `net_lock` bracket, on one processor. A frame
+ * given outside a pass is taken at once.
+ */
+void ethernet_rx_begin(void);
+void ethernet_rx_end(void);
+
 /* ethernet_tx's answer for a payload past the 1500 bytes of a frame or
  * past the interface's MTU, kept
  * apart from the driver's two: `ip_tx_from` turns it into EMSGSIZE, which no

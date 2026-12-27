@@ -333,6 +333,7 @@ C_SRC_SHARED = kernel.c \
     sys/network/tcp/tcp.c \
     sys/network/tcp/rcvwnd.c \
     sys/network/tcp/tcpbuf.c \
+    sys/network/tcp/tcpjoin.c \
     sys/network/socket/socklock.c \
     sys/network/socket/socket.c \
     sys/network/socket/dgq.c \
