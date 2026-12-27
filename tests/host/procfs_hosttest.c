@@ -3014,8 +3014,9 @@ static void entry_root_row(struct vfs_name *name)
     current_proc = saved;
 }
 
-/** A name survives sharing, file and parent renames, and removal of its link.
- */
+/** A name survives sharing, file and parent renames, and removal of its link,
+ * and reads as / while its directory is outside the tree its bind shows, as
+ * Linux's `prepend_path` gives one that has escaped. */
 static void entry_alias_rows(struct vfs_ref *parent)
 {
     struct vfs_name *name = NULL, *alias = NULL;
@@ -3043,12 +3044,17 @@ static void entry_alias_rows(struct vfs_ref *parent)
     entry_expect(alias, &program, "/private/root/bin/other");
     entry_directory = "/moved/bin";
     entry_outside = 1;
+    entry_expect(name, &program, "/");
+    entry_outside = 0;
     entry_expect(name, &program, "/moved/bin/renamed");
     entry_nodes[0].node = NULL;
     vfs_name_unlink(&other_mount, &entry_parent, "renamed");
     entry_expect(name, &program, "/moved/bin/renamed (deleted)");
     entry_nodes[0].node = &replacement;
     entry_expect(name, &program, "/moved/bin/renamed (deleted)");
+    entry_outside = 1;
+    entry_expect(name, &program, "/ (deleted)");
+    entry_outside = 0;
     entry_expect(alias, &program, "/moved/bin/other");
     vfs_name_put(name);
     vfs_name_put(alias);
