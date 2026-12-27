@@ -138,7 +138,7 @@ ping|qemu|full
 packet|qemu|full
 frag6|qemu|full
 load|qemu,mformat|full
-authority|qemu|core|authority-test*,authority.*,authority-*,authority/*,auth-test.*
+authority|qemu|core|authority-test*,authority.*,authority-*,authority/*,auth-test.*|512
 queue|qemu,mformat|core
 vblk|qemu|core
 subset|qemu|core

@@ -212,7 +212,7 @@
           ],
           "cpu": "max",
           "processors": 1,
-          "memory_bytes": 134217728,
+          "memory_bytes": 536870912,
           "firmware": "direct",
           "devices": [
             {
@@ -263,7 +263,7 @@
         },
         {
           "assertion_id": "authority",
-          "checks": "root opens /dev/disk0 read-write; while it holds it, a second writer of the whole disk, by either mode, of /dev/bootpart or of /dev/grubcore is refused and a reader is not; a sector written at 3 GiB reads back byte for byte; a 200-sector read and write each take one driver call, the write two disk commands and one cache flush; a 2100-sector write and read take two calls each, the write four disk commands and two flushes, and the bytes are whole across the boundary between the batches",
+          "checks": "root opens /dev/disk0 read-write; while it holds it, a second writer of the whole disk, by either mode, of /dev/bootpart or of /dev/grubcore is refused and a reader is not; a sector written at 3 GiB reads back byte for byte; a 2048-sector read and a 200-sector write each take one driver call, the write two disk commands and one cache flush; a 2100-sector write and read take two calls each, the write four disk commands and two flushes, and the bytes are whole across the boundary between the batches",
           "source": "program"
         },
         {
@@ -305,7 +305,7 @@
       "resources": {
         "cpu_millis": 1000,
         "cpu_ceiling_millis": 1000,
-        "memory_bytes": 268435456,
+        "memory_bytes": 671088640,
         "disk_bytes": 268435456,
         "locks": [],
         "ports": 0,

@@ -187,9 +187,13 @@ static char statbuf[KSTAT_SIZE];
 static char fstatbuf[KSTAT_SIZE];
 static char sector[SECTOR];
 static char big[200 * SECTOR];
-/* More than one batch of 2048 sectors: a read or write of this many is two
-   driver calls, and the bytes at the boundary between them are checked. */
-#define PAST_SECTORS 2100
+/* The most sectors one driver call moves, where the device takes as many. An
+ * AHCI disk does once the kernel manages 256 MiB of memory (`poll_pages`,
+ * ahci.c), so the recovery case's machine has 512 MiB. */
+#define BATCH_SECTORS 2048
+/* More than one batch: a read or write of this many is two driver calls, and
+   the bytes at the boundary between them are checked. */
+#define PAST_SECTORS  2100
 static char past[PAST_SECTORS * SECTOR];
 /* The buffer of the O_DIRECT rows at the disk's end, on a page, so that it
  * and its sectors are aligned and the byte after its start is not. */
@@ -404,8 +408,8 @@ static void auth_case(int recovery)
         rc = probe_llseek(fd, at, SEEK_SET, &pos);
         check(rc == 0, "seek back for a batched read");
         check(proc_disk_field("raw-driver-calls ", &rb), "the call count is readable");
-        n = syscall3(SYS_READ, fd, (long)big, 200 * SECTOR);
-        check(n == 200 * SECTOR, "a 200-sector read of the whole-disk window is taken whole");
+        n = syscall3(SYS_READ, fd, (long)past, BATCH_SECTORS * SECTOR);
+        check(n == BATCH_SECTORS * SECTOR, "a 2048-sector read of the disk is taken whole");
         check(proc_disk_field("raw-driver-calls ", &ra) && ra - rb == 1,
               "and took one driver call, the batch holding the whole read");
     }
@@ -429,7 +433,7 @@ static void auth_case(int recovery)
         check(after > before, "the write is visible in it");
         check(after - before == 1,
               "and took one driver call, not two hundred: the batch holds 200 sectors");
-        check(proc_disk_field("raw-batch-sectors ", &batch) && batch == 2048,
+        check(proc_disk_field("raw-batch-sectors ", &batch) && batch == BATCH_SECTORS,
               "/proc/disk reports the batch size the count should be read against");
 
         check(proc_disk_field("disk-commands ", &cmd_after), "/proc/disk reports disk commands");
