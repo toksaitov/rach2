@@ -77,6 +77,7 @@
 #include "irq.h"
 #include "klog.h"
 #include "pci.h"
+#include "mm/kheap.h"
 #include "mm/paging.h"
 #include "lib/kerrno.h"
 #include "lib/kstring.h"
@@ -574,6 +575,12 @@ void register_isr_handler(uint8_t vector, isr_handler_t handler, const char *nam
  * last taken away. */
 static int binds, bound_key = -1, unbound_key = -1;
 static const char *bound_driver = "";
+
+/** Zeroed memory of the heap, which is never short here. */
+void *sysfs_memory(size_t size)
+{
+    return kzalloc(size);
+}
 
 /** Record a binding, as sysfs.c shows one. */
 int sysfs_pci_bind(int key, const char *driver)
