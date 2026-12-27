@@ -891,7 +891,7 @@ static int batch_submit(struct fuse_file *f, uint64_t pos, char *dst, uint32_t l
                         struct read_batch *b)
 {
     struct fuse_conn *fc = f->node->fs->conn;
-    uint32_t batch = fuse_conn_flags(fc, 0) & FUSE_ASYNC_READ ? FUSE_FILL_REQS : 1u;
+    uint32_t batch = (fuse_conn_flags(fc, 0) & FUSE_ASYNC_READ) ? FUSE_FILL_REQS : 1u;
     uint32_t at = 0, i;
     struct fuse_io_in in;
 
