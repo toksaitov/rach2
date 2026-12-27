@@ -15,7 +15,7 @@ since a disk may keep any of them. again.c does to each what growroot does. The
 state is right when the volume was grown, checks clean and has every file. Then
 the second run is cut in the same way, for some of the first cuts, and a volume
 with a real fault is given to growroot, which must refuse it and write nothing.
-It ends with 0 when no more than the states that EXCEPT describes went wrong.
+It ends with 0 when no state went wrong.
 Everything it makes is in a directory of TMPDIR, best on a tmpfs, that goes at
 the end.
 """
@@ -42,16 +42,16 @@ KINDS = {
     "ext2-4k": ("-t ext2 -b 4096", 128, 700),
     "ext3-4k": ("-t ext3 -b 4096", 128, 700),
     "ext4-1k": ("-t ext4 -b 1024", 16, 96),
+    "ext4-1k-one": ("-t ext4 -b 1024", 6, 8),
     "ext4-1k-far": ("-t ext4 -b 1024", 16, 600),
     "ext4-4k": ("-t ext4 -b 4096", 128, 700),
+    "ext4-4k-one": ("-t ext4 -b 4096", 40, 100),
     "ext4-4k-two": ("-t ext4 -b 4096", 200, 700),
     "ext4-4k-uninit": ("-t ext4 -b 4096 -O uninit_bg,^metadata_csum", 256, 900),
     "ext4-4k-huge": ("-t ext4 -T huge", 256, 900),
 }
-# What may go wrong: a refusal of a volume whose superblock is torn and that has
-# no sound copy of it.
-EXCEPT = "e2fsck -fn status 8", "e2fsck -fn status 12"
 
+TEAR = "tear"  # not a command of debugfs: a wrong checksum of the superblock
 DAMAGE = {
     "a lost inode": ["clri a/f0"],
     "a lost name": ["unlink a/f2"],
@@ -60,6 +60,7 @@ DAMAGE = {
     "a wrong count of blocks": ["sif a/f8 blocks 2"],
     "a lost directory": ["clri a/b"],
     "a lost inode and a cut": ["clri a/f0", "sif <7> block[DIND] 0"],
+    "a lost inode and a torn superblock": ["clri a/f0", TEAR],
 }
 
 say = functools.partial(print, flush=True)
@@ -142,6 +143,15 @@ def copy(old, new, writes=()):
     return new
 
 
+def tear(image):
+    """Change the last word of a superblock, where ext4 has its checksum."""
+    with open(image, "r+b") as f:
+        f.seek(2044)
+        word = f.read(4)
+        f.seek(2044)
+        f.write(bytes(b ^ 0x5a for b in word))
+
+
 def cuts(ops, rnd):
     """Yield a name and the writes of each state that a cut can leave."""
     before, part, epoch = [], [], 0
@@ -174,8 +184,7 @@ def judge(tools, base, want, name, writes):
 
 
 def judge_all(tools, pool, base, want, what, states):
-    """Judge states side by side, say how many went wrong and return how many of
-    these EXCEPT does not have."""
+    """Judge states side by side, say how many went wrong and return that."""
     names, writes = zip(*states)
     wrong = collections.defaultdict(list)
     for name, w in zip(names, pool.map(lambda s: judge(tools, base, want, *s),
@@ -186,7 +195,7 @@ def judge_all(tools, pool, base, want, what, states):
         (what, len(names), sum(map(len, wrong.values()))))
     for w, where in wrong.items():
         say("    %d: %s: %s" % (len(where), w, ", ".join(where[:3])))
-    return sum(len(where) for w, where in wrong.items() if w not in EXCEPT)
+    return sum(map(len, wrong.values()))
 
 
 def kind(tools, pool, name):
@@ -230,7 +239,10 @@ def kind(tools, pool, name):
     for what, commands in DAMAGE.items():
         image = copy(base, base + ".damage")
         for command in commands:
-            tools.debugfs(image, command, "-w")
+            if command == TEAR:
+                tear(image)
+            else:
+                tools.debugfs(image, command, "-w")
         with open(image, "rb") as f:
             old = hashlib.file_digest(f, "sha256").digest()
         status, said = tools.again(image)
