@@ -179,6 +179,7 @@ int dpath_dir(const struct vfs_ref *dir, char *out)
     int calm, tries, rc;
 
     for (tries = 1;; tries++) {
+        vfs_places_look();
         calm = walk_seen_begin(&seen, NULL);
         rc = held_path(dir, out);
         if (rc == 0) {

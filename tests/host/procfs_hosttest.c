@@ -1465,6 +1465,9 @@ void vfs_rename_settle(struct vfs_mount *mnt)
 {
     (void)mnt;
 }
+/** No row owes a place. */
+void vfs_places_look(void)
+{}
 /** Whether no mount and no name has changed since a path was begun: always, on
  * one thread. */
 int walk_seen_above_still(const struct walk_seen *s)

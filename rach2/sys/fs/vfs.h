@@ -1037,7 +1037,8 @@ struct vfs_mount {
      * NULL, under the locks of that rename and the tree lock. */
     const char *root_next;
     /* Set when an unmount or a rename left the mount a place it no longer has,
-     * for want of memory: `vfs_places_settle` gives it the right one. */
+     * for want of memory, until it has the right one (`vfs_places_settle`,
+     * `vfs_places_look`). */
     int place_owed;
     /* On a base mount, the subtype mount(2) named after the type and a dot,
      * as "sshfs" of "fuse.sshfs", which the mount tables show the same way;
@@ -2056,15 +2057,25 @@ int vfs_places_renamed(struct vfs_mount *base);
 /** `vfs_places_renamed` for a caller that holds no lock of a node or a mount:
  * it takes the one that is asked for, but none on a file system that a daemon
  * serves (`vfs_served`), where a rename at that moment makes the passes itself
- * once more. May sleep. */
-int vfs_places_follow(struct vfs_mount *base);
+ * once more. 0, -ENOMEM with places owed, or without `wait` -EBUSY when that
+ * lock is not free. May sleep. */
+int vfs_places_follow(struct vfs_mount *base, int wait);
 
-/** Put right the places that are owed, waiting for reclaim for four seconds at
- * most (`refusal_wait_work`); those that stay owed then are put right by the
- * next call that comes here, as each rename does. The caller holds no lock of a
- * node, a mount or a rename: reclaim writes to the file of a loop device, and
- * takes the locks of the file system it lies on. May sleep. */
+/** Put right the places that are owed, waiting for reclaim until there is
+ * memory (`refusal_wait_made`), past a SIGKILL too; a victim of the OOM killer
+ * leaves them to the next call that comes here or to `vfs_places_look`. The
+ * caller holds no lock of a node, a mount or a rename: reclaim writes to the
+ * file of a loop device, and takes the locks of the file system it lies on. May
+ * sleep. */
 void vfs_places_settle(void);
+
+/** `vfs_places_settle` for a reader of places, as the tables of mounts and
+ * getcwd(2), which Linux works out from the names at each read
+ * (fs/proc_namespace.c:118 in 6.18). It passes over a file system whose lock is
+ * taken, whose holder may wait for a program that reads a table itself, as the
+ * daemon under a loop device's file does; and it does nothing for a caller with
+ * the lock of a file or a mount. May sleep. */
+void vfs_places_look(void);
 
 /** Make the rename lock of `m` a free one, of the kind `rename`. */
 void vfs_rename_lock_init(struct vfs_mount *m);

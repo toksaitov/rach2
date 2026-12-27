@@ -89,6 +89,7 @@
 #include "../timer.h"
 #include "../vdso.h"
 #include "vfs.h"
+#include "walkseq.h"
 #include "writeback.h"
 #include "name.h"
 #include "lock.h"
@@ -1486,6 +1487,7 @@ static char *exe_file_path(struct open_file *file, int *deleted, int *err)
         *deleted = 1;
         return path;
     }
+    vfs_places_look();
     fd_ofd_ref(file);
     if (file->name) {
         lock_mount = path_ns_lock(file->vmnt, 1);
@@ -1681,8 +1683,10 @@ int procfs_open_ns(int pid, int kind, int flags)
  * says there is one. May sleep. */
 static int root_path_of(const struct vfs_ref *root, int named, char *out, uint32_t cap, int *gone)
 {
-    int rc = vfs_enter_held(root->mnt), locked;
+    int rc, locked;
 
+    vfs_places_look();
+    rc = vfs_enter_held(root->mnt);
     if (rc == 0) {
         *gone = vfs_dir_removed(root->mnt, root->node);
         if (!*gone || !named) {
@@ -4164,16 +4168,23 @@ int procfs_object_path(const fd_entry_t *e, char *buf, int cap)
     return n;
 }
 
-static char *mount_root_path(const process_t *p);
+static char *mount_root_path(const struct vfs_ref *root);
 static const char *path_seen(const char *path, const char *prefix);
 
 /** Append to `t` the path `path`, from the root of the mount table, as the
  * reader sees it from its root, and whole when it is outside that root. */
 static void table_path_target(struct procfs_text *t, const char *path)
 {
-    char *prefix = mount_root_path(current_proc);
-    const char *seen = prefix ? path_seen(path, prefix) : NULL;
+    struct vfs_ref root;
+    const char *seen;
+    char *prefix;
 
+    if (!current_proc || proc_dir_hold(current_proc, 1, &root) != 0) {
+        root.mnt = NULL;
+    }
+    prefix = mount_root_path(&root);
+    dir_let_go(&root);
+    seen = prefix ? path_seen(path, prefix) : NULL;
     if (prefix) {
         ap_str(t, seen ? seen : path);
     } else {
@@ -5883,33 +5894,31 @@ static int procfs_mount_listed(int i, const struct vfs_mount *m, const struct mn
     return i < 3 || m->state == VFS_ACTIVE;
 }
 
-/** The path of the root of `p` from the root of the mount table, from the
- * heap, as an empty string for the root of the mount table, or when the path
- * cannot be had, so that a table is shown whole; NULL without memory. May
- * sleep. */
-static char *mount_root_path(const process_t *p)
+/** The path of the root directory `root`, which the caller holds and whose
+ * mount is NULL for the root of the mount table, from that root, from the heap:
+ * an empty string for that one, or when the path cannot be had, so that a table
+ * is shown whole; NULL without memory. May sleep. */
+static char *mount_root_path(const struct vfs_ref *root)
 {
     char *prefix = kmalloc(VFS_COVERED_PATH_MAX);
-    struct vfs_ref root;
-    int rc = -ENOENT, gone;
+    int rc, gone;
 
     if (!prefix) {
         return NULL;
     }
     prefix[0] = '\0';
-    if (!p || proc_dir_hold(p, 1, &root) != 0 || !root.mnt) {
+    if (!root->mnt) {
         return prefix;
     }
-    if (root.node == root.mnt->root) {
+    if (root->node == root->mnt->root) {
         rcu_read_lock(); /* a move gives the mount another string */
-        k_strncpy(prefix, rcu_dereference(const char, root.mnt->covered_path),
+        k_strncpy(prefix, rcu_dereference(const char, root->mnt->covered_path),
                   VFS_COVERED_PATH_MAX);
         rcu_read_unlock();
         rc = 0;
     } else {
-        rc = root_path_of(&root, 0, prefix, VFS_COVERED_PATH_MAX, &gone);
+        rc = root_path_of(root, 0, prefix, VFS_COVERED_PATH_MAX, &gone);
     }
-    dir_let_go(&root);
     if (rc == -ENOMEM) {
         kfree(prefix);
         return NULL;
@@ -5925,13 +5934,16 @@ static char *mount_root_path(const process_t *p)
  * of, whoever reads it: those its mount namespace sees at or below its root,
  * both as they were at the open, as on Linux (`mounts_open_common`,
  * fs/proc_namespace.c). The file holds the two, so it goes on showing the
- * namespace's table when the process is gone or has left it.
+ * namespace's table when the process is gone or has left it, with each path as
+ * it is at the read.
  */
 struct mount_view {
     struct mntns *ns;
     struct vfs_mount *root; /* the mount of the process's root, counted */
-    /* The path of a root that is not its mount's root; NULL for one that
-     * is, whose path is the mount's place. */
+    /* The root, held, when it is not its mount's root, and its path as
+     * `mount_view_lock` last made it; else a NULL mount and NULL, since the
+     * path is the mount's place. */
+    struct vfs_ref dir;
     char *prefix;
     uint32_t seen; /* the namespace's `changes` at the last poll */
 };
@@ -5940,6 +5952,7 @@ struct mount_view {
 static void mount_view_free(struct mount_view *v)
 {
     if (v) {
+        dir_let_go(&v->dir);
         vfs_desc_drop(v->root);
         ns_put(v->ns ? &v->ns->c : NULL);
         kfree(v->prefix);
@@ -5972,16 +5985,50 @@ static int mount_view_new(const process_t *p, struct mount_view **out)
         v->seen = v->ns->changes;
     }
     if (rc == 0 && root.mnt && root.node != root.mnt->root) {
-        v->prefix = mount_root_path(p);
-        rc = v->prefix ? 0 : -ENOMEM;
+        v->dir = root;
+    } else {
+        dir_let_go(&root);
     }
-    dir_let_go(&root);
     if (rc != 0) {
         mount_view_free(v);
         return rc;
     }
     *out = v;
     return 0;
+}
+
+/* How often a root's path is made again beside changes of what paths name. */
+#define VIEW_TRIES 8
+
+/**
+ * Take the lock of the mounts' tree for a table of `v`, with the places of the
+ * mounts right (`vfs_places_look`) and `v->prefix` the path that a root of its
+ * own has now, as Linux works out both at each read (`show_mountinfo`,
+ * fs/proc_namespace.c). One made beside a rename or a change of the mounts is
+ * made again, as in `dpath_dir`. 0 with the lock held, or -ENOMEM without it.
+ * The caller holds the record's lock. May sleep.
+ */
+static int mount_view_lock(struct mount_view *v)
+{
+    struct walk_seen seen;
+    int calm, tries;
+
+    for (tries = 1;; tries++) {
+        vfs_places_look();
+        calm = walk_seen_begin(&seen, NULL);
+        if (v->dir.mnt) {
+            kfree(v->prefix);
+            v->prefix = mount_root_path(&v->dir);
+            if (!v->prefix) {
+                return -ENOMEM;
+            }
+        }
+        vfs_tree_lock();
+        if (!v->dir.mnt || (calm && walk_seen_above_still(&seen)) || tries == VIEW_TRIES) {
+            return 0;
+        }
+        vfs_tree_unlock();
+    }
 }
 
 /** `mount_view_new` of the process `pid`, held meanwhile. */
@@ -9867,7 +9914,7 @@ static int procfs_gen_sysfile(struct procfs_text *t, const struct vpath *vp, int
 /* The operations of a descriptor of /proc or /sys. */
 
 static int procfs_render(struct procfs_text *t, const struct vpath *vp, int pid, int *key,
-                         const struct mount_view *view);
+                         struct mount_view *view);
 static int procfs_needs_pid(int kind);
 
 /**
@@ -14299,18 +14346,21 @@ static int procfs_gen_text(struct procfs_text *t, const struct vpath *vp, int pi
  * table of mounts.
  */
 static int procfs_render(struct procfs_text *t, const struct vpath *vp, int pid, int *key,
-                         const struct mount_view *view)
+                         struct mount_view *view)
 {
     int len;
 
     procfs_text_init(t);
     if (view) {
-        vfs_tree_lock();
-        len = vp->kind == VNODE_PROC_FILE && vp->procfile == SYNTH_PROC_MOUNTINFO
-                  ? procfs_gen_mountinfo(t, view)
-                  : procfs_gen_mounts(t, view);
-        vfs_tree_unlock();
+        len = mount_view_lock(view);
+        if (len == 0) {
+            len = vp->kind == VNODE_PROC_FILE && vp->procfile == SYNTH_PROC_MOUNTINFO
+                      ? procfs_gen_mountinfo(t, view)
+                      : procfs_gen_mounts(t, view);
+            vfs_tree_unlock();
+        }
     } else {
+        vfs_places_look();
         len = procfs_gen_text(t, vp, pid, key);
     }
     /* -1 from a generator that ran out of heap is not -EPERM. */
