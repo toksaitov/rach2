@@ -3723,15 +3723,29 @@ static int init_root_image(void)
     return 0;
 }
 
+/* How long a boot whose root image did not come up shows the reason before
+ * it restarts, and the step of that wait, Linux's PANIC_TIMER_STEP
+ * (kernel/panic.c), in milliseconds. */
+#define FALL_BACK_WAIT_MS 10000u
+#define FALL_BACK_STEP_MS 100u
+
 /**
  * Restart a boot whose root image did not come up, so that the boot loader
  * takes its saved default, the installed root: the one boot `bootctl
  * rootimage` armed was spent on this one. The ten seconds leave the reason
  * on the screen. With `rach2.rescue` the boot goes on to the debug shell
  * instead. Returns only when the image came up or the shell was asked for.
+ *
+ * The wait keeps the processor with interrupts on and the lockup detectors
+ * started, and a host short of processors makes it several times longer,
+ * so it is made in steps of FALL_BACK_STEP_MS that each touch the
+ * detectors, as Linux's wait before a panic's restart is (kernel/panic.c,
+ * `vpanic`).
  */
 static void fall_back_from_image(void)
 {
+    unsigned int waited;
+
     if (!root_image_failed || kcmdline_has("rach2.rescue") || kcmdline_has("init=rescue")) {
         return;
     }
@@ -3741,7 +3755,10 @@ static void fall_back_from_image(void)
          "refused: the root image did not come up; restarting into the "
          "saved default in 10 seconds");
     set_fore_color(light_grey);
-    k_udelay(10000000);
+    for (waited = 0; waited < FALL_BACK_WAIT_MS; waited += FALL_BACK_STEP_MS) {
+        touch_nmi_watchdog();
+        k_udelay(FALL_BACK_STEP_MS * 1000u);
+    }
     kernel_shutdown(POWER_RESTART);
 }
 
