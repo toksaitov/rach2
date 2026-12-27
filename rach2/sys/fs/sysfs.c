@@ -9,6 +9,7 @@
 #include "../lib/kstring.h"
 #include "../lib/spinlock.h"
 #include "../mm/kheap.h"
+#include "../mm/pressure.h"
 #include "../network/socket/netlink.h"
 #include "../proc/mutex.h"
 #include "../proc/refusal.h"
@@ -144,14 +145,13 @@ static int is_dir(const struct sysfs_node *n)
 void *sysfs_memory(size_t size)
 {
     struct call_marks was;
-    uint64_t since = 0;
     void *p;
 
     call_marks_keep(&was);
     do {
         refusals_forget();
         p = kzalloc(size);
-    } while (!p && refusal_wait_work(&since));
+    } while (!p && refusal_wait_work(NULL));
     call_marks_put(&was);
     return p;
 }
@@ -1211,6 +1211,7 @@ int32_t sysfs_uevent_path(const char *path, const char *subsystem, const char *a
 {
     struct uevent_msg m;
     uint32_t head;
+    int waits = 1;
 
     path += 4; /* "/sys" */
     head = (uint32_t)k_strlen(action) + 1 + (uint32_t)k_strlen(path) + 1;
@@ -1248,7 +1249,9 @@ int32_t sysfs_uevent_path(const char *path, const char *subsystem, const char *a
     ue_put(&m, "", 1);
     if (!m.full) {
         uevent_seqnum++;
-        netlink_uevent((const uint8_t *)m.buf, m.len);
+        while (netlink_uevent((const uint8_t *)m.buf, m.len, waits) != 0) {
+            waits = mem_work_wait(NULL);
+        }
     }
     mutex_unlock(&uevent_mutex);
     kfree(m.buf);

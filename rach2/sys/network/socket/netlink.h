@@ -212,8 +212,12 @@ int32_t netlink_send_to(struct socket *sock, const uint8_t *buf, uint32_t len,
 /** Send the uevent of `len` bytes at `msg` to every NETLINK_KOBJECT_UEVENT
  * socket of the first network namespace in group 1, as Linux broadcasts
  * kobject uevents; a socket whose queue would pass its bound (netlink.c)
- * misses it, as a notification is missed. Takes net_lock. */
-void netlink_uevent(const uint8_t *msg, uint32_t len);
+ * misses it, as a notification is missed, and one for which no memory is free
+ * gets it late. Returns 0, or, with `waits`, -EAGAIN with nothing sent while so
+ * many notices are late that there is no room to keep this one, for the caller
+ * to wait for memory and send it again, since nobody tells of a device twice.
+ * Takes net_lock. */
+int netlink_uevent(const uint8_t *msg, uint32_t len, int waits);
 
 /** The attribute `type` among the `len` bytes of attributes at `at`, its
  * type's NLA_F_NESTED and NLA_F_NET_BYTEORDER bits aside, with its
@@ -281,7 +285,7 @@ int netlink_proto_reply(struct socket *sock, uint32_t portid, const uint8_t *dat
 /** Queue `data` on every socket of `protocol` in the first namespace that
  * has joined `group`; a socket whose queue is full misses it and its next
  * receive fails with ENOBUFS, unless it set NETLINK_NO_ENOBUFS, and one for
- * which no memory is free gets it late, within four seconds, or misses it too.
+ * which no memory is free gets it as soon as there is some.
  * Returns 0, -EMSGSIZE, or -ENOBUFS when one missed it. Takes net_lock. */
 int netlink_proto_multicast(int protocol, uint32_t group, const uint8_t *data, unsigned len);
 /** Queue `data` on the socket of `protocol` bound to `portid`, as

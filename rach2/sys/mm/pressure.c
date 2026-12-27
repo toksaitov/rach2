@@ -4103,14 +4103,16 @@ int mem_core_wait(uint64_t *since)
 int mem_work_wait(uint64_t *since)
 {
     int kernel = proc_is_kthread(current_proc);
+    uint64_t turn = 0;
 
     if (!kirq_enabled() || in_interrupt()) {
         return 0;
     }
-    if (!kernel && mem_call_wait(since)) {
+    if (!kernel && (since || current_proc->call_refused) && mem_call_wait(since ? since : &turn)) {
         return 1;
     }
-    if (!(kernel || call_wait_ended()) || ask_over(since)) {
+    if (since ? !(kernel || call_wait_ended()) || ask_over(since)
+              : current_proc->mm && current_proc->mm->oom_victim) {
         return 0;
     }
     kswapd_wake();

@@ -200,15 +200,17 @@ void kfree(void *ptr)
 static char last_event[2400];
 static int events;
 
-void netlink_uevent(const uint8_t *msg, uint32_t len)
+int netlink_uevent(const uint8_t *msg, uint32_t len, int waits)
 {
     uint32_t i;
 
+    (void)waits;
     for (i = 0; i < len && i < sizeof(last_event) - 1; i++) {
         last_event[i] = msg[i] ? (char)msg[i] : '\n';
     }
     last_event[i] = '\0';
     events++;
+    return 0;
 }
 
 /* ---- the model device ---- */

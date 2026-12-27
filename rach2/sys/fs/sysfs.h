@@ -91,10 +91,12 @@ int sysfs_dir_at(int parent, const char *name);
 /**
  * `size` zeroed bytes from the heap for an entry, a uevent or the record of the
  * device behind them, or NULL. A device comes or goes once and nobody tells of
- * it again, so a request that is refused memory waits for reclaim here, in any
- * thread, for four seconds at most (`refusal_wait_work`), as Linux's allocator
- * does under device_add. The marks of the caller's call stay as they were. May
- * sleep.
+ * it again, so a request that is refused memory waits for it here, in any
+ * thread and without a limit (`refusal_wait_work`), as Linux's allocator does
+ * under device_add; only a victim of the OOM killer, and the start of the
+ * kernel with interrupts off, is given NULL. The marks of the caller's call
+ * stay as they were. May sleep; the caller holds no lock that reclaim takes and
+ * is no thread that a disk's requests wait for.
  */
 void *sysfs_memory(size_t size);
 

@@ -965,8 +965,8 @@ as Linux's does when its buffer is full, unless it set
 .Dv NETLINK_NO_ENOBUFS ;
 the receives after it go on with what is queued.
 A notification for which no memory is free reaches the socket later, in its
-order, as soon as there is some; after four seconds with none the socket has
-missed it in the same way.
+order, as soon as there is some; when 64 KiB of such notifications wait, the
+next is missed in the same way, but a device's uevent waits for its turn.
 Generic netlink also takes
 .Dv NETLINK_CAP_ACK
 and
