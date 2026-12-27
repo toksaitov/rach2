@@ -92,7 +92,9 @@ from then on it takes options and
 .Dv FSCONFIG_CMD_RECONFIGURE ,
 again and again.
 A making or a change that fails leaves the context of no use, but for a
-making that fails with
+making or a
+.Dv FSCONFIG_CMD_RECONFIGURE
+that fails with
 .Er ENOMEM ,
 which may be asked for again.
 .Sh RETURN VALUES
