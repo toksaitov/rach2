@@ -292,6 +292,17 @@ window leaves room, and new data after them (RFC 6675).
 To a peer that reports no ranges the third duplicate acknowledgement in a
 row begins the recovery, which sends again one segment for each partial
 acknowledgement (RFC 6582).
+.Pp
+A recovery halves the congestion window, and a cut that proves needless is
+taken back, as on Linux: the windows are again what they were before it.
+It is needless when an acknowledgement in the recovery echoes a timestamp
+older than the first retransmission's, so that it answers a first send,
+and when the peer reports having received twice every segment that was
+sent again (D-SACK, RFC 2883).
+The first also takes back the cut of a timeout that came too soon.
+Such a report on a path seen to reorder makes the reordering window one
+quarter of the round trip longer, once a round trip, for the next sixteen
+recoveries.
 A timeout forgets the ranges, since the peer may drop what it reported,
 and sends again from the oldest unacknowledged byte.
 .Ss Urgent data
@@ -568,7 +579,8 @@ held and judged lost, the times since data last went and came and since
 the last acknowledgement, the path MTU, the round trip and its variance,
 the slow start threshold and the congestion window in segments, the
 reordering, the segments and bytes sent, sent again, acknowledged and
-received, the late segments seen, and the timeouts.
+received, the segments the peer reported twice, the late segments seen,
+and the timeouts.
 A listener gives its queue and its backlog in place of the segments in
 flight.
 What the stack does not keep, the pacing rate among it, reads 0.
@@ -619,7 +631,12 @@ the segments of data received again whole, DelayedACKLost; the
 recoveries begun by duplicate acknowledgements without SACK ranges,
 TCPRenoRecovery, and with them, TCPSackRecovery, and the segments they
 sent again, TCPFastRetrans; the late segments that a SACK range told,
-TCPSACKReorder, and an echoed timestamp, TCPTSReorder; the retransmission timeouts, TCPTimeouts; the connections ended by data no
+TCPSACKReorder, and an echoed timestamp, TCPTSReorder; the cuts of the
+window taken back at the end of a recovery, TCPFullUndo, within one,
+TCPPartialUndo, for the peer's reports of data received twice,
+TCPDSACKUndo, and after a timeout, TCPLossUndo; those reports, of data
+below the acknowledgement, TCPDSACKRecv, and past it, TCPDSACKOfoRecv; the
+retransmission timeouts, TCPTimeouts; the connections ended by data no
 program will read, TCPAbortOnData, those a close with data unread ended,
 TCPAbortOnClose, and those a timeout ended, TCPAbortOnTimeout; the connections that skipped
 .Dv TIME_WAIT
@@ -689,6 +706,6 @@ acknowledgement, as when its local address is gone.
 .Sh STANDARDS
 RFC 9293, the protocol; RFC 896 and RFC 1122, section 4.2.3.4, Nagle's
 algorithm; RFC 1122, section 4.2.3.6, keepalive; RFC 2018, selective
-acknowledgement; RFC 5681, congestion control; RFC 6582, NewReno; RFC
+acknowledgement; RFC 2883, its report of data received twice; RFC 5681, congestion control; RFC 6582, NewReno; RFC
 6675, loss recovery with SACK; RFC 8985, loss by time; RFC 4821, packetization layer path MTU
 discovery; RFC 5482, the user timeout; RFC 6093, urgent data.

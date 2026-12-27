@@ -1378,6 +1378,11 @@ acknowledgements without the peer's SACK ranges and with them, and
 TCPFastRetrans, the segments they sent again;
 TCPSACKReorder and TCPTSReorder, the segments seen to come late, told by a
 SACK range and by the timestamp an acknowledgement echoes;
+TCPFullUndo, TCPPartialUndo, TCPDSACKUndo and TCPLossUndo, the cuts of the
+congestion window taken back as needless, at the end of a recovery, within
+one, for the peer's reports of data received twice, and after a timeout;
+TCPDSACKRecv and TCPDSACKOfoRecv, those reports, of data below the
+acknowledgement and past it;
 TCPTimeouts, the retransmission timeouts; TCPAbortOnData, the
 connections ended by data no program will read, past the peer's FIN or
 after this side's close; TCPAbortOnClose, those a close with data unread
