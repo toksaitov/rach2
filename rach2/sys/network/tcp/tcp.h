@@ -68,10 +68,13 @@
  * rotation, so that a full card does not hold the timer for every blocked
  * connection's wait and no connection waits behind the others for ever. */
 #define TCP_TICK_PUMPS     4
-/* Policy: a connection keeps data that arrived past a hole in up to eight
- * ranges of sequence numbers, which covers the losses of one window of a
- * path that loses a few segments of it. */
-#define TCP_OOO_RANGES     8
+/* Policy: a connection keeps data that arrived past holes in up to 128
+ * ranges of sequence numbers, one for each hole at a time. A path that brings
+ * a share of the frames late opens as many holes at once as frames come late
+ * within that delay, 5 per cent by 5 ms at a gigabit a second some twenty,
+ * and a range past the table is dropped and sent again as if it were lost;
+ * Linux keeps every segment its receive buffer has room for. */
+#define TCP_OOO_RANGES     128
 /* The SACK blocks an acknowledgement names at most: four, 36 bytes of
  * options, or three beside the timestamps (RFC 2018). */
 #define TCP_SACK_BLOCKS    4
