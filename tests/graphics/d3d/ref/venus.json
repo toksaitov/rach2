@@ -193,7 +193,13 @@
         "exit": 3,
         "summary": false,
         "failures": 0,
-        "min_lines": 649
+        "min_lines": 649,
+        "crash": {
+          "exit": 5,
+          "place": "L\"wined3d.dll\" + 000000000001C9C7.",
+          "min_lines": 5,
+          "after": "device.c:1131: Tests skipped: Multisampling not supported for D3DFMT_X8R8G8B8, skipping test."
+        }
       },
       "d3d9:stateblock": {
         "exit": 7,

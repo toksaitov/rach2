@@ -46,7 +46,7 @@ CHILDREN = {}
 LOG_TAIL = 30
 # The units of each path that run with Wine's messages on their exceptions
 # and modules, which report_traced() prints.
-TRACED = {"wined3d": ("d3d11:d3d11",)}
+TRACED = {"wined3d": ("d3d11:d3d11",), "wined3dvk": ("d3d9:device",)}
 
 
 def report_running(proc, log):
@@ -313,6 +313,21 @@ def wine_failures(failures, text, expected):
     return len(failed) == failures and set(failed) <= set(varying)
 
 
+def fault_place(raw):
+    """Return the text before a TRACED unit's last access violation, and its place.
+
+    The place is the first frame of the backtrace that the faulting thread
+    then prints, a module and an offset in it as Wine writes them. Both are
+    None when RAW has no such exception or it ends before that frame.
+    """
+    faults = list(re.finditer(r"^([0-9a-f]{4}):trace:seh:dispatch_exception code=c0000005 ", raw, re.M))
+    if not faults:
+        return None, None
+    frame = re.compile("^" + faults[-1].group(1) + r":warn:seh:virtual_unwind backtrace: [0-9A-F]{16}: (.*)$", re.M)
+    found = frame.search(raw, faults[-1].end())
+    return (raw[:faults[-1].start()], found.group(1)) if found else (None, None)
+
+
 def wine_result(raw, rc, stopped, name, expected, record):
     """Judge a Wine unit's saved log and exit against its own Linux reference."""
     text = wine_log(raw)
@@ -321,11 +336,15 @@ def wine_result(raw, rc, stopped, name, expected, record):
     actual = {"exit": rc, "summary": counts, "progress": stopped, "lines": lines}
     crash = expected.get("crash")
     if crash and not stopped and counts is None and rc == crash["exit"]:
-        before, found, _ = ("\n" + raw + "\n").rpartition("\n" + crash["message"] + "\n")
-        if found:
+        if "place" in crash:
+            before, sign = fault_place(raw)
+        else:
+            before, sign, _ = ("\n" + raw + "\n").rpartition("\n" + crash["message"] + "\n")
+            sign = sign.strip("\n")
+        if sign and sign == crash.get("place", crash.get("message")):
             records = re.findall(TEST_LINE + ".*", wine_log(before), re.M)
             if len(records) >= crash["min_lines"] and crash["after"] in records:
-                actual["linux_crash"] = crash["message"]
+                actual["linux_crash"] = sign
 
     # A null exit is one that Linux's runs did not agree on.
     actual["matched"] = record or "linux_crash" in actual or (
