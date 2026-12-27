@@ -203,6 +203,7 @@ A send refused memory waits for an acknowledgement, and its buffer, unless a
 program set it, becomes half of what is queued.
 Data received for which there is no memory is dropped, counted in RcvPruned,
 and the peer sends it again.
+So is a request for a connection, which a listener then does not answer.
 .Pp
 The third values follow from the machine's memory, or on i686 from the
 kernel heap's when that is less, as on Linux: the bytes of

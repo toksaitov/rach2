@@ -6166,19 +6166,16 @@ static int tcp_passive_enter(struct tcb *conn, const struct tcp_seg *seg)
 }
 
 /** The socket and the block of a connection the listener `tcb` takes, the
- * block with its rings and its socket's, or NULL with no memory, or for a
- * filter that cannot be copied, with `*quiet` set for a SYN to drop without
- * an answer: the connection takes its listener's filter, as Linux's clone of
- * the socket takes the program. */
-static struct tcb *tcp_passive_alloc(const struct tcb *tcb, uint16_t port, int *quiet)
+ * block with its rings and its socket's, or NULL with no memory. The
+ * connection takes its listener's filter, as Linux's clone of the socket
+ * takes the program. */
+static struct tcb *tcp_passive_alloc(const struct tcb *tcb, uint16_t port)
 {
     struct sock_fprog_k *filter = NULL;
     struct socket *sock;
     struct tcb *conn;
 
-    *quiet = 0;
     if (tcb->sock->filter && sock_filter_copy(tcb->sock->filter, &filter) != 0) {
-        *quiet = 1;
         return NULL;
     }
     conn = tcb_alloc();
@@ -6220,10 +6217,10 @@ static struct tcb *tcp_passive_alloc(const struct tcb *tcb, uint16_t port, int *
  * take from the rest, of which a runaway is refused all and the faults of
  * other programs the lower half, so that a login reaches its server on a
  * machine short of memory, even beside a runaway that root started, and a
- * flood of SYNs cannot take the last quarter. When no control
- * block or socket can be had, the SYN is answered with a reset: a dropped SYN
- * would leave the peer retransmitting and then reporting a timeout, as if the
- * machine were not there. The new connection is on the address the SYN was
+ * flood of SYNs cannot take the last quarter. With no memory for the block,
+ * its rings or the socket it is dropped too, as Linux's tcp_conn_request
+ * drops it: the shortage may be over by the next one, where a reset would
+ * fail the peer's connect. The new connection is on the address the SYN was
  * sent to, since a listener answers whatever address the machine has, and a
  * machine with two cards has two. Its socket is owned by the listener's
  * owner, since a segment received has no calling process, and takes the
@@ -6236,7 +6233,6 @@ static void tcp_rx_syn(struct tcb *tcb, const struct tcp_seg *seg, uint32_t wind
     uint32_t seq = read32be(seg->data + 4), flags;
     struct socket *sock;
     struct tcb *conn;
-    int quiet;
 
     if (seg->data[13] & TCP_ACK) {
         tcp_refuse(tcb, seg);
@@ -6259,11 +6255,8 @@ static void tcp_rx_syn(struct tcb *tcb, const struct tcp_seg *seg, uint32_t wind
     if (frame_free_count() <= mem_reserve_frames() / 4u) {
         return;
     }
-    conn = tcp_passive_alloc(tcb, seg->dst_port, &quiet);
+    conn = tcp_passive_alloc(tcb, seg->dst_port);
     if (!conn) {
-        if (!quiet) {
-            tcp_refuse(tcb, seg);
-        }
         return;
     }
     sock = conn->sock;
