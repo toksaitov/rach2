@@ -392,7 +392,11 @@ int vfs_rename_lock(const struct vfs_ref *opar, const char *oleaf, const struct 
         h->dir[0] = *opar;
         if (!base->type->file_locked) {
             vfs_ns_lock(opar->mnt);
-            return 0;
+            rc = vfs_binds_ready(h, opar, oleaf, npar, nleaf);
+            if (rc != 0) {
+                vfs_ns_unlock(opar->mnt);
+            }
+            return rc;
         }
         rc = node_ino(base, ref_node(opar), &oino);
         if (rc == 0) {
@@ -406,6 +410,7 @@ int vfs_rename_lock(const struct vfs_ref *opar, const char *oleaf, const struct 
             sleep_lock_take(&base->rename);
             h->renaming = base;
             rc = oino != nino ? rename_order(&r, oino, nino, h, &seen) : 0;
+            rc = rc == 0 ? vfs_binds_ready(h, opar, oleaf, npar, nleaf) : rc;
             if (rc != 0) {
                 sleep_lock_give(&base->rename);
                 return rc;
@@ -441,9 +446,9 @@ void vfs_rename_unlock(struct vfs_rename_hold *h)
             }
         }
     }
+    vfs_binds_renamed(h);
     if (h->moved) {
-        vfs_binds_renamed(h);
-        vfs_places_renamed(base_of(h->dir[0].mnt));
+        (void)vfs_places_renamed(base_of(h->dir[0].mnt));
     }
     if (!vfs_file_locked(h->dir[0].mnt)) {
         vfs_node_unlock(&h->dir[0]);
@@ -454,19 +459,22 @@ void vfs_rename_unlock(struct vfs_rename_hold *h)
     k_memset(h, 0, sizeof(*h));
 }
 
-void vfs_places_follow(struct vfs_mount *base)
+int vfs_places_follow(struct vfs_mount *base)
 {
+    int owed;
+
     if (base->type->file_locked) {
         sleep_lock_take(&base->rename);
-        vfs_places_renamed(base);
+        owed = vfs_places_renamed(base);
         sleep_lock_give(&base->rename);
     } else if (vfs_served(base)) {
-        vfs_places_renamed(base);
+        owed = vfs_places_renamed(base);
     } else {
         vfs_ns_lock(base);
-        vfs_places_renamed(base);
+        owed = vfs_places_renamed(base);
         vfs_ns_unlock(base);
     }
+    return owed;
 }
 
 void vfs_rename_settle(struct vfs_mount *mnt)
@@ -480,6 +488,7 @@ void vfs_rename_settle(struct vfs_mount *mnt)
         vfs_ns_lock(base);
         vfs_ns_unlock(base);
     }
+    vfs_places_settle();
 }
 
 int vfs_cover_lock(const struct vfs_ref *tref)

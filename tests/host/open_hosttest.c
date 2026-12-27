@@ -3703,19 +3703,35 @@ int vfs_rename_flags(const struct vfs_ref *opar, const char *oldname, const stru
     return -EINVAL;
 }
 
-/** Fail the row: the model has no bind, so its renames note none. */
-void vfs_binds_renamed(const struct vfs_rename_hold *h)
+/** The model has no bind whose root a rename could move. */
+int vfs_binds_ready(struct vfs_rename_hold *h, const struct vfs_ref *opar, const char *oleaf,
+                    const struct vfs_ref *npar, const char *nleaf)
 {
     (void)h;
-    check(0, "unexpected look for the roots of binds a rename moved");
+    (void)opar;
+    (void)oleaf;
+    (void)npar;
+    (void)nleaf;
+    return 0;
 }
+
+/** The model has no bind, so there is no root to change or to let go of. */
+void vfs_binds_renamed(struct vfs_rename_hold *h)
+{
+    (void)h;
+}
+
+/** The model never owes a place. */
+void vfs_places_settle(void)
+{}
 
 /** Fail the row: the model has no mount below a directory, so its renames
  * note none. */
-void vfs_places_renamed(struct vfs_mount *base)
+int vfs_places_renamed(struct vfs_mount *base)
 {
     (void)base;
     check(0, "unexpected look for the places a rename moved");
+    return 0;
 }
 
 /** No row opens with O_TMPFILE: -EOPNOTSUPP, the answer of a type without

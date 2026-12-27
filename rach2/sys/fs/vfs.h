@@ -1032,8 +1032,11 @@ struct vfs_mount {
     struct vfs_mount *twin;
     const char *place_next;
     int mark;
-    /* Set when an unmount left the mount a place it no longer has, for want of
-     * memory: `vfs_places_put` gives it the right one. */
+    /* The root that a rename under way gives the bind (`vfs_binds_ready`), or
+     * NULL, under the locks of that rename and the tree lock. */
+    const char *root_next;
+    /* Set when an unmount or a rename left the mount a place it no longer has,
+     * for want of memory: `vfs_places_settle` gives it the right one. */
     int place_owed;
     /* On a base mount, the subtype mount(2) named after the type and a dot,
      * as "sshfs" of "fuse.sshfs", which the mount tables show the same way;
@@ -1967,13 +1970,12 @@ struct vfs_rename_hold {
     void *from;                 /* that of the old name; NULL when both name one file */
     void *to;                   /* that of the new name, or NULL */
     int dirs;                   /* one of those nodes is a directory */
+    /* The paths of the two names within the file system, for the roots of the
+     * binds of a part of it (`vfs_binds_ready`); NULL when it has none. */
+    char *was, *now;
     /* The rename may have moved the places of mounts or the roots of binds
-     * (`vfs_rename`). Then the directories of the old and of the new name and
-     * the two names, which the caller keeps until the unlock, and whether the
-     * two were exchanged. */
+     * (`vfs_rename`), and it exchanged the two names. */
     int moved;
-    const struct vfs_ref *at[2];
-    const char *name[2];
     int swap;
 };
 
@@ -1993,9 +1995,10 @@ struct vfs_rename_hold {
  * since the rename is refused (EINVAL for the source, ENOTEMPTY for the
  * target) and its lock would come after a directory below it. A name that
  * changed while the locks were taken starts the order again. Returns 0 with
- * the locks held, or the walk's error with none. The caller looks both
- * names up again under the locks and gives them back with
- * `vfs_rename_unlock`.
+ * the locks held, or the walk's error with none, or -ENOMEM when there is no
+ * memory for the roots of the binds that the rename may move
+ * (`vfs_binds_ready`). The caller looks both names up again under the locks and
+ * gives them back with `vfs_rename_unlock`.
  */
 int vfs_rename_lock(const struct vfs_ref *opar, const char *oleaf, const struct vfs_ref *npar,
                     const char *nleaf, struct vfs_rename_hold *h);
@@ -2004,7 +2007,8 @@ int vfs_rename_lock(const struct vfs_ref *opar, const char *oleaf, const struct 
  * the roots of binds or the places of mounts, those are brought up to date
  * once the nodes' locks are given back, since a path is read upwards, each
  * directory under its own lock, and before the rename lock is
- * (`vfs_binds_renamed`, `vfs_places_renamed`). May sleep.
+ * (`vfs_binds_renamed`, `vfs_places_renamed`). A place that finds no memory is
+ * owed: the caller calls `vfs_places_settle` once it holds no lock. May sleep.
  */
 void vfs_rename_unlock(struct vfs_rename_hold *h);
 
@@ -2013,32 +2017,53 @@ void vfs_rename_unlock(struct vfs_rename_hold *h);
  * every rename there whose change a walk that has ended may have met: for a
  * bind, which reads the mounts below its source by their places. The caller
  * holds no lock of a node and checks its walk's stamp after it, which finds
- * the renames that come later. Nothing for a file system that a daemon serves
- * (`vfs_served`), whose rename lasts as long as its daemon likes. May sleep.
+ * the renames that come later. A file system that a daemon serves
+ * (`vfs_served`), whose rename lasts as long as its daemon likes, is not waited
+ * for. Places that are owed are settled first (`vfs_places_settle`). May sleep.
  */
 void vfs_rename_settle(struct vfs_mount *mnt);
 
 /**
- * Bring up to date the paths that the binds of the directories, and of the
- * files below them, that the rename of the hold `h` has moved record for their
- * roots (`bind_root`). The caller holds the locks `vfs_places_renamed` asks
- * for. May sleep.
+ * Make ready what the rename of `oleaf` in `opar` to `nleaf` in `npar` needs to
+ * give the binds of the directories that it moves, and of the files below them,
+ * their new roots (`bind_root`): the paths of the names in the hold `h`, and
+ * for each bind its new root (`root_next`). A root is a text that no later pass
+ * could put right, and after the rename a wait for memory would keep reclaim
+ * from the locks held then, which it needs for a loop device whose file lies
+ * there. The caller holds the locks `vfs_places_renamed` asks for. 0, or
+ * -ENOMEM with nothing kept, before anything has changed. May sleep.
  */
-void vfs_binds_renamed(const struct vfs_rename_hold *h);
+int vfs_binds_ready(struct vfs_rename_hold *h, const struct vfs_ref *opar, const char *oleaf,
+                    const struct vfs_ref *npar, const char *nleaf);
+
+/**
+ * Give the binds the roots that `vfs_binds_ready` made for the hold `h`, when
+ * its rename has moved them (`moved`), and let go of what is left of them. The
+ * caller holds the same locks. May sleep, but not for memory.
+ */
+void vfs_binds_renamed(struct vfs_rename_hold *h);
 
 /**
  * Bring up to date the places of the mounts below the directories that renames
  * on the file system of `base` have moved. The caller holds the rename lock of
  * `base`, or its namespace lock on a type without `file_locked`, and no lock of
- * a node. May sleep.
+ * a node. Whether places are owed for want of memory (`place_owed`), which
+ * `vfs_places_settle` puts right. May sleep, but not for memory.
  */
-void vfs_places_renamed(struct vfs_mount *base);
+int vfs_places_renamed(struct vfs_mount *base);
 
 /** `vfs_places_renamed` for a caller that holds no lock of a node or a mount:
  * it takes the one that is asked for, but none on a file system that a daemon
  * serves (`vfs_served`), where a rename at that moment makes the passes itself
  * once more. May sleep. */
-void vfs_places_follow(struct vfs_mount *base);
+int vfs_places_follow(struct vfs_mount *base);
+
+/** Put right the places that are owed, waiting for reclaim for four seconds at
+ * most (`refusal_wait_work`); those that stay owed then are put right by the
+ * next call that comes here, as each rename does. The caller holds no lock of a
+ * node, a mount or a rename: reclaim writes to the file of a loop device, and
+ * takes the locks of the file system it lies on. May sleep. */
+void vfs_places_settle(void);
 
 /** Make the rename lock of `m` a free one, of the kind `rename`. */
 void vfs_rename_lock_init(struct vfs_mount *m);

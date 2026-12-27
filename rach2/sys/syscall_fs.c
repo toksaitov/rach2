@@ -23027,6 +23027,7 @@ static int32_t rename_in(const struct name_walk *from, const struct name_walk *t
     vfs_name_lock_changes(opar->mnt);
     rc = rename_mounted_names(opar, from->leaf, npar, to->leaf, flags, slash, &from->st);
     vfs_name_unlock_changes(opar->mnt);
+    vfs_places_settle();
     return rc;
 }
 
