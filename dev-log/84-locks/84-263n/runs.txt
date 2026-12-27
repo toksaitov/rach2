@@ -31,6 +31,6 @@ ref-proton and ref-proton2 of tests/graphics/ref/d3d-venus-wsl, ended with
 Each segfault line has the same instruction:
   vkr-ring-3[N]: segfault at 0x51..0x91 ip ...fbab7 error 4 in
   libvulkan_lvp.so[fbab7,BASE+49000+4d8000]
-that is offset 0x144ab7 of the host's /usr/lib/x86_64-linux-gnu/libvulkan_lvp.so,
+that is offset 0xfbab7 of the host's /usr/lib/x86_64-linux-gnu/libvulkan_lvp.so,
 Mesa 26.0.8-1ubuntu0.3, build ID 1dab537bd9d19186a0a1e8aef43781f0fa90dbb6,
 whose symbols the host does not have.
