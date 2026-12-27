@@ -234,17 +234,13 @@ static int fd_flushes(const fd_entry_t *e)
 }
 
 /** `fd_close_flush` of a descriptor whose close has begun. The call cannot run
- * again after it, since the number is free and may be another file's by then:
- * a flush that was refused memory is asked for again here (`refusal_wait`), and
- * an -ENOMEM that stays leaves the call no mark to run again by. */
+ * again after it, since the number is free and may be another file's by then. A
+ * flush asks for no memory (`fuse_flush`), so an -ENOMEM is the daemon's, and
+ * leaves the call no mark to run again by. */
 static int close_flush(const fd_entry_t *e)
 {
-    uint64_t since = 0;
-    int rc;
+    int rc = fd_close_flush(e);
 
-    do {
-        rc = fd_close_flush(e);
-    } while (rc == -ENOMEM && refusal_wait(&since));
     if (rc == -ENOMEM) {
         refusals_forget();
     }
