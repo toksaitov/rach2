@@ -610,6 +610,7 @@ struct tcb {
     uint32_t rack_us;
     uint32_t rack_end;
     uint32_t rack_rtt_us;
+    uint32_t ack_us; /* the microsecond clock as the last acknowledgement came */
     uint32_t min_rtt_us;
     uint32_t min_rtt_at;
     uint32_t reord_seen;
