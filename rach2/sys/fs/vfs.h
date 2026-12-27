@@ -3008,7 +3008,9 @@ int vfs_leaf_mount_held(struct vfs_mount *mnt, void *node, const char *name, voi
  * it, in whichever namespaces, leave every view with the mounts below them,
  * as after a lazy unmount, since no path leads to them any more; Linux's
  * `vfs_rmdir`, `vfs_unlink` and `vfs_rename` call `detach_mounts` for this
- * (fs/namei.c). The caller holds no lock of a node. May sleep.
+ * (fs/namei.c). A file that has another name still keeps its mounts, since a
+ * mount is on the node here and the other name leads to it. The caller holds
+ * no lock of a node. May sleep.
  */
 void vfs_covered_gone(struct vfs_mount *mnt, void *held, int gone);
 

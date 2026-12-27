@@ -13630,12 +13630,24 @@ static void covered_detach(const struct vfs_mount *base, const void *node)
     }
 }
 
+/** Whether the file `node` of `mnt` has a name still, after one of its names
+ * was taken away: a file with several links. A directory has one name, and so
+ * has every file of a type without `link`, whose count of links says nothing
+ * of a removal. May sleep. */
+static int names_left(struct vfs_mount *mnt, void *node)
+{
+    struct vfs_stat st;
+
+    return mnt->type->ops->link && vfs_getattr(mnt, node, &st) == 0 &&
+           (st.mode & 0170000u) != 0040000u && st.nlink > 0;
+}
+
 void vfs_covered_gone(struct vfs_mount *mnt, void *held, int gone)
 {
     if (!held) {
         return;
     }
-    if (gone && covers_some(covers_node, held)) {
+    if (gone && covers_some(covers_node, held) && !names_left(mnt, held)) {
         covered_detach(mount_base(mnt), held);
     }
     node_put(mnt, held);
