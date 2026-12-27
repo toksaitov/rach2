@@ -6,6 +6,8 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/memory_wait_host.c
+ * host-deps: tests/host/compat/current_none.c
  *
  * The model is a device's configuration as QEMU's hw/input/virtio-input.c
  * answers it (virtio 1.2, 5.8.2): a write of `select` and `subsel`, then
@@ -27,8 +29,9 @@
  * record is the device's dropped; a mouse, which binds with its buttons and
  * axes and moves the mouse queue's pointer by each packet unless an open
  * holds the grab; the tablet, as it bound before; a device with no
- * capability at all, which Linux's virtinput_probe takes as well; and each
- * removal, which leaves nothing allocated and no output hook.
+ * capability at all, which Linux's virtinput_probe takes as well; one plugged
+ * in while there is no memory, which waits for it; and each removal, which
+ * leaves nothing allocated and no output hook.
  *
  * Returns 0 when every row passes, 1 otherwise.
  */
@@ -39,6 +42,9 @@ extern void *calloc(unsigned long count, unsigned long size);
 extern void free(void *p);
 
 #include "virtio/virtio_input.c"
+#include "compat/memory_wait_host.h"
+
+extern long kheap_host_fail_in, kheap_host_blocks;
 
 /* Linux's codes of the keys and LED the rows use. */
 #define KEY_RESERVED 0
@@ -188,9 +194,16 @@ void evdev_set_prop(struct evdev *dev, unsigned int prop)
     (void)prop;
 }
 
+/* The calls of `evdev_init_slots` that find no memory before one does. */
+static int slots_refused;
+
 int evdev_init_slots(struct evdev *dev, int num_slots, unsigned int flags)
 {
     (void)flags;
+    if (slots_refused > 0) {
+        slots_refused--;
+        return -ENOMEM;
+    }
     dev->slots = num_slots;
     return 0;
 }
@@ -465,6 +478,15 @@ void *virtio_dma_alloc(struct virtio_dev *d, uint32_t bytes, uint64_t *addr)
     *addr = (uint64_t)(uintptr_t)p;
     dma_out++;
     return p;
+}
+
+/* The buffers a probe waited for (`virtio_dma_wait`). */
+static int dma_waited;
+
+void *virtio_dma_wait(struct virtio_dev *d, uint32_t bytes, uint64_t *addr)
+{
+    dma_waited++;
+    return virtio_dma_alloc(d, bytes, addr);
 }
 
 void virtio_dma_free(struct virtio_dev *d, void *p, uint32_t bytes)
@@ -755,12 +777,51 @@ static void bare(void)
     removed("its removal leaves nothing allocated");
 }
 
+static int waits; /* the waits for memory of a row */
+
+/** A wait for memory, which then has some. */
+static int wait_once(void)
+{
+    waits++;
+    kheap_host_fail_in = 0;
+    return 1;
+}
+
+/** A device plugged in while there is no memory: its record, its buffers and
+ * its axes' slots are each waited for, and its removal leaves nothing. */
+static void no_memory(void)
+{
+    static process_t thread;
+    struct item *it;
+    long blocks;
+
+    fresh();
+    identity("QEMU Virtio Tablet");
+    it = item(CFG_EV_BITS, EV_ABS, 1);
+    bit(it, ABS_X);
+    it = item(CFG_ABS_INFO, ABS_X, 20);
+    it->data[4] = 0xff;
+    cpu_table[0].current = &thread; /* a wait is a thread's */
+    memory_wait_host = wait_once;
+    blocks = kheap_host_blocks;
+    kheap_host_fail_in = 1;
+    slots_refused = 2;
+    waits = dma_waited = 0;
+    check(vi_probe(&dev) == 0 && bound == 1, "a device plugged in with no memory binds");
+    check(waits == 3 && dma_waited == 2, "once its record, its slots and its buffers had some");
+    removed("and its removal leaves nothing allocated");
+    check(kheap_host_blocks == blocks, "its record among it");
+    memory_wait_host = 0;
+    cpu_table[0].current = 0;
+}
+
 int main(void)
 {
     keyboard();
     mouse();
     tablet();
     bare();
+    no_memory();
     if (failures) {
         printf("virtio-input-hosttest: FAIL: %d\n", failures);
         return 1;

@@ -4,6 +4,7 @@
 #include "virtio_input.h"
 
 #include "../evdev.h"
+#include "../fs/sysfs.h"
 #include "../input.h"
 #include "../klog.h"
 #include "../lib/kerrno.h"
@@ -11,6 +12,7 @@
 #include "../lib/spinlock.h"
 #include "../mm/kheap.h"
 #include "../mouse.h"
+#include "../proc/refusal.h"
 #include "virtio.h"
 
 /* Virtio 1.2, 5.8, the configuration selectors and the union's offset. */
@@ -85,14 +87,15 @@ static int vi_bit(const uint8_t *bits, unsigned code)
 }
 
 /** Set the advertised axes, if any, and initialize the multitouch slots of
- * a device with ABS_MT_SLOT. A keyboard or a mouse has no axes, which Linux's
- * virtinput_probe takes as it is. */
+ * a device with ABS_MT_SLOT, whose memory is waited for. A keyboard or a mouse
+ * has no axes, which Linux's virtinput_probe takes as it is. */
 static int vi_axes(struct virtio_dev *d, struct evdev *evdev)
 {
     uint8_t axes[ABS_CNT / 8];
     int32_t abs[5]; /* minimum, maximum, fuzz, flat and resolution */
     int32_t slots = 0;
     unsigned i;
+    int rc;
 
     vi_config(d, CFG_EV_BITS, EV_ABS, axes, sizeof(axes));
     for (i = 0; i < ABS_CNT; i++) {
@@ -109,7 +112,10 @@ static int vi_axes(struct virtio_dev *d, struct evdev *evdev)
         evdev_set_abs(evdev, (uint16_t)i, abs[0], abs[1], abs[2], abs[3]);
         evdev_set_abs_res(evdev, (uint16_t)i, abs[4]);
     }
-    return evdev_init_slots(evdev, slots, 0);
+    do {
+        rc = evdev_init_slots(evdev, slots, 0);
+    } while (rc == -ENOMEM && refusal_wait_work(NULL));
+    return rc;
 }
 
 /** Offer `event` to the device. Returns the queue's error or 0. */
@@ -322,7 +328,8 @@ static int vi_identify(struct virtio_dev *d, struct vi_input *input, char *name,
 }
 
 /** Probe a keyboard, mouse, tablet or touchscreen; the status queue
- * carries the LEDs' changes to the device. */
+ * carries the LEDs' changes to the device. Waits for its memory as long as
+ * there is none. */
 static int32_t vi_probe(struct virtio_dev *d)
 {
     struct vi_input *input;
@@ -338,7 +345,7 @@ static int32_t vi_probe(struct virtio_dev *d)
         virtio_put(d);
         return rc;
     }
-    input = (struct vi_input *)kzalloc(sizeof(*input));
+    input = (struct vi_input *)sysfs_memory(sizeof(*input));
     if (!input) {
         virtio_driver_unbind(d);
         virtio_put(d);
@@ -373,7 +380,7 @@ static int32_t vi_probe(struct virtio_dev *d)
     }
     events->batch = virtqueue_kick;
     input->events_bytes = events->size * sizeof(*input->events);
-    input->events = virtio_dma_alloc(d, input->events_bytes, &input->events_addr);
+    input->events = virtio_dma_wait(d, input->events_bytes, &input->events_addr);
     if (!input->events) {
         rc = -ENOMEM;
         goto fail;
@@ -381,7 +388,7 @@ static int32_t vi_probe(struct virtio_dev *d)
     input->status = status;
     input->nsts = status->size < VIRTQ_MAX_SIZE ? status->size : VIRTQ_MAX_SIZE;
     input->sts_bytes = input->nsts * sizeof(*input->sts);
-    input->sts = virtio_dma_alloc(d, input->sts_bytes, &input->sts_addr);
+    input->sts = virtio_dma_wait(d, input->sts_bytes, &input->sts_addr);
     if (!input->sts) {
         rc = -ENOMEM;
         goto fail;

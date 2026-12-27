@@ -8,11 +8,13 @@
 
 #include "../../component.h"
 #include "../fuse/protocol.h"
+#include "../sysfs.h"
 #include "../vfs.h"
 #include "../../klog.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
+#include "../../proc/refusal.h"
 #include "../../virtio/virtio.h"
 
 static struct vfs_ops virtiofs_ops;
@@ -215,7 +217,8 @@ static void virtiofs_removed(struct virtio_dev *d)
  * its tag and its count of request queues, of which it takes up to
  * VIRTIOFS_MAX_QUEUES, and bring its queues up. A device without a tag,
  * without a request queue, without interrupts or whose tag another device
- * has is refused. 0 or a negative errno.
+ * has is refused. Its memory is waited for as long as there is none. 0 or a
+ * negative errno.
  */
 static int32_t virtiofs_bind(struct virtio_dev *d)
 {
@@ -228,7 +231,7 @@ static int32_t virtiofs_bind(struct virtio_dev *d)
         virtio_put(d);
         return rc;
     }
-    v = kzalloc(sizeof(*v));
+    v = sysfs_memory(sizeof(*v));
     if (!v) {
         virtio_driver_unbind(d);
         virtio_put(d);
@@ -243,7 +246,9 @@ static int32_t virtiofs_bind(struct virtio_dev *d)
     virtio_config_read(d, VIRTIOFS_CFG_TAG, v->tag, VIRTIOFS_TAG_MAX);
     virtio_config_read(d, VIRTIOFS_CFG_QUEUES, &queues, sizeof(queues));
     v->nreq = queues < VIRTIOFS_MAX_QUEUES ? queues : VIRTIOFS_MAX_QUEUES;
-    rc = !v->tag[0] || !v->nreq ? -EINVAL : virtiofs_worker_start();
+    do {
+        rc = !v->tag[0] || !v->nreq ? -EINVAL : virtiofs_worker_start();
+    } while (rc == -ENOMEM && refusal_wait_work(NULL));
     mutex_lock(&v->mutex);
     if (rc == 0) {
         rc = device_add(v);
