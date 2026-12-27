@@ -3237,11 +3237,28 @@ static int fork_fs(process_t *child, process_t *parent, uint32_t flags)
     return busy ? -EAGAIN : 0;
 }
 
-/* The most threads of a user whatever RLIMIT_NPROC says: small processes, of
- * some 16 pages of the kernel heap each for the stack and its guard, the page
- * tables and the records, that take half of the addresses the layout gives it.
- * 2048 on i686, and out of reach on x86-64. */
-#define NPROC_MOST (KVA_HEAP_SIZE / PAGE_SIZE / 2u / 16u)
+/* The pages of the kernel heap that a small process takes: its stack with the
+ * guard, its page tables and its records. */
+#define NPROC_PAGES 16u
+
+/** The most threads of a user whatever RLIMIT_NPROC says: small processes that
+ * take half of the addresses the layout gives the heap. Out of reach on
+ * x86-64. On i686 it is some 7000, and half of the memory where that is less,
+ * but never under 2048, which take half of the least region. */
+static unsigned long nproc_most(void)
+{
+    size_t pages = KVA_HEAP_SIZE / PAGE_SIZE;
+
+#ifndef ARCH_DIRECT_MAP_ALL
+    size_t frames = frame_total_count();
+
+    if (frames < KHEAP_FLOOR / PAGE_SIZE) {
+        frames = KHEAP_FLOOR / PAGE_SIZE;
+    }
+    pages = frames < pages ? frames : pages;
+#endif
+    return (unsigned long)(pages / 2u / NPROC_PAGES);
+}
 
 /**
  * RLIMIT_NPROC for a fork or a clone by `parent`, whose new record is
@@ -3253,7 +3270,7 @@ static int fork_fs(process_t *child, process_t *parent, uint32_t flags)
  * with setuid counts for that user. The child is charged before it is judged,
  * as Linux's copy_process looks at the limit after copy_creds, so that threads
  * that fork at once cannot pass the limit together; two of them may both be
- * refused where one had room. NPROC_MOST bounds them too, as threads-max does
+ * refused where one had room. `nproc_most` bounds them too, as threads-max does
  * on Linux: a user's forks would else fill the heap of i686, and each process
  * of another user ended for it (OOM_HEAP) would make room for the next ones.
  * A SCHED_DEADLINE parent without SCHED_RESET_ON_FORK may not fork at all, as
@@ -3270,8 +3287,8 @@ static int32_t fork_nproc(const process_t *child, const process_t *parent)
         proc_capable(parent, CAP_SYS_ADMIN)) {
         return 0;
     }
-    if (most > NPROC_MOST) {
-        most = NPROC_MOST;
+    if (most > nproc_most()) {
+        most = nproc_most();
     }
     return proc_user_records(child) > most ? -EAGAIN : 0;
 }
