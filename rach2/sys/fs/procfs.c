@@ -7598,7 +7598,7 @@ static int procfs_gen_netnetstat(struct procfs_text *t)
         t,
         "TcpExt: RcvPruned PAWSActive PAWSEstab TSEcrRejected PAWSOldAck PAWSTimewait "
         "DelayedACKLost ListenOverflows ListenDrops TCPRenoRecovery "
-        "TCPSackRecovery TCPFastRetrans "
+        "TCPSackRecovery TCPFastRetrans TCPSACKReorder TCPTSReorder "
         "TCPTimeouts TCPAbortOnData TCPAbortOnClose "
         "TCPAbortOnTimeout TCPMemoryPressures TCPBacklogDrop TCPTimeWaitOverflow TCPChallengeACK "
         "TCPSYNChallenge "
@@ -7619,6 +7619,8 @@ static int procfs_gen_netnetstat(struct procfs_text *t)
     ap_mib(t, m->tcp_reno_recovery);
     ap_mib(t, m->tcp_sack_recovery);
     ap_mib(t, m->tcp_fast_retrans);
+    ap_mib(t, m->tcp_sack_reorder);
+    ap_mib(t, m->tcp_ts_reorder);
     ap_mib(t, m->tcp_timeouts);
     ap_mib(t, m->tcp_abort_on_data);
     ap_mib(t, m->tcp_abort_on_close);

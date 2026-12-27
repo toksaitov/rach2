@@ -204,10 +204,26 @@
 #define TCP_DUP_ACKS     3
 #define TCP_RECOVER_RTO  1
 #define TCP_RECOVER_FAST 2
-/* The runs of data in flight whose send tick a connection keeps in the
+/* The runs of data in flight whose send time a connection keeps in the
  * control block itself (`sent_first`): a run is the bytes sent in one
- * tick. */
+ * tick and within TCP_SENT_RUN_US microseconds of its first. */
 #define TCP_SENT_RUNS    16
+#define TCP_SENT_RUN_US  1000u
+
+/* Loss by time (RFC 8985, Linux's tcp_recovery.c). On a connection with
+ * SACK a segment counts as lost once one sent after it was delivered and
+ * the round trip and the reordering window have passed since its own
+ * send. The window is nothing until the path was seen to reorder, when
+ * the peer holds `reordering` segments past a hole or a recovery runs,
+ * which is the rule of the three duplicates; after that it is a quarter
+ * of the least round trip, times `reo_steps`, and the smoothed round trip
+ * at most. `reordering` starts at TCP_REORDERING segments and grows to
+ * the distance a late segment was seen to come, TCP_MAX_REORDERING at
+ * most, as tcp_reordering and tcp_max_reordering. The least round trip
+ * is that of the last TCP_MIN_RTT_WLEN, as tcp_min_rtt_wlen. */
+#define TCP_REORDERING     3u
+#define TCP_MAX_REORDERING 300u
+#define TCP_MIN_RTT_WLEN   TCP_MS(300000)
 
 /* TCP connection states (RFC 793). */
 typedef enum {
@@ -238,6 +254,7 @@ struct netns;
 struct tcp_sent_run {
     uint32_t end;
     uint32_t tick;
+    uint32_t us; /* timer_now_us() at the run's first send */
 };
 
 /*
@@ -506,8 +523,9 @@ struct tcb {
      * drops the runs it covers. New data takes a run only when one stays
      * free after it for the FIN, and waits in the send ring while the heap
      * refuses a larger array, so that each byte keeps its own send's tick
-     * (`tcp_sent_room`). The FIN counts as a byte. Only `tcp_rto_expire`
-     * reads it, for a closed window's first probe. */
+     * (`tcp_sent_room`). The FIN counts as a byte. `tcp_rto_expire` reads
+     * it for a closed window's first probe, and the loss by time reads
+     * each run's microseconds (`tcp_rack_detect`). */
     uint32_t sent_runs;
     uint32_t sent_cap;
     struct tcp_sent_run *sent_more;
@@ -565,6 +583,41 @@ struct tcb {
     uint32_t retx_nxt;    /* next sequence number to send again      */
     uint32_t rtt_seq;     /* the sample ends at an ACK covering this */
     uint32_t retransmits; /* segments sent again, for the report     */
+
+    /* Loss by time (TCP_REORDERING above), as Linux's tp->rack. `rack_us`
+     * and `rack_end` are the send time and the end of the data delivered
+     * that was sent last, valid while `rack_on`, and `rack_rtt_us` the
+     * round trip of the data delivered last; `rack_advanced` is 1 from a
+     * delivery until the losses are judged by it. `min_rtt_us` is the least
+     * round trip since the tick `min_rtt_at`, 0 for none. `reordering` is
+     * in segments and `reord_seen` counts the late segments seen, as
+     * tcpi_reordering and tcpi_reord_seen. `reo_due` is the tick at which
+     * the data that waits out the reordering window is judged again, 0
+     * for none. In a SACK recovery the bytes below `lost_high` that the
+     * peer does not hold are lost, and go again (`tcp_sack_send`).
+     * `sack_stale` is 1 while the ranges kept are not all the peer
+     * reported, after a timeout or past TCP_SACK_SCORE of them, until
+     * `snd_una` reaches `sack_stale_end`: a range reported again then says
+     * nothing of the order its data came in. `retx_ts` is this side's
+     * timestamp at the first retransmission of the recovery, valid while
+     * `retx_ts_on`, which an echo older than it tells an original's
+     * acknowledgement by. */
+    uint32_t rack_us;
+    uint32_t rack_end;
+    uint32_t rack_rtt_us;
+    uint32_t min_rtt_us;
+    uint32_t min_rtt_at;
+    uint32_t reord_seen;
+    uint32_t reo_due;
+    uint32_t lost_high;
+    uint32_t sack_stale_end;
+    uint32_t retx_ts;
+    uint16_t reordering;
+    uint8_t rack_on;
+    uint8_t rack_advanced;
+    uint8_t reo_steps;
+    uint8_t sack_stale;
+    uint8_t retx_ts_on;
 
     /* Outstanding control segment to retransmit (SYN/SYN-ACK/FIN). */
     uint8_t retx_flags; /* 0 = none, else the control flags       */

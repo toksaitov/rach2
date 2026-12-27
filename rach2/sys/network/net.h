@@ -180,6 +180,8 @@ struct net_counts {
     uint32_t tcp_reno_recovery;
     uint32_t tcp_sack_recovery;
     uint32_t tcp_fast_retrans;
+    uint32_t tcp_sack_reorder; /* late segments told by a SACK range */
+    uint32_t tcp_ts_reorder;   /* and by the timestamp an acknowledgement echoes */
     uint32_t tcp_timeouts;
     uint32_t tcp_abort_on_data;
     uint32_t tcp_abort_on_close;
