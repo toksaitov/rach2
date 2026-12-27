@@ -1065,6 +1065,17 @@ void bcache_drop_owned(block_device_t *dev, uint64_t owner, uint64_t since)
 }
 
 /** Likewise. */
+void bcache_drop_range(block_device_t *dev, uint64_t owner, uint64_t sector, uint64_t count,
+                       uint64_t since)
+{
+    (void)dev;
+    (void)owner;
+    (void)sector;
+    (void)count;
+    (void)since;
+}
+
+/** Likewise. */
 int bcache_sync_owned_upto(block_device_t *dev, uint64_t owner, uint64_t upto)
 {
     (void)dev;

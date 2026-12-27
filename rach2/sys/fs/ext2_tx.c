@@ -366,19 +366,52 @@ int ext2_tx_data(struct ext2_mount *em, const struct ext2_node *n, uint64_t from
  * buffer, and has not given the file's blocks back yet. */
 void ext2_tx_data_drop(struct ext2_mount *em, const struct ext2_node *n)
 {
-    uint64_t since = 0;
+    uint64_t since = 0, closed_at;
     uint32_t tid;
 
     if (!em->journal) {
         return;
     }
-    if (jbd2_data_due(em->journal, n->ino, &tid)) {
+    if (jbd2_data_due(em->journal, n->ino, &tid, &closed_at)) {
         if (n->made_tid == 0 || !jbd2_tid_before(tid, n->made_tid)) {
             return;
         }
         since = n->made_at;
     }
     bcache_drop_owned(em->dev, n->ino, since);
+}
+
+/**
+ * Leave unwritten what the cache has dirty of the `count` blocks from `blk`
+ * on, data of regular file `n`, which the caller's handle takes out of the
+ * file: a truncation, a punched hole or the end of a removed file. Linux drops
+ * the pages there (`truncate_pagecache` in `ext4_setattr`,
+ * `truncate_pagecache_range` in `ext4_punch_hole`, fs/ext4/inode.c). Nothing
+ * without a journal.
+ *
+ * The handle's transaction has the file without the blocks, so its commit
+ * needs none of their data, and an older one has its data on the disk, but for
+ * the one that commits now: it may name the blocks, and a stop after its commit
+ * brings them back, so it gets what was dirty of the file when it closed
+ * (`jbd2_data_due`, as Linux's `jbd2_journal_begin_ordered_truncate`). What
+ * went dirty later it does not write (`ext2_commit_data`), and that goes. So
+ * this is asked inside the handle and not before it: a transaction that was
+ * closing then could name the data and commit before the blocks leave the
+ * file. Called before the blocks go back to the allocator. The caller holds no
+ * buffer.
+ */
+void ext2_tx_data_cut(struct ext2_mount *em, const struct ext2_node *n, ext2_blk_t blk,
+                      uint32_t count)
+{
+    uint64_t since = 0;
+    uint32_t tid;
+
+    if (!em->journal || (n->mode & S_IFMT_) != S_IFREG_) {
+        return;
+    }
+    (void)jbd2_data_due(em->journal, n->ino, &tid, &since);
+    bcache_drop_range(em->dev, n->ino, blk << (em->block_shift - 9),
+                      (uint64_t)count << (em->block_shift - 9), since);
 }
 
 /** Note in `n` that the caller's handle has changed its inode, for an `fsync`

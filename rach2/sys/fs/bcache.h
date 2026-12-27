@@ -729,6 +729,19 @@ int bcache_sync_owned_upto(block_device_t *dev, uint64_t owner, uint64_t upto);
 void bcache_drop_owned(block_device_t *dev, uint64_t owner, uint64_t since);
 
 /**
+ * File `owner` of `dev`, a device with a journal, gives up the `count` sectors
+ * from `sector` on, which were blocks of its data, and no commit waits for
+ * them: `bcache_drop_owned` for what the cache has dirty of that data there, as
+ * Linux drops the pages behind a new end (`truncate_pagecache`). What other
+ * sectors of a buffer have dirty goes to the disk as before, and the buffer of
+ * several files' dirty data stays whole. The file's map names the sectors no
+ * more, so nobody reads them through it, and a sector that another file has
+ * got since is that file's and stays. The caller holds no buffer.
+ */
+void bcache_drop_range(block_device_t *dev, uint64_t owner, uint64_t sector, uint64_t count,
+                       uint64_t since);
+
+/**
  * Write one shared block of `dev` if it is in the cache and dirty, alone and
  * without the flush that ends a sync, and with the flush for a `first`. A
  * block of the `after` class goes after the device's firsts it follows,

@@ -983,6 +983,88 @@ static void removed_row(void)
           "without a journal it goes");
 }
 
+/** The data in a range of sectors that a file gives up goes to no disk with a
+ * journal, whether the range is looked up block by block or found among the
+ * file's dirty buffers, but for the other sectors of a buffer and another
+ * file's data. */
+static void cut_row(void)
+{
+    begin("a range given up", 64);
+    file_write(&disk, 5, 0, 4096, 0xD7, 7);
+    file_write(&disk, 6, 0, 4096, 0xD7, 7);
+    file_write(&disk, 7, 0, 4096, 0xD7, 7);
+    file_write(&disk, 8, 0, 4096, 0xD8, 8);
+    bcache_drop_range(&disk, 7, 6 * 8, 8, 0);
+    check(!bcache_cached(&disk, 6) && bcache_dirty_count() == 3,
+          "a block of the range has an empty buffer, and no other");
+    bcache_drop_range(&disk, 7, 5 * 8 + 2, 4, 0);
+    check(bcache_sync(&disk) == 0 && on_disk(&disk, 5, 0, 1024, 0xD7) &&
+              on_disk(&disk, 5, 1024, 2048, OLD) && on_disk(&disk, 5, 3072, 1024, 0xD7) &&
+              on_disk(&disk, 6, 0, 4096, OLD) && on_disk(&disk, 7, 0, 4096, 0xD7) &&
+              on_disk(&disk, 8, 0, 4096, 0xD8),
+          "the sectors of the range do not go, and the others do");
+    file_write(&disk, 5, 0, 4096, 0xE7, 7);
+    file_write(&disk, 20, 0, 4096, 0xE7, 7);
+    file_write(&disk, 21, 0, 4096, 0xE7, 7);
+    file_write(&disk, 22, 0, 4096, 0xE8, 7 + 4096);
+    file_write(&disk, 40, 0, 4096, 0xE7, 7);
+    bcache_drop_range(&disk, 7, 20 * 8 + 4, 16 * 8, 0);
+    check(!bcache_cached(&disk, 21) && bcache_dirty_count() == 4,
+          "a long range is found among the file's buffers");
+    check(bcache_sync(&disk) == 0 && on_disk(&disk, 5, 0, 4096, 0xE7) &&
+              on_disk(&disk, 20, 0, 2048, 0xE7) && on_disk(&disk, 20, 2048, 2048, OLD) &&
+              on_disk(&disk, 21, 0, 4096, OLD) && on_disk(&disk, 22, 0, 4096, 0xE8) &&
+              on_disk(&disk, 40, 0, 4096, 0xE7),
+          "what the file has outside it goes, and another file's inside it");
+}
+
+/** What stays of a range given up: what went dirty before a mark, a buffer
+ * with another file's data, a held one, the journal's blocks, and all of it
+ * without a journal. */
+static void cut_kept_row(void)
+{
+    struct bbuf *b;
+    uint64_t mark;
+
+    begin("a range given up, and what stays", 64);
+    file_write(&disk, 5, 0, 4096, 0xF7, 7);
+    file_write(&disk, 6, 0, 4096, 0xF7, 7);
+    file_write(&disk, 30, 0, 4096, 0xF7, 7);
+    mark = bcache_marks();
+    file_write(&disk, 7, 0, 4096, 0xF7, 7);
+    file_write(&disk, 31, 0, 4096, 0xF7, 7);
+    bcache_drop_range(&disk, 7, 5 * 8, 3 * 8, mark);
+    bcache_drop_range(&disk, 7, 30 * 8, 16 * 8, mark);
+    check(bcache_sync(&disk) == 0 && on_disk(&disk, 5, 0, 4096, 0xF7) &&
+              on_disk(&disk, 6, 0, 4096, 0xF7) && on_disk(&disk, 30, 0, 4096, 0xF7) &&
+              on_disk(&disk, 31, 0, 4096, OLD) && on_disk(&disk, 7, 0, 4096, OLD),
+          "what was dirty before the mark goes");
+    file_write(&disk, 8, 0, 1024, 0xC7, 7);
+    file_write(&disk, 8, 1024, 1024, 0xC8, 8);
+    b = bcache_get(&disk, 9);
+    __builtin_memset(b->data, 0xC7, 4096);
+    bcache_data(b, 0, 4096, 7, 0);
+    bcache_dirty_part(b, 0, 4096, 7);
+    bcache_drop_range(&disk, 7, 8 * 8, 2 * 8, 0);
+    bcache_release(b);
+    check(bcache_sync(&disk) == 0 && on_disk(&disk, 8, 0, 1024, 0xC7) &&
+              on_disk(&disk, 8, 1024, 1024, 0xC8) && on_disk(&disk, 9, 0, 4096, 0xC7),
+          "a buffer of two files or a held one goes whole");
+    tx_change(&disk, 10, 1024, 1024, 0x5A);
+    file_write(&disk, 10, 0, 1024, 0xC7, 7);
+    bcache_drop_range(&disk, 7, 10 * 8, 8, 0);
+    check(bcache_dirty_count() == 0 && in_cache(&disk, 10, 1024, 1024, 0x5A),
+          "a block of the journal's beside it stays in the cache");
+    tx_commit(&disk, 10, 1024, 1024);
+    check(bcache_sync(&disk) == 0 && on_disk(&disk, 10, 0, 1024, OLD) &&
+              on_disk(&disk, 10, 1024, 1024, 0x5A),
+          "and goes alone");
+    file_write(&plain, 5, 0, 4096, 0xD7, 7);
+    bcache_drop_range(&plain, 7, 5 * 8, 8, 0);
+    check(bcache_sync(&plain) == 0 && on_disk(&plain, 5, 0, 4096, 0xD7),
+          "without a journal it goes");
+}
+
 /** The syncs that end at a mark: of a file, whose younger data stays; and of a
  * volume, which leaves every file's, on a device with a journal alone, but none
  * of the journal's blocks. */
@@ -1317,6 +1399,8 @@ int main(void)
     part_row(&plain);
     part_row(&disk);
     removed_row();
+    cut_row();
+    cut_kept_row();
     bounded_row();
     through_row();
     begin_end_row();

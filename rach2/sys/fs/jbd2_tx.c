@@ -803,7 +803,7 @@ int jbd2_data_add(struct jbd2_handle *h, uint64_t file, uint64_t first, uint64_t
     return rc;
 }
 
-int jbd2_data_due(struct jbd2 *j, uint64_t file, uint32_t *tid)
+int jbd2_data_due(struct jbd2 *j, uint64_t file, uint32_t *tid, uint64_t *closed_at)
 {
     uint32_t flags = spin_lock_irqsave(&j->lock);
     struct jbd2_tx *tx = j->committing;
@@ -811,6 +811,7 @@ int jbd2_data_due(struct jbd2 *j, uint64_t file, uint32_t *tid)
 
     if (due) {
         *tid = tx->tid;
+        *closed_at = tx->closed_at;
     }
     spin_unlock_irqrestore(&j->lock, flags);
     return due;
