@@ -52,10 +52,13 @@
  * have come for more than half the connection's least round trip, or once
  * the least of a round's round trips, of which the first
  * TCP_HYSTART_MIN_SAMPLES only add to the count, is more than the least
- * of the connection by an eighth of that, 4 ms at least and 16 at most. */
+ * of the connection by an eighth of that, 4 ms at least and 16 at most.
+ * Policy: the gap is Linux's 2 ms and a tick, since this side takes an
+ * acknowledgement up to a tick late, behind an output or the timer's
+ * pass, and one late acknowledgement would end the train for its round. */
 #define TCP_HYSTART_LOW_WINDOW  16u
 #define TCP_HYSTART_MIN_SAMPLES 8u
-#define TCP_HYSTART_ACK_DELTA   2000u
+#define TCP_HYSTART_ACK_DELTA   (2000u + TICK_US)
 #define TCP_HYSTART_DELAY_MIN   4000u
 #define TCP_HYSTART_DELAY_MAX   16000u
 /* The segment size a peer gets when its SYN has no MSS option (RFC 9293),
