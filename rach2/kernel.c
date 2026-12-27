@@ -2483,11 +2483,14 @@ static int krffs_disk_mark_clean(void)
 
 /* `rach2.rootimage=SPEC:/PATH`, read whole, and whether a boot that asked
  * for it failed to bring it up, which `fall_back_from_image` answers with a
- * restart. `image_host` is the volume the image is on, once the image is the
- * root: a shutdown writes it out after the root. */
+ * restart. `image_host` is the number (`seq`) of the mount of the volume the
+ * image is on, once the image is the root, and 0 before: a shutdown writes that
+ * volume out after the root. It is no pointer, since the mount may end, as when
+ * systemd leaves the image for a root in memory and unmounts both, and another
+ * mount may then have the address of its record; no other has its number. */
 static char root_image[96];
 static int root_image_failed;
-static struct vfs_mount *image_host;
+static uint32_t image_host;
 
 /* Where the volume that holds a root image is entered from that root. */
 #define ROOT_IMAGE_PLACE "/data"
@@ -2550,17 +2553,20 @@ static struct vfs_mount *shutdown_pick(uint32_t below, uint32_t *seq, int *endin
  * first, as `shutdown_mount` does, so that a volume mounted from a file of
  * another, through a loop device, goes before the volume that holds the
  * file. A bind mount shows its base's file system, and a mount whose disk
- * has gone has nothing to write to; both are passed over, and so is the
- * volume that holds the root's image, which goes after the root. Each is logged
- * as `shutdown: SOURCE: unmounted`, or as failed, after which its next mount
+ * has gone has nothing to write to; both are passed over. Each is logged as
+ * `shutdown: SOURCE: unmounted`, or as failed, after which its next mount
  * checks it. One that is being unmounted is waited for until the tick
  * `deadline`, and written if it stays; past the deadline it is left to its
  * unmount. May sleep.
+ *
+ * @return the volume that holds the root's image, which is not written here but
+ * by the caller, after the root, and is entered as the others are, so that it
+ * stays until then; NULL when it is mounted no more, or not to be written.
  */
-static void shutdown_others(uint64_t deadline)
+static struct vfs_mount *shutdown_others(uint64_t deadline)
 {
     uint32_t below = 0xffffffffu, seq = 0;
-    struct vfs_mount *pick;
+    struct vfs_mount *pick, *host = 0;
     int ending = 0;
 
     while ((pick = shutdown_pick(below, &seq, &ending)) != 0) {
@@ -2569,7 +2575,11 @@ static void shutdown_others(uint64_t deadline)
         }
         below = seq;
         if (ending || (pick->flags & VFS_MS_RDONLY) || pick == vfs_root_mount() ||
-            pick == image_host || vfs_mount_gone(pick)) {
+            vfs_mount_gone(pick)) {
+            continue;
+        }
+        if (seq == image_host) {
+            host = pick;
             continue;
         }
         if (shutdown_mount(pick)) {
@@ -2579,6 +2589,7 @@ static void shutdown_others(uint64_t deadline)
                  pick->source);
         }
     }
+    return host;
 }
 
 /**
@@ -2605,7 +2616,8 @@ static void shutdown_others(uint64_t deadline)
  * unmounted after them: its buffers written and its valid bit set, so that the
  * next mount does not check it, once no process is left that could change it
  * after, and after the root the volume that holds its image file, when the
- * root is one (`rach2.rootimage=`), since the root's last writes go there.
+ * root is one (`rach2.rootimage=`) and the volume is still mounted, since the
+ * root's last writes go there.
  * Each is done as `shutdown_mount` says. An ext2 file system closes
  * itself to new writers and waits for those inside (`shutdown` of `vfs_ops`),
  * since its writers take node locks and not the mount's; a writer stuck in a
@@ -2674,7 +2686,7 @@ static void shutdown_others(uint64_t deadline)
  */
 void kernel_shutdown(int how)
 {
-    struct vfs_mount *root = 0;
+    struct vfs_mount *root = 0, *host;
     uint64_t deadline;
     int unmounted = 0, over;
 
@@ -2684,17 +2696,17 @@ void kernel_shutdown(int how)
     do {
         over = vfs_unmounts_wait(deadline);
     } while (filemap_writeback_all() && over);
-    shutdown_others(deadline);
+    host = shutdown_others(deadline);
     if (!_krffs_on_disk && vfs_root_mounted() && vfs_root_mount()->type != &vfs_krffs_type) {
         root = vfs_root_mount();
         unmounted = shutdown_mount(root);
     }
-    if (image_host && !vfs_mount_gone(image_host) && !(image_host->flags & VFS_MS_RDONLY)) {
-        if (shutdown_mount(image_host)) {
-            klog(KLOG_INFO, "shutdown", "%s: unmounted", image_host->source);
+    if (host && !vfs_mount_gone(host)) {
+        if (shutdown_mount(host)) {
+            klog(KLOG_INFO, "shutdown", "%s: unmounted", host->source);
         } else {
             klog(KLOG_WARN, "shutdown", "%s: the unmount failed; the next mount checks it",
-                 image_host->source);
+                 host->source);
         }
     }
     if (_krffs_on_disk && krffs_disk_mark_clean() == 0) {
@@ -3698,6 +3710,7 @@ static int init_root_image(void)
     const struct part_entry *e;
     block_device_t *dev;
     const struct vfs_type *type;
+    struct vfs_mount *host;
     const char *ext;
     char part[24], node[16], shown[LOOP_PATH_MAX];
     char *path = 0;
@@ -3745,11 +3758,12 @@ static int init_root_image(void)
     }
     k_strncpy(node, "/dev/loop0", sizeof(node));
     node[9] = (char)('0' + index); /* LOOP_DEVICES is below ten */
-    rc = vfs_root_over_image(type, dev, node, ROOT_IMAGE_PLACE, &image_host);
+    rc = vfs_root_over_image(type, dev, node, ROOT_IMAGE_PLACE, &host);
     if (rc != 0) {
         klog(KLOG_ERR, "root", "image: %s on %s did not mount: %d", path, part, rc);
         return -1;
     }
+    image_host = host->seq;
     k_strncpy(shown, ROOT_IMAGE_PLACE, sizeof(shown));
     k_strncpy(shown + k_strlen(shown), path, sizeof(shown) - k_strlen(shown));
     shown[sizeof(shown) - 1] = '\0';
