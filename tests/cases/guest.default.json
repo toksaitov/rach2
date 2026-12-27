@@ -7851,6 +7851,41 @@
       "native": {"plan": "native", "fixtures": [{"fixture": "workspace"}, {"fixture": "root", "type": "krffs"}]}
     },
     {
+      "case_id": "guest.default.patherrmusl",
+      "behavior": "The calls that take a path refuse what Linux refuses, with its errno and in its order, in a tmpfs, /proc, /sys and at mount points.",
+      "units": ["default", "musl/patherrmusl"],
+      "domain": "guest",
+      "architectures": ["i686", "x86_64"],
+      "workload": {"arguments": [], "inputs": {}, "repetitions": 1, "seed": null},
+      "requirements": {"host_api": "c", "tools": [], "features": {}, "qemu": {"kernel": "kernel", "initrd": "test-image", "disks": [], "cpu": "max", "processors": 1, "memory_bytes": 134217728, "firmware": "direct", "devices": ["virtio-net-pci"], "boot_options": []}},
+      "execution": {"program": "patherrmusl", "stdin": null, "role": "ordinary", "privileges": "any", "isolation": [], "children": "reaped", "cleanup": "the probe removes what it made"},
+      "assertions": [
+        {"assertion_id": "getcwd", "checks": "getcwd(2) with a buffer of no bytes is ERANGE at any address, one at NULL with a length EFAULT, and in a removed working directory ENOENT comes first.", "source": "program"},
+        {"assertion_id": "link-mode", "checks": "fchmodat2 of an O_PATH descriptor of a symbolic link and chmod of its name in /proc/self/fd are EOPNOTSUPP and change no mode.", "source": "program"},
+        {"assertion_id": "link-exec", "checks": "execveat and execve of such a link are ELOOP.", "source": "program"},
+        {"assertion_id": "numbers", "checks": "A descriptor, a process and a thread are found in /proc and /dev/fd by their number and not by one with a zero before it.", "source": "program"},
+        {"assertion_id": "proc-names", "checks": "unlink, rmdir, mkdir, symlink, mknod, link and rename of names of /proc, those below /proc/self and /dev/fd among them, answer Linux's errno, and a rename of a name to itself succeeds.", "source": "program"},
+        {"assertion_id": "sys-names", "checks": "The same calls on names of /sys answer Linux's errno.", "source": "program"},
+        {"assertion_id": "mount-points", "checks": "unlink, rmdir and rename of a directory or a file with a mount on it are EBUSY only where nothing else refuses them.", "source": "program"},
+        {"assertion_id": "root", "checks": "A rename from or to the root is EXDEV when the other name is on another mount, and EBUSY when both are the root's.", "source": "program"},
+        {"assertion_id": "sticky", "checks": "A rename of a name that is not there over another user's file in a sticky directory is ENOENT, and of one that is there EPERM.", "source": "program"},
+        {"assertion_id": "link-order", "checks": "A link into a removed directory is ENOENT whatever its source, one of a directory to another EPERM, and one over a name that exists EEXIST.", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 300000000, "ceiling_us": 900000000}, "gap": {"floor_us": 1000000, "initial_us": 120000000, "ceiling_us": 600000000}, "stages": {"boot": {"floor_us": 1000000, "initial_us": 60000000, "ceiling_us": 300000000}}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 1000, "memory_bytes": 268435456, "disk_bytes": 0, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "patherrmusl", "node": "tests/musl/patherrmusl", "per_architecture": true},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "etude-guest", "node": "tools/etude/guest/etude-guest", "per_architecture": true},
+        {"name": "test-image", "node": "images/test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "native", "fixtures": [{"fixture": "workspace"}, {"fixture": "ids", "count": 1}]}
+    },
+    {
       "case_id": "guest.default.chrootmusl",
       "behavior": "chroot refuses what Linux refuses, and a process's root holds its paths, working directory, links and children inside it and outlives its directory's name.",
       "units": ["default", "musl/chrootmusl"],

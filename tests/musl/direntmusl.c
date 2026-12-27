@@ -45,8 +45,8 @@
  * RENAME_NOREPLACE onto a name that exists is EEXIST, and a new name so named
  * is EISDIR to open with O_CREAT and ENOENT or EEXIST to link, symlink, mknod
  * and mkdir, which make nothing, and symlink, link and mknod give those answers
- * in /dev and /proc too, before their EROFS, and bind EADDRINUSE there, and a
- * name that exists, named plainly, is EEXIST to them and to mkdir, and
+ * in /dev and /proc too, before their refusals, and bind EADDRINUSE there, and
+ * a name that exists, named plainly, is EEXIST to them and to mkdir, and
  * EADDRINUSE to bind, before EROFS, EPERM or EXDEV; rmdir is EINVAL for a last
  * "." and ENOTEMPTY for a last "..", and rename EBUSY for either, in /proc too,
  * where nothing is renamed, and so do unlinkat and renameat through a directory
@@ -59,20 +59,20 @@
  * rename of the root are EBUSY, link, symlink and mknod with the root as the
  * new name EEXIST and bind to it EADDRINUSE; a mount point, /dev or /proc, is
  * EEXIST as a new name with a trailing slash and as a RENAME_NOREPLACE
- * rename's, and so is another user's /proc/PID/exe to symlink, though its
- * link may not be read. open with O_CREAT is EISDIR for an
- * existing directory, one of the probe's, one of /dev/shm and /proc, even to
- * read, and with O_DIRECTORY EINVAL before the path is read, unless O_PATH is
- * given too, which drops O_CREAT. A symbolic link to a directory named with a
- * trailing slash is followed by the calls that look it up, O_NOFOLLOW and
- * AT_SYMLINK_NOFOLLOW notwithstanding, lchown and utimensat changing the
- * directory and not the link, and is ENOTDIR to unlink and rename, in /dev/shm
- * and on an ext2 root. There too a link whose own text ends in a slash leads to
- * a directory alone: one to a file is ENOTDIR to stat, access, open, with
- * O_PATH too, chdir, statfs, truncate and openat2, and one to a file or to a
- * name that nothing has is EISDIR to open with O_CREAT, which makes nothing. A
- * device, a file of /proc and the link /proc/self/exe are ENOTDIR to those
- * calls with a ".." or a "." after them.
+ * rename's, and so is another user's /proc/PID/exe to symlink, though its link
+ * may not be read. open with O_CREAT is EISDIR for an existing directory, one
+ * of the probe's, one of /dev/shm and /proc, even to read, and with O_DIRECTORY
+ * EINVAL before the path is read, unless O_PATH is given too, which drops
+ * O_CREAT. A symbolic link to a directory named with a trailing slash is
+ * followed by the calls that look it up, O_NOFOLLOW and AT_SYMLINK_NOFOLLOW
+ * notwithstanding, lchown and utimensat changing the directory and not the
+ * link, and is ENOTDIR to unlink and rename, in /dev/shm and on an ext2 root.
+ * There too a link whose own text ends in a slash leads to a directory alone:
+ * one to a file is ENOTDIR to stat, access, open, with O_PATH too, chdir,
+ * statfs, truncate and openat2, and one to a file or to a name that nothing has
+ * is EISDIR to open with O_CREAT, which makes nothing. A device, a file of
+ * /proc and the link /proc/self/exe are ENOTDIR to those calls with a ".." or a
+ * "." after them.
  *
  * With a directory argument, which the machine.ext2 cases give as /tmp
  * on an ext2 root, the probe's own directory is made there and must have a
@@ -1493,8 +1493,8 @@ static int root_rows(void)
 }
 
 /**
- * Names in /proc and /dev, where nothing is made or renamed (EROFS), which
- * the calls answer first as Linux does, before it asks for write access:
+ * Names in /proc and /dev, where nothing is made or renamed, which the calls
+ * answer first as Linux does, before it asks for write access:
  * "/proc/." as the old name of a rename and "/proc/.." as the new are
  * EBUSY, and "/proc/." as the new name under RENAME_NOREPLACE EEXIST, as is
  * the mount point /dev; a new name with a slash after it is ENOENT to
@@ -1555,8 +1555,8 @@ static int synth_name_rows(void)
 /**
  * Names that exist in /proc and /dev, given without a path ending, to the
  * calls that make a node: EEXIST to symlink, mknod, mkdir and link, and
- * EADDRINUSE to bind, before the EROFS of those namespaces and the EXDEV of
- * a link from another mount, as Linux answers. 0, or 1 once the failure is
+ * EADDRINUSE to bind, before the refusals of those namespaces and the EXDEV
+ * of a link from another mount, as Linux answers. 0, or 1 once the failure is
  * reported.
  */
 static int synth_taken_rows(void)
@@ -1573,7 +1573,7 @@ static int synth_taken_rows(void)
         close(s);
     }
     if (!taken) {
-        return fail("a name that exists in /dev or /proc was not EEXIST before EROFS or EXDEV");
+        return fail("a name that exists in /dev or /proc was not EEXIST before another refusal");
     }
     held();
     return 0;

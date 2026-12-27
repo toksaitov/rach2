@@ -69,6 +69,7 @@ case musl/opathmusl root:ext2-dir ids:1000 -- musl/opathmusl machine=native
 # Left out: the fail-closed side, which needs a processor without RDSEED and
 # RDRAND.
 case musl/passwdmusl root:ext2-dir ids:1000,1001 -- musl/passwdmusl machine=native
+case musl/patherrmusl ids:1000 -- musl/patherrmusl
 case musl/pathmaxmusl root:krffs stage:hello,native/hello.txt -- musl/pathmaxmusl
 case musl/permmusl root:krffs ids:1000 stage:native/hello.txt -- musl/permmusl
 case musl/pipemusl -- musl/pipemusl

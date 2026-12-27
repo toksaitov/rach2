@@ -261,6 +261,9 @@ musl/lrumusl
 # Memory protection keys: the three calls, PKRU through faults, signals,
 # fork, exec and ptrace, and the execute-only key, as Linux 6.12 gives them.
 musl/pkeymusl
+# What the calls that take a path answer where they refuse: the errno, and which
+# of two refusals comes first, in a tmpfs, /proc, /sys and at mount points.
+musl/patherrmusl
 # chroot on KRFFS and tmpfs: paths, links and ".." inside the root, fork and
 # exec keeping it, and the rmdir and unmount it refuses.
 musl/chrootmusl
