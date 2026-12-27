@@ -32,10 +32,12 @@
  * descriptors fills with EAGAIN at fewer than 64 messages, since each is
  * charged its descriptors as well as its byte. A stream whose peer's queue is
  * full polls writable once it is shut down for writing, and the write then
- * fails with EPIPE. A recvfrom given an address and no length pointer fails
- * with EFAULT and leaves the message for the next receive. A descriptor of a
- * KRFFS file in /tmp, sent before a write moves the file and received after
- * the sender's close and the unlink, has the file's size and reads its bytes.
+ * fails with EPIPE. A write to a stream closed with bytes unread fails with
+ * EPIPE and leaves ECONNRESET for SO_ERROR. A recvfrom given an address and
+ * no length pointer fails with EFAULT and leaves the message for the next
+ * receive. A descriptor of a KRFFS file in /tmp, sent before a write moves the
+ * file and received after the sender's close and the unlink, has the file's
+ * size and reads its bytes.
  * A receive under SO_RCVTIMEO that a signal to the process wakes ends with
  * EINTR or EAGAIN, whichever thread takes the signal, and with EAGAIN at its
  * deadline when it went back to sleep; a MSG_WAITALL receive under it ends at
@@ -160,6 +162,9 @@ static const char *const assertion_id[] = {"stream-pair",
                                            "fill-not-writable",
                                            "shut-wr-writable",
                                            "shut-wr-epipe",
+                                           "unread-epipe",
+                                           "unread-so-error",
+                                           "unread-packet",
                                            "recvfrom-pair",
                                            "recvfrom-efault",
                                            "recvfrom-kept",
@@ -1219,6 +1224,38 @@ static int shut_writable(void)
 }
 
 /**
+ * Check what the writer hears once its peer closed with bytes unread. A
+ * stream's write fails with EPIPE and leaves the ECONNRESET for SO_ERROR; a
+ * packet's fails with ECONNRESET, and the next with EPIPE. Returns 0, or 1
+ * after the failure is printed.
+ */
+static int closed_unread(void)
+{
+    int err = 0;
+    socklen_t len = sizeof(err);
+    int sv[2];
+
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0 || write(sv[0], "x", 1) != 1 ||
+        close(sv[1]) != 0 || write(sv[0], "x", 1) != -1 || errno != EPIPE) {
+        return fail("a write to a stream closed with a byte unread was not EPIPE");
+    }
+    row_held();
+    if (getsockopt(sv[0], SOL_SOCKET, SO_ERROR, &err, &len) != 0 || err != ECONNRESET) {
+        return fail("SO_ERROR of a stream closed with a byte unread was not ECONNRESET");
+    }
+    row_held();
+    close(sv[0]);
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) != 0 || write(sv[0], "x", 1) != 1 ||
+        close(sv[1]) != 0 || write(sv[0], "x", 1) != -1 || errno != ECONNRESET ||
+        write(sv[0], "x", 1) != -1 || errno != EPIPE) {
+        return fail("the writes to a packet socket closed with one unread");
+    }
+    row_held();
+    close(sv[0]);
+    return 0;
+}
+
+/**
  * Check that a recvfrom given an address and no length pointer fails with
  * EFAULT before it takes the message, which the next receive gets.
  * Returns 0, or 1 after the failure is printed.
@@ -1679,8 +1716,8 @@ int main(int argc, char **argv)
     if (stream_pair() || message_pairs() || rights_and_creds() || thread_creds() || named() ||
         listening() || backlog_growth() || datagram_peers() || full_receiver_shut() ||
         full_with_fds() || chain_close() || datagram_names() || waiting() || shut_writable() ||
-        recvfrom_no_length() || moved_in_flight() || short_control() || timed_after_signals() ||
-        timed_waitall() || no_peer_userns()) {
+        closed_unread() || recvfrom_no_length() || moved_in_flight() || short_control() ||
+        timed_after_signals() || timed_waitall() || no_peer_userns()) {
         return 1;
     }
     report_end();
