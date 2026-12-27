@@ -30,9 +30,9 @@ static int dot_name(const char *name)
     return name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'));
 }
 
-/** Tell the daemon that this kernel has given up its references to an ID.
- * With no memory for the request the daemon keeps them until the mount
- * ends, which costs it a little memory and no client its file. */
+/** Tell the daemon that this kernel has given up its references to an ID. The
+ * request waits for its memory (`fuse_forget`); one that finds none within four
+ * seconds leaves them with the daemon until the mount ends. */
 static void forget(struct fuse_fs *fs, uint64_t id, uint64_t count)
 {
     if (count) {

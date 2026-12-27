@@ -321,6 +321,30 @@ static int gives_back(uint32_t op)
            op == FUSE_RELEASEDIR;
 }
 
+/** `size` zeroed bytes for the request `op`, or NULL. One whose loss nobody
+ * makes good, those that give back and the DESTROY that has a volume written
+ * back before its unmount returns, waits for reclaim here when it is refused
+ * them (`refusal_wait`), with the connection's lock, as Linux has the memory of
+ * these at the open or the lookup or forces it (`args->force`). The marks of
+ * the call stay as they were, for it goes on. */
+static struct fuse_request *request_new(uint32_t op, size_t size)
+{
+    struct fuse_request *r;
+    struct call_marks was;
+    uint64_t since = 0;
+
+    call_marks_keep(&was);
+    r = kzalloc(size);
+    if (r || !(gives_back(op) || op == FUSE_DESTROY)) {
+        return r;
+    }
+    while (!r && refusal_wait(&since)) {
+        r = kzalloc(size);
+    }
+    call_marks_put(&was);
+    return r;
+}
+
 /** Allocate a request, with the room for its INTERRUPT when a signal is to
  * have one sent (`signals`), and queue it (`queue_request`): the request, or
  * NULL for one too long, a full queue or no memory, with `args->fill` not
@@ -337,7 +361,7 @@ static struct fuse_request *enqueue(struct fuse_conn *fc, uint32_t op, uint64_t 
         return NULL;
     }
     size = (sizeof(*r) + args->len + args->data_len + 7u) & ~(size_t)7u;
-    r = kzalloc(size + (signals ? FUSE_INTERRUPT_BYTES : 0));
+    r = request_new(op, size + (signals ? FUSE_INTERRUPT_BYTES : 0));
     if (!r) {
         return NULL;
     }

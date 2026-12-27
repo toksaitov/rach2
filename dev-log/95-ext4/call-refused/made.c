@@ -4,7 +4,8 @@
  * that file. TYPE mounts /dev/disk0 on DIR, or a tmpfs, ov makes an overlay of
  * its own, and fuse a FUSE file system that a child serves from memory. An
  * overlay has no exchange of names and no O_TMPFILE, so two calls of each round
- * fail there.
+ * fail there. The FUSE one also counts the lookups and handles that the kernel
+ * never gave back.
  *
  * An init mounts /proc, /sys and /dev and runs it, on a kernel that refuses
  * each request for memory once (loop a's trial kernel of #7242). */
@@ -128,6 +129,8 @@ struct in {
     uint32_t uid, gid, pid, pad;
     char d[8192];
 };
+/* What the kernel has yet to give back: lookups by FORGET, handles by RELEASE. */
+static volatile long *owed;
 static struct {
     int mode, links;
     long size;
@@ -180,6 +183,7 @@ static void attr(char *o, int n)
 }
 static int entry(char *o, int n)
 {
+    owed[0]++;
     memset(o, 0, 128);
     *(uint64_t *)o = n;
     attr(o + 40, n);
@@ -221,7 +225,11 @@ static void serve(int fd)
                 out = entry(r.d, en[i].in);
             break;
         case 2:
+            owed[0] -= *(uint64_t *)q.d;
+            continue;
         case 42:
+            for (i = 0; i < (int)w[0]; i++)
+                owed[0] -= ((uint64_t *)q.d)[2 + 2 * i];
             continue;
         case 3:
             memset(r.d, 0, 16);
@@ -244,6 +252,7 @@ static void serve(int fd)
             else {
                 out = entry(r.d, n);
                 if (q.op == 35) {
+                    owed[1]++;
                     memset(r.d + out, 0, 16);
                     out += 16;
                 }
@@ -300,6 +309,7 @@ static void serve(int fd)
         }
         case 14:
         case 27:
+            owed[1]++;
             memset(r.d, 0, 16);
             out = 16;
             break;
@@ -320,8 +330,10 @@ static void serve(int fd)
             out = 80;
             break;
         case 18:
-        case 25:
         case 29:
+            owed[1]--;
+            break;
+        case 25:
             break;
         default:
             r.err = -ENOSYS;
@@ -344,11 +356,14 @@ static void fuse(void)
         printf("made: fuse: %s\n", strerror(errno));
         return;
     }
+    owed = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     p = fork();
     if (p == 0)
         serve(fd);
     close(fd);
     names("/fu", 2, 1);
+    usleep(300000); /* the last ones are sent with nobody waiting */
+    printf("made: /fu: never given back: %ld lookups, %ld handles\n", owed[0], owed[1]);
     umount2("/fu", MNT_DETACH);
     (void)p;
 }
