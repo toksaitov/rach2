@@ -365,6 +365,10 @@ int block_depth(block_device_t *device)
     return 0;
 }
 
+/** What reclaim passed by for a short wait matters to no row here. */
+void mem_reclaim_busy(void)
+{}
+
 /** The caches' target in frames, which `bcache_set_limit` overrides. */
 size_t mem_cache_target(void)
 {

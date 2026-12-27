@@ -164,8 +164,6 @@ static unsigned char image_disk[SECTORS * 512u];
 static unsigned char image_above[SECTORS * 512u];
 static unsigned char image_plain[SECTORS * 512u];
 static int fail_reads, fail_writes;
-/* Each write is put off, as a loop device puts reclaim's off. */
-static int puts_off;
 static uint32_t disk_writes, above_writes; /* the requests each has had */
 static void (*write_hook)(void);           /* runs once, inside the next write */
 static void (*read_hook)(void);            /* and at the end of the next read of a run */
@@ -198,9 +196,6 @@ static int image_write(block_device_t *d, uint64_t lba, uint32_t count, const vo
     if (hook) {
         write_hook = 0;
         hook();
-    }
-    if (puts_off) {
-        return -EAGAIN;
     }
     if (fail_writes) {
         return -EIO;
@@ -1197,29 +1192,6 @@ static void panic_rows(void)
     panics(keep_unheld, "in a buffer the caller holds");
 }
 
-/** A write of reclaim's that the device puts off (bcache.c's `put_off`), of a
- * whole buffer and of one dirty in part, tells the journal nothing and marks
- * nothing failed, and a sync writes both. */
-static void put_off_row(void)
-{
-    uint32_t written = 0;
-
-    begin("a write put off", 64);
-    data_write(&disk, 5, 0, 4096, 0xD1, 7);
-    data_write(&disk, 9, 1024, 1024, 0xD2, 7);
-    puts_off = 1;
-    (void)bcache_shrink(64, 1, &written);
-    check(written == 0 && disk_writes == 1, "the pass ends at the first answer");
-    (void)bcache_shrink(64, 1, &written);
-    puts_off = 0;
-    check(written == 0 && told_calls == 0 && failed_rc == 0 && !(disk.flags & BLOCK_WRITE_FAILED) &&
-              bcache_dirty_count() == 2 && on_disk(&disk, 5, 0, 4096, OLD),
-          "the journal hears of no write and no failure");
-    check(bcache_sync(&disk) == 0 && on_disk(&disk, 5, 0, 4096, 0xD1) &&
-              on_disk(&disk, 9, 1024, 1024, 0xD2) && told_calls != 0,
-          "and a sync writes them");
-}
-
 int main(void)
 {
     proc_a.pid = 9;
@@ -1230,7 +1202,6 @@ int main(void)
     late_row(1);
     version_row();
     fail_row();
-    put_off_row();
     full_row(0, 4096);
     full_row(1024, 1024);
     search_row(0);

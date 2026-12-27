@@ -1303,6 +1303,11 @@ static void dshare_rest(struct dshare *ds, uint64_t *since)
  * between words (`sched_service_point`) and rests there when reclaim wants the
  * file's lock (`dshare_rest`); nothing but the record of a failure allocates,
  * and a refusal of that is answered (`vfs_ino_err_set`).
+ *
+ * The write-back of the cache that a file system asks of a writer past the
+ * dirty limit is put off to between two words (`writeback_put_off`), since it
+ * writes the whole device and would keep the file's lock, and reclaim from
+ * every clean page of the file, all that time.
  */
 static int dshare_pass(struct dshare *ds, uint32_t first, uint32_t end)
 {
@@ -1323,8 +1328,11 @@ static int dshare_pass(struct dshare *ds, uint32_t first, uint32_t end)
     vfs_ref_hold(&file);
     end = end < ds->sh.npages ? end : ds->sh.npages;
     for (i = first; i < end; i = next) {
-        int word_rc = dshare_write_word(ds, i, end, &next);
+        int word_rc;
 
+        writeback_put_off(1);
+        word_rc = dshare_write_word(ds, i, end, &next);
+        writeback_put_off(-1);
         if (word_rc > 0) {
             wrote = 1;
         } else if (word_rc != 0 && (rc == 0 || rc == -ENOMEM)) {
@@ -3047,7 +3055,7 @@ static int disk_reclaim(struct filemap *m, uint32_t pgoff, uintptr_t phys, int *
     held = shmem_resident(&ds->sh, pgoff) == phys;
     if (held && dshare_stored(ds, pgoff)) {
         vfs_node_untry(&m->file);
-        writeback_kick_mapped(); /* the flusher writes it; a later scan takes it */
+        writeback_kick_mapped(ds->mnt->dev); /* the flusher writes it; a later scan takes it */
         mem_reclaim_busy();
         return RMAP_BUSY;
     }
@@ -3330,7 +3338,7 @@ static uint32_t idle_pages(struct filemap *m, struct filemap_place *at, int fres
             at->found = 1;
             if (dshare_stored(ds, page)) {
                 if (!mem_reclaim_group() || !mem_frame_protected(phys)) {
-                    writeback_kick_mapped();
+                    writeback_kick_mapped(ds->mnt->dev);
                     mem_reclaim_busy();
                 }
             } else if (!frame_pinned(phys) && !mem_frame_protected(phys)) {
@@ -3560,11 +3568,21 @@ void filemap_evict_unlinked(struct vfs_mount *mnt, uint64_t ino, void *node)
     dshare_unref(ds);
 }
 
-/** Write the marked pages of every record. One whose mount an unmount lets
+/** Whether the flusher `own` writes the pages of `ds`, whose mount an RCU read
+ * section keeps. */
+static int dshare_by(const struct dshare *ds, const struct writeback_own *own)
+{
+    const block_device_t *dev = ds->mnt->dev;
+
+    return (dev ? dev->own : NULL) == own;
+}
+
+/** Write the marked pages of every record, or of those of the flusher `*own`
+ * when `own` is not NULL. One whose mount an unmount lets
  * nobody enter is, with `wait`, looked at again once that unmount has ended,
  * with neither the record nor any mount held meanwhile, and otherwise passed
  * over, as it is when a SIGKILL ends the wait. Returns whether one was. */
-static int dshare_write_all(int wait)
+static int dshare_write_all(int wait, const struct writeback_own *const *own)
 {
     struct dshare_walk w = DSHARE_WALK_ALL;
     struct vfs_ending end;
@@ -3573,14 +3591,19 @@ static int dshare_write_all(int wait)
 
     for (;;) {
         uint64_t made;
-        int refused;
+        int refused, mine;
 
         rcu_read_lock();
         ds = dshare_walk_next(&w);
-        refused = ds && vfs_enter_sync(ds->mnt, &end) != 0;
+        mine = ds && (!own || dshare_by(ds, *own));
+        refused = mine && vfs_enter_sync(ds->mnt, &end) != 0;
         rcu_read_unlock();
         if (!ds) {
             return passed;
+        }
+        if (!mine) {
+            dshare_unref(ds);
+            continue;
         }
         made = ds->made;
         if (!refused) {
@@ -3600,12 +3623,17 @@ static int dshare_write_all(int wait)
 
 void filemap_sync_all(void)
 {
-    (void)dshare_write_all(1);
+    (void)dshare_write_all(1, NULL);
 }
 
 int filemap_writeback_all(void)
 {
-    return dshare_write_all(0);
+    return dshare_write_all(0, NULL);
+}
+
+int filemap_writeback_by(const struct writeback_own *own)
+{
+    return dshare_write_all(0, &own);
 }
 
 /**

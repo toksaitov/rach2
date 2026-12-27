@@ -1138,11 +1138,10 @@ uint64_t bcache_marks(void)
     return 1;
 }
 
-/** Count a writer's write-back of the cache; the model has nothing to write. */
-int bcache_writeback(block_device_t *dev, uint64_t since)
+/** Count a writer held back; the model has nothing to write. */
+int bcache_balance(block_device_t *dev)
 {
     (void)dev;
-    (void)since;
     writebacks++;
     return 0;
 }

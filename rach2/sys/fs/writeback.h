@@ -1,6 +1,11 @@
 #ifndef _WRITEBACK_H_
 #define _WRITEBACK_H_
 
+#include "../lib/kint.h"
+#include "../proc/work.h"
+
+struct block_device;
+
 /*
  * writeback: the flusher, a kernel thread that writes dirty data back to the
  * disks on Linux's policy (mm/page-writeback.c, fs/fs-writeback.c). Every
@@ -24,6 +29,12 @@
  * buffer went dirty. Reclaim wakes it too when its batches meet nothing but
  * dirty buffers (`bcache_scan`), and it writes every one, whatever its age, as
  * Linux's flushers do for WB_REASON_VMSCAN.
+ *
+ * A volume on a loop device has a flusher of its own (`struct writeback_own`),
+ * as each device has on Linux (`struct bdi_writeback`): its writes are writes
+ * of a file, which wait for that file's volume and for memory, and one thread
+ * for all would keep every other volume waiting behind them. The flusher asks
+ * it for the same work at the same times, and reclaim asks it directly.
  *
  * Durability is the syncs': `fsync`, `fdatasync`, `sync`, `syncfs`, `msync`
  * with MS_SYNC, O_SYNC and O_DSYNC writes, an unmount and a shutdown write
@@ -53,11 +64,36 @@ void writeback_init(void);
  * after a write of one of the settings. Does not sleep. */
 void writeback_kick(void);
 
-/** Have the flusher's next turn, which this wakes, write the pages that
- * shared mappings of disk files stored into, without waiting for their
- * expiry, as Linux's reclaim wakes the flusher when it meets dirty file
- * pages (wakeup_flusher_threads, mm/vmscan.c). For reclaim; any context
- * but an interrupt, and it does not sleep. */
-void writeback_kick_mapped(void);
+/** Have the next turn of the flusher of `dev`, a volume's device or NULL, which
+ * this wakes, write the pages that shared mappings of its files stored into,
+ * without waiting for their expiry, as Linux's reclaim wakes the flusher when
+ * it meets dirty file pages (wakeup_flusher_threads, mm/vmscan.c). For reclaim;
+ * any context but an interrupt, and it does not sleep. */
+void writeback_kick_mapped(const struct block_device *dev);
+
+/** The flusher of the volume on one device (`own` in block.h): two works, each
+ * on a queue of its own. The write of a mapping's pages takes the file's lock,
+ * which a writer may hold that waits for memory; Linux's flusher takes none for
+ * them, and the buffers' write must not wait there. All of it but the queues
+ * and `wanted` is under writeback.c's `own_lock`. */
+struct writeback_own {
+    struct work work;           /* the buffers' */
+    struct work mapped;         /* that of the pages of shared mappings */
+    struct workq *queue;        /* NULL until the first `writeback_own_start` */
+    struct workq *mapped_queue; /* as `queue` */
+    struct writeback_own *next; /* the list of all, which none leaves */
+    /* What the next turn of `work` writes: what `vfs_writeback_by` takes, and
+     * the oldest buffers down to the background threshold. */
+    uint64_t before, since;
+    int background;
+    uint32_t wanted; /* the tick at which reclaim last asked for every buffer */
+};
+
+/** Make `own`, zeroed before its first start, ready for its device, with a
+ * thread named `name` and one for the pages of mappings named `mapped`, which
+ * stay: 0 or -ENOMEM, after which another start goes on. A start of one that is
+ * ready does nothing. One start of an `own` at a time; process context, no lock
+ * held. */
+int writeback_own_start(struct writeback_own *own, const char *name, const char *mapped);
 
 #endif

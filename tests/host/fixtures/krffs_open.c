@@ -20,6 +20,7 @@
 #include "fs/walkseq.h"
 #include "proc/smp.h"
 #include "block/loop.h"
+#include "fs/writeback.h"
 #include "panic.h"
 #include "lib/kerrno.h"
 #include "lib/ksignal.h"

@@ -1194,10 +1194,11 @@ extern unsigned long vm_dirty_bytes;
 /** Name the call that wakes the flusher when a dirty mark makes the first
  * dirty buffer of a clean cache or leaves the dirty buffers at or past the
  * background threshold, and as `want` the one that has it write every dirty
- * buffer, when reclaim's batches have met nothing else (`bcache_scan`); NULL
- * names none. The first runs under the cache's write lock, the second under
- * no lock of the cache's, and neither may sleep. */
-void bcache_set_flusher(void (*kick)(void), void (*want)(void));
+ * buffer, when reclaim's batches have met nothing else (`bcache_scan`), or,
+ * with `own`, those of the loop devices alone, whose buffers reclaim does not
+ * write; NULL names none. The first runs under the cache's write lock, the
+ * second under no lock of the cache's, and neither may sleep. */
+void bcache_set_flusher(void (*kick)(void), void (*want)(int own));
 
 /** Name the check the cache makes before it reads a block from its device,
  * in the thread that waits for the read: a nonzero answer takes the read as
@@ -1216,12 +1217,29 @@ uint64_t bcache_marks(void);
  * past the dirty limit. A block one of them waits for is written first,
  * however young. 0 for `since` writes nothing, and a count not reached yet
  * every buffer dirty when the call began. A device whose write has failed
- * is left to `bcache_sync`. Holds as `bcache_sync`.
+ * is left to `bcache_sync`, and so is, on a device with a flusher of its own
+ * (writeback.h), a block that another process holds. Holds as `bcache_sync`.
  *
  * @return 0, or the first failure's -errno with that buffer and the rest
  *         still dirty.
  */
 int bcache_writeback(block_device_t *dev, uint64_t since);
+
+/**
+ * Hold back a writer of `dev` past the dirty limit (`bcache_dirty_level`). On a
+ * disk it writes back every buffer of the device (`bcache_writeback`). On a
+ * device with a flusher of its own (writeback.h) one writer at a time writes,
+ * until the cache is under the limit, and the others wait for that write to
+ * end: many that each wrote the whole device would stand in turn at each
+ * other's buffers. Linux too lets a writer go once the dirty pages are under
+ * the threshold (`balance_dirty_pages`, mm/page-writeback.c). A writer inside a
+ * loop device's transfer is held back only while `dev` itself has the
+ * background threshold's worth of dirty buffers. In a process; holds as
+ * `bcache_sync`.
+ *
+ * @return as `bcache_writeback`.
+ */
+int bcache_balance(block_device_t *dev);
 
 /** Fix the most buffers the cache makes, for a test; 0 restores the rule. */
 void bcache_set_limit(uint32_t n);

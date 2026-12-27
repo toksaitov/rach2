@@ -24,6 +24,7 @@ typedef struct block_device block_device_t;
 
 struct bbuf;
 struct block_request;
+struct writeback_own;
 
 /* The device completes a transfer by polling and may be used with interrupts
  * off. ATA always has it, and AHCI and NVMe until `ahci_start` and
@@ -161,6 +162,14 @@ struct block_device {
      * one device's buffer may take another's. */
     block_device_t *backing;
     void *drvdata;
+    /* The flusher of the volume on this device alone, a loop device's
+     * (fs/writeback.h), or NULL: the one that serves all the others. */
+    struct writeback_own *own;
+    /* Whether a writer past the dirty limit writes the buffers of this device
+     * for all of them, and the writes that have ended (`bcache_balance`). */
+    int balancing;
+    volatile uint32_t balances;
+    uint32_t dirties; /* its dirty buffers in the cache */
     /* The blocks a sync of the buffer cache writes last, whether one may
      * name an owner's blocks, and their argument (`bcache_sync_last`). NULL
      * names none, and says yes to every owner. `sync_owners` bounds the

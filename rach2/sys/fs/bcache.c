@@ -196,9 +196,9 @@ static uint32_t limit_set; /* a limit given by `bcache_set_limit`, or 0 */
 /* Who wakes the flusher at the first dirty buffer of a clean cache and once
  * the dirty buffers pass the background threshold (`bcache_set_flusher`),
  * and who has it write every dirty buffer, for reclaim (`bcache_scan`), or
- * NULL. */
+ * those of the devices alone that have a flusher of their own, or NULL. */
 static void (*flusher_kick)(void);
-static void (*flusher_want)(void);
+static void (*flusher_want)(int own);
 /* The check before a read from a device (`bcache_set_read_check`), or
  * NULL. */
 static int (*read_check)(void);
@@ -323,12 +323,28 @@ int bcache_dirty_level(void)
     return n >= th ? 2 : n >= bg ? 1 : 0;
 }
 
+/**
+ * Whether a writer of `dev` is held back: the cache is past the dirty limit,
+ * and for a writer inside a loop device's transfer `dev`, which the file is on,
+ * has as many dirty buffers itself as the background threshold allows. The
+ * buffers of the volume on the loop device may be all that fills the cache, and
+ * what holds its writes back keeps it full. Linux's loop worker is held back by
+ * the lower device's own pages too (PF_LOCAL_THROTTLE, mm/page-writeback.c).
+ */
+static int balance_due(const block_device_t *dev)
+{
+    uint32_t bg, th;
+
+    dirty_limits(&bg, &th);
+    return ndirty >= th && (current_proc->device_io == 0 || dev->dirties >= bg);
+}
+
 uint32_t bcache_dirty_count(void)
 {
     return ndirty;
 }
 
-void bcache_set_flusher(void (*kick)(void), void (*want)(void))
+void bcache_set_flusher(void (*kick)(void), void (*want)(int own))
 {
     flusher_kick = kick;
     flusher_want = want;
@@ -743,6 +759,7 @@ static void set_dirty(struct bbuf *b)
     b->dirty = 1;
     b->dirtied = b->touched;
     ndirty++;
+    b->dev->dirties++;
     dirty_link(b);
 }
 
@@ -790,6 +807,7 @@ static void set_clean(struct bbuf *b)
     b->after_names = 0;
     waits_clear(b);
     ndirty--;
+    b->dev->dirties--;
     dirty_unlink(b);
     if (scan_from && on_lru(b) && (int32_t)(b->stamp - scan_from->stamp) < 0) {
         scan_from = b;
@@ -1839,6 +1857,23 @@ static void met_note(struct bbuf *b, struct buffer_wait *met)
     met->releases = b->releases;
 }
 
+/** Forget the buffer `met` with no wait for it, whose waiters counted the
+ * caller. */
+static void met_drop(struct buffer_wait *met)
+{
+    struct bbuf *b = met->buf;
+    uint32_t flags = cache_lock();
+    int done;
+
+    met->buf = 0;
+    b->waiters--;
+    done = version_done(b);
+    cache_unlock(flags);
+    if (done) {
+        version_free(b);
+    }
+}
+
 /**
  * Wait in turn for the buffer `turns->met` that a write-out of block `blk` of
  * its device noted: that block, which the caller `stores` in or writes out, or
@@ -1930,6 +1965,8 @@ struct sync_scope {
     unsigned levels; /* remaining rounds that may flush for the next level */
     int only;        /* it writes the blocks `bcache_entry_only` noted alone, */
     uint64_t but;    /* and not this one, or ~0 */
+    int balance;     /* it ends once the cache is under the dirty limit */
+    int passes;      /* it passes over a block that another process holds */
 };
 
 /** Whether `b` is a block its device writes last (`bcache_sync_last`). */
@@ -2973,37 +3010,15 @@ static int flush_due(block_device_t *dev, struct bbuf *const *run, int n)
     return due;
 }
 
-/**
- * Whether `rc`, not 0, is the answer of a loop device that put off a write or a
- * flush of kswapd's (`device_try`) in place of waiting. That is no failure:
- * nothing is recorded, neither for the volume nor for a journal, and the buffer
- * stays dirty for a later write of it whole.
- */
-static int put_off(int rc)
-{
-    return rc == -EAGAIN && current_proc && current_proc->device_try != 0;
-}
-
-/** The write of the held `b` was put off, perhaps after a part of it: the
- * device may have it. */
-static void write_put_off(struct bbuf *b)
-{
-    uint32_t flags = cache_lock();
-
-    b->nameless = 0;
-    cache_unlock(flags);
-}
-
 /** Flush `dev`, a disk that keeps a cache, with `wb_lock` given up for the
- * flush, and record a failure as a failed write's, unless it was put off
- * (`put_off`). 0, or -errno. */
+ * flush, and record a failure as a failed write's. 0, or -errno. */
 static int cache_flush(block_device_t *dev)
 {
     int held = wb_out();
     int rc = flush_firsts(dev);
 
     wb_back(held);
-    if (rc != 0 && !put_off(rc)) {
+    if (rc != 0) {
         klog(KLOG_WARN, "bcache", "write: flush failed (%d)", rc);
         write_failed_mark(dev, 0);
         vfs_device_failed(dev, 0, rc);
@@ -3200,7 +3215,7 @@ static int data_retry(struct bbuf *b, uint32_t sectors, uint32_t flags, int rc, 
 {
     uint32_t left = sectors, data = sectors_of(b, sectors, 0), row = 0;
 
-    if (put_off(rc) || data == 0 || b->version || b->older || !data_alone(b->dev, &row)) {
+    if (data == 0 || b->version || b->older || !data_alone(b->dev, &row)) {
         return rc;
     }
     while (left) {
@@ -3216,7 +3231,7 @@ static int data_retry(struct bbuf *b, uint32_t sectors, uint32_t flags, int rc, 
         left &= ~part;
         if (part != sectors || (!b->alone && row < REFUSED_ROW)) {
             rc = part_send(b, at, n, flags);
-            if (rc != 0 && (put_off(rc) || !file || !data_alone(b->dev, &row))) {
+            if (rc != 0 && (!file || !data_alone(b->dev, &row))) {
                 return rc;
             }
         }
@@ -3252,10 +3267,6 @@ static int write_owed(struct bbuf *b, uint32_t flags)
         if (rc != 0) {
             rc = data_retry(b, ((1u << n) - 1u) << at, left ? flags | way : flags, rc, &refused);
         }
-    }
-    if (rc != 0 && put_off(rc)) {
-        write_put_off(b);
-        return rc;
     }
     if (rc != 0) {
         block_failed(b, rc);
@@ -3360,8 +3371,7 @@ static void rest_written(struct bbuf *b, uint32_t sectors)
  * dirty and `b` and the one written marked failed. A buffer some of whose
  * sectors a journal may keep goes without those (`write_owed`). A file's data
  * that the disk refuses is set aside with 0 (`data_retry`), and a block that
- * names such data goes without the names and stays dirty (`names_hide`). A
- * write that was put off leaves everything as it was (`put_off`).
+ * names such data goes without the names and stays dirty (`names_hide`).
  */
 static int write_buffer_flags(struct bbuf *b, uint32_t flags)
 {
@@ -3391,9 +3401,7 @@ static int write_buffer_flags(struct bbuf *b, uint32_t flags)
     if (rc != 0 && t == b) {
         rc = data_retry(b, valid_sectors(b), flags, rc, &refused);
     }
-    if (rc != 0 && put_off(rc)) {
-        write_put_off(t);
-    } else if (rc != 0) {
+    if (rc != 0) {
         write_failed_mark(b->dev, t);
         block_failed(b, rc);
     } else if (refused) {
@@ -3916,8 +3924,7 @@ static int run_gather(struct bbuf *first, const struct sync_scope *scope)
  * `write_buffer_flags` does, and ends the mark of a block the device has
  * never had (`nameless`) on every block of the run. With files' data in the run
  * it may be that data's alone (`data_alone`): each of its blocks then goes
- * again by itself, and the answer is 1, to look again. A run that was put off
- * (`put_off`) stays dirty with nothing recorded. A run of one, or a
+ * again by itself, and the answer is 1, to look again. A run of one, or a
  * device that takes a page, is `write_buffer_flags`.
  *
  * The write is counted (`written_clean`) before the run's buffers are let
@@ -3935,7 +3942,7 @@ static int write_run_met(struct bbuf *first, uint64_t *last, uint32_t flags,
     struct bbuf **run = run_held;
     block_device_t *dev = first->dev;
     uint32_t bytes = 0, lf, data = 0, row = 0;
-    int n, i, rc, held, later = 0;
+    int n, i, rc, held;
 
     n = run_gather(first, scope);
     *last = first->blk;
@@ -3969,13 +3976,12 @@ static int write_run_met(struct bbuf *first, uint64_t *last, uint32_t flags,
             data |= sectors_of(run[i], valid_sectors(run[i]), 0);
         }
         cache_unlock(lf);
-        later = put_off(rc);
-        if (!later && data && data_alone(dev, &row)) {
+        if (data && data_alone(dev, &row)) {
             for (i = 0; i < n; i++) {
                 data_again(run[i], WHOLE_BUFFER, run_versions[i], row);
             }
             rc = 1;
-        } else if (!later) {
+        } else {
             klog(KLOG_WARN, "bcache", "write: sector %d failed (%d), %d blocks kept dirty",
                  (int)block_lba(dev, first->blk), rc, n);
             write_failed_mark(dev, first);
@@ -3985,7 +3991,7 @@ static int write_run_met(struct bbuf *first, uint64_t *last, uint32_t flags,
     if (rc == 0) {
         count_written(dev, run, n, flags);
     }
-    if (rc != 1 && !later && dev->journal_wrote) {
+    if (rc != 1 && dev->journal_wrote) {
         for (i = 0; i < n; i++) {
             sectors_written(run[i], valid_sectors(run[i]), run_versions[i], rc);
         }
@@ -6106,6 +6112,7 @@ static void version_keep(struct bbuf *b, struct bbuf *v)
         b->nameless = 0; /* the image may hold a name */
     }
     ndirty++;
+    b->dev->dirties++;
     dirty_link(v);
     dirty_unlink(b);
     b->dirtied = b->touched = ++marks;
@@ -6659,7 +6666,10 @@ static int still_dirty(block_device_t *dev, uint64_t blk, const struct bbuf *b)
 }
 
 /* `write_ready`'s answer for a block left for the next scan of its pass. */
-#define WRITE_LATER 2
+#define WRITE_LATER  2
+/* `batch_write`'s for one passed over since another process holds it, or a
+ * block on its way (`sync_scope.passes`). */
+#define WRITE_PASSED 3
 
 /**
  * Write the dirty buffer `b`, which a pass of a sync wants, with the request
@@ -6830,6 +6840,8 @@ struct pass_writes {
     struct sync_levels lv;
     struct sync_several out;
     struct sync_turns turns;
+    int wrote; /* the present scan wrote a block, */
+    int held;  /* and passed over one (WRITE_PASSED) */
 };
 
 /**
@@ -6840,7 +6852,8 @@ struct pass_writes {
  * sent. `wb_lock` is held.
  *
  * @return 0; 1 after a wait, for the caller to look for the block again;
- *         WRITE_LATER; or the -errno of a write that failed, with none out.
+ *         WRITE_LATER; WRITE_PASSED; or the -errno of a write that failed, with
+ *         none out.
  */
 static int batch_write(struct pass_writes *p, struct bbuf *next, struct sync_scope *scope,
                        uint64_t *last)
@@ -6876,12 +6889,60 @@ static int batch_write(struct pass_writes *p, struct bbuf *next, struct sync_sco
         rc = p->lv.on ? write_ready(next, last, scope->flags, scope, &p->lv.wrote, turns)
                       : write_run_met(next, last, scope->flags, scope, &turns->met, turns);
     }
+    if (rc == 1 && scope->passes && turns->met.buf) {
+        met_drop(&turns->met);
+        rc = WRITE_PASSED;
+    }
     if (rc == 1) {
         turns_wait(turns, blk, 0);
     } else {
         turns_end(turns);
     }
     return rc;
+}
+
+/** Whether a pass of the sync that `scope` describes ends, since it writes for
+ * the dirty limit alone and the cache is under it. */
+static int scope_balanced(const block_device_t *dev, const struct sync_scope *scope)
+{
+    return scope->balance && !balance_due(dev);
+}
+
+/** Note that the scan of `p` left a block for `rc`, which is WRITE_LATER or
+ * WRITE_PASSED, and give `wb_lock` up for a moment. */
+static void batch_left(struct pass_writes *p, int rc)
+{
+    int held = wb_out();
+
+    if (rc == WRITE_LATER) {
+        p->lv.later++;
+    } else {
+        p->held = 1;
+    }
+    sched_service_point();
+    wb_back(held);
+}
+
+/**
+ * End the scan of `p` that found no more block from `from` on, with none out.
+ *
+ * @return 1 when the pass goes on with a scan from the start; 0 when it ends,
+ *         since the scan began there or passed over what others hold and wrote
+ *         nothing; or the -errno of a write or a flush that failed.
+ */
+static int scan_over(block_device_t *dev, struct pass_writes *p, struct sync_scope *scope,
+                     uint64_t from)
+{
+    int rc = several_drain(&p->out);
+
+    if (rc == 0 && from != 0) {
+        rc = scan_end(dev, &p->lv, scope);
+    }
+    if (rc != 0 || from == 0 || (p->held && !p->wrote)) {
+        return rc;
+    }
+    p->held = p->wrote = 0;
+    return 1;
 }
 
 /**
@@ -6913,6 +6974,8 @@ static int batch_write(struct pass_writes *p, struct bbuf *next, struct sync_sco
  * found a `first` dirty while it did not leave them. A block another process
  * holds, the next one or one on its way, is waited for in turn (`turns_wait`),
  * so that a process that takes the block again and again cannot keep the pass.
+ * A write-back that may leave a block for its next turn passes over such a one
+ * instead (`sync_scope.passes`), and ends after a scan that wrote nothing.
  * It does not gather after every wait: two syncs of one device wait for each
  * other's blocks thousands of times in a pass, and each gather sorts every
  * dirty block.
@@ -6933,12 +6996,16 @@ static int sync_batches(block_device_t *dev, int pass, struct sync_scope *scope,
     uint64_t from = 0;
 
     k_memset(&p.lv, 0, sizeof(p.lv));
+    p.wrote = p.held = 0;
     p.lv.on = scope->levels != 0;
     turns_init(&p.turns);
     several_open(&p.out, dev, scope);
     for (;;) {
         int n, i;
 
+        if (scope_balanced(dev, scope)) {
+            return several_drain(&p.out);
+        }
         scope->hold_afters = scope->hold && first_dirty(dev);
         n = gather_dirty(dev, pass, scope, from, batch, cap);
         /* The sort passed service points, where a `first` may have been
@@ -6947,10 +7014,9 @@ static int sync_batches(block_device_t *dev, int pass, struct sync_scope *scope,
             continue;
         }
         if (n == 0) {
-            int rc = several_drain(&p.out);
+            int rc = scan_over(dev, &p, scope, from);
 
-            rc = rc != 0 || from == 0 ? rc : scan_end(dev, &p.lv, scope);
-            if (from == 0 || rc != 0) {
+            if (rc <= 0) {
                 return rc;
             }
             from = 0;
@@ -6969,18 +7035,15 @@ static int sync_batches(block_device_t *dev, int pass, struct sync_scope *scope,
             }
             cache_unlock(flags);
             rc = batch_write(&p, next, scope, &last);
-            if (rc == WRITE_LATER) {
-                int held = wb_out();
-
-                p.lv.later++;
+            if (rc == WRITE_LATER || rc == WRITE_PASSED) {
+                batch_left(&p, rc);
                 from = batch[i] + 1;
-                sched_service_point();
-                wb_back(held);
                 continue;
             }
             if (rc < 0) {
                 return rc;
             }
+            p.wrote |= rc == 0;
             if (rc > 0 && wait_gathers(dev, scope)) {
                 turns_end(&p.turns);
                 break;
@@ -6990,6 +7053,9 @@ static int sync_batches(block_device_t *dev, int pass, struct sync_scope *scope,
                 continue;
             }
             from = last + 1;
+            if (scope_balanced(dev, scope)) {
+                break;
+            }
         }
     }
 }
@@ -7063,6 +7129,8 @@ static int sync_passes(block_device_t *dev, struct sync_scope *scope)
 
 /* How `sync_device` writes. */
 #define SYNC_DURABLE 1 /* it ends with the disk's flush */
+#define SYNC_BALANCE 2 /* it ends once the cache is under the dirty limit */
+#define SYNC_PASSES  4 /* it passes over what others hold (`sync_scope.passes`) */
 
 static int sync_device(block_device_t *dev, int how, uint64_t since);
 
@@ -7396,13 +7464,67 @@ int bcache_sync_unflushed(block_device_t *dev)
 }
 
 /* A device whose write failed is left to a sync, which tries its blocks
- * again: the flusher's turns would otherwise try them every few seconds. */
+ * again: the flusher's turns would otherwise try them every few seconds. On a
+ * loop device a block is held for as long as its write waits for memory, and
+ * the write-back passes over it, as Linux's passes over a page under write-back
+ * unless a sync asks (WB_SYNC_NONE, mm/page-writeback.c). */
 int bcache_writeback(block_device_t *dev, uint64_t since)
 {
     if (since == 0 || (dev->flags & (BLOCK_WRITE_FAILED | BLOCK_WRITES_HALTED))) {
         return 0;
     }
-    return sync_device(dev, 0, since);
+    return sync_device(dev, dev->own ? SYNC_PASSES : 0, since);
+}
+
+/* Who waits for another's write of a device past the dirty limit
+ * (`bcache_balance`). */
+static wait_queue_t balance_wait;
+
+/* The wait for the write of `dev` under way, the one after which its count of
+ * them is no longer `balances`. */
+struct balance_arg {
+    const block_device_t *dev;
+    uint32_t balances;
+};
+
+/** Whether the write `arg` waits for has ended, or nothing holds the caller
+ * back any more. */
+static int balance_over(void *arg)
+{
+    const struct balance_arg *a = arg;
+
+    return a->dev->balances != a->balances || !balance_due(a->dev);
+}
+
+int bcache_balance(block_device_t *dev)
+{
+    struct balance_arg arg;
+    uint32_t flags;
+    int rc, mine;
+
+    if (!balance_due(dev) || (dev->flags & (BLOCK_WRITE_FAILED | BLOCK_WRITES_HALTED))) {
+        return 0;
+    }
+    if (!dev->own) {
+        return bcache_writeback(dev, bcache_marks());
+    }
+    flags = cache_lock();
+    mine = !dev->balancing;
+    dev->balancing = 1;
+    arg.dev = dev;
+    arg.balances = dev->balances;
+    cache_unlock(flags);
+    if (!mine) {
+        (void)wq_wait_event_nointr(&balance_wait, balance_over, &arg);
+        return 0;
+    }
+    rc = sync_device(dev, SYNC_BALANCE | SYNC_PASSES, 0);
+    flags = cache_lock();
+    dev->balancing = 0;
+    dev->balances++;
+    cache_unlock(flags);
+    wq_wake_all(&balance_wait);
+    return rc;
 }
 
 /** `bcache_sync` as `how` says. With SYNC_DURABLE the sync ends with the disk's
@@ -7425,6 +7547,8 @@ static int sync_device(block_device_t *dev, int how, uint64_t since)
     scope.flags = unflushed_flags(dev);
     scope.hold = dev->sync_last != 0;
     scope.levels = SYNC_LEVELS;
+    scope.balance = (how & SYNC_BALANCE) != 0;
+    scope.passes = (how & SYNC_PASSES) != 0;
     rc = sync_passes(dev, &scope);
     if (rc == 0 && scope.hold) {
         scope.hold = 0;
@@ -8474,10 +8598,10 @@ int bcache_device_holds(block_device_t *dev)
  * goes on from has left the release order meanwhile. `wb_lock` is
  * held. A returned buffer is kept in its waiters until `shrink_written`
  * gives that reference back on every outcome of the write. The dirty buffers of
- * `later`, a device that has just put a write off, or NULL, are passed over and
- * go to the tail of the release order, so that the next walk begins behind
- * them, as `victim_find` moves what it passes over. */
-static struct bbuf *shrink_dirty(uint32_t *flags, uint32_t scan, const block_device_t *later)
+ * a device that sleeps its caller are passed over, which sets `*theirs`, and go
+ * to the tail of the release order, so that the next walk begins behind them,
+ * as `victim_find` moves what it passes over. */
+static struct bbuf *shrink_dirty(uint32_t *flags, uint32_t scan, int *theirs)
 {
     struct first_ask ask = {0, 0};
     struct bbuf *b, *image, *next;
@@ -8496,7 +8620,8 @@ static struct bbuf *shrink_dirty(uint32_t *flags, uint32_t scan, const block_dev
         if (!b->dirty) {
             continue;
         }
-        if (later && b->dev == later) {
+        if (b->dev->flags & BLOCK_CALLER_SYNC) {
+            *theirs = 1;
             lru_del(b);
             lru_add_tail(b);
             continue;
@@ -8665,28 +8790,31 @@ static uint32_t scan_clean(uint32_t want, uint32_t scan, uint32_t *got, uint32_t
     return flags;
 }
 
+/* `stat_ready` when a pass of reclaim last left dirty buffers to the flushers
+ * of their devices (`scan_dirty`). */
+static uint64_t theirs_ready;
+
 /** The writing pass of `bcache_scan`: writes the dirty buffers back and
  * frees them until `want` came back, `scan` entries were examined or
  * `budget` writes were made. Returns
  * the buffers freed and adds them to `*written`. Called without
  * `cache_spin`; takes `wb_lock`.
  *
- * No write waits for memory in a loop device's transfer (`device_try`), since
- * only this pass may be there to free it. Where a write is put off (`put_off`)
- * the pass goes on to the other devices' buffers and leaves the device's to
- * the flusher. */
+ * A loop device's buffers are left to the device's own flusher, which is asked
+ * for them: their write is one of a file, which takes that file's lock and
+ * needs memory, and this pass may be all there is to free some. Linux's reclaim
+ * writes no file's page at all and wakes the flushers (shrink_folio_list,
+ * mm/vmscan.c). The pass counts as one that a short wait helps
+ * (`mem_reclaim_busy`) while buffers get clean or are let go: with none since
+ * the last pass the writes themselves stand for want of memory, and a program
+ * must end. */
 static uint32_t scan_dirty(uint32_t want, uint32_t scan, int budget, uint32_t *written)
 {
-    const block_device_t *later = 0;
-    block_device_t *dev;
     struct bbuf *b;
     uint32_t got = 0, flags;
+    int theirs = 0;
     uint64_t visits, used;
-    int rc;
 
-    if (current_proc) {
-        current_proc->device_try++;
-    }
     wb_take();
     flags = cache_lock();
     visits = stat_visits;
@@ -8698,30 +8826,29 @@ static uint32_t scan_dirty(uint32_t want, uint32_t scan, int budget, uint32_t *w
             cache_unlock(flags);
             break;
         }
-        b = shrink_dirty(&flags, scan - (uint32_t)used, later);
+        b = shrink_dirty(&flags, scan - (uint32_t)used, &theirs);
         cache_unlock(flags);
         if (!b) {
             break;
         }
-        dev = b->dev;
-        rc = b->order == BCACHE_ORDER_AFTER ? write_firsts(dev) : 0;
-        if (rc == 0) {
-            rc = write_one(b, reclaim_flags(b));
+        if (b->order == BCACHE_ORDER_AFTER && write_firsts(b->dev) != 0) {
+            (void)shrink_written(b, 0);
+            continue;
         }
-        if (put_off(rc)) {
-            later = dev;
-        }
-        if (shrink_written(b, rc == 0)) {
+        if (shrink_written(b, write_one(b, reclaim_flags(b)) == 0)) {
             (*written)++;
             got++;
         }
     }
     wb_give();
-    if (current_proc) {
-        current_proc->device_try--;
-    }
-    if (later && flusher_want) {
-        flusher_want();
+    if (theirs) {
+        if (stat_ready != theirs_ready) {
+            theirs_ready = stat_ready;
+            mem_reclaim_busy();
+        }
+        if (flusher_want) {
+            flusher_want(1);
+        }
     }
     return got;
 }
@@ -8758,7 +8885,7 @@ uint32_t bcache_scan(uint32_t want, uint32_t scan, int can_write, uint32_t *writ
     cache_unlock(flags);
     buffers_reap(&reap);
     if (stuck && flusher_want) {
-        flusher_want();
+        flusher_want(0);
     }
     *scanned += seen;
     left = seen < scan ? scan - seen : dry ? scan : 0;
@@ -8836,7 +8963,7 @@ uint32_t bcache_reserve(block_device_t *dev, uint32_t n)
     uint32_t want = n < limit ? n : limit;
     uint32_t ready = 0;
     int budget = (int)want * 2;
-    const struct sync_scope reclaim = {0, 0, 0, 0, 0, 1, 0, 0, 0};
+    const struct sync_scope reclaim = {0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0};
 
     wb_take();
     for (;;) {

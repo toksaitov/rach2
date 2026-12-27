@@ -1030,12 +1030,14 @@ struct process {
      * the bytes it has written to ext2 files since it last had to write the
      * cache back (`em_balance`), and the block device of a write-back it owes
      * once the changes of what a path names it is inside end, or NULL
-     * (fs/walkseq.h, `vfs_seq_end`). */
+     * (fs/walkseq.h, `vfs_seq_end`), and the holds of a file's lock that put
+     * it off too (`writeback_put_off`). */
     uint32_t disk_waits;
     int file_locks;
     int ns_locks; /* distinct mount namespace locks this thread holds */
     uint32_t fs_written;
     void *fs_writeback;
+    uint32_t fs_put_off;
     /* The ext2 mount whose allocator this thread plans for, or NULL: a read
      * of a block the cache lacks then answers -EAGAIN and leaves the block
      * in `fs_missed`, for the thread to fetch with its locks let go
@@ -1057,10 +1059,6 @@ struct process {
      * a worker that no signal reaches, that has the kernel's rights and that
      * runs none of the submitter's work. */
     uint32_t device_io;
-    /* Above 0 while kswapd writes a dirty buffer back (fs/bcache.c's
-     * `scan_dirty`): a loop device's transfer that finds no memory then
-     * answers -EAGAIN in place of waiting (`loop_tries`). */
-    uint32_t device_try;
     /* The name of the function its last sleep began in, a static string,
      * set before each block: /proc/PID/wchan gives it while the thread is
      * PROC_BLOCKED, and reads nothing from it in any other state. */
