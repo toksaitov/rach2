@@ -289,6 +289,8 @@ The distance in segments that a late one was seen to come, 3 at first and
 reports with the count of the late segments seen.
 The recovery sends again only the holes judged lost, as the congestion
 window leaves room, and new data after them (RFC 6675).
+A connection keeps every range the peer reports, up to 2048 at a time, so
+that a loss of hundreds of segments sends again none the peer holds.
 To a peer that reports no ranges the third duplicate acknowledgement in a
 row begins the recovery, which sends again one segment for each partial
 acknowledgement (RFC 6582).
