@@ -185,6 +185,9 @@ A program that
 .Xr execve 2
 runs is opened and read by the call, and closed when the last process that
 runs it ends.
+One that the call refuses with
+.Er ETXTBSY
+is opened and closed by it.
 .Pp
 Where Linux differs: the close of a file of
 .Pa /proc/ Ns Ar pid

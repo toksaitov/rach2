@@ -564,15 +564,9 @@ void mm_set_interp(struct mm *mm, const char *path)
 int mm_exe_open(struct mm *mm, const struct vfs_ref *ref)
 {
     struct open_file *ofd = fs_exe_open(ref);
-    int rc;
 
     if (!ofd) {
         return -ENOMEM;
-    }
-    rc = fd_ofd_access(ofd, ref, 2);
-    if (rc != 0) {
-        fd_ofd_unref(ofd);
-        return rc;
     }
     if (mm->exe_file) {
         mm->interp_file = ofd;
@@ -580,6 +574,11 @@ int mm_exe_open(struct mm *mm, const struct vfs_ref *ref)
         mm->exe_file = ofd;
     }
     return 0;
+}
+
+int mm_exe_reserve(struct mm *mm, const struct vfs_ref *ref)
+{
+    return fd_ofd_access(mm->interp_file ? mm->interp_file : mm->exe_file, ref, 2);
 }
 
 void mm_copy_info(struct mm *to, const struct mm *from)

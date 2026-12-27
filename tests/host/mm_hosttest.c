@@ -41,7 +41,7 @@ static int wakes;
  * their references given back, and whether a row refuses one. */
 static struct vfs_mount root;
 static int program_node;
-static int exe_opens, exe_closes, refuse_exe;
+static int exe_opens, exe_closes, refuse_exe, exe_written;
 
 /** The file system a bind mount shows, or the mount itself. */
 const struct vfs_mount *vfs_mount_base(const struct vfs_mount *m)
@@ -405,13 +405,13 @@ void fd_ofd_unref(struct open_file *ofd)
     }
 }
 
-/** No row models writers; executable reservations always succeed. */
+/** A reservation of the program's file, refused with -ETXTBSY while the row
+ * says that the file is open for writing. */
 int fd_ofd_access(struct open_file *ofd, const struct vfs_ref *ref, int access)
 {
-    (void)ofd;
     (void)ref;
-    (void)access;
-    return 0;
+    CHECK(ofd && access == 2, "the kept file is reserved for execution");
+    return exe_written ? -ETXTBSY : 0;
 }
 
 /** Take a reference to the description `ofd`. */
@@ -539,8 +539,9 @@ static void drop_switches(void)
  * An address space keeps its program's file by a description of its own; a
  * fork's copy shares the description; the last user's put of each gives one
  * reference back, and a hold on the record, as a `/proc/PID/mem` descriptor
- * has, keeps no file past that put; and an address space whose description the
- * heap has no room for keeps none.
+ * has, keeps no file past that put; an address space whose description the
+ * heap has no room for keeps none; and one whose program's file is open for
+ * writing keeps it to its end.
  */
 static void program_file(void)
 {
@@ -571,7 +572,13 @@ static void program_file(void)
     CHECK(parent && mm_exe_open(parent, &ref) == -ENOMEM && parent->exe_file == NULL,
           "a description the heap has no room for keeps no file");
     refuse_exe = 0;
+    exe_written = 1;
+    CHECK(parent && mm_exe_open(parent, &ref) == 0 && mm_exe_reserve(parent, &ref) == -ETXTBSY &&
+              parent->exe_file != NULL && exe_closes == 2,
+          "a program open for writing is refused and stays kept");
+    exe_written = 0;
     mm_put(parent);
+    CHECK(exe_closes == 3, "and is closed with the space");
     rows++;
 }
 

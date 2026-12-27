@@ -42,7 +42,8 @@
  * /proc/self/fd, are told to the directory the file is in under its name there,
  * and then to the file. execve tells of the open and the reads of a script and
  * of its program, of the script's close and, once the process that runs it
- * ends, of the program's.
+ * ends, of the program's. A program that is open for writing is opened and
+ * closed by the execve that refuses it.
  *
  * inotify_init made with inline assembly
  * leaves the caller's EBX, which i386 code keeps its global offset table in, as
@@ -188,6 +189,7 @@ enum {
     CUT_BY_PATH,
     CHANGED_BY_LINK,
     PROGRAM_RUN,
+    PROGRAM_WRITTEN,
     CHECKS
 };
 
@@ -248,6 +250,7 @@ static const struct {
     {"cut-by-path", "a file truncated by its path and by a link"},
     {"changed-by-link", "a file whose attributes are changed through a link"},
     {"program-run", "a script and its program run by execve"},
+    {"program-written", "a program that execve refuses because it is open for writing"},
 };
 
 /** In the process that began the report, report every check before `check`
@@ -1435,6 +1438,53 @@ static int program_run(int fd)
     return status || expect(fd, ended, COUNT(ended), PROGRAM_RUN);
 }
 
+/** Whether execve refuses `path` in a child with ETXTBSY: 0, or -1 with the
+ * errno it ended with, 0 when it ran the program. That has no output then, and
+ * so ends at once. */
+static int refused(const char *path)
+{
+    int status = 0;
+    pid_t child = fork();
+
+    if (child == 0) {
+        close(0);
+        close(1);
+        execl(path, path, "run", (char *)NULL);
+        _exit(errno);
+    }
+    if (child < 0 || waitpid(child, &status, 0) != child) {
+        return -1;
+    }
+    errno = WIFEXITED(status) ? WEXITSTATUS(status) : 0;
+    return errno == ETXTBSY ? 0 : -1;
+}
+
+/** On the instance `fd`, execve is refused for the program "p/a", which is open
+ * for writing, and then for the script "p/b" that names it: each time "p" and
+ * the program's own watch hear that it was opened and closed, and "p" of the
+ * script's open before, and of its close ahead of the program's, since Linux
+ * closes the files of a call that failed last first. Returns 0, or 1 once the
+ * failure is reported. */
+static int program_written(int fd)
+{
+    static const struct want w[] = {{1, IN_OPEN, "a"},          {2, IN_OPEN, ""},
+                                    {1, IN_CLOSE_NOWRITE, "a"}, {2, IN_CLOSE_NOWRITE, ""},
+                                    {1, IN_OPEN, "b"},          {1, IN_OPEN, "a"},
+                                    {2, IN_OPEN, ""},           {1, IN_CLOSE_NOWRITE, "b"},
+                                    {1, IN_CLOSE_NOWRITE, "a"}, {2, IN_CLOSE_NOWRITE, ""}};
+    int f, rc;
+
+    if (script_made() != 0 || (f = open(at("p/a"), O_WRONLY)) < 0 ||
+        inotify_add_watch(fd, at("p"), IN_OPEN | IN_CLOSE) != 1 ||
+        inotify_add_watch(fd, at("p/a"), IN_ALL_EVENTS) != 2 || refused(at("p/a")) != 0 ||
+        refused(at("p/b")) != 0) {
+        return fail(PROGRAM_WRITTEN);
+    }
+    rc = expect(fd, w, COUNT(w), PROGRAM_WRITTEN);
+    close(f);
+    return rc;
+}
+
 /** Run `row` on an instance of its own with the directories "p" and `HERE` made
  * for it, and remove what it made. Returns what it does, or 1 once a failure is
  * reported, as the check `check`. */
@@ -1474,7 +1524,8 @@ static int ends(void)
            alone(fifo_used, FIFO_USED) || alone(device_used, DEVICE_USED) ||
            alone(table_used, TABLE_USED) || alone(queue_used, QUEUE_USED) ||
            alone(process_ended, PROCESS_ENDED) || alone(cut_by_path, CUT_BY_PATH) ||
-           alone(changed_by_link, CHANGED_BY_LINK) || alone(program_run, PROGRAM_RUN);
+           alone(changed_by_link, CHANGED_BY_LINK) || alone(program_run, PROGRAM_RUN) ||
+           alone(program_written, PROGRAM_WRITTEN);
 }
 
 int main(int argc, char **argv)

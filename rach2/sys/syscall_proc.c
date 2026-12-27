@@ -1534,8 +1534,8 @@ static int32_t exec_follow_fd(struct vfs_ref *ref, struct open_file **held)
  * space, as /proc/PID/exe shows it, by `real`, the path the walk took to it,
  * or by `path`, the path the exec was given, when `real` is empty; when the
  * walk went on to the program from the descriptor's link whose description
- * is `link`, by the path that descriptor was opened by, if it has one. 0,
- * -ETXTBSY or -ENOMEM.
+ * is `link`, by the path that descriptor was opened by, if it has one. 0 or
+ * -ENOMEM.
  */
 static int32_t exec_keep(const struct vfs_ref *ref, struct mm *keep, const struct open_file *link,
                          const char *real, const char *path)
@@ -1684,9 +1684,9 @@ static int exec_is_link(const struct vfs_ref *ref)
  * of the node that a change of them holds, as Linux's bprm_fill_uid does
  * (fs/exec.c): the bits may have come since the first judgement, with a mode
  * that keeps the caller out. A caller kept out now runs the program without
- * them. Called once no writer can open the file (`exec_keep`), since a write
- * takes the bits off: judged before, they would go to an image of the bytes
- * that a writer put in the file in between.
+ * them. Called once no writer can open the file (`mm_exe_reserve`), since a
+ * write takes the bits off: judged before, they would go to an image of the
+ * bytes that a writer put in the file in between.
  */
 static void exec_judge_setid(const struct vfs_ref *ref, struct vfs_stat *st)
 {
@@ -1736,13 +1736,14 @@ static int32_t exec_check(struct exec_file *f, const struct vfs_ref *ref, struct
  * and when `id` is not NULL, say in it what the file's set-id bits would do.
  * `path` starts at the caller's root, which chroot may have moved. `keep`, the
  * new address space, keeps the program and its ELF interpreter (`mm_exe_open`),
- * excluding writers. `f` says whether the caller may read the file, which the
- * kernel loads for it with the execute right alone, and has the mapping of the
- * file the loader maps its segments by (`exec_map`). The program names the new
- * address space by the path the walk took to its file, its symbolic links
- * resolved (`resolve_named_real`), or by `path` when that does not fit: a
- * second walk of `path` could meet a link replaced in between and name another
- * file.
+ * excluding writers (`mm_exe_reserve`): inotify hears of the open of a file
+ * that is open for writing, and of its close once the call is refused. `f` says
+ * whether the caller may read the file, which the kernel loads for it with the
+ * execute right alone, and has the mapping of the file the loader maps its
+ * segments by (`exec_map`). The program names the new address space by the path
+ * the walk took to its file, its symbolic links resolved
+ * (`resolve_named_real`), or by `path` when that does not fit: a second walk of
+ * `path` could meet a link replaced in between and name another file.
  *
  * A path that named a directory by its end, `end` (`copy_path_cwd`), must
  * reach one, and the walk that finds the file answers for it
@@ -1820,6 +1821,7 @@ static int32_t exec_open(struct exec_file *f, const char *path, int end, int how
         rc = exec_keep(&ref, keep, link, real, path);
         if (rc == 0) {
             exec_keep_entry(keep, link, &entry);
+            rc = mm_exe_reserve(keep, &ref);
         }
     }
     vfs_name_put(entry);
