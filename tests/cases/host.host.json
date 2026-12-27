@@ -186,6 +186,11 @@
           "source": "scenario"
         },
         {
+          "assertion_id": "bcache_order",
+          "checks": "tests/host/bcache_order_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
+          "source": "scenario"
+        },
+        {
           "assertion_id": "bcache_several",
           "checks": "tests/host/bcache_several_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
           "source": "scenario"
@@ -1003,6 +1008,11 @@
         {
           "assertion_id": "kheap",
           "checks": "tests/host/kheap_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
+          "source": "scenario"
+        },
+        {
+          "assertion_id": "kmap",
+          "checks": "tests/host/kmap_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
           "source": "scenario"
         },
         {
@@ -2132,7 +2142,7 @@
           "witness_id": "checks",
           "kind": "counter",
           "means": "a check of the case has ended, passed or failed",
-          "limit": 414
+          "limit": 416
         }
       ],
       "bounds": {
