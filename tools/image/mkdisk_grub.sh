@@ -219,11 +219,10 @@ fi
 # extends the file or moves its chain, so the size is fixed at build time and is
 # a whole number of clusters at either geometry this script produces.
 MENU_BYTES=8192
-# The ext2 partition begins one spare MiB after the recovery partition, where
-# the installed machine's fourth partition begins, so the sealed image and the
-# machine agree on its offset; a second spare MiB ends the disk, so that the
-# last partition ends before the end of the device.
-EXT2_START_MB=$((GAP_MB + BOOT_MB + RECOVERY_MB + 1))
+# The ext2 partition begins where the recovery partition ends. A spare MiB ends
+# the disk, for the last partition to end before the end of the device and for
+# the second copy of a GUID table.
+EXT2_START_MB=$((GAP_MB + BOOT_MB + RECOVERY_MB))
 DISK_MB=$((EXT2_START_MB + EXT2_MB + 1))
 if [ "$EXT2_MB" -le 0 ]; then
     DISK_MB=$((GAP_MB + BOOT_MB + RECOVERY_MB + 1))
