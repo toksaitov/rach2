@@ -1,6 +1,6 @@
 # Blender
 
-Blender 4.5.17 LTS is the Blender Foundation's Linux x64 release. It is unpacked with its notices under the store path. [Release archive](https://download.blender.org/release/Blender4.5/)
+Blender 5.3.1 is the Blender Foundation's Linux x64 release. It is unpacked with its notices under the store path. [Release archive](https://download.blender.org/release/Blender5.3/)
 
 ## Use
 

@@ -1,10 +1,10 @@
-diff --git a/include/freerdp/peer.h b/include/freerdp/peer.h
 --- a/include/freerdp/peer.h
 +++ b/include/freerdp/peer.h
-@@ -217,6 +217,11 @@ extern "C"
- 		 * and supplementary creds (NTLM).
+@@ -243,6 +243,12 @@
+ 		 * @since version 3.35.0
  		 */
- 		WINPR_ATTR_NODISCARD ALIGN64 psPeerRemoteCredentials RemoteCredentials;
+ 		WINPR_ATTR_NODISCARD ALIGN64 psPeerContextConfigure ContextConfigure;
++
 +		/**
 +		 * @brief SspiNtlmSessionKeyCallback Checks an NTLMv2 response outside the
 +		 * process, which then never holds the user's NTLMv2 hash: Rach2's change.
@@ -13,10 +13,9 @@ diff --git a/include/freerdp/peer.h b/include/freerdp/peer.h
  	};
  
  	FREERDP_API void freerdp_peer_context_free(freerdp_peer* client);
-diff --git a/libfreerdp/core/credssp_auth.c b/libfreerdp/core/credssp_auth.c
 --- a/libfreerdp/core/credssp_auth.c
 +++ b/libfreerdp/core/credssp_auth.c
-@@ -410,7 +410,7 @@ BOOL credssp_auth_setup_server(rdpCredsspAuth* auth)
+@@ -410,7 +410,7 @@
  	WINPR_ASSERT(auth->state == AUTH_STATE_INITIAL);
  
  	if (auth->ntlmSettingsV2->samFile || auth->ntlmSettingsV2->hashCallback ||
@@ -25,23 +24,22 @@ diff --git a/libfreerdp/core/credssp_auth.c b/libfreerdp/core/credssp_auth.c
  	{
  		credssp_auth_setup_auth_data(auth, &auth->identity, &winprAuthData);
  		pAuthData = &winprAuthData;
-@@ -1092,6 +1092,12 @@ static BOOL credssp_auth_setup_identity(rdpCredsspAuth* auth)
+@@ -1090,6 +1090,12 @@
+ 	{
+ 		ntlm_settings->hashCallback = peer->SspiNtlmHashCallback;
  		ntlm_settings->hashCallbackArg = peer;
- 	}
- 
++	}
++
 +	if (peer && peer->SspiNtlmSessionKeyCallback)
 +	{
 +		ntlm_settings->sessionKeyCallback = peer->SspiNtlmSessionKeyCallback;
 +		ntlm_settings->sessionKeyCallbackArg = peer;
-+	}
-+
+ 	}
+ 
  	if (settings->AuthenticationPackageList)
- 	{
- 		auth->package_list = ConvertUtf8ToWCharAlloc(settings->AuthenticationPackageList, nullptr);
-diff --git a/winpr/include/winpr/sspi.h b/winpr/include/winpr/sspi.h
 --- a/winpr/include/winpr/sspi.h
 +++ b/winpr/include/winpr/sspi.h
-@@ -912,6 +912,30 @@ typedef SECURITY_STATUS (*psSspiNtlmHashCallback)(void* client,
+@@ -912,6 +912,30 @@
                                                    const BYTE* randkey, const BYTE* mic,
                                                    const SecBuffer* micvalue, BYTE* ntlmhash);
  
@@ -61,7 +59,7 @@ diff --git a/winpr/include/winpr/sspi.h b/winpr/include/winpr/sspi.h
 + *  @return \ref SEC_E_OK when the response is right for the user's password,
 + *  \ref SEC_E_LOGON_DENIED otherwise.
 + *
-+ *  @since Rach2's local change to 3.34.2
++ *  @since Rach2's local change to 3.35.1
 + */
 +typedef SECURITY_STATUS (*psSspiNtlmSessionKeyCallback)(void* client,
 +                                                        const SEC_WINNT_AUTH_IDENTITY* authIdentity,
@@ -72,7 +70,7 @@ diff --git a/winpr/include/winpr/sspi.h b/winpr/include/winpr/sspi.h
  #if !defined(WITHOUT_WINPR_3x_DEPRECATED)
  
  struct SEC_WINPR_NTLM_SETTINGS
-@@ -966,6 +990,9 @@ typedef struct DECLSPEC_ALIGN(8) /**< @since version 3.31.0 */
+@@ -966,6 +990,9 @@
  	DECLSPEC_ALIGN(8) char* netBiosDomainName;   /**< @since version 3.31.0 */
  	DECLSPEC_ALIGN(8) char* dnsComputerName;     /**< @since version 3.31.0 */
  	DECLSPEC_ALIGN(8) char* dnsDomainName;       /**< @since version 3.31.0 */
@@ -82,10 +80,9 @@ diff --git a/winpr/include/winpr/sspi.h b/winpr/include/winpr/sspi.h
  } SEC_WINPR_NTLM_SETTINGS_V2;
  
  typedef struct DECLSPEC_ALIGN(8) /**< @since version 3.31.0 */
-diff --git a/winpr/libwinpr/sspi/NTLM/ntlm.c b/winpr/libwinpr/sspi/NTLM/ntlm.c
 --- a/winpr/libwinpr/sspi/NTLM/ntlm.c
 +++ b/winpr/libwinpr/sspi/NTLM/ntlm.c
-@@ -730,6 +730,8 @@ static SECURITY_STATUS SEC_ENTRY ntlm_AcceptSecurityContext(
+@@ -730,6 +730,8 @@
  		context->SamFile = credentials->ntlmSettingsV2->samFile;
  		context->HashCallback = credentials->ntlmSettingsV2->hashCallback;
  		context->HashCallbackArg = credentials->ntlmSettingsV2->hashCallbackArg;
@@ -94,10 +91,9 @@ diff --git a/winpr/libwinpr/sspi/NTLM/ntlm.c b/winpr/libwinpr/sspi/NTLM/ntlm.c
  
  		if (credentials->ntlmSettingsV2->dnsComputerName)
  		{
-diff --git a/winpr/libwinpr/sspi/NTLM/ntlm.h b/winpr/libwinpr/sspi/NTLM/ntlm.h
 --- a/winpr/libwinpr/sspi/NTLM/ntlm.h
 +++ b/winpr/libwinpr/sspi/NTLM/ntlm.h
-@@ -276,6 +276,8 @@ typedef struct
+@@ -276,6 +276,8 @@
  	BYTE ServerSealingKey[16];
  	psSspiNtlmHashCallback HashCallback;
  	void* HashCallbackArg;
@@ -106,10 +102,9 @@ diff --git a/winpr/libwinpr/sspi/NTLM/ntlm.h b/winpr/libwinpr/sspi/NTLM/ntlm.h
  	UNICODE_STRING NbDomainName;
  	UNICODE_STRING NbComputerName;
  	UNICODE_STRING DnsDomainName;
-diff --git a/winpr/libwinpr/sspi/NTLM/ntlm_compute.c b/winpr/libwinpr/sspi/NTLM/ntlm_compute.c
 --- a/winpr/libwinpr/sspi/NTLM/ntlm_compute.c
 +++ b/winpr/libwinpr/sspi/NTLM/ntlm_compute.c
-@@ -533,7 +533,9 @@ SECURITY_STATUS ntlm_compute_lm_v2_response(NTLM_CONTEXT* context)
+@@ -533,7 +533,9 @@
  
  	WINPR_ASSERT(context);
  
@@ -120,7 +115,7 @@ diff --git a/winpr/libwinpr/sspi/NTLM/ntlm_compute.c b/winpr/libwinpr/sspi/NTLM/
  	{
  		if (!sspi_SecBufferAlloc(&context->LmChallengeResponse, 24))
  			return SEC_E_INSUFFICIENT_MEMORY;
-@@ -576,6 +578,35 @@ SECURITY_STATUS ntlm_compute_lm_v2_response(NTLM_CONTEXT* context)
+@@ -576,12 +578,44 @@
   * @return \b TRUE for success, \b FALSE for failure
   */
  
@@ -156,20 +151,18 @@ diff --git a/winpr/libwinpr/sspi/NTLM/ntlm_compute.c b/winpr/libwinpr/sspi/NTLM/
  SECURITY_STATUS ntlm_compute_ntlm_v2_response(NTLM_CONTEXT* context)
  {
  	SecBuffer ntlm_v2_temp = WINPR_C_ARRAY_INIT;
-@@ -583,6 +614,9 @@ SECURITY_STATUS ntlm_compute_ntlm_v2_response(NTLM_CONTEXT* context)
+ 	SecBuffer ntlm_v2_temp_chal = WINPR_C_ARRAY_INIT;
  
  	WINPR_ASSERT(context);
- 
++
 +	if (context->server && context->SessionKeyCallback)
 +		return ntlm_server_check_v2_response(context);
-+
+ 
  	PSecBuffer TargetInfo = &context->ChallengeTargetInfo;
  	SECURITY_STATUS ret = SEC_E_INSUFFICIENT_MEMORY;
- 
-diff --git a/winpr/libwinpr/sspi/sspi_winpr.c b/winpr/libwinpr/sspi/sspi_winpr.c
 --- a/winpr/libwinpr/sspi/sspi_winpr.c
 +++ b/winpr/libwinpr/sspi/sspi_winpr.c
-@@ -1959,6 +1959,8 @@ SEC_WINPR_NTLM_SETTINGS_V2* sspi_CloneSecNtlmSettings(const SEC_WINPR_NTLM_SETTI
+@@ -1960,6 +1960,8 @@
  	}
  	clone->hashCallback = other->hashCallback;
  	clone->hashCallbackArg = other->hashCallbackArg;

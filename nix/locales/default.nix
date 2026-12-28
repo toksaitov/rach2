@@ -34,7 +34,7 @@ let
   russian = pkgs.fetchurl {
     name = "firefox-${firefox.version}-ru.xpi";
     url = "https://releases.mozilla.org/pub/firefox/releases/${firefox.version}/linux-x86_64/xpi/ru.xpi";
-    hash = "sha256-0z/zcZmxU94IRutISFBLoLumXbzZ7znTz1UB5niGoNo=";
+    hash = "sha256-yDOWOmn8dhoNuX7TIY4KFX+QoWbZ+LQesp/qfHUJwL4=";
   };
 in
 {

@@ -1,11 +1,11 @@
 # Anthropic's amd64 Debian package, left intact in the private closure.
 { pkgs, ... }:
 let
-  version = "19.28495.1";
+  version = "20.3155.2";
   package = pkgs.runCommand "claude-desktop-${version}-upstream" {
     src = pkgs.fetchurl {
       url = "https://downloads.claude.ai/claude-desktop/apt/stable/pool/main/c/claude-desktop/claude-desktop_${version}_amd64.deb";
-      sha256 = "ee0369ee509df6869a6181ea3cf25d0815a8fb802899ab5951b262e468f5b011";
+      sha256 = "e99991bef3885b50237c0abd65259d2c501f1d4f86638efc708320f0e9dbcdd0";
     };
     nativeBuildInputs = [ pkgs.dpkg ];
   } ''

@@ -24,19 +24,19 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$SCRIPT_DIR/../.." && pwd)"
 . "$REPO/mk/arch.sh"
 
-VERSION="1.106.5"
+VERSION="1.106.6"
 # The day the vendor built the archives, which a start takes as the least the
 # clock may read.
-RELEASED="2026-12-12"
+RELEASED="2026-12-15"
 # The digests pkgs.tailscale.com publishes beside the archives.
 case "$RACH2_ARCH" in
     i686)
         GOARCH=386
-        DIGEST="0dacbd54d72262a81bf6d153d737e717ef6fb42c0ab64df66b68aa4e26cfabbd"
+        DIGEST="5d720941e1c418a5514bb1a135171de4abb7816c56ef4b36daa6cc74853e3b54"
         ;;
     x86_64)
         GOARCH=amd64
-        DIGEST="260dac5f494b7cac5f15afcf52231295e225d7d4200d3cee5af8ba53bc6ccf60"
+        DIGEST="c5913f5e0ffe507759df6bdc318c6668b808dd798dd48ccdb085403c3b702eb7"
         ;;
 esac
 NAME="tailscale_${VERSION}_$GOARCH"

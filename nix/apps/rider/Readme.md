@@ -1,6 +1,6 @@
 # Rider
 
-This module installs JetBrains Rider 2026.3.1 for Linux x64 with its bundled JetBrains Runtime, backend and notices. The project SDKs are .NET 11 and .NET 10 from the system's nixpkgs pin, in one root. Publish the package and systems that contain it through the private cache.
+This module installs JetBrains Rider 2026.3.2.1 for Linux x64 with its bundled JetBrains Runtime, backend and notices. The project SDKs are .NET 11 and .NET 10 from the system's nixpkgs pin, in one root. Publish the package and systems that contain it through the private cache.
 
 ## Use
 

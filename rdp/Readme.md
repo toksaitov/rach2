@@ -83,7 +83,7 @@ The credentials file is `NAME:UID:HASH[:PERMS]` a line, as [rdp-cred(8)](../man/
 
 The XML files in `capture/` are the upstream wlroots and wlr-protocols descriptions, with their licenses in the files.
 
-The protocol is FreeRDP's, 3.34.2, with OpenH264 2.7.0 for H.264 in software, built by [`vendor/freerdp/`](../vendor/freerdp/Readme.md) with five local patches, which its Readme describes. Both are pinned in `vendor/gnu/sources-extra.txt`. The memory desktop draws with GNU Unifont through [`term/unifont.c`](../term/unifont.c).
+The protocol is FreeRDP's, 3.35.1, with OpenH264 2.7.0 for H.264 in software, built by [`vendor/freerdp/`](../vendor/freerdp/Readme.md) with five local patches, which its Readme describes. Both are pinned in `vendor/gnu/sources-extra.txt`. The memory desktop draws with GNU Unifont through [`term/unifont.c`](../term/unifont.c).
 
 ## Design
 

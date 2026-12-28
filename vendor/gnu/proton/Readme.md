@@ -1,6 +1,6 @@
 # GE-Proton
 
-`make ARCH=x86_64 gnu-proton` stages GE-Proton11-12 under `/opt/proton` in the GNU root. The i686 root has no Proton layer. The launcher is `/opt/proton/proton`; Steam is not installed.
+`make ARCH=x86_64 gnu-proton` stages GE-Proton11-20 under `/opt/proton` in the GNU root. The i686 root has no Proton layer. The launcher is `/opt/proton/proton`; Steam is not installed.
 
 ## Sources and license
 

@@ -25,4 +25,4 @@ tar -xzf "$archive" -C "$ROOT/opt/proton" --strip-components=1
     exit 1
 }
 sh "$GNU/proton/fetch_dinput.sh"
-echo "gnu: proton: result: GE-Proton11-12 verified and staged"
+echo "gnu: proton: result: GE-Proton11-20 verified and staged"

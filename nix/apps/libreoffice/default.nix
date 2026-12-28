@@ -1,18 +1,18 @@
 # The Document Foundation's amd64 release and Russian language pack.
 { pkgs, ... }:
 let
-  version = "26.8.3";
+  version = "26.8.4";
   name = "LibreOffice_${version}_Linux_x86-64_deb";
   base = "https://download.documentfoundation.org/libreoffice/stable/${version}/deb/x86_64";
   package = pkgs.runCommand "libreoffice-${version}-upstream" {
     srcs = [
       (pkgs.fetchurl {
         url = "${base}/${name}.tar.gz";
-        sha256 = "e7cd3538e85818ff9dd9bb65386769fde927011242aace5a144989f4000dcabf";
+        sha256 = "85f94dd96f82406b84270e3818666ef3a906a5963105fcf4c8e7724d3e6bff75";
       })
       (pkgs.fetchurl {
         url = "${base}/${name}_langpack_ru.tar.gz";
-        sha256 = "bd272a153232dcfe7fadeffea235087939bce072458441d59285e70b0232b84e";
+        sha256 = "52144f6668652b20e86662957b7638f8c85052bcc7ed3ac441b1b2f0120c4886";
       })
     ];
     nativeBuildInputs = [ pkgs.dpkg ];

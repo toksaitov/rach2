@@ -1,7 +1,6 @@
-diff --git a/winpr/libwinpr/sspi/NTLM/ntlm_message.c b/winpr/libwinpr/sspi/NTLM/ntlm_message.c
 --- a/winpr/libwinpr/sspi/NTLM/ntlm_message.c
 +++ b/winpr/libwinpr/sspi/NTLM/ntlm_message.c
-@@ -579,9 +579,12 @@ SECURITY_STATUS ntlm_read_NegotiateMessage(NTLM_CONTEXT* context, PSecBuffer buffer)
+@@ -579,9 +579,12 @@
  	if (!ntlm_read_message_header(s, &message->header, MESSAGE_TYPE_NEGOTIATE))
  		goto fail;
  

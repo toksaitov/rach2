@@ -1,6 +1,6 @@
 # Visual Studio Code
 
-The module installs Microsoft's Visual Studio Code Stable 1.150.0 for Linux amd64 with its notices and normal Electron sandbox. Use the [private cache](../../cache/Readme.md) for it and for systems that contain it. [Release](https://code.visualstudio.com/updates/v1_150) [License](https://code.visualstudio.com/license)
+The module installs Microsoft's Visual Studio Code Stable 1.151.1 for Linux amd64 with its notices and normal Electron sandbox. Use the [private cache](../../cache/Readme.md) for it and for systems that contain it. [Release](https://code.visualstudio.com/updates/v1_150) [License](https://code.visualstudio.com/license)
 
 ## Use
 

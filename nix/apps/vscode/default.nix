@@ -1,16 +1,16 @@
 # Microsoft's Stable build and its browser callback entry.
 { config, lib, pkgs, ... }:
 let
-  version = "1.150.0";
+  version = "1.151.1";
   package = pkgs.runCommand "vscode-${version}-upstream" {
     src = pkgs.fetchurl {
-      name = "code_${version}-1796795979_amd64.deb";
+      name = "code_${version}-1797643246_amd64.deb";
       url = "https://update.code.visualstudio.com/${version}/linux-deb-x64/stable";
-      sha256 = "62f0f3444fd6da00b5cbb5112e35c32d974913be7d19aa9c3b42eafc20dd706e";
+      sha256 = "a640c30d7111d6d0bddf9e8aa3ebec9a9a541a43d2299453eb75ad77123f7d93";
     };
     nativeBuildInputs = [ pkgs.dpkg ];
   } ''
-    test "$(dpkg-deb -f "$src" Version)" = "${version}-1796795979"
+    test "$(dpkg-deb -f "$src" Version)" = "${version}-1797643246"
     mkdir -p "$out"
     dpkg-deb --fsys-tarfile "$src" | tar -x -C "$out" --no-same-owner --no-same-permissions
     test -x "$out/usr/share/code/bin/code"

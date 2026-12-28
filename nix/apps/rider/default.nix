@@ -3,9 +3,9 @@
 let
   package = import ../jetbrains/package.nix { inherit pkgs; } {
     name = "rider";
-    version = "2026.3.1";
-    archive = "rider/JetBrains.Rider-2026.3.1.tar.gz";
-    sha256 = "2109cb6526e951fafd581f94ca5a1409f58623d52160fac77b3b86a19d8731f2";
+    version = "2026.3.2.1";
+    archive = "rider/JetBrains.Rider-2026.3.2.1.tar.gz";
+    sha256 = "40da63d9821ccf8e4efcc129928c71bc473b8e6f8e9be9dbedf8edb5d8ba0f31";
   };
   dotnet = pkgs.dotnetCorePackages;
   # SDK 11, whose net11.0 Rider puts first in a new solution's form, and SDK

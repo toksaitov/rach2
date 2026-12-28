@@ -1,6 +1,6 @@
 # Unity Hub
 
-This module installs Unity Technologies' Unity Hub 4.0.3 Linux x64 package. Its files, including the vendor's notices, stay as supplied. Nix-ld supplies the Linux loader and libraries for the Hub, its URL handler and the Editor it starts.
+This module installs Unity Technologies' Unity Hub 4.0.4 Linux x64 package. Its files, including the vendor's notices, stay as supplied. Nix-ld supplies the Linux loader and libraries for the Hub, its URL handler and the Editor it starts.
 
 ## Use
 

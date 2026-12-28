@@ -42,9 +42,9 @@ debian-security-key-12 12 https://ftp-master.debian.org/keys/archive-key-12-secu
 debian-security-key-13 13 https://ftp-master.debian.org/keys/archive-key-13-security.asc 844c07d242db37f283afab9d5531270a0550841e90f9f1a9c3bd599722b808b7
 cacert 2026-09-25 https://curl.se/ca/cacert-2026-09-25.pem a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505
 # GE-Proton's SHA-256 is from the archive verified against its release's
-# GE-Proton11-12-x86_64.sha512sum, published by GloriousEggroll on GitHub.
-# ge-proton sha512: 2e37447902529c9fc39138dc0b3f24aed3513b59a190b825e6b4a668e49e2033bdf6b8a7998e8686e067bbb3f61f3a6633e2408f0cc96f6dad983bd18e2db31e
-ge-proton GE-Proton11-12 https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton11-12/GE-Proton11-12-x86_64.tar.gz 0595159e417c3dbbfb7cc3ae0d3ed15a617cc607aa23ef756ea79029d7af5d70
+# GE-Proton11-20-x86_64.sha512sum, published by GloriousEggroll on GitHub.
+# ge-proton sha512: 8cc9094e25aebf227393b50ebcc4810758f45b39c7361031a063e0c4f91d718b38d1738abbadf52cfd5e0efa50bbaedb349e360b05c4d6ed7f493d5af1a08e0f
+ge-proton GE-Proton11-20 https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton11-20/GE-Proton11-20-x86_64.tar.gz 7a5212a5ef8329daebd726afa45db6281f8e9d7d7b1f9da17db3020f8c22bff1
 # Khronos's commit archive; the full commit and locally verified digest
 # identify the conformance sources used by the graphics reference runs.
 webgl 39443210f7f81db4773eb104facadfb85d05dfa4 https://github.com/KhronosGroup/WebGL/archive/39443210f7f81db4773eb104facadfb85d05dfa4.tar.gz 8da9dda8dfafaf2163a7a6c449b8933eb075ebec300f0dd260467d09a31af9dd
@@ -54,5 +54,5 @@ webgl 39443210f7f81db4773eb104facadfb85d05dfa4 https://github.com/KhronosGroup/W
 # 7703B333420E0AEF995EB4B3A49454A3FC909FD5. OpenH264 publishes no signed
 # source: its digest is that of GitHub's archive of the tag v2.7.0, the same
 # on two downloads.
-freerdp 3.34.2 https://github.com/FreeRDP/FreeRDP/releases/download/3.34.2/freerdp-3.34.2.tar.gz 190007b45a08cccc9a46cd1f792e7e67680a2c545398a3a9a3e99b142e64ba94
+freerdp 3.35.1 https://github.com/FreeRDP/FreeRDP/releases/download/3.35.1/freerdp-3.35.1.tar.gz c9d237918f6ddb0823710ecb9e1e4ff3a4ccf6d0125a444dbf4dac7f0f20fbdb
 openh264 2.7.0 https://github.com/cisco/openh264/archive/v2.7.0/openh264-2.7.0.tar.gz 5178775c8b440073e70920e97d195efff721c0e56d0a78cc82c919e95d54924d

@@ -1,4 +1,4 @@
-# GE-Proton11-12 as the GNU root stages it at /opt/proton: the release archive
+# GE-Proton11-20 as the GNU root stages it at /opt/proton: the release archive
 # the tree pins, with DirectInput rebuilt with the process-exit correction and
 # WineD3D with the depth range correction (vendor/gnu/proton/Readme.md).
 { pkgs }:
@@ -29,7 +29,7 @@ let
   # Wine with the patches fetch_dinput.sh applies, by clang for Windows.
   dinput = pkgs.stdenv.mkDerivation {
     pname = "ge-proton-dinput";
-    version = "11-12";
+    version = "11-20";
     src = pin sources "wine-source";
     nativeBuildInputs = with pkgs; [
       autoconf
@@ -87,7 +87,7 @@ let
   # goes on past a patch whose hunk of the generated `configure` finds no file.
   wined3d = pkgs.stdenv.mkDerivation {
     pname = "ge-proton-wined3d";
-    version = "11-12";
+    version = "11-20";
     src = pin sources "ge-source";
     inherit (dinput) configureFlags;
     nativeBuildInputs = dinput.nativeBuildInputs ++ [ pkgs.git ];
@@ -161,7 +161,7 @@ let
     dontFixup = true;
   };
 in
-pkgs.runCommand "ge-proton-11-12"
+pkgs.runCommand "ge-proton-11-20"
   {
     passthru = { inherit dinput wined3d; };
     src = release;

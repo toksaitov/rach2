@@ -1,6 +1,6 @@
 # ChatGPT
 
-The module starts the OpenAI Linux preview, build 26.1212.32238 for Debian amd64, with nix-ld. The package and its notices come from OpenAI's package pool. Send it and any system closure that contains it through the [private cache](../../cache/Readme.md). [OpenAI's Linux installation page](https://learn.chatgpt.com/docs/linux/linux-app)
+The module starts the OpenAI Linux preview, build 26.1218.51550 for Debian amd64, with nix-ld. The package and its notices come from OpenAI's package pool. Send it and any system closure that contains it through the [private cache](../../cache/Readme.md). [OpenAI's Linux installation page](https://learn.chatgpt.com/docs/linux/linux-app)
 
 ## Use
 

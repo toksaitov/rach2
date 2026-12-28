@@ -1,4 +1,3 @@
-diff --git a/include/freerdp/server/udp.h b/include/freerdp/server/udp.h
 --- a/include/freerdp/server/udp.h
 +++ b/include/freerdp/server/udp.h
 @@ -73,6 +73,13 @@
@@ -42,7 +41,6 @@ diff --git a/include/freerdp/server/udp.h b/include/freerdp/server/udp.h
  
  #ifdef __cplusplus
  }
-diff --git a/libfreerdp/core/multitransport_server.c b/libfreerdp/core/multitransport_server.c
 --- a/libfreerdp/core/multitransport_server.c
 +++ b/libfreerdp/core/multitransport_server.c
 @@ -198,6 +198,17 @@
@@ -89,10 +87,9 @@ diff --git a/libfreerdp/core/multitransport_server.c b/libfreerdp/core/multitran
  	return freerdp_peer_set_udp_hooks(peer, &hooks, custom);
  }
  
-diff --git a/libfreerdp/core/server.c b/libfreerdp/core/server.c
 --- a/libfreerdp/core/server.c
 +++ b/libfreerdp/core/server.c
-@@ -459,6 +459,7 @@
+@@ -468,6 +468,7 @@
  			HashTable_Unlock(table);
  			return FALSE;
  		}
@@ -100,7 +97,6 @@ diff --git a/libfreerdp/core/server.c b/libfreerdp/core/server.c
  	}
  
  	if (wts_tunnel_is_soft_sync_response(Cmd))
-diff --git a/libfreerdp/core/server.h b/libfreerdp/core/server.h
 --- a/libfreerdp/core/server.h
 +++ b/libfreerdp/core/server.h
 @@ -77,6 +77,9 @@
@@ -113,7 +109,6 @@ diff --git a/libfreerdp/core/server.h b/libfreerdp/core/server.h
  	/* True once the Close Request is posted; set while holding the writeLock. Soft-Sync
  	 * excludes the channel from this point forward. Only the tunnel code sets this. */
  	BOOL closing;
-diff --git a/libfreerdp/core/server_tunnel.c b/libfreerdp/core/server_tunnel.c
 --- a/libfreerdp/core/server_tunnel.c
 +++ b/libfreerdp/core/server_tunnel.c
 @@ -25,6 +25,7 @@
@@ -124,7 +119,7 @@ diff --git a/libfreerdp/core/server_tunnel.c b/libfreerdp/core/server_tunnel.c
  #include <freerdp/channels/drdynvc.h>
  #include <freerdp/utils/drdynvc.h>
  
-@@ -654,4 +655,23 @@
+@@ -670,4 +671,23 @@
  		return FALSE;
  	*status = wts_queue_item(channel->vcm->drdynvc_channel, buffer, length, TRUE);
  	return TRUE;
@@ -148,7 +143,6 @@ diff --git a/libfreerdp/core/server_tunnel.c b/libfreerdp/core/server_tunnel.c
 +	HashTable_Unlock(vcm->dynamicVirtualChannels);
 +	return channel != nullptr;
  }
-diff --git a/libfreerdp/core/udplistener.h b/libfreerdp/core/udplistener.h
 --- a/libfreerdp/core/udplistener.h
 +++ b/libfreerdp/core/udplistener.h
 @@ -92,6 +92,7 @@

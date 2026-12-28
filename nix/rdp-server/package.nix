@@ -18,7 +18,7 @@ let
     };
   freerdp = stdenv.mkDerivation {
     pname = "rach2-freerdp";
-    version = "3.34.2";
+    version = "3.35.1";
     src = files source.freerdp;
     nativeBuildInputs = [ cmake ninja pkg-config ];
     buildInputs = [ openssl zlib ];

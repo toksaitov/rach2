@@ -1,6 +1,6 @@
 # IntelliJ IDEA
 
-This module installs JetBrains' unified IntelliJ IDEA 2026.3.1 for Linux x64 with the bundled JetBrains Runtime and notices. Temurin 25 is the JDK for projects. Core Java development is available without an activated Ultimate subscription. The owner reviews the JetBrains User Agreement and enters any account or license. Publish the package and systems that contain it through the private cache. [IntelliJ IDEA editions](https://www.jetbrains.com/help/idea/intellij-idea-single-distribution.html)
+This module installs JetBrains' unified IntelliJ IDEA 2026.3.2 for Linux x64 with the bundled JetBrains Runtime and notices. Temurin 25 is the JDK for projects. Core Java development is available without an activated Ultimate subscription. The owner reviews the JetBrains User Agreement and enters any account or license. Publish the package and systems that contain it through the private cache. [IntelliJ IDEA editions](https://www.jetbrains.com/help/idea/intellij-idea-single-distribution.html)
 
 ## Use
 

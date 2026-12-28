@@ -1,6 +1,6 @@
 # LibreOffice
 
-The module installs The Document Foundation's LibreOffice 26.8.3 for Linux amd64 and its Russian language pack. It unpacks the vendor's Debian packages with their notices and runs the binaries through nix-ld. [LibreOffice downloads](https://www.libreoffice.org/download/?type=deb-x86_64)
+The module installs The Document Foundation's LibreOffice 26.8.4 for Linux amd64 and its Russian language pack. It unpacks the vendor's Debian packages with their notices and runs the binaries through nix-ld. [LibreOffice downloads](https://www.libreoffice.org/download/?type=deb-x86_64)
 
 ## Use
 

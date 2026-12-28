@@ -77,25 +77,6 @@ in
   # fast as one on the cable.
   systemd.services.NetworkManager-wait-online.enable = false;
 
-  # 2.12 stops trying for good when it selects again the access point that
-  # just failed, unless it scans whenever it started no new attempt;
-  # vendor/hostap/Readme.md of Rach2 says how. This is that directory's patch,
-  # written out so that the module names nothing outside nix/.
-  nixpkgs.overlays = [
-    (final: prev: {
-      wpa_supplicant = prev.wpa_supplicant.overrideAttrs (old: {
-        pname = "rach2-wpa_supplicant";
-        postPatch = (old.postPatch or "") + ''
-          substituteInPlace wpa_supplicant/wpa_supplicant.c --replace-fail \
-            'if (count == 1 && wpa_supplicant_fast_associate(wpa_s) == 1)' \
-            'if (count == 1 && wpa_supplicant_fast_associate(wpa_s) == 1 &&
-                (radio_work_pending(wpa_s, "sme-connect") ||
-                 radio_work_pending(wpa_s, "connect")))'
-        '';
-      });
-    })
-  ];
-
   environment.systemPackages = [
     applet
     (lib.hiPrio editor)

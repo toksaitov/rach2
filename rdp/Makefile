@@ -197,7 +197,7 @@ freerdp: $(FREERDP_STAMP)
 ifneq ($(FREERDP_STAMP),)
 $(FREERDP_STAMP): ../vendor/freerdp/build_freerdp.sh ../vendor/freerdp/ntlm-session-key.patch \
                   ../vendor/freerdp/ntlm-negotiate-flags.patch ../vendor/freerdp/openh264-skip.patch \
-                  ../vendor/freerdp/channel-length.patch ../vendor/freerdp/avc444v2-width.patch \
+                  ../vendor/freerdp/channel-length.patch \
                   ../vendor/freerdp/udp-offer.patch ../vendor/gnu/sources-extra.txt
 	sh ../vendor/freerdp/build_freerdp.sh
 	touch $@

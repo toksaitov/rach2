@@ -1,7 +1,6 @@
-diff --git a/libfreerdp/codec/h264_openh264.c b/libfreerdp/codec/h264_openh264.c
 --- a/libfreerdp/codec/h264_openh264.c
 +++ b/libfreerdp/codec/h264_openh264.c
-@@ -214,6 +214,7 @@
+@@ -259,6 +259,7 @@
  	sys = &((H264_CONTEXT_OPENH264*)h264->pSystemData)[0];
  	WINPR_ASSERT(sys);
  
@@ -9,8 +8,8 @@ diff --git a/libfreerdp/codec/h264_openh264.c b/libfreerdp/codec/h264_openh264.c
  	if (!sys->pEncoder)
  		return -1;
  
-@@ -282,7 +283,9 @@
- 				sys->EncParamExt.iTargetBitrate = (int)h264->BitRate;
+@@ -328,7 +329,9 @@
+ 				sys->EncParamExt.iTargetBitrate = openh264_bit_rate(h264, sys);
  				sys->EncParamExt.sSpatialLayers[0].iSpatialBitrate =
  				    sys->EncParamExt.iTargetBitrate;
 -				sys->EncParamExt.bEnableFrameSkip = 1;
@@ -20,14 +19,10 @@ diff --git a/libfreerdp/codec/h264_openh264.c b/libfreerdp/codec/h264_openh264.c
  				break;
  
  			case H264_RATECONTROL_CQP:
-@@ -364,6 +367,23 @@
- 					{
- 						WLog_Print(h264->log, WLOG_ERROR,
- 						           "Failed to set encoder framerate (status=%d)", status);
-+						return status > 0 ? -status : status;
-+					}
-+				}
-+
+@@ -422,6 +425,23 @@
+ 					}
+ 				}
+ 
 +				if (sys->EncParamExt.bEnableFrameSkip != !h264->compressDropDisabled)
 +				{
 +					sys->EncParamExt.bEnableFrameSkip = !h264->compressDropDisabled;
@@ -41,10 +36,14 @@ diff --git a/libfreerdp/codec/h264_openh264.c b/libfreerdp/codec/h264_openh264.c
 +					{
 +						WLog_Print(h264->log, WLOG_ERROR,
 +						           "Failed to set encoder frame skip (status=%d)", status);
- 						return status > 0 ? -status : status;
- 					}
- 				}
-@@ -415,6 +435,14 @@
++						return status > 0 ? -status : status;
++					}
++				}
++
+ 				break;
+ 			}
+ 
+@@ -471,6 +491,14 @@
  
  	*ppDstData = info.sLayerInfo[0].pBsBuf;
  	*pDstSize = 0;

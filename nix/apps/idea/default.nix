@@ -3,9 +3,9 @@
 let
   package = import ../jetbrains/package.nix { inherit pkgs; } {
     name = "idea";
-    version = "2026.3.1";
-    archive = "idea/idea-2026.3.1.tar.gz";
-    sha256 = "4c7d26bd9241e188f6a419c22d22ce08510fd0a769489573626987bed15ea4f5";
+    version = "2026.3.2";
+    archive = "idea/idea-2026.3.2.tar.gz";
+    sha256 = "c19461659dc07ec581cb4e43b8ad1849a4242bd90b574395187748cc1e879070";
   };
   inherit (import ../java/package.nix { inherit pkgs; }) java25;
 in

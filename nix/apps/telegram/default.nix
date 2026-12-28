@@ -1,7 +1,7 @@
 # The Telegram Desktop project's Linux x64 release.
 { pkgs, ... }:
 let
-  version = "7.5.2";
+  version = "7.5.4";
   # The vendor's build updates itself unless a file of its
   # externalupdater.d names its path, as a distribution's package does. With
   # its updater off it gives its window the id org.telegram.desktop, makes no
@@ -10,7 +10,7 @@ let
   package = pkgs.runCommand "telegram-desktop-${version}-upstream" {
     src = pkgs.fetchurl {
       url = "https://github.com/telegramdesktop/tdesktop/releases/download/v${version}/td-setup-linux-x64-${version}.tar.xz";
-      sha256 = "c7a750dab53ae250e778d7b9ed2980fc81c78b5e5330ba1343c121e98fc0406b";
+      sha256 = "90431460a80947853ce4b5974da3b30fadbbb8968554ae25daa5b43100d8daf9";
     };
     license = pkgs.fetchurl {
       url = "https://raw.githubusercontent.com/telegramdesktop/tdesktop/v${version}/LICENSE";

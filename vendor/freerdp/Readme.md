@@ -4,7 +4,7 @@ FreeRDP is a free implementation of Microsoft's Remote Desktop Protocol: its ser
 
 ## Sources and license
 
-`freerdp-3.34.2.tar.gz` is the release from <https://github.com/FreeRDP/FreeRDP/releases>, and `openh264-2.7.0.tar.gz` the tag `v2.7.0` from <https://github.com/cisco/openh264>. Both are pinned in [vendor/gnu/sources-extra.txt](../gnu/sources-extra.txt), whose `fetch.sh` downloads each once and checks its SHA-256: `190007b45a08cccc9a46cd1f792e7e67680a2c545398a3a9a3e99b142e64ba94` for FreeRDP, `5178775c8b440073e70920e97d195efff721c0e56d0a78cc82c919e95d54924d` for OpenH264. FreeRDP is under the Apache License 2.0 and OpenH264 under the two-clause BSD license, each in the `LICENSE` of its tarball.
+`freerdp-3.35.1.tar.gz` is the release from <https://github.com/FreeRDP/FreeRDP/releases>, and `openh264-2.7.0.tar.gz` the tag `v2.7.0` from <https://github.com/cisco/openh264>. Both are pinned in [vendor/gnu/sources-extra.txt](../gnu/sources-extra.txt), whose `fetch.sh` downloads each once and checks its SHA-256: `190007b45a08cccc9a46cd1f792e7e67680a2c545398a3a9a3e99b142e64ba94` for FreeRDP, `5178775c8b440073e70920e97d195efff721c0e56d0a78cc82c919e95d54924d` for OpenH264. FreeRDP is under the Apache License 2.0 and OpenH264 under the two-clause BSD license, each in the `LICENSE` of its tarball.
 
 ## Local changes
 
@@ -15,8 +15,6 @@ FreeRDP is a free implementation of Microsoft's Remote Desktop Protocol: its ser
 [`openh264-skip.patch`](openh264-skip.patch) keeps what a skipped picture changed. To hold its bit rate OpenH264 may skip the picture after one that took too many bits. `avc420_compress()` and `avc444_compress()` expect a coder to say so in `compressDropped` and to skip nothing while `compressDropDisabled` is set, as each view of an AVC444 frame needs, but the OpenH264 coder did neither: it returned a skipped picture as a coded one of no bytes. The patch has `h264_openh264.c` do both, so that AVC420 returns 2 for a skipped picture, whose damage then comes again, and AVC444 always codes both views.
 
 [`channel-length.patch`](channel-length.patch) lets a client send a message of several chunks on a static channel, such as a clipboard text of over 800 characters. The server's `WTSProcessChannelData()` gave each chunk's header the chunk's own length, and `ChannelPduTracker_poll()`, which joins the chunks, takes it for the whole message's and refuses a last chunk that is shorter, upon which the clipboard's thread ends.
-
-[`avc444v2-width.patch`](avc444v2-width.patch) gives AVC444v2 its right colours at a width that is not a multiple of 32, such as 1366 or 1360. The second picture of a frame holds U in its left half and V in its right, and clients look for V at half the width rounded up to 32, where Windows servers put it; `avc444_compress()` put it at half the width itself. The patch codes both pictures at the rounded width and repeats each row's last pixel beyond the frame. It is FreeRDP's own commit `e4fb0c7200`, merged after 3.34.2, without its tests.
 
 [`udp-offer.patch`](udp-offer.patch) lets another process own the UDP port. A server built on 3.34 offers its clients a tunnel over RDP-UDP2, but only through the library's own listener, which takes the datagrams of every client inside the process that binds the port, while each client here has a process of its own. The library already relays a tunnel through a socket inside; the patch gives that to the program: `Offer`, a new member of `FreeRDP_UdpPeerCallbacks`, receives the hash of the cookie that the client repeats in its first datagram and returns a message socket on which the tunnel's datagrams come and go, or -1 to stay on TCP. With `Offer` set, a client that cannot move its channels by Soft-Sync is not asked to open a tunnel at all; the library would ask, answer nothing, and leave the client trying for three seconds. `freerdp_server_get_channel_transport()` is new, and says which transport a dynamic channel uses each way. [rdp/'s Readme](../../rdp/Readme.md#udp) describes the process that owns the port.
 
@@ -32,7 +30,7 @@ make -C rdp freerdp
 
 ## Updating
 
-Change the pins in `sources-extra.txt` and the versions in the script, leave out `avc444v2-width.patch` once the release has its commit, and `ntlm-negotiate-flags.patch` once its NTLM server takes a NEGOTIATE_MESSAGE without `NTLMSSP_REQUEST_TARGET`, apply the other patches to the new release and refresh them with `diff` from a pristine tree, check that the shadow server's and `avc444_compress()`'s handling of LC 2 still need the server's swap, and build. The hunks of `ntlm-session-key.patch` follow FreeRDP's own NTLM code, so a release that changes `ntlm_compute.c` needs them read again.
+Change the pins in `sources-extra.txt` and the versions in the script, leave out `ntlm-negotiate-flags.patch` once its NTLM server takes a NEGOTIATE_MESSAGE without `NTLMSSP_REQUEST_TARGET`, apply the other patches to the new release and refresh them with `diff` from a pristine tree, check that the shadow server's and `avc444_compress()`'s handling of LC 2 still need the server's swap, and build. The hunks of `ntlm-session-key.patch` follow FreeRDP's own NTLM code, so a release that changes `ntlm_compute.c` needs them read again.
 
 ## Limits
 

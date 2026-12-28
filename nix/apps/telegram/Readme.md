@@ -1,6 +1,6 @@
 # Telegram Desktop
 
-The module installs the Telegram Desktop project's Linux x64 build, version 7.5.2, with its launcher, icon and license. Its executables come from the vendor's tarball. [Release](https://github.com/telegramdesktop/tdesktop/releases/tag/v7.5.2)
+The module installs the Telegram Desktop project's Linux x64 build, version 7.5.4, with its launcher, icon and license. Its executables come from the vendor's tarball. [Release](https://github.com/telegramdesktop/tdesktop/releases/tag/v7.5.2)
 
 ## Use
 

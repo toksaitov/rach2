@@ -45,10 +45,10 @@ Measured on 2026-12-16 with version 1.106.5:
 
 ## Sources and license
 
-`build_tailscale.sh` downloads `tailscale_1.106.5_386.tgz` or `tailscale_1.106.5_amd64.tgz` from <https://pkgs.tailscale.com/stable/> and checks it against its pinned SHA-256, which is the one that site publishes beside the archive:
+`build_tailscale.sh` downloads `tailscale_1.106.6_386.tgz` or `tailscale_1.106.6_amd64.tgz` from <https://pkgs.tailscale.com/stable/> and checks it against its pinned SHA-256, which is the one that site publishes beside the archive:
 
-* 386: `0dacbd54d72262a81bf6d153d737e717ef6fb42c0ab64df66b68aa4e26cfabbd`
-* amd64: `260dac5f494b7cac5f15afcf52231295e225d7d4200d3cee5af8ba53bc6ccf60`
+* 386: `5d720941e1c418a5514bb1a135171de4abb7816c56ef4b36daa6cc74853e3b54`
+* amd64: `c5913f5e0ffe507759df6bdc318c6668b808dd798dd48ccdb085403c3b702eb7`
 
 Tailscale is under the BSD 3-clause license in `LICENSE`, with the patent grant in `PATENTS`. The programs contain Go modules of other authors, which `third-party.txt` lists with their licenses. The archives carry none of the three, so they are kept here from the source of the same version, and every image with the programs has them under `/usr/share/tailscale/`. The CA bundle is the one [the GNU layer](../gnu/Readme.md) pins.
 

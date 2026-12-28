@@ -1,5 +1,5 @@
 # rach2-game(1): the GNU root's launcher of Windows games, unchanged, run in a
-# file system of the usual layout that has the root's GE-Proton11-12 at
+# file system of the usual layout that has the root's GE-Proton11-20 at
 # /opt/proton, the path a prefix made on the GNU root links into.
 { pkgs, lib, ... }:
 let

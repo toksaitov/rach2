@@ -3,10 +3,10 @@
 
 stdenvNoCC.mkDerivation rec {
   pname = "tailscale-static";
-  version = "1.106.5";
+  version = "1.106.6";
   src = fetchurl {
     url = "https://pkgs.tailscale.com/stable/tailscale_${version}_amd64.tgz";
-    sha256 = "260dac5f494b7cac5f15afcf52231295e225d7d4200d3cee5af8ba53bc6ccf60";
+    sha256 = "c5913f5e0ffe507759df6bdc318c6668b808dd798dd48ccdb085403c3b702eb7";
   };
   installPhase = ''
     runHook preInstall

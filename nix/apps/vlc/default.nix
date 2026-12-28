@@ -1,10 +1,10 @@
 # VideoLAN's Ubuntu amd64 packages, in the layout the binaries expect.
 { lib, pkgs, ... }:
 let
-  version = "4.0.0~rc1~~git20261214+r113292+449~ubuntu26.04.1";
+  version = "4.0.0~rc1~~git20261227+r113554+449~ubuntu26.04.1";
   ppa = "https://ppa.launchpadcontent.net/videolan/master-daily/ubuntu/pool/main/v/vlc";
   fetchDeb = name: arch: sha256: pkgs.fetchurl {
-    name = "${name}-4.0.0-rc1-r113292-${arch}.deb";
+    name = "${name}-4.0.0-rc1-r113554-${arch}.deb";
     url = "${ppa}/${name}_${version}_${arch}.deb";
     inherit sha256;
   };
@@ -27,19 +27,19 @@ let
     done
   '';
   qtLib = "${qt}/usr/lib/x86_64-linux-gnu";
-  package = pkgs.runCommand "videolan-vlc-r113292-upstream" {
+  package = pkgs.runCommand "videolan-vlc-r113554-upstream" {
     nativeBuildInputs = [ pkgs.dpkg ];
     srcs = [
-      (amd64 "libvlc-bin" "5f4ef1464cdfee500732ac2d0fe57cdcf3ccb6229c9baf53782d608237ca3321")
-      (amd64 "libvlc5" "243a6f206d4abd6d29c5beece12be8675cc0d6962a6a1136e058aa635ff73379")
-      (amd64 "libvlccore9" "34f140956ccec6857d3271b67f9b1c029af37f66aa6458837fc26c4d8764c3ff")
-      (amd64 "vlc" "55c1df6f191e14506c83980dd453844ae52672d5753dc94ea07d052afd09df6b")
-      (amd64 "vlc-bin" "33c5486963def59e0fc6e5231af38fb77bf33305fc6654f0d787f6b73b4cfaac")
-      (all "vlc-data" "74e75234acdd68ccf5ac9acaa38cd22bfe3b2d0385524814cccde25158a65edf")
-      (all "vlc-l10n" "9e133d0f874013a3b5af8ed3853f1e6642825aea4a8d5999f5dab58720477d31")
-      (amd64 "vlc-plugin-base" "6ab8af6641494035b2792971e1be30accc417218c0003f97bda1bec83a89ea77")
-      (amd64 "vlc-plugin-qt" "45b464746258db4b14621aab1ce3ceb153d18f5c0ba942af39288b6080c0e1e2")
-      (amd64 "vlc-plugin-video-output" "4d596becd264d3acbb717183219e427d7947f5809cbbbaa9bfcf14ae4a700e92")
+      (amd64 "libvlc-bin" "df663ac2c429b9d0b0155056eac9448d3858752ad29096c40078033ede59c06d")
+      (amd64 "libvlc5" "7836085f74de9403933a0497b07e03b10021cc6040945eb010913c12696af91e")
+      (amd64 "libvlccore9" "15a33ca0599ba333e8c30e1ac100153a5e0a6b613b887ccc930de0d28b22f61c")
+      (amd64 "vlc" "894252280846437965bf3b4243dddee8e067bb6f41806a54f7f9bd6e59b3bf01")
+      (amd64 "vlc-bin" "7387fbce796dbbfdccce44b82133812acdc76e807583a51a34e387c564204ff6")
+      (all "vlc-data" "669f89d73667a57bcbbcbca32904599fca00262d7b6c8970c164bd9d6f924691")
+      (all "vlc-l10n" "08634f597be54cb0088462aba01de01463be46796393e408b2af982f60844f4a")
+      (amd64 "vlc-plugin-base" "5337823c3b1f71325b437d2a662da3a74d0a7e487ee6e5c78bfe9879e02eee19")
+      (amd64 "vlc-plugin-qt" "725454704569d4b87b00b0f925325ad6e7a7104c1b2fbba776f31c822bed76ea")
+      (amd64 "vlc-plugin-video-output" "790825e979108810b3aff46b357704a98add249c0b364be2e12d093fbdb978cd")
     ];
   } ''
     mkdir -p "$out"
@@ -50,12 +50,12 @@ let
     ln -s usr/share "$out/share"
     test -x "$out/usr/bin/vlc"
   '';
-  letterbox = pkgs.runCommandCC "vlc-wayland-letterbox-r113292" {
+  letterbox = pkgs.runCommandCC "vlc-wayland-letterbox-r113554" {
     nativeBuildInputs = [ pkgs.pkg-config ];
     buildInputs = [ pkgs.wayland ];
     src = pkgs.fetchurl {
       url = "${ppa}/vlc_${version}.tar.xz";
-      sha256 = "ec097f83b6c9c699bd522b0ac2abd4ef04efc38b90f2409c6d88173bebd9996a";
+      sha256 = "830677b1f2533c959157a12a96439fff47b1846ed5424c3f038da38265edaae1";
     };
   } ''
     mkdir source

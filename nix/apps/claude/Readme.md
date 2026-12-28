@@ -1,6 +1,6 @@
 # Claude Desktop
 
-The module starts Anthropic's Linux beta, build 19.28495.1 for Debian amd64, in an FHS environment. The app invokes utilities such as `secret-tool`, `busctl` and `ps` at their usual absolute paths. The package and its notices come from Anthropic's apt repository. Send it and any system closure that contains it through the [private cache](../../cache/Readme.md). [Anthropic's Linux beta page](https://claude.com/changelog/claude-desktop-linux-beta)
+The module starts Anthropic's Linux beta, build 20.3155.2 for Debian amd64, in an FHS environment. The app invokes utilities such as `secret-tool`, `busctl` and `ps` at their usual absolute paths. The package and its notices come from Anthropic's apt repository. Send it and any system closure that contains it through the [private cache](../../cache/Readme.md). [Anthropic's Linux beta page](https://claude.com/changelog/claude-desktop-linux-beta)
 
 ## Use
 

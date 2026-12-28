@@ -1,6 +1,6 @@
 # Games
 
-The module gives the new system the GNU root's `rach2-game` ([rach2-game(1)](../../../man/man1/rach2-game.1)), which runs a Windows game through GE-Proton11-12 with WoW64 and WineD3D on OpenGL. The launcher is the root's own script, `vendor/gnu/games/rach2-game.sh`, unchanged, and Proton is the root's: the release archive the tree pins, with the same DirectInput rebuild. The launcher runs in a file system of the usual layout, through bubblewrap, whose `/opt` has that Proton alone at `/opt/proton`, the path the root keeps it at. A prefix made on the GNU root therefore keeps every link it has into Proton, and both systems can use the same prefix in turn. Steam is not involved, and nothing is downloaded when a game starts.
+The module gives the new system the GNU root's `rach2-game` ([rach2-game(1)](../../../man/man1/rach2-game.1)), which runs a Windows game through GE-Proton11-20 with WoW64 and WineD3D on OpenGL. The launcher is the root's own script, `vendor/gnu/games/rach2-game.sh`, unchanged, and Proton is the root's: the release archive the tree pins, with the same DirectInput rebuild. The launcher runs in a file system of the usual layout, through bubblewrap, whose `/opt` has that Proton alone at `/opt/proton`, the path the root keeps it at. A prefix made on the GNU root therefore keeps every link it has into Proton, and both systems can use the same prefix in turn. Steam is not involved, and nothing is downloaded when a game starts.
 
 ## Use
 
@@ -18,7 +18,7 @@ A prefix made by the GNU root's launcher and Proton, copied into an account's ho
 
 ## Sources and license
 
-`proton.nix` takes the release archive `GE-Proton11-12-x86_64.tar.gz` from the line `ge-proton` of `vendor/gnu/sources-extra.txt`, by the same URL and SHA-256, and checks the release's published SHA-512 beside it. The Wine, Wine Staging and GE archives of the DirectInput rebuild come from `vendor/gnu/proton/sources.txt`. The release keeps its licenses and notices.
+`proton.nix` takes the release archive `GE-Proton11-20-x86_64.tar.gz` from the line `ge-proton` of `vendor/gnu/sources-extra.txt`, by the same URL and SHA-256, and checks the release's published SHA-512 beside it. The Wine, Wine Staging and GE archives of the DirectInput rebuild come from `vendor/gnu/proton/sources.txt`. The release keeps its licenses and notices.
 
 ## Local changes
 

@@ -1,11 +1,11 @@
 # OpenAI's amd64 Debian package, left intact in the private closure.
 { pkgs, ... }:
 let
-  version = "26.1212.32238";
+  version = "26.1218.51550";
   package = pkgs.runCommand "chatgpt-${version}-upstream" {
     src = pkgs.fetchurl {
       url = "https://persistent.oaistatic.com/codex-app-prod/linux/deb/pool/main/c/chatgpt/chatgpt_${version}_amd64.deb";
-      sha256 = "890df54dcb3858906bd39d70e15df2af31b75ec0f0d913cedc350cb4f4f8d3eb";
+      sha256 = "cb236399f84e7c71f5507bf3c5f1bebed5e1d23e69c941ffd336899a00444201";
     };
     nativeBuildInputs = [ pkgs.dpkg ];
   } ''
