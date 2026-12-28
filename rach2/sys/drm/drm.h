@@ -9,6 +9,7 @@
 
 #include "../arch/arch.h"
 #include "../lib/kint.h"
+#include "../lib/rbtree.h"
 #include "../lib/spinlock.h"
 #include "../fs/fd.h"
 #include "../hrtimer.h"
@@ -539,6 +540,27 @@ struct drm_gem_object_funcs {
     int32_t (*export)(struct drm_gem_object *obj);
 };
 
+struct drm_gem_object;
+struct drm_mmap_node;
+
+/*
+ * A range of a device's mmap space, a node of the tree `mmap_places`, which
+ * orders them by `start`; both numbers are in pages. `gap` is the free pages
+ * just before the range, and `max_gap` the largest `gap` of the node's
+ * subtree, by which a search finds the first hole that is large enough, as
+ * Linux's drm_mm does. `node` is the driver's node placed there, NULL for the
+ * object's own offset. All under the device's `object_lock`.
+ */
+struct drm_mmap_place {
+    struct rb_node rb;
+    uint64_t start;
+    uint64_t pages;
+    uint64_t gap;
+    uint64_t max_gap;
+    struct drm_gem_object *obj;
+    struct drm_mmap_node *node;
+};
+
 /*
  * A buffer object. `size` is a whole number of pages. `name` is its flink
  * name, 0 for none, which the object keeps while any file has a handle to
@@ -572,7 +594,8 @@ struct drm_gem_object {
     struct drm_handle *handles; /* those handles, through `obj_next`, under `object_lock` */
     uint8_t no_export;
     struct drm_gem_object *dev_next;  /* the device's objects, under `object_lock` */
-    struct drm_gem_object *mmap_next; /* those with an offset, by offset, under `object_lock` */
+    struct drm_gem_object **dev_link; /* the pointer to this one in that list */
+    struct drm_mmap_place place;      /* in the mmap space, while `mmap_offset` is not 0 */
     struct vm_spaces spaces;
 };
 
@@ -672,7 +695,7 @@ struct drm_mmap_node {
     struct drm_gem_object *obj;
     uint64_t offset;
     int32_t (*mmap)(struct drm_mmap_node *node, vma_t *vma);
-    struct drm_mmap_node *next; /* the device's nodes, by offset */
+    struct drm_mmap_place place; /* in the mmap space, while `offset` is not 0 */
 };
 
 /** Place `node`, whose `obj` and `mmap` are set, in the mmap space of its
@@ -2254,15 +2277,14 @@ struct drm_device {
     struct drm_lease_open *lease_open;
     uint32_t open_count;
     struct drm_file *files;         /* its open files, through `dev_next` */
-    struct spinlock object_lock;    /* the three lists below and their objects' names */
+    struct spinlock object_lock;    /* the members below and their objects' names */
     struct drm_gem_object *objects; /* its buffer objects, through `dev_next` */
     /* Where the driver's shrinker goes on (`drm_gem_object_resume`), not
      * held: the last put of the object moves it to the next. */
     struct drm_gem_object *shrink_cursor;
-    struct drm_gem_object *mmap_objects; /* those with an mmap offset, by offset */
-    struct drm_mmap_node *mmap_nodes;    /* drivers' further offsets, by offset */
-    struct spinlock event_lock;          /* its files' events, its CRTCs' queued events and flips */
-    struct spinlock vbl_lock;            /* its CRTCs' vblank counts, holds and interrupts */
+    struct rb_root mmap_places; /* the objects' and the drivers' mmap offsets */
+    struct spinlock event_lock; /* its files' events, its CRTCs' queued events and flips */
+    struct spinlock vbl_lock;   /* its CRTCs' vblank counts, holds and interrupts */
     /* The interrupt goes off at the first vblank nobody holds, without the
      * off-delay, Linux's member of that name: set by a driver whose frame
      * counter and scanout position give the count and the time of the

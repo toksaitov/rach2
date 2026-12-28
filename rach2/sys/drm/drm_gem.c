@@ -419,6 +419,150 @@ void drm_handles_fini(struct drm_handles *t)
 }
 
 /* ------------------------------------------------------------------------
+ * The mmap space. The device's `object_lock` is held in all of these.
+ */
+
+#define rb_to_place(n) rb_entry(n, struct drm_mmap_place, rb)
+
+/** Recompute the largest gap of `p`'s subtree from its own and its
+ * children's. Returns whether it did not change. */
+static int place_update(struct drm_mmap_place *p)
+{
+    uint64_t old = p->max_gap;
+
+    p->max_gap = p->gap;
+    if (p->rb.rb_left && rb_to_place(p->rb.rb_left)->max_gap > p->max_gap) {
+        p->max_gap = rb_to_place(p->rb.rb_left)->max_gap;
+    }
+    if (p->rb.rb_right && rb_to_place(p->rb.rb_right)->max_gap > p->max_gap) {
+        p->max_gap = rb_to_place(p->rb.rb_right)->max_gap;
+    }
+    return p->max_gap == old;
+}
+
+/** Recompute the largest gaps from `rb` up to `stop`, ending where one does
+ * not change. */
+static void place_propagate(struct rb_node *rb, struct rb_node *stop)
+{
+    while (rb != stop && !place_update(rb_to_place(rb))) {
+        rb = rb_parent(rb);
+    }
+}
+
+/** Give the node that takes `old`'s place its largest gap. */
+static void place_copy(struct rb_node *old, struct rb_node *new_)
+{
+    rb_to_place(new_)->max_gap = rb_to_place(old)->max_gap;
+}
+
+/** After a rotation, give the subtree's new root the old one's largest gap
+ * and recompute the old one's. */
+static void place_rotate(struct rb_node *old, struct rb_node *new_)
+{
+    place_copy(old, new_);
+    (void)place_update(rb_to_place(old));
+}
+
+static const struct rb_augment_callbacks place_callbacks = {place_propagate, place_copy,
+                                                            place_rotate};
+
+/** Set the free pages before `p`, a node of the tree, to `gap`. */
+static void place_set_gap(struct drm_mmap_place *p, uint64_t gap)
+{
+    p->gap = gap;
+    place_propagate(&p->rb, NULL);
+}
+
+/** The first place of `dev`'s mmap space with at least `pages` free pages
+ * before it, or NULL. */
+static struct drm_mmap_place *place_after_hole(struct drm_device *dev, uint64_t pages)
+{
+    struct rb_node *n = dev->mmap_places.rb_node;
+
+    if (!n || rb_to_place(n)->max_gap < pages) {
+        return NULL;
+    }
+    for (;;) {
+        if (n->rb_left && rb_to_place(n->rb_left)->max_gap >= pages) {
+            n = n->rb_left;
+        } else if (rb_to_place(n)->gap >= pages) {
+            return rb_to_place(n);
+        } else {
+            n = n->rb_right;
+        }
+    }
+}
+
+/**
+ * Put `p`, for `obj`'s pages and the driver's `node` or NULL, in the first
+ * hole of `dev`'s mmap space that takes it: 0, or -ENOSPC.
+ */
+static int32_t place_add(struct drm_device *dev, struct drm_mmap_place *p,
+                         struct drm_gem_object *obj, struct drm_mmap_node *node)
+{
+    uint64_t end = (uint64_t)DRM_FILE_PAGE_OFFSET_START + DRM_FILE_PAGE_OFFSET_SIZE;
+    uint64_t pages = obj->size >> PAGE_SHIFT;
+    struct drm_mmap_place *next = place_after_hole(dev, pages);
+    struct rb_node **link = &dev->mmap_places.rb_node, *parent = NULL, *last;
+
+    if (next) {
+        p->start = next->start - next->gap;
+    } else {
+        last = rb_last(&dev->mmap_places);
+        p->start =
+            last ? rb_to_place(last)->start + rb_to_place(last)->pages : DRM_FILE_PAGE_OFFSET_START;
+        if (pages > end - p->start) {
+            return -ENOSPC;
+        }
+    }
+    p->pages = pages;
+    p->gap = 0;
+    p->max_gap = 0;
+    p->obj = obj;
+    p->node = node;
+    while (*link) {
+        parent = *link;
+        link = p->start < rb_to_place(parent)->start ? &parent->rb_left : &parent->rb_right;
+    }
+    rb_link_node(&p->rb, parent, link);
+    rb_insert_augmented(&p->rb, &dev->mmap_places, &place_callbacks);
+    if (next) {
+        place_set_gap(next, next->gap - pages);
+    }
+    return 0;
+}
+
+/** Take `p` out of `dev`'s mmap space. */
+static void place_remove(struct drm_device *dev, struct drm_mmap_place *p)
+{
+    struct rb_node *next = rb_next(&p->rb);
+
+    rb_erase_augmented(&p->rb, &dev->mmap_places, &place_callbacks);
+    if (next) {
+        place_set_gap(rb_to_place(next), rb_to_place(next)->gap + p->gap + p->pages);
+    }
+}
+
+/** The place that holds page `pgoff` of `dev`'s mmap space, or NULL. */
+static struct drm_mmap_place *place_at(struct drm_device *dev, uint64_t pgoff)
+{
+    struct rb_node *n = dev->mmap_places.rb_node;
+
+    while (n) {
+        struct drm_mmap_place *p = rb_to_place(n);
+
+        if (pgoff < p->start) {
+            n = n->rb_left;
+        } else if (pgoff - p->start < p->pages) {
+            return p;
+        } else {
+            n = n->rb_right;
+        }
+    }
+    return NULL;
+}
+
+/* ------------------------------------------------------------------------
  * Buffer objects
  */
 
@@ -438,6 +582,10 @@ void drm_gem_object_init(struct drm_device *dev, struct drm_gem_object *obj, uin
     drm_dev_get(dev);
     flags = spin_lock_irqsave(&dev->object_lock);
     obj->dev_next = dev->objects;
+    obj->dev_link = &dev->objects;
+    if (dev->objects) {
+        dev->objects->dev_link = &obj->dev_next;
+    }
     dev->objects = obj;
     spin_unlock_irqrestore(&dev->object_lock, flags);
 }
@@ -459,21 +607,6 @@ int drm_gem_object_get_unless_zero(struct drm_gem_object *obj)
     return refs_get_unless_zero(&obj->refs);
 }
 
-/** Take `obj` off the list at `head`, the device's objects linked through
- * `dev_next`, or with `mmap` set those with an offset, through
- * `mmap_next`. The device's `object_lock` is held. */
-static void unlink_obj(struct drm_gem_object **head, struct drm_gem_object *obj, int mmap)
-{
-    struct drm_gem_object **p;
-
-    for (p = head; *p; p = mmap ? &(*p)->mmap_next : &(*p)->dev_next) {
-        if (*p == obj) {
-            *p = mmap ? obj->mmap_next : obj->dev_next;
-            return;
-        }
-    }
-}
-
 void drm_gem_object_put(struct drm_gem_object *obj)
 {
     struct drm_device *dev;
@@ -486,12 +619,15 @@ void drm_gem_object_put(struct drm_gem_object *obj)
     dev = obj->dev;
     import = obj->import;
     flags = spin_lock_irqsave(&dev->object_lock);
-    unlink_obj(&dev->objects, obj, 0);
+    *obj->dev_link = obj->dev_next;
+    if (obj->dev_next) {
+        obj->dev_next->dev_link = obj->dev_link;
+    }
     if (dev->shrink_cursor == obj) {
         dev->shrink_cursor = obj->dev_next;
     }
     if (obj->mmap_offset) {
-        unlink_obj(&dev->mmap_objects, obj, 1);
+        place_remove(dev, &obj->place);
     }
     spin_unlock_irqrestore(&dev->object_lock, flags);
     dma_resv_fini(&obj->resv_own);
@@ -678,62 +814,14 @@ void drm_gem_release(struct drm_file *file)
     drm_handles_fini(&file->objects);
 }
 
-/**
- * The first page offset of `dev`'s mmap space from which `pages` pages
- * touch neither an object's offset nor a driver's node, into `*at`: 0, or
- * -ENOSPC. Each range in the way moves the candidate past it and starts the
- * search again, so the two lists need not be merged. The device's
- * `object_lock` is held.
- */
-static int32_t mmap_space_find(struct drm_device *dev, uint64_t pages, uint64_t *at)
-{
-    uint64_t start = DRM_FILE_PAGE_OFFSET_START;
-    uint64_t end = start + DRM_FILE_PAGE_OFFSET_SIZE;
-    struct drm_gem_object *o;
-    struct drm_mmap_node *n;
-    int moved = 1;
-
-    while (moved) {
-        moved = 0;
-        for (o = dev->mmap_objects; o; o = o->mmap_next) {
-            uint64_t a = o->mmap_offset >> PAGE_SHIFT, b = a + (o->size >> PAGE_SHIFT);
-
-            if (a < start + pages && start < b) {
-                start = b;
-                moved = 1;
-            }
-        }
-        for (n = dev->mmap_nodes; n; n = n->next) {
-            uint64_t a = n->offset >> PAGE_SHIFT, b = a + (n->obj->size >> PAGE_SHIFT);
-
-            if (a < start + pages && start < b) {
-                start = b;
-                moved = 1;
-            }
-        }
-    }
-    if (pages > end - start) {
-        return -ENOSPC;
-    }
-    *at = start;
-    return 0;
-}
-
 int32_t drm_gem_create_mmap_offset(struct drm_gem_object *obj)
 {
     struct drm_device *dev = obj->dev;
-    struct drm_gem_object **link = &dev->mmap_objects;
-    uint64_t start;
     uint32_t flags = spin_lock_irqsave(&dev->object_lock);
     int32_t rc = 0;
 
-    if (!obj->mmap_offset && (rc = mmap_space_find(dev, obj->size >> PAGE_SHIFT, &start)) == 0) {
-        while (*link && (*link)->mmap_offset < start << PAGE_SHIFT) {
-            link = &(*link)->mmap_next;
-        }
-        obj->mmap_offset = start << PAGE_SHIFT;
-        obj->mmap_next = *link;
-        *link = obj;
+    if (!obj->mmap_offset && (rc = place_add(dev, &obj->place, obj, NULL)) == 0) {
+        obj->mmap_offset = obj->place.start << PAGE_SHIFT;
     }
     spin_unlock_irqrestore(&dev->object_lock, flags);
     return rc;
@@ -742,18 +830,11 @@ int32_t drm_gem_create_mmap_offset(struct drm_gem_object *obj)
 int32_t drm_mmap_node_add(struct drm_mmap_node *node)
 {
     struct drm_device *dev = node->obj->dev;
-    struct drm_mmap_node **link = &dev->mmap_nodes;
-    uint64_t start;
     uint32_t flags = spin_lock_irqsave(&dev->object_lock);
     int32_t rc = 0;
 
-    if (!node->offset && (rc = mmap_space_find(dev, node->obj->size >> PAGE_SHIFT, &start)) == 0) {
-        while (*link && (*link)->offset < start << PAGE_SHIFT) {
-            link = &(*link)->next;
-        }
-        node->offset = start << PAGE_SHIFT;
-        node->next = *link;
-        *link = node;
+    if (!node->offset && (rc = place_add(dev, &node->place, node->obj, node)) == 0) {
+        node->offset = node->place.start << PAGE_SHIFT;
     }
     spin_unlock_irqrestore(&dev->object_lock, flags);
     return rc;
@@ -762,18 +843,11 @@ int32_t drm_mmap_node_add(struct drm_mmap_node *node)
 void drm_mmap_node_remove(struct drm_mmap_node *node)
 {
     struct drm_device *dev = node->obj->dev;
-    struct drm_mmap_node **link;
     uint32_t flags = spin_lock_irqsave(&dev->object_lock);
 
     if (node->offset) {
-        for (link = &dev->mmap_nodes; *link; link = &(*link)->next) {
-            if (*link == node) {
-                *link = node->next;
-                break;
-            }
-        }
+        place_remove(dev, &node->place);
         node->offset = 0;
-        node->next = NULL;
     }
     spin_unlock_irqrestore(&dev->object_lock, flags);
 }
@@ -793,25 +867,17 @@ static int file_has_handle(const struct drm_file *file, const struct drm_gem_obj
     return 0;
 }
 
-/** Whether the object at mmap offset `offset` holds page `pgoff` of the
- * device's mmap space. */
-static int mmap_covers(uint64_t offset, const struct drm_gem_object *obj, uint32_t pgoff)
-{
-    uint64_t first = offset >> PAGE_SHIFT;
-
-    return offset != 0 && pgoff >= first && pgoff - first < obj->size >> PAGE_SHIFT;
-}
-
 /** As Linux's drm_gem_mmap (drm_gem.c:1150-1200): an object found in the
  * mmap space whose last reference is going is no object, since its free
  * is about to take it out. */
 int32_t drm_gem_mmap(struct drm_file *file, vma_t *vma)
 {
     struct drm_device *dev = file->dev;
+    struct drm_mmap_place *place;
     struct drm_gem_object *obj;
-    struct drm_mmap_node *node = NULL;
+    struct drm_mmap_node *node;
     uint32_t pages = (uint32_t)((vma->end - vma->start) >> PAGE_SHIFT);
-    uint32_t start = 0, flags;
+    uint32_t start, flags;
     int32_t rc = 0;
     int held = 0;
 
@@ -819,21 +885,10 @@ int32_t drm_gem_mmap(struct drm_file *file, vma_t *vma)
         return -ENODEV;
     }
     flags = spin_lock_irqsave(&dev->object_lock);
-    for (obj = dev->mmap_objects; obj; obj = obj->mmap_next) {
-        if (mmap_covers(obj->mmap_offset, obj, vma->pgoff)) {
-            start = (uint32_t)(obj->mmap_offset >> PAGE_SHIFT);
-            break;
-        }
-    }
-    if (!obj) {
-        for (node = dev->mmap_nodes; node; node = node->next) {
-            if (mmap_covers(node->offset, node->obj, vma->pgoff)) {
-                obj = node->obj;
-                start = (uint32_t)(node->offset >> PAGE_SHIFT);
-                break;
-            }
-        }
-    }
+    place = place_at(dev, vma->pgoff);
+    obj = place ? place->obj : NULL;
+    node = place ? place->node : NULL;
+    start = place ? (uint32_t)place->start : 0;
     if (!obj || pages > (obj->size >> PAGE_SHIFT) - (vma->pgoff - start)) {
         rc = -EINVAL;
     } else if (!(held = refs_get_unless_zero(&obj->refs))) {

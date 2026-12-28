@@ -13,6 +13,7 @@
  * the first. The objects marked last, up to a part of memory, are left for
  * I915_MARKED_TICKS, after which `changes` has moved, and to the last pass,
  * which on a sleeping device takes those without a binding.
+ * host-deps: rach2/sys/lib/rbtree.c
  * host-deps: rach2/sys/tick.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/atomic_host.c

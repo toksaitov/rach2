@@ -4,6 +4,7 @@
  * last put of an earlier dma-buf, and vgem's fences on a buffer another
  * device imports, with their calls' locks; frames, descriptor tables, device
  * regions and the commit worker are host models.
+ * host-deps: rach2/sys/lib/rbtree.c
  * host-deps: rach2/sys/tick.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/atomic_host.c

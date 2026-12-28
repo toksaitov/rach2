@@ -3,6 +3,7 @@
  * drm_gem.c, and kcmp(2), rach2/sys/proc/kcmp.c, with i686's `cpu.h`;
  * drm_core64_hosttest.c runs the same rows with x86-64's.
  *
+ * host-deps: rach2/sys/lib/rbtree.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/atomic_host.c
@@ -1467,7 +1468,6 @@ static void test_mmap_space(void)
               drm_mmap_node_add(&node) == 0 && node.offset == base + size - 2 * PAGE_SIZE);
         extra = node;
         extra.offset = 0;
-        extra.next = NULL;
         CHECK("the offset space is full", drm_mmap_node_add(&extra) == -ENOSPC);
         drm_mmap_node_remove(&extra);
 
@@ -1495,8 +1495,97 @@ static void test_mmap_space(void)
     if (large) {
         drm_gem_object_put(&large->base);
     }
-    CHECK("offset space freed",
-          !fake_dev.mmap_objects && !fake_dev.mmap_nodes && !fake_dev.objects);
+    CHECK("offset space freed", !fake_dev.mmap_places.rb_node && !fake_dev.objects);
+}
+
+#define PLACES 600
+
+/** Whether the mmap space's tree is what its places say: in order, apart,
+ * each gap the free pages before it and each subtree's largest gap right.
+ * `*end` is the end of the place before `n`'s subtree, moved past it. */
+static int places_right(const struct rb_node *n, uint64_t *end, uint64_t *largest)
+{
+    const struct drm_mmap_place *p;
+    uint64_t left = 0, right = 0;
+
+    *largest = 0;
+    if (!n) {
+        return 1;
+    }
+    p = rb_to_place(n);
+    if (!places_right(n->rb_left, end, &left) || p->start < *end || p->start - *end != p->gap) {
+        return 0;
+    }
+    *end = p->start + p->pages;
+    if (!places_right(n->rb_right, end, &right)) {
+        return 0;
+    }
+    *largest = left > right ? left : right;
+    *largest = p->gap > *largest ? p->gap : *largest;
+    return p->max_gap == *largest;
+}
+
+/** Nodes of 1 to 9 pages placed and taken out in a mixed order: each goes
+ * to the first hole that takes it, found here page by page, a lookup finds
+ * each by its first and last page, and the tree's summaries stay right. */
+static void test_mmap_places(void)
+{
+    static struct drm_mmap_node nodes[PLACES];
+    static uint16_t used[PLACES * 9 + 16];
+    struct drm_gem_shmem_object *objs[9];
+    uint32_t rnd = 12345, i, k, at, run, step, good = 1, pages, total = PLACES * 9 + 16;
+    uint64_t end, largest;
+
+    for (i = 0; i < 9; i++) {
+        objs[i] = drm_gem_shmem_create(&fake_dev, (uint64_t)(i + 1) * PAGE_SIZE, 0);
+        if (!objs[i]) {
+            CHECK("objects of 1 to 9 pages", 0);
+            return;
+        }
+    }
+    for (i = 0; i < PLACES; i++) {
+        nodes[i].obj = &objs[i % 9]->base;
+        nodes[i].mmap = map_offset_node;
+    }
+    for (step = 0; step < 6000 && good; step++) {
+        rnd = rnd * 1103515245u + 12345u;
+        i = (rnd >> 16) % PLACES;
+        pages = i % 9 + 1;
+        if (nodes[i].offset) {
+            at = (uint32_t)(nodes[i].offset >> PAGE_SHIFT) - DRM_FILE_PAGE_OFFSET_START;
+            drm_mmap_node_remove(&nodes[i]);
+            for (k = 0; k < pages; k++) {
+                used[at + k] = 0;
+            }
+        } else {
+            for (at = 0, run = 0; run < pages && at < total; at++) {
+                run = used[at] ? 0 : run + 1;
+            }
+            at -= pages;
+            good = drm_mmap_node_add(&nodes[i]) == 0 &&
+                   nodes[i].offset >> PAGE_SHIFT == (uint64_t)DRM_FILE_PAGE_OFFSET_START + at;
+            for (k = 0; k < pages; k++) {
+                used[at + k] = (uint16_t)(i + 1);
+            }
+        }
+        for (k = 0; k < total && good && step % 50 == 0; k++) {
+            const struct drm_mmap_place *p =
+                place_at(&fake_dev, (uint64_t)DRM_FILE_PAGE_OFFSET_START + k);
+
+            good = used[k] ? p && p->node == &nodes[used[k] - 1] : !p;
+        }
+        end = DRM_FILE_PAGE_OFFSET_START;
+        good = good && places_right(fake_dev.mmap_places.rb_node, &end, &largest);
+    }
+    CHECK("each place is the first hole that takes it, and a lookup finds it", good);
+    for (i = 0; i < PLACES; i++) {
+        drm_mmap_node_remove(&nodes[i]);
+    }
+    CHECK("every place gone", !fake_dev.mmap_places.rb_node);
+    for (i = 0; i < 9; i++) {
+        drm_gem_object_put(&objs[i]->base);
+    }
+    CHECK("every object off the device's list", !fake_dev.objects);
 }
 
 /** A second buffer, flink names, GEM_OPEN, GEM_CLOSE and the lowest free
@@ -1572,7 +1661,7 @@ static void test_dumb_free(void)
     close_node(&db);
     close_node(&da);
     CHECK("every object freed with its file",
-          fake_dev.objects == NULL && fake_dev.mmap_objects == NULL && frames_live == 0);
+          fake_dev.objects == NULL && fake_dev.mmap_places.rb_node == NULL && frames_live == 0);
     CHECK("each object held the device once", fake_dev.refs == 1);
 }
 
@@ -1725,7 +1814,8 @@ static void test_object_refs(void)
     drm_gem_object_put(o1);
     drm_gem_object_put(o2);
     close_node(&e);
-    CHECK("the close frees both", !fake_dev.objects && !fake_dev.mmap_objects && locks_free(NULL));
+    CHECK("the close frees both",
+          !fake_dev.objects && !fake_dev.mmap_places.rb_node && locks_free(NULL));
 }
 
 /** Events: queued, polled, read whole, and left by a released file. */
@@ -2060,6 +2150,7 @@ int main(int argc, char **argv)
     test_register();
     if (argc == 2 && strcmp(argv[1], "mmap-space") == 0) {
         test_mmap_space();
+        test_mmap_places();
         if (fails) {
             printf("drm-core-test: mmap-space: %d failed\n", fails);
             return 1;
@@ -2079,6 +2170,7 @@ int main(int argc, char **argv)
     test_dumb_names();
     test_dumb_free();
     test_mmap_space();
+    test_mmap_places();
     test_handle_table();
     test_handle_open();
     test_object_refs();
