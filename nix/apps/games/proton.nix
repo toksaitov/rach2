@@ -105,6 +105,7 @@ let
       cd wine
       bash ../prepare.sh
       patch --batch --fuzz=0 -p1 < ${gnu + "/proton/wined3d-depth-range.patch"}
+      patch --batch --fuzz=0 -p1 < ${gnu + "/proton/wined3d-constant-table.patch"}
       XDG_CACHE_HOME="$TMPDIR/cache" python3 dlls/winevulkan/make_vulkan -x vk.xml -X video.xml
       ./tools/make_specfiles
       ./tools/make_requests

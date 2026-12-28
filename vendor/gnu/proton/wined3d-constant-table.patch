@@ -1,0 +1,75 @@
+--- a/dlls/wined3d/shader_sm4.c
++++ b/dlls/wined3d/shader_sm4.c
+@@ -473,7 +473,7 @@
+     struct wined3d_shader_dst_param dst_param[2];
+     struct list src_free;
+     struct list src;
+-    struct wined3d_shader_immediate_constant_buffer icb;
++    struct wined3d_shader_immediate_constant_buffer *icb;
+ };
+ 
+ struct wined3d_sm4_opcode_info
+@@ -572,9 +572,23 @@
+         return;
+     }
+ 
+-    priv->icb.vec4_count = icb_size / 4;
+-    memcpy(priv->icb.data, tokens, sizeof(*tokens) * icb_size);
+-    ins->declaration.icb = &priv->icb;
++    /* The shader is read more than once, and keeps the first copy. */
++    if (!priv->icb)
++    {
++        if (!(priv->icb = malloc(offsetof(struct wined3d_shader_immediate_constant_buffer, data[icb_size]))))
++        {
++            ERR("Failed to allocate the immediate constant buffer.\n");
++            ins->handler_idx = WINED3DSIH_TABLE_SIZE;
++            return;
++        }
++        priv->icb->vec4_count = icb_size / 4;
++        memcpy(priv->icb->data, tokens, sizeof(*tokens) * icb_size);
++    }
++    else if (priv->icb->vec4_count != icb_size / 4)
++    {
++        FIXME("Ignoring a second immediate constant buffer of size %u.\n", icb_size);
++    }
++    ins->declaration.icb = priv->icb;
+ }
+ 
+ static void shader_sm4_read_dcl_resource(struct wined3d_shader_instruction *ins,
+@@ -1349,6 +1363,7 @@
+ 
+     list_init(&priv->src_free);
+     list_init(&priv->src);
++    priv->icb = NULL;
+ 
+     return priv;
+ }
+@@ -1363,6 +1378,7 @@
+     {
+         free(e1);
+     }
++    free(priv->icb);
+     free(priv);
+ }
+ 
+--- a/dlls/wined3d/wined3d_private.h
++++ b/dlls/wined3d/wined3d_private.h
+@@ -804,7 +804,8 @@
+  * Shader model 3 according to msdn (and for software shaders) */
+ #define MAX_LABELS 16
+ 
+-#define MAX_IMMEDIATE_CONSTANT_BUFFER_SIZE 4096
++/* Direct3D allows 4096 rows of four values. */
++#define MAX_IMMEDIATE_CONSTANT_BUFFER_SIZE (4096 * 4)
+ 
+ struct wined3d_string_buffer
+ {
+@@ -1092,7 +1093,7 @@
+ struct wined3d_shader_immediate_constant_buffer
+ {
+     unsigned int vec4_count;
+-    uint32_t data[MAX_IMMEDIATE_CONSTANT_BUFFER_SIZE];
++    uint32_t data[];
+ };
+ 
+ struct wined3d_shader_indexable_temp

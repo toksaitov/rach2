@@ -298,3 +298,14 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: `nix/desktop/power-manager-blank.patch` has the power manager follow the saver's `ActiveChanged` and turn the display off 10 seconds after a blank saver comes up. It takes input from ext-idle-notify's version 2, which ignores inhibitors, so that a key lights the display whatever holds the session awake.
 * Status: unreported. Whether Xfce's list has it was not looked up.
 * Next: look for it among the issues of both projects; the repair may belong in the screen saver, which asked the X server for DPMS under X11.
+
+## WineD3D refuses a shader whose immediate constant buffer has more than 4096 values
+
+* Project: Wine 11.0 as in GE-Proton11-12; the source read is the release's Wine, whose code here Staging's and GE's patches leave alone.
+* Fails: a Direct3D 11 shader with an immediate constant buffer of more than 1024 rows is not created, and what the program does with it is skipped. Direct3D allows 4096 rows of four values (`D3D11_REQ_IMMEDIATE_CONSTANT_BUFFER_ELEMENT_COUNT`); `shader_sm4_read_shader_data` (`dlls/wined3d/shader_sm4.c`) counts values and compares the count with `MAX_IMMEDIATE_CONSTANT_BUFFER_SIZE`, which is 4096.
+* Found: 2026-12-28 on the LENOVO, in the fix-up 2026-12-28-lighting, in a Direct3D 11 game that computes its indirect light in a compute shader with 1028 rows. All that the sun did not reach was black.
+* Reproduction: a compute shader that reads a `static const float4` table of 1028 rows by an index it computes and writes the row to a buffer. `CreateComputeShader` fails, and must not. The program is not written.
+* Evidence: Wine's log of the game, with `warn+d3d,warn+d3d11,fixme+d3d_shader`: `Unexpected immediate constant buffer size 4112`, `Failed to create wined3d compute shader`, and then `No compute shader bound, skipping dispatch` 79 times. A count of the OpenGL calls had 0 compute dispatches among 246,116 draws, and with the patch one in each frame; the scene was lit.
+* Rach2: `vendor/gnu/proton/wined3d-constant-table.patch` counts the limit in rows and allocates the table at its size; the NixOS system's Proton has it (`nix/apps/games/Readme.md`).
+* Status: unreported.
+* Next: look at Wine's main branch for the same limit, write the program as a test of `dlls/d3d11/tests`, and send both to WineHQ's GitLab.
