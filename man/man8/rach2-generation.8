@@ -97,6 +97,9 @@ and nothing else.
 On a boot whose line lacks
 .Ql rach2.slot=candidate
 nothing is recorded.
+A boot with
+.Ql rach2.slot=fallback ,
+of the same system with the previous kernel, clears the mark of a failed boot.
 .It Cm rollback
 Make the next boot start the fallback once.
 It is kept when it passes the checks.

@@ -73,20 +73,6 @@ in
   # The disk is small, and the machine takes its systems from releases.
   rach2.repairs.keepBase = false;
 
-  # The volume of the games, Steam's library and Crysis among them, on a
-  # partition of its own. The system starts without it. The kernel checks the
-  # volume as it mounts it and lets no program write the partition's blocks,
-  # so systemd's e2fsck, which writes them, has no part in it.
-  fileSystems."/data/games" = {
-    device = "/dev/disk/by-label/rach2-games";
-    fsType = "ext4";
-    noCheck = true;
-    options = [
-      "nofail"
-      "x-systemd.device-timeout=10s"
-    ];
-  };
-
   # To read the certificate's fingerprint.
   environment.systemPackages = [ pkgs.openssl ];
 

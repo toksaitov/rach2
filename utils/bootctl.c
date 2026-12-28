@@ -3949,7 +3949,9 @@ static int cmd_checked(const char *list)
  *
  * On the fallback of a machine whose candidate has a root image the mark
  * stays, and the next boot is the fallback's again: the image did not come
- * up, and `fsck` and `return` decide whether it is tried again. On the image
+ * up, and `fsck` and `return` decide whether it is tried again. A fallback
+ * that boots the image itself, with the previous kernel, came up as any system
+ * does, and its mark goes. On the image booted by the candidate
  * itself the record of a boot of another generation, the counts of the
  * fallback's returns and the time of recovery's last check, since the next
  * fault is a new one, go with the mark in one write, and then that check's
@@ -3965,7 +3967,7 @@ static int clear_mark(const uint8_t *env)
     size_t i;
 
     marked = env_value(env, "recordfail", value, sizeof(value));
-    if (marked && cmdline_has("rach2.slot=fallback") &&
+    if (marked && cmdline_has("rach2.slot=fallback") && !cmdline_begins("rach2.rootimage=") &&
         env_value(env, IMAGE_KEY, value, sizeof(value)) && value[0] != '\0') {
         printf("bootctl: booted: the candidate's root image did not come up; its mark stays, and "
                "the saved default boots the fallback\n");

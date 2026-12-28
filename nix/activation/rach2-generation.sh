@@ -294,6 +294,11 @@ it passes its checks"
 # failure, and is written whole again.
 healthy() {
     need_image
+    [ "$(boot_word rach2.slot=)" != fallback ] || {
+        "$BOOTCTL" booted || die "bootctl could not clear the mark of a failed boot"
+        echo "rach2-generation: the previous kernel runs this system; nothing is recorded"
+        return
+    }
     [ "$(boot_word rach2.slot=)" = candidate ] || {
         echo "rach2-generation: a trial of the root image; nothing is recorded"
         return

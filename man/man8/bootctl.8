@@ -595,7 +595,11 @@ and at its end it makes the menu's kept copy the same as a menu that is whole.
 A candidate with a root image differs in two ways.
 On the fallback the mark stays, since it tells of the image, with the line:
 .Dl bootctl: booted: the candidate's root image did not come up; its mark stays, and the saved default boots the fallback
-On the image, where
+A fallback whose line has
+.Ql rach2.rootimage=
+boots the image itself with the previous kernel, as on a disk without a root
+partition; it came up as any system does, and the mark goes.
+On the image booted by the candidate, where
 .Xr rach2-generation 8
 runs the command once the system has passed its checks, the empty
 .Ql rach2_generation
