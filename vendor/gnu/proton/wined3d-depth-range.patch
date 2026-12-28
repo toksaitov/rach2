@@ -1,0 +1,63 @@
+--- a/dlls/wined3d/device.c
++++ b/dlls/wined3d/device.c
+@@ -3482,7 +3482,7 @@
+     init_transformed_lights(&ls, state, device->adapter->d3d_info.wined3d_creation_flags
+             & WINED3D_LEGACY_FFP_LIGHTING, lighting, vertexblends, stream_info->use_map & (1u << WINED3D_FFP_NORMAL));
+ 
+-    wined3d_viewport_get_z_range(&vp, &min_z, &max_z);
++    wined3d_viewport_get_z_range(&vp, device->cs->c.state->feature_level, &min_z, &max_z);
+ 
+     for (i = 0; i < dwCount; ++i)
+     {
+--- a/dlls/wined3d/ffp_gl.c
++++ b/dlls/wined3d/ffp_gl.c
+@@ -1030,7 +1030,7 @@
+ 
+         for (i = 0; i < state->viewport_count; ++i)
+         {
+-            wined3d_viewport_get_z_range(&state->viewports[i], &min_z, &max_z);
++            wined3d_viewport_get_z_range(&state->viewports[i], state->feature_level, &min_z, &max_z);
+             depth_ranges[i * 2] = min_z;
+             depth_ranges[i * 2 + 1] = max_z;
+ 
+@@ -1071,7 +1071,7 @@
+     }
+     else
+     {
+-        wined3d_viewport_get_z_range(&state->viewports[0], &min_z, &max_z);
++        wined3d_viewport_get_z_range(&state->viewports[0], state->feature_level, &min_z, &max_z);
+         gl_info->gl_ops.gl.p_glDepthRange(min_z, max_z);
+         gl_info->gl_ops.gl.p_glViewport(state->viewports[0].x, state->viewports[0].y,
+                 state->viewports[0].width, state->viewports[0].height);
+@@ -1097,7 +1097,7 @@
+ 
+     for (i = 0; i < state->viewport_count; ++i)
+     {
+-        wined3d_viewport_get_z_range(&state->viewports[i], &min_z, &max_z);
++        wined3d_viewport_get_z_range(&state->viewports[i], state->feature_level, &min_z, &max_z);
+         depth_ranges[i * 2] = min_z;
+         depth_ranges[i * 2 + 1] = max_z;
+ 
+--- a/dlls/wined3d/wined3d_private.h
++++ b/dlls/wined3d/wined3d_private.h
+@@ -4999,12 +4999,17 @@
+     return false;
+ }
+ 
+-static inline void wined3d_viewport_get_z_range(const struct wined3d_viewport *vp, float *min_z, float *max_z)
++static inline void wined3d_viewport_get_z_range(const struct wined3d_viewport *vp,
++        enum wined3d_feature_level feature_level, float *min_z, float *max_z)
+ {
+     *min_z = vp->min_z;
++    *max_z = vp->max_z;
+ 
+-    /* The magic constant is derived from tests. */
+-    *max_z = max(vp->max_z, vp->min_z + 0.001f);
++    /* Direct3D 9 and older widen an empty range; the magic constant is
++     * derived from tests. Direct3D 10 and newer use the range as it is, and
++     * applications draw at a single depth with it. */
++    if (feature_level < WINED3D_FEATURE_LEVEL_10)
++        *max_z = max(vp->max_z, vp->min_z + 0.001f);
+ }
+ 
+ static inline BOOL wined3d_bitmap_clear(uint32_t *map, unsigned int idx)

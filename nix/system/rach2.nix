@@ -71,6 +71,12 @@
       ENV{ID_PART_ENTRY_SCHEME}=="gpt", ENV{ID_PART_ENTRY_NAME}=="?*", SYMLINK+="disk/by-partlabel/$env{ID_PART_ENTRY_NAME}"
       LABEL="rach2_storage_end"
     '')
+    # systemd's 99-systemd.rules starts the service that keeps a backlight's
+    # level over a reboot only when path_id finds the device's parent, and the
+    # kernel shows a backlight in /sys/class/backlight with none.
+    (pkgs.writeTextDir "lib/udev/rules.d/99-zz-rach2-backlight.rules" ''
+      ACTION!="remove", SUBSYSTEM=="backlight", TAG+="systemd", ENV{SYSTEMD_WANTS}+="systemd-backlight@backlight:$name.service"
+    '')
   ];
 
   nixpkgs.hostPlatform = "x86_64-linux";

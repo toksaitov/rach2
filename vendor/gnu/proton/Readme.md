@@ -10,6 +10,8 @@
 
 [`dinput-shutdown.patch`](dinput-shutdown.patch) skips the input worker's stop handshake when `RtlDllShutdownInProgress` is true. Process exit has already terminated that worker before DLL detach callbacks run; an application releasing its last DirectInput interface there otherwise waits forever for the worker to set a new event. Ordinary interface release and DLL unload retain their existing handshake.
 
+[`wined3d-depth-range.patch`](wined3d-depth-range.patch) keeps WineD3D's widening of a narrow depth range to Direct3D before 10. The NixOS system's Proton is built with it ([its Readme](../../../nix/apps/games/Readme.md#local-changes)); this root's keeps the release's `wined3d.dll`.
+
 ## Design
 
 The desktop Debian lists supply the display, Vulkan, GnuTLS and GStreamer libraries the runtime loads. GE-Proton's own libraries stay in its release tree. Its DXVK and vkd3d-proton use lavapipe in a software-only guest; WineD3D is the Haswell path. The caller chooses a private prefix and the renderer. The graphics runners qualify its Direct3D paths.

@@ -29,6 +29,8 @@ The environment gets the 32-bit libXrandr. The updater of Valve's bootstrap draw
 
 The environment names the system's locale archive by its place in the store and has Valve's container share it (`LOCALE_ARCHIVE`, `PRESSURE_VESSEL_FILESYSTEMS_RO`). The session's own `LOCALE_ARCHIVE` is under `/run/current-system`, which the container does not have, so the container found no locale and compiled the user's at every start of the client and of a game. On the Lenovo a warm start to the sign-in window took 21.9 s and takes 18.3 s without that, and a cold one 24.1 s and 19.8 s.
 
+Steam lists the tree's GE-Proton beside Valve's as Proton (Rach2) (`proton.nix`), under Compatibility in a game's properties. Its `user_settings.py` draws Direct3D 8 to 11 with WineD3D on OpenGL, since DXVK needs Vulkan 1.3 and the Lenovo's GPU has less, and it has the repairs of [Rach2's Proton](../games/Readme.md#local-changes), which an update of Valve's Proton cannot undo. A game's own launch options go before these settings.
+
 ## Limits
 
 Installing an update takes minutes on Rach2 where Linux takes seconds. The installer writes each file and renames it into place. A rename on Rach2's ext2 returns only after its ordered metadata writes, and in QEMU it took 11.5 ms on average: 545 renames took 6.3 s of a 10 s sample of the installer.

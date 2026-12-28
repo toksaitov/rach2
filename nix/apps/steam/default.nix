@@ -11,6 +11,8 @@
 let
   locales = "${config.i18n.glibcLocales}/lib/locale";
 
+  proton = import ../games/proton.nix { inherit pkgs; };
+
   # The free space the client's first start needs, as rach2-steam(1)
   # reserves it on today's system: its first update's peak was 4798 MiB.
   reserveMiB = 6144;
@@ -69,6 +71,9 @@ in
 
   programs.steam = {
     enable = true;
+    # Proton (Rach2) in Steam's list of compatibility tools, which has the
+    # tree's corrections to Wine.
+    extraCompatPackages = [ (import ./proton.nix { inherit pkgs proton; }) ];
     # steam-run, which shares the wrapper's commands, runs other programs and
     # is not checked.
     package = pkgs.steam.override {
@@ -81,10 +86,10 @@ in
       # Valve's container of the client and of each game has the store's paths
       # that it is given and no /run/current-system, where the session's
       # LOCALE_ARCHIVE is, so it found no locale and compiled the user's at
-      # every start, 2.7 s on the Lenovo.
+      # every start, 2.7 s on the Lenovo. Rach2's Proton links to its runtime.
       extraProfile = ''
         export LOCALE_ARCHIVE=${locales}/locale-archive
-        export PRESSURE_VESSEL_FILESYSTEMS_RO="''${PRESSURE_VESSEL_FILESYSTEMS_RO:+$PRESSURE_VESSEL_FILESYSTEMS_RO:}${locales}"
+        export PRESSURE_VESSEL_FILESYSTEMS_RO="''${PRESSURE_VESSEL_FILESYSTEMS_RO:+$PRESSURE_VESSEL_FILESYSTEMS_RO:}${locales}:${proton}"
       '';
       extraPreBwrapCmds = ''
         case ''${0##*/} in steam) ${check} || exit 1 ;; esac

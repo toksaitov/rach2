@@ -1,0 +1,20 @@
+--- a/src/gallium/drivers/crocus/crocus_screen.c
++++ b/src/gallium/drivers/crocus/crocus_screen.c
+@@ -367 +367,2 @@
+    caps->max_viewports = devinfo->ver >= 6 ? 16 : 1;
++   caps->viewport_subpixel_bits = devinfo->ver >= 6 ? 8 : 0;
+--- a/src/gallium/drivers/crocus/crocus_state.c
++++ b/src/gallium/drivers/crocus/crocus_state.c
+@@ -3257,7 +3257,8 @@
+    const struct pipe_viewport_state *vp = &ice->state.viewports[idx];
++   /* A viewport may lie between pixels: it holds those whose centers it holds. */
+    struct crocus_scissor_state scissor = (struct crocus_scissor_state) {
+-      .minx = MAX2(-fabsf(vp->scale[0]) + vp->translate[0], 0),
+-      .maxx = MIN2( fabsf(vp->scale[0]) + vp->translate[0], cso_fb->width) - 1,
+-      .miny = MAX2(-fabsf(vp->scale[1]) + vp->translate[1], 0),
+-      .maxy = MIN2( fabsf(vp->scale[1]) + vp->translate[1], cso_fb->height) - 1,
++      .minx = MAX2(ceilf(-fabsf(vp->scale[0]) + vp->translate[0] - 0.5f), 0),
++      .maxx = MIN2(ceilf( fabsf(vp->scale[0]) + vp->translate[0] - 0.5f), cso_fb->width) - 1,
++      .miny = MAX2(ceilf(-fabsf(vp->scale[1]) + vp->translate[1] - 0.5f), 0),
++      .maxy = MIN2(ceilf( fabsf(vp->scale[1]) + vp->translate[1] - 0.5f), cso_fb->height) - 1,
+    };

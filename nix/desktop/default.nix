@@ -152,10 +152,13 @@ let
   });
   # The power manager, whose panel plugin shows the battery: the panel loads
   # it in its own process, so it is built against the patched panel's library.
-  # Under Wayland the plugin is the power manager's only icon.
-  powerManager = (pkgs.xfce4-power-manager.override { xfce4-panel = xfcePanel; }).overrideAttrs {
+  # Under Wayland the plugin is the power manager's only icon. The patch turns
+  # the display off ten seconds after the lock has painted it black, and not at
+  # the display's own time alone, which left it black and lit until then.
+  powerManager = (pkgs.xfce4-power-manager.override { xfce4-panel = xfcePanel; }).overrideAttrs (old: {
     pname = "rach2-xfce4-power-manager";
-  };
+    patches = (old.patches or [ ]) ++ [ ./power-manager-blank.patch ];
+  });
   # Clipman, whose plugin keeps the clipboard's history, and the notification
   # daemon, whose plugin shows the notifications it held and switches Do Not
   # Disturb, are built against the patched panel's library for the same

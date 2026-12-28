@@ -1,0 +1,295 @@
+--- a/protocols/ext-idle-notify-v1.xml
++++ b/protocols/ext-idle-notify-v1.xml
+@@ -24,7 +24,7 @@
+     DEALINGS IN THE SOFTWARE.
+   </copyright>
+ 
+-  <interface name="ext_idle_notifier_v1" version="1">
++  <interface name="ext_idle_notifier_v1" version="2">
+     <description summary="idle notification manager">
+       This interface allows clients to monitor user idle status.
+ 
+@@ -54,9 +54,20 @@
+       <arg name="timeout" type="uint" summary="minimum idle timeout in msec"/>
+       <arg name="seat" type="object" interface="wl_seat"/>
+     </request>
++
++    <request name="get_input_idle_notification" since="2">
++      <description summary="create a notification object">
++        Create a new idle notification object to track input from the
++        user, such as keyboard and mouse movement. Because this object is
++        meant to track user input alone, it ignores idle inhibitors.
++      </description>
++      <arg name="id" type="new_id" interface="ext_idle_notification_v1"/>
++      <arg name="timeout" type="uint" summary="minimum idle timeout in msec"/>
++      <arg name="seat" type="object" interface="wl_seat"/>
++    </request>
+   </interface>
+ 
+-  <interface name="ext_idle_notification_v1" version="1">
++  <interface name="ext_idle_notification_v1" version="2">
+     <description summary="idle notification">
+       This interface is used by the compositor to send idle notification events
+       to clients.
+--- a/src/xfpm-dpms-wayland.c
++++ b/src/xfpm-dpms-wayland.c
+@@ -43,6 +43,9 @@
+                                 gboolean standby,
+                                 guint sleep_timemout,
+                                 guint off_timemout);
++static void
++xfpm_dpms_wayland_set_blanked (XfpmDpms *dpms,
++                               gboolean blanked);
+ 
+ static void
+ registry_global (void *data, struct wl_registry *registry, uint32_t id, const char *interface, uint32_t version);
+@@ -53,6 +56,10 @@
+ static void
+ power_failed (void *data, struct zwlr_output_power_v1 *wl_power);
+ 
++/* How long the display stays lit without input once the screen saver has
++ * painted it black, in milliseconds. */
++#define BLANKED_TIMEOUT (10 * 1000)
++
+ struct _XfpmDpmsWayland
+ {
+   XfpmDpms __parent__;
+@@ -98,6 +105,7 @@
+   dpms_class->set_mode = xfpm_dpms_wayland_set_mode;
+   dpms_class->set_enabled = xfpm_dpms_wayland_set_enabled;
+   dpms_class->set_timeouts = xfpm_dpms_wayland_set_timeouts;
++  dpms_class->set_blanked = xfpm_dpms_wayland_set_blanked;
+ }
+ 
+ static void
+@@ -121,7 +129,7 @@
+                     XfpmAlarmId id,
+                     XfpmDpmsWayland *dpms)
+ {
+-  if (id == XFPM_ALARM_ID_DPMS)
++  if (id == XFPM_ALARM_ID_DPMS || id == XFPM_ALARM_ID_DPMS_BLANKED)
+     xfpm_dpms_wayland_set_mode (XFPM_DPMS (dpms), XFPM_DPMS_MODE_OFF);
+ }
+ 
+@@ -272,6 +280,27 @@
+     xfpm_idle_alarm_add (dpms->idle, XFPM_ALARM_ID_DPMS, off_timeout * 1000);
+ }
+ 
++/* Turn the display off soon after the screen saver has made it black, and
++ * again after each input the saver takes; light it when the saver ends. */
++static void
++xfpm_dpms_wayland_set_blanked (XfpmDpms *_dpms,
++                               gboolean blanked)
++{
++  XfpmDpmsWayland *dpms = XFPM_DPMS_WAYLAND (_dpms);
++  if (dpms->idle == NULL)
++    return;
++
++  if (blanked)
++  {
++    xfpm_idle_alarm_add (dpms->idle, XFPM_ALARM_ID_DPMS_BLANKED, BLANKED_TIMEOUT);
++  }
++  else
++  {
++    xfpm_idle_alarm_remove (dpms->idle, XFPM_ALARM_ID_DPMS_BLANKED);
++    xfpm_dpms_wayland_set_mode (_dpms, XFPM_DPMS_MODE_ON);
++  }
++}
++
+ 
+ 
+ static void
+--- a/src/xfpm-dpms.c
++++ b/src/xfpm-dpms.c
+@@ -41,6 +41,12 @@
+ #include <gdk/gdkwayland.h>
+ #endif
+ 
++#include <gio/gio.h>
++#include <xfconf/xfconf.h>
++
++#define SAVER_NAME "org.xfce.ScreenSaver"
++#define SAVER_PATH "/org/xfce/ScreenSaver"
++
+ #define get_instance_private(instance) \
+   ((XfpmDpmsPrivate *) xfpm_dpms_get_instance_private (XFPM_DPMS (instance)))
+ 
+@@ -52,6 +58,11 @@
+   XfpmXfconf *conf;
+   gboolean inhibited;
+   gboolean on_battery;
++  GDBusConnection *bus;
++  guint saver_signal;
++  guint saver_watch;
++  gboolean saver_active;
++  gboolean blanked;
+ } XfpmDpmsPrivate;
+ 
+ 
+@@ -78,6 +89,13 @@
+ {
+   XfpmDpmsPrivate *priv = get_instance_private (object);
+ 
++  if (priv->saver_watch != 0)
++    g_bus_unwatch_name (priv->saver_watch);
++  if (priv->bus != NULL)
++  {
++    g_dbus_connection_signal_unsubscribe (priv->bus, priv->saver_signal);
++    g_object_unref (priv->bus);
++  }
+   if (priv->conf != NULL)
+     g_object_unref (priv->conf);
+ 
+@@ -86,6 +104,43 @@
+ 
+ 
+ 
++/* Whether the screen saver, when active, only paints the screen black. */
++static gboolean
++saver_is_blank (void)
++{
++  XfconfChannel *channel = xfconf_channel_get ("xfce4-screensaver");
++  return !xfconf_channel_get_bool (channel, "/saver/enabled", TRUE)
++         || xfconf_channel_get_int (channel, "/saver/mode", 0) == 0;
++}
++
++/* Tell the backend whether the display shows nothing but the screen saver's
++ * black and may go off before its time. An inhibitor keeps a picture in view,
++ * and there is none, so it does not count; the user's settings do. */
++static void
++refresh_blanked (XfpmDpms *dpms)
++{
++  XfpmDpmsPrivate *priv = get_instance_private (dpms);
++  gboolean blanked = FALSE;
++
++  if (priv->saver_active && saver_is_blank ())
++  {
++    gboolean enabled;
++    guint off_timeout;
++    g_object_get (priv->conf,
++                  DPMS_ENABLED, &enabled,
++                  priv->on_battery ? DPMS_ON_BATTERY_OFF : DPMS_ON_AC_OFF, &off_timeout,
++                  NULL);
++    blanked = enabled && off_timeout != 0;
++  }
++
++  if (blanked == priv->blanked || XFPM_DPMS_GET_CLASS (dpms)->set_blanked == NULL)
++    return;
++
++  priv->blanked = blanked;
++  XFPM_DEBUG ("Screen saver's blank screen: %s", blanked ? "TRUE" : "FALSE");
++  XFPM_DPMS_GET_CLASS (dpms)->set_blanked (dpms, blanked);
++}
++
+ static void
+ refresh (XfpmDpms *dpms)
+ {
+@@ -95,6 +150,8 @@
+   guint sleep_timeout;
+   gchar *sleep_mode;
+ 
++  refresh_blanked (dpms);
++
+   if (priv->inhibited)
+   {
+     XFPM_DPMS_GET_CLASS (dpms)->set_enabled (dpms, FALSE);
+@@ -133,6 +190,53 @@
+   }
+ }
+ 
++static void
++saver_active_changed (GDBusConnection *bus,
++                      const gchar *sender,
++                      const gchar *path,
++                      const gchar *interface,
++                      const gchar *signal,
++                      GVariant *parameters,
++                      gpointer data)
++{
++  XfpmDpms *dpms = data;
++  XfpmDpmsPrivate *priv = get_instance_private (dpms);
++
++  if (!g_variant_is_of_type (parameters, G_VARIANT_TYPE ("(b)")))
++    return;
++
++  g_variant_get (parameters, "(b)", &priv->saver_active);
++  refresh_blanked (dpms);
++}
++
++static void
++saver_vanished (GDBusConnection *bus,
++                const gchar *name,
++                gpointer data)
++{
++  XfpmDpms *dpms = data;
++  XfpmDpmsPrivate *priv = get_instance_private (dpms);
++
++  priv->saver_active = FALSE;
++  refresh_blanked (dpms);
++}
++
++static void
++watch_saver (XfpmDpms *dpms)
++{
++  XfpmDpmsPrivate *priv = get_instance_private (dpms);
++
++  priv->bus = g_bus_get_sync (G_BUS_TYPE_SESSION, NULL, NULL);
++  if (priv->bus == NULL)
++    return;
++
++  priv->saver_signal = g_dbus_connection_signal_subscribe (priv->bus, SAVER_NAME, SAVER_NAME, "ActiveChanged",
++                                                           SAVER_PATH, NULL, G_DBUS_SIGNAL_FLAGS_NONE,
++                                                           saver_active_changed, dpms, NULL);
++  priv->saver_watch = g_bus_watch_name_on_connection (priv->bus, SAVER_NAME, G_BUS_NAME_WATCHER_FLAGS_NONE,
++                                                      NULL, saver_vanished, dpms, NULL);
++}
++
+ XfpmDpms *
+ xfpm_dpms_new (void)
+ {
+@@ -165,6 +269,7 @@
+       priv->conf = xfpm_xfconf_new ();
+       g_signal_connect_object (priv->conf, "notify", G_CALLBACK (settings_changed), singleton, 0);
+       refresh (singleton);
++      watch_saver (singleton);
+       g_object_add_weak_pointer (singleton, &singleton);
+     }
+     else if (!tried)
+--- a/src/xfpm-dpms.h
++++ b/src/xfpm-dpms.h
+@@ -49,6 +49,8 @@
+                         gboolean standby,
+                         guint sleep_timeout,
+                         guint off_timeout);
++  void (*set_blanked) (XfpmDpms *dpms,
++                       gboolean blanked);
+ };
+ 
+ XfpmDpms *
+--- a/src/xfpm-idle-wayland.c
++++ b/src/xfpm-idle-wayland.c
+@@ -144,7 +144,13 @@
+   alarm->idle = idle;
+   alarm->id = id;
+   alarm->timeout = timeout;
+-  alarm->wl_notification = ext_idle_notifier_v1_get_idle_notification (idle->wl_notifier, timeout, wl_seat);
++  /* A key must light the display, and a blank one goes off, whatever program
++   * inhibits idleness: while one does, a plain notification reports no input. */
++  if ((id == XFPM_ALARM_ID_USER_INPUT_WAYLAND || id == XFPM_ALARM_ID_DPMS_BLANKED)
++      && ext_idle_notifier_v1_get_version (idle->wl_notifier) >= EXT_IDLE_NOTIFIER_V1_GET_INPUT_IDLE_NOTIFICATION_SINCE_VERSION)
++    alarm->wl_notification = ext_idle_notifier_v1_get_input_idle_notification (idle->wl_notifier, timeout, wl_seat);
++  else
++    alarm->wl_notification = ext_idle_notifier_v1_get_idle_notification (idle->wl_notifier, timeout, wl_seat);
+   ext_idle_notification_v1_add_listener (alarm->wl_notification, &notification_listener, alarm);
+   return alarm;
+ }
+--- a/src/xfpm-idle.h
++++ b/src/xfpm-idle.h
+@@ -38,6 +38,7 @@
+   XFPM_ALARM_ID_INACTIVITY_ON_AC = 1 << 3,
+   XFPM_ALARM_ID_INACTIVITY_ON_BATTERY = 1 << 4,
+   XFPM_ALARM_ID_DPMS = 1 << 5,
++  XFPM_ALARM_ID_DPMS_BLANKED = 1 << 6,
+ } XfpmAlarmId;
+ 
+ struct _XfpmIdleClass

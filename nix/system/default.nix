@@ -82,6 +82,7 @@ let
       ../../vendor/gnu/proton/dinput-shutdown.patch
       ../../vendor/gnu/proton/prepare_dinput.py
       ../../vendor/gnu/proton/sources.txt
+      ../../vendor/gnu/proton/wined3d-depth-range.patch
       ../../vendor/gnu/sources-extra.txt
       ../../vendor/tailscale/LICENSE
       ../../vendor/tailscale/PATENTS

@@ -265,3 +265,36 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Rach2: `tests/graphics/d3d/ref/venus.json` names the death at that module and offset as an alternate crash of the unit, and `run.py` reads the place from Wine's messages on the exception. The system is not changed.
 * Status: fixed upstream in Wine 11.23 for a reset, by commit 837eaae30522, which no longer makes the context anew there; its message names another fault. The two stores keep their order in `device_context_add`.
 * Next: when Proton is updated to a Wine of 11.23 or later, take the alternate crash out of the reference. A report needs only the order of the two stores.
+
+## Mesa's crocus loses a row or a column of a viewport that lies between two pixels
+
+* Project: Mesa 26.3.2, nixpkgs' `mesa-26.3.2`, the crocus gallium driver.
+* Fails: a draw with a viewport at a fractional position misses pixels whose centers the viewport holds, and may fill ones it does not. The driver makes a scissor from the viewport's edges (`crocus_state.c`, the scissor of `crocus_upload_dirty_render_state`) by cutting the fraction of each edge off, where the edge has to go to the next pixel center. It also leaves `viewport_subpixel_bits` at 0 (`crocus_screen.c`, beside `max_viewports`), so that a program is told that viewports are whole, while the GPU keeps 8 bits.
+* Found: 2026-12-28 on the LENOVO, a Haswell HD 4400, in the fix-up 2026-12-28-graphics, while looking for scenery that a game did not show under WineD3D. The fault was not its cause.
+* Reproduction: `dev-log/95-ext4/graphics/viewport.py` draws a square into 8 x 8 pixels with 8 viewports, 6 of them between pixels, and compares the pixels with the centers inside. Its first line that opens libEGL takes nixpkgs' library.
+* Evidence: the runs of that program on 2026-12-28: 4 of 8 viewports wrong on crocus, 0 of 8 on llvmpipe of the same Mesa, and 0 of 8 on crocus with the patch.
+* Rach2: `nix/devices/crocus-viewport.patch` rounds the scissor's edges to the pixel centers and names 8 bits, from Gen 6 on, in the 64-bit and the 32-bit driver of the Lenovo's system.
+* Status: unreported. The main branch had the same lines on 2026-12-28.
+* Next: look at how iris rounds the same edges, run piglit's viewport tests on the patched driver, and send the patch to Mesa's GitLab.
+
+## WineD3D widens the empty depth range of a Direct3D 11 program
+
+* Project: Wine 11.0 as in GE-Proton11-12 and in Valve's Proton Experimental of December 2026; the source read is the release's Wine with Staging's and GE's patches.
+* Fails: a Direct3D 10 or 11 program that draws with a viewport whose `MinDepth` and `MaxDepth` are equal, or closer than 0.001, draws over a range of 0.001 in its place. `wined3d_viewport_get_z_range` (`dlls/wined3d/wined3d_private.h`) widens the range so for every feature level. Its comment gives the reason, Direct3D 9 games that set an empty range and expect the whole.
+* Found: 2026-12-28 on the LENOVO, in the fix-up 2026-12-28-graphics. A Direct3D 11 game with a reversed depth buffer draws its sky at 0 to 0, the far end; at 0 to 0.001 the sky lay before the mountains at the horizon, which were not to be seen.
+* Reproduction: a Direct3D 11 program that draws a square at depth 0.0005 and then one over the whole viewport with `MinDepth` and `MaxDepth` 0 and the comparison `GREATER_EQUAL`: the second must not cover the first. The program is not written.
+* Evidence: with the comparison in the running game's `wined3d.dll` changed in memory the mountains showed, and with it back they went, three times in turn, on 2026-12-28.
+* Rach2: `vendor/gnu/proton/wined3d-depth-range.patch` widens the range below feature level 10 alone; the NixOS system's Proton has it (`nix/apps/games/Readme.md`).
+* Status: unreported. The main branch had the same rule on 2026-12-28.
+* Next: write the program as a test of `dlls/d3d11/tests`, run Wine's d3d8, d3d9 and d3d11 tests with the patch, and send both to WineHQ's GitLab.
+
+## Xfce leaves the display lit behind its blank screen saver
+
+* Project: Xfce Power Manager 4.20.1 and Xfce Screensaver 4.20.2, nixpkgs' packages, under Wayland.
+* Fails: the screen saver, set to blank, paints the screen black after its idle time, 5 minutes by default, and the power manager turns the display off after a time of its own, 15 minutes by default. In between the screen is black with its backlight on, and it stays so without end while a program holds the session awake, since the power manager's idle notification honors inhibitors and the saver was up already.
+* Found: 2026-12-28 on the LENOVO, in the fix-up 2026-12-28-graphics.
+* Reproduction: leave a session with the default settings alone and read `/sys/class/drm/card0-eDP-1/dpms` and the backlight's `bl_power` from the fifth minute on.
+* Evidence: on 2026-12-28 the screen was black at 16:13 with `dpms` On, and Off at 16:14:02, 15 minutes after the last input.
+* Rach2: `nix/desktop/power-manager-blank.patch` has the power manager follow the saver's `ActiveChanged` and turn the display off 10 seconds after a blank saver comes up. It takes input from ext-idle-notify's version 2, which ignores inhibitors, so that a key lights the display whatever holds the session awake.
+* Status: unreported. Whether Xfce's list has it was not looked up.
+* Next: look for it among the issues of both projects; the repair may belong in the screen saver, which asked the X server for DPMS under X11.
