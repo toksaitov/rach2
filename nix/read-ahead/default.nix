@@ -17,10 +17,6 @@ let
       has = config.programs.firefox.enable;
     }
     {
-      name = "chromium";
-      has = config.rach2.apps ? chromium;
-    }
-    {
       name = "code";
       has = config.rach2.apps ? code;
     }

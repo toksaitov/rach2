@@ -3,9 +3,8 @@
 #   python3 lists.py PATHS OUT LIST...
 #
 # PATHS names the store paths of the programs, one a line. A line of a LIST is
-# a file's size in bytes, the runs of its pages, and its name: a path of the
-# GNU root, which is kept as it is, or a file of the store without the digest
-# of its store path. OUT/NAME, for each LIST named NAME, gets the lines whose
+# a file's size in bytes, the runs of its pages, and its name: a file of the
+# store without the digest of its store path. OUT/NAME, for each LIST named NAME, gets the lines whose
 # file is there with that size, by its whole path, which holds the file for
 # the reader. The others name another build's files, whose pages are not known;
 # they are counted on stderr and in the list's first line.
@@ -25,9 +24,6 @@ def main():
         with open(source) as f:
             for line in f:
                 size, runs, name = line.rstrip("\n").split(" ", 2)
-                if name.startswith("/run/rach2-gnu/"):
-                    out.append(line)
-                    continue
                 top, slash, rest = name.partition("/")
                 found = [path + slash + rest for path in paths.get(top, [])]
                 found = sorted({os.path.realpath(path) for path in found

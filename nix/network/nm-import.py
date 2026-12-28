@@ -4,8 +4,7 @@ keyfiles, each network once.
 Usage: python3 -I nm-import.py STATE CERTS CONNECTIONS [ROOT FILE]...
 
 Each FILE is a file of wpa_supplicant's networks, its path in the tree at
-ROOT, as wlan0.conf is in the GNU root's; a certificate it names is read in
-that tree too. The files are read in their order, and a network of a later
+ROOT; a certificate it names is read in that tree too. The files are read in their order, and a network of a later
 file with the SSID and the kind of protection of an earlier one is the same
 network, which the earlier file gives.
 

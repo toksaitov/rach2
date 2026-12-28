@@ -1,32 +1,39 @@
-# Zoom Workplace 7.2.5.6661, the GNU root's own, run from there in bubblewrap.
-{ config, pkgs, ... }:
+# Zoom Workplace, nixpkgs' package of Zoom's own build.
+{ pkgs, ... }:
 let
-  zoom = config.rach2.gnu.program "zoom" "/usr/bin/zoom";
+  # Zoom runs as a Wayland client and shares the screen through the portal only
+  # as this file says, which a home without one gets at Zoom's first start.
+  settings = ../../../vendor/gnu/apps/root/etc/skel/.config/zoomus.conf;
+  # nixpkgs' package around Zoom's newest archive, which nixpkgs, whose version
+  # the store path still names, follows later.
+  zoom = pkgs.zoom-us.override {
+    fetchurl =
+      _:
+      pkgs.fetchurl {
+        url = "https://zoom.us/client/7.3.0.7663/zoom_x86_64.pkg.tar.xz";
+        sha256 = "de365f7585f2f5b03a333d82f170ffaaf9e75a69793fd607cc20d355ea051710";
+      };
+  };
 in
 {
-  imports = [ ../gnu ];
+  nixpkgs.config.allowUnfreePackages = [ "zoom" ];
 
   rach2.apps.zoom = {
-    # Zoom runs as a Wayland client and shares the screen through the portal
-    # only as the root's zoomus.conf says, which the root's session copies
-    # into a new home; the launcher does the same, overwriting nothing.
-    package = pkgs.writeShellScriptBin "zoom" ''
-      skel=''${RACH2_GNU_ROOT:-/run/rach2-gnu}/etc/skel/.config/zoomus.conf
-      if [ ! -e "$HOME/.config/zoomus.conf" ] && [ -e "$skel" ]; then
-        ${pkgs.coreutils}/bin/mkdir -p "$HOME/.config"
-        ${pkgs.coreutils}/bin/cp -n "$skel" "$HOME/.config/zoomus.conf"
+    package = zoom;
+    prepare = ''
+      if [ ! -e "$HOME/.config/zoomus.conf" ]; then
+        ${pkgs.coreutils}/bin/install -Dm600 ${settings} "$HOME/.config/zoomus.conf"
       fi
-      exec ${zoom}/bin/zoom "$@"
     '';
     program = "bin/zoom";
     pages = [ ../../../man/man1/zoom.1 ];
     desktop = {
-      # The GNU root's entry's id, which a panel's launcher or a choice of
+      # Zoom's own entry's id, which a panel's launcher or a choice of
       # the program for a meeting's links may name.
       name = "Zoom";
       desktopName = "Zoom Workplace";
       comment = "Zoom Video Conference";
-      icon = "/run/rach2-gnu/usr/share/pixmaps/Zoom.png";
+      icon = "${zoom}/share/pixmaps/Zoom.png";
       startupWMClass = "zoom";
       categories = [
         "Network"

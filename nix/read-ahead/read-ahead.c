@@ -355,31 +355,25 @@ static int ask_run(struct reader *r, int fd, uint64_t first, uint64_t count, uin
     return 0;
 }
 
-/** Open a file named by a list, keeping the walk within its source root. */
+/** Open a file named by a list, keeping the walk within the store. */
 static int open_file(const char *path)
 {
-    static const char *const roots[] = {"/nix/store", "/run/rach2-gnu"};
+    static const char root[] = "/nix/store";
     struct open_how how = {0};
-    unsigned i;
+    int dir, fd;
 
     how.flags = O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK;
     how.resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV;
-    for (i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
-        size_t len = strlen(roots[i]);
-        int dir, fd;
-
-        if (strncmp(path, roots[i], len) != 0 || path[len] != '/') {
-            continue;
-        }
-        dir = open(roots[i], O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-        if (dir < 0) {
-            return -1;
-        }
-        fd = syscall(SYS_openat2, dir, path + len + 1, &how, sizeof(how));
-        close(dir);
-        return fd;
+    if (strncmp(path, root, sizeof(root) - 1) != 0 || path[sizeof(root) - 1] != '/') {
+        return -1;
     }
-    return -1;
+    dir = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dir < 0) {
+        return -1;
+    }
+    fd = syscall(SYS_openat2, dir, path + sizeof(root), &how, sizeof(how));
+    close(dir);
+    return fd;
 }
 
 /**

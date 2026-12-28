@@ -1,6 +1,6 @@
 # Reading ahead of programs' files
 
-The first start of a large program after a restart waits for the disk. `rach2-read-ahead` has the kernel read the parts of files that Firefox, Chromium, Visual Studio Code, IntelliJ IDEA, Steam and Blender read as they start, once an account has logged in, at the machine or over the remote desktop, and while nobody else uses the disk, so that the first start finds them in the page cache.
+The first start of a large program after a restart waits for the disk. `rach2-read-ahead` has the kernel read the parts of files that Firefox, Visual Studio Code, IntelliJ IDEA, Steam and Blender read as they start, once an account has logged in, at the machine or over the remote desktop, and while nobody else uses the disk, so that the first start finds them in the page cache.
 
 ## Use
 
@@ -21,7 +21,7 @@ In the desktop guest, whose disk gives 250 MiB a second, the first start after a
 
 ## Design
 
-A list is made once, in a guest, and is part of the sources: neither the build nor the machine records anything. It names a file by its store path without the digest and with its size, so that a build of the same version finds it again under another digest. `lists.py` looks each up in the closure of the system's programs as the system is built, and leaves out a file of another size or one with several distinct matches. The GNU root, where Chromium is, is no part of the store, so the program compares the sizes of its files as it opens them. Each file's open is confined to its respective root, and cannot follow a link out of it.
+A list is made once, in a guest, and is part of the sources: neither the build nor the machine records anything. It names a file by its store path without the digest and with its size, so that a build of the same version finds it again under another digest. `lists.py` looks each up in the closure of the system's programs as the system is built, and leaves out a file of another size or one with several distinct matches. Each file's open is confined to the root, and cannot follow a link out of it.
 
 The pages are those that Rach2 reads, and the order is that of Linux, whose tracepoint of the page cache names each page as it comes in; Rach2 has no such trace. Linux itself reads more for the same start, since its readahead around a fault in a program's text is larger. Pages that the desktop has in memory after a login are in no list.
 
@@ -35,13 +35,13 @@ It samples free memory before each file and after each MiB asked for, and stops 
 
 ## Updating
 
-A list goes out of date with the version of its program. `lists.py` counts the files it left out on stderr and in the list, and the reader reports the count again when it runs. A build with the same name and size may still contain different pages. To make the lists anew, after nixpkgs' lock or the GNU root has moved, use [`lists.sh`](../../dev-log/92-apps/read-ahead/lists.sh) of the study that made them, whose head says what each step needs:
+A list goes out of date with the version of its program. `lists.py` counts the files it left out on stderr and in the list, and the reader reports the count again when it runs. A build with the same name and size may still contain different pages. To make the lists anew, after nixpkgs' lock has moved, use [`lists.sh`](../../dev-log/92-apps/read-ahead/lists.sh) of the study that made them, whose head says what each step needs:
 
 ```sh
-sh lists.sh record GUEST firefox chromium code idea steam blender
+sh lists.sh record GUEST firefox code idea steam blender
 sh lists.sh desk GUEST
-sh lists.sh cold GUEST firefox chromium code idea steam blender
-sh lists.sh join SYSTEM firefox chromium code idea steam blender
+sh lists.sh cold GUEST firefox code idea steam blender
+sh lists.sh join SYSTEM firefox code idea steam blender
 ```
 
 A program is added by its list, made in the same way under the name of its menu entry, and a line in `programs` of `default.nix`.

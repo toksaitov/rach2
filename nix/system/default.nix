@@ -78,6 +78,10 @@ let
       ../../vendor/e2fsprogs/patches
       ../../vendor/gnu/desktop
       ../../vendor/gnu/desktops/xfce
+      ../../vendor/gnu/apps/root/etc/skel/.config/zoomus.conf
+      ../../vendor/gnu/games/crysis-installers.sha256
+      ../../vendor/gnu/games/crysis.sh
+      ../../vendor/gnu/games/game.sha256
       ../../vendor/gnu/games/rach2-game.sh
       ../../vendor/gnu/proton/dinput-shutdown.patch
       ../../vendor/gnu/proton/prepare_dinput.py

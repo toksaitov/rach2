@@ -1,6 +1,6 @@
-# The Wi-Fi networks that wpa_supplicant knew, the GNU root's and this
-# system's, as NetworkManager's keyfiles, each imported once before
-# NetworkManager starts, and NetworkManager with the change that keeps a
+# The Wi-Fi networks that this system's wpa_supplicant knew, as
+# NetworkManager's keyfiles, each imported once before NetworkManager starts,
+# and NetworkManager with the change that keeps a
 # certificate's pin in them. It does nothing on a system without
 # NetworkManager. ./nm-import.py says what is imported and how.
 {
@@ -11,11 +11,6 @@
   ...
 }:
 let
-  # The GNU root's partition, as ../apps/gnu names it, mounted read only
-  # where only root reaches it, for the import alone.
-  partition = "/dev/disk0p3";
-  hold = "/run/rach2-wifi-import";
-  gnu = "${hold}/gnu";
   # This system's own networks, which its wpa_supplicant saved before
   # NetworkManager, and the import's record.
   state = "/var/lib/rach2-wifi";
@@ -37,14 +32,11 @@ in
           patches = (old.patches or [ ]) ++ [ ./networkmanager-keyfile-path.patch ];
         });
 
-        # Wanted by NetworkManager, so that it runs before each start of it,
-        # and after rach2-gnu, so that it binds that unit's mount of the
-        # partition, since the kernel refuses a second mount of a partition.
+        # Wanted by NetworkManager, so that it runs before each start of it.
         systemd.services.rach2-wifi-import = {
           description = "The saved Wi-Fi networks in NetworkManager";
           wantedBy = [ "NetworkManager.service" ];
           before = [ "NetworkManager.service" ];
-          after = [ "rach2-gnu.service" ];
           path = [
             config.networking.networkmanager.package
             pkgs.coreutils
@@ -59,25 +51,11 @@ in
             TimeoutStartSec = 60;
           };
           script = ''
-            install -d -m 0700 ${hold} ${gnu} ${state}
-            umount ${gnu} 2>/dev/null || true
-            if [ -b ${partition} ]; then
-              at=$(grep '^${partition} ' /proc/mounts | head -n 1 | cut -d ' ' -f 2)
-              if [ -n "$at" ]; then
-                mount --bind "$at" ${gnu} &&
-                  mount -o remount,bind,ro,nosuid,nodev ${gnu}
-              else
-                mount -t ext4,ext3,ext2 -o ro,nosuid,nodev ${partition} ${gnu}
-              fi || echo "rach2-wifi-import: ${partition}: not mounted" >&2
-            fi
+            install -d -m 0700 ${state}
             set -- / ${state}/wlan0.conf
-            if grep -q ' ${gnu} ' /proc/mounts; then
-              set -- "$@" ${gnu} /etc/wpa_supplicant/wlan0.conf
-            fi
             status=0
             ${pkgs.python3}/bin/python3 -I ${./nm-import.py} ${state} ${certs} ${connections} "$@" ||
               status=$?
-            umount ${gnu} 2>/dev/null || true
             # NetworkManager reads the keyfiles as it starts, and again only
             # when told.
             if systemctl -q is-active NetworkManager.service; then

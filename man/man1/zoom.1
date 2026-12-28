@@ -47,14 +47,7 @@ names.
 .Pp
 On the installed system, which NixOS builds,
 .Nm
-and its menu entry run the GNU root's own program from the root's
-partition, mounted read only at
-.Pa /run/rach2-gnu ,
-in a sandbox of
-.Xr bwrap 1
-that gives it the session's display, sound, camera and home;
-.Pa nix/apps/gnu/Readme.md
-of the source tree says how.
+and its menu entry run the build of nixpkgs, whose version may be newer.
 .Ss Wayland, sound and the camera
 The root's
 .Pa /etc/skel/.config/zoomus.conf
@@ -90,8 +83,6 @@ so a new version of
 comes with a new build of the root.
 .Sh FILES
 .Bl -tag -width Ds
-.It Pa /run/rach2-gnu
-the GNU root, as the installed system sees it
 .It Pa /opt/zoom
 the program, its libraries and its embedded Chromium
 .It Pa /opt/zoom/version.txt

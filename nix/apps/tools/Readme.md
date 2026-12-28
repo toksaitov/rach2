@@ -1,6 +1,6 @@
-# The GNU root's command-line tools
+# Command-line tools
 
-The module gives the installed system the programs of the GNU root's `PATH` that a teacher and developer runs from a terminal and that the system otherwise lacks: nixpkgs' builds of the same programs from the pinned revision, as [packages.nix](packages.nix) lists them, and the agents layer's coding agents, Claude Code, Codex, OpenCode, Antigravity CLI and Muse Code, from the GNU root by [its launcher](../gnu). GCC, GNU make, CMake, Ninja and GDB come from [clion](../clion/Readme.md), Git, gh, Git LFS and Git's programs for SSH from [git](../git/Readme.md), and htop from [htop](../htop/Readme.md).
+The module gives the installed system the programs of the GNU root's `PATH` that a teacher and developer runs from a terminal and that the system otherwise lacks: nixpkgs' builds of the same programs from the pinned revision, as [packages.nix](packages.nix) lists them, and the agents layer's coding agents, Claude Code, Codex and OpenCode of nixpkgs, and Google's and Meta's own builds of Antigravity CLI and Muse Code. GCC, GNU make, CMake, Ninja and GDB come from [clion](../clion/Readme.md), Git, gh, Git LFS and Git's programs for SSH from [git](../git/Readme.md), and htop from [htop](../htop/Readme.md).
 
 ## Use
 
@@ -49,11 +49,11 @@ Each command runs by its name from a terminal, with the arguments it takes on th
 | usbutils 019 | `lsusb`, `usb-devices`, `usbhid-dump`, `usbreset` |
 | tmux 3.8 | `tmux` |
 | GNU Screen 5.0.3 | `screen` |
-| Claude Code 2.1.296, the GNU root's | `claude` ([claude(1)](../../../man/man1/claude.1)) |
-| Codex 0.162.1, the GNU root's | `codex` ([codex(1)](../../../man/man1/codex.1)) |
-| OpenCode 2.2.5, the GNU root's | `opencode` ([opencode(1)](../../../man/man1/opencode.1)) |
-| Antigravity CLI 1.4.0, the GNU root's | `agy` ([agy(1)](../../../man/man1/agy.1)) |
-| Muse Code 1.4.10, the GNU root's | `muse` ([muse(1)](../../../man/man1/muse.1)) |
+| Claude Code of nixpkgs | `claude` ([claude(1)](../../../man/man1/claude.1)) |
+| Codex of nixpkgs | `codex` ([codex(1)](../../../man/man1/codex.1)) |
+| OpenCode of nixpkgs | `opencode` ([opencode(1)](../../../man/man1/opencode.1)) |
+| Antigravity CLI 1.6.4, Google's build | `agy` ([agy(1)](../../../man/man1/agy.1)) |
+| Muse Code 1.5.5, Meta's build | `muse` ([muse(1)](../../../man/man1/muse.1)) |
 
 An account gives itself one of them without the module from the system's catalogue, as [packages(7)](../../../man/man7/packages.7) says, such as `nix profile add nixpkgs#jq`.
 
@@ -71,7 +71,7 @@ The programs are nixpkgs', which run as programs of the system, and not the GNU 
 
 Four packages give only some of their programs, by links in a package of their own with the programs' pages: GCC's own `gcc` and `g++` would take the place of the system's, which nixpkgs wraps with the paths of the C library; `ccmake` comes from CMake built with curses, whose `cmake` would take the place of the system's build of the same version; inetutils, whose `telnet` this is, has a `hostname`, a `ping` and a `logger`, and net-tools, whose `netstat` this is, a `hostname`, that would take the place of the system's. `dig` comes without BIND's server and without its `host`, which the system has. The build of a link package fails when its package lacks one of the programs.
 
-The coding agents run from the GNU root, the builds of the agents layer that the owner signs in to there, so that each keeps its sign-in where the root's keeps it, as its page says, and finds the root's `git`, `rg` and shell. nixpkgs packages neither Muse Code nor Antigravity CLI, and its Claude Code, Codex and OpenCode are other versions.
+nixpkgs packages neither Muse Code nor Antigravity CLI at its makers' newest version, so `default.nix` pins the builds their makers publish. Each agent keeps its sign-in in the account's home, where the GNU root's build kept it. The store is read only, so no agent can update itself, and each has its own update check turned off: a new version comes with a new system.
 
 ## Limits
 

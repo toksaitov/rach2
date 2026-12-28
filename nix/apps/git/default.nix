@@ -1,25 +1,28 @@
-# Git of the GNU root, run from there in bubblewrap, with the root's GitHub CLI
-# and Git LFS, which call it, and the programs that a git of another machine
-# runs here over SSH, none of which the installed system has otherwise.
-{ config, lib, ... }:
-let
-  gnu = config.rach2.gnu.program;
-in
+# Git, the GitHub CLI and Git LFS of the pinned nixpkgs, and the programs that
+# a git of another machine runs here over SSH by name in the account's shell,
+# which nixpkgs' git has beside its own.
+{ lib, pkgs, ... }:
 {
-  imports = [ ../gnu ];
+  # `gh auth login` writes gh's path in ~/.gitconfig as Git's credential
+  # helper. It takes this one, since the store's changes with each version.
+  systemd.tmpfiles.settings."10-rach2-gh"."/usr/bin/gh"."L+".argument =
+    "/run/current-system/sw/bin/gh";
 
-  rach2.apps = lib.genAttrs [ "git" "gh" "git-lfs" ] (name: {
-    package = gnu name "/usr/bin/${name}";
+  rach2.apps = lib.mapAttrs (name: package: {
+    inherit package;
+    environment = lib.optionalAttrs (name == "gh") { GH_PATH = "/usr/bin/gh"; };
     program = "bin/${name}";
     pages = [ (../../../man/man1 + "/${name}.1") ];
     desktop = null;
-  });
+  }) { inherit (pkgs) git gh git-lfs; };
 
-  # A clone, fetch or push over SSH, and `git archive --remote`, run these by
-  # name in the account's shell.
-  environment.systemPackages = map (name: gnu name "/usr/bin/${name}") [
-    "git-receive-pack"
-    "git-upload-archive"
-    "git-upload-pack"
+  environment.systemPackages = [
+    (pkgs.runCommand "git-over-ssh-${pkgs.git.version}" { } ''
+      mkdir -p "$out/bin"
+      for p in git-receive-pack git-upload-archive git-upload-pack; do
+        test -x ${pkgs.git}/bin/$p
+        ln -s ${pkgs.git}/bin/$p "$out/bin/$p"
+      done
+    '')
   ];
 }
