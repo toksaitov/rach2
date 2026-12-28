@@ -10,7 +10,7 @@
 
 [`dinput-shutdown.patch`](dinput-shutdown.patch) skips the input worker's stop handshake when `RtlDllShutdownInProgress` is true. Process exit has already terminated that worker before DLL detach callbacks run; an application releasing its last DirectInput interface there otherwise waits forever for the worker to set a new event. Ordinary interface release and DLL unload retain their existing handshake.
 
-[`wined3d-depth-range.patch`](wined3d-depth-range.patch) keeps WineD3D's widening of a narrow depth range to Direct3D before 10, and [`wined3d-constant-table.patch`](wined3d-constant-table.patch) raises its limit on a shader's immediate constant buffer from 4096 values to Direct3D's 4096 rows of four. The NixOS system's Proton is built with both ([its Readme](../../../nix/apps/games/Readme.md#local-changes)); this root's keeps the release's `wined3d.dll`.
+[`wined3d-depth-range.patch`](wined3d-depth-range.patch) keeps WineD3D's widening of a narrow depth range to Direct3D before 10, and [`wined3d-constant-table.patch`](wined3d-constant-table.patch) raises its limit on a shader's immediate constant buffer from 4096 values to Direct3D's 4096 rows of four. The largest table that runs has 4092 rows, since Mesa allows a stage 4096 vectors of uniforms in all. The NixOS system's Proton is built with both ([its Readme](../../../nix/apps/games/Readme.md#local-changes)); this root's keeps the release's `wined3d.dll`.
 
 ## Design
 

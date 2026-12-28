@@ -286,7 +286,7 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Evidence: with the comparison in the running game's `wined3d.dll` changed in memory the mountains showed, and with it back they went, three times in turn, on 2026-12-28.
 * Rach2: `vendor/gnu/proton/wined3d-depth-range.patch` widens the range below feature level 10 alone; the NixOS system's Proton has it (`nix/apps/games/Readme.md`).
 * Status: unreported. The main branch had the same rule on 2026-12-28.
-* Next: write the program as a test of `dlls/d3d11/tests`, run Wine's d3d8, d3d9 and d3d11 tests with the patch, and send both to WineHQ's GitLab.
+* Next: make the program a test of `dlls/d3d11/tests`, run Wine's d3d8, d3d9 and d3d11 tests with the patch, and send both to WineHQ's GitLab.
 
 ## Xfce leaves the display lit behind its blank screen saver
 
@@ -304,8 +304,8 @@ The format and the index of every milestone's faults are in [dev-log/upstream.md
 * Project: Wine 11.0 as in GE-Proton11-12; the source read is the release's Wine, whose code here Staging's and GE's patches leave alone.
 * Fails: a Direct3D 11 shader with an immediate constant buffer of more than 1024 rows is not created, and what the program does with it is skipped. Direct3D allows 4096 rows of four values (`D3D11_REQ_IMMEDIATE_CONSTANT_BUFFER_ELEMENT_COUNT`); `shader_sm4_read_shader_data` (`dlls/wined3d/shader_sm4.c`) counts values and compares the count with `MAX_IMMEDIATE_CONSTANT_BUFFER_SIZE`, which is 4096.
 * Found: 2026-12-28 on the LENOVO, in the fix-up 2026-12-28-lighting, in a Direct3D 11 game that computes its indirect light in a compute shader with 1028 rows. All that the sun did not reach was black.
-* Reproduction: a compute shader that reads a `static const float4` table of 1028 rows by an index it computes and writes the row to a buffer. `CreateComputeShader` fails, and must not. The program is not written.
+* Reproduction: `dev-log/95-ext4/graphics/constant_table.c` runs a compute shader that copies such a table, and counts the rows that come out wrong. `constant_table.exe 1024 1028 2048 4092` prints `no shader` for all but the first, in 64 bits and in 32, and with the patch `0 wrong` for each.
 * Evidence: Wine's log of the game, with `warn+d3d,warn+d3d11,fixme+d3d_shader`: `Unexpected immediate constant buffer size 4112`, `Failed to create wined3d compute shader`, and then `No compute shader bound, skipping dispatch` 79 times. A count of the OpenGL calls had 0 compute dispatches among 246,116 draws, and with the patch one in each frame; the scene was lit.
-* Rach2: `vendor/gnu/proton/wined3d-constant-table.patch` counts the limit in rows and allocates the table at its size; the NixOS system's Proton has it (`nix/apps/games/Readme.md`).
+* Rach2: `vendor/gnu/proton/wined3d-constant-table.patch` counts the limit in rows and allocates the table at its size; the NixOS system's Proton has it (`nix/apps/games/Readme.md`). A table of the full 4096 rows is created but not run: WineD3D gives the table to OpenGL as a uniform array, which with the shader's other uniforms passes Mesa's 16384 components for a stage. A constant array in the shader ends the same way, since Mesa makes a uniform of it; a uniform block of its own would do.
 * Status: unreported.
-* Next: look at Wine's main branch for the same limit, write the program as a test of `dlls/d3d11/tests`, and send both to WineHQ's GitLab.
+* Next: look at Wine's main branch for the same limit, make the program a test of `dlls/d3d11/tests`, and send both to WineHQ's GitLab.
