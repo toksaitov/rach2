@@ -9,15 +9,15 @@ Each command runs by its name from a terminal, with the arguments it takes on th
 | Package | Commands |
 |---|---|
 | Autoconf 2.73 | `autoconf`, `autoheader`, `autom4te`, `autoreconf`, `autoscan`, `autoupdate`, `ifnames` |
-| Automake 1.19 | `automake`, `aclocal`, and the two with `-1.19` |
+| Automake 1.20 | `automake`, `aclocal`, and the two with `-1.20` |
 | Bison 3.8.2 | `bison`, `yacc` |
 | flex 2.6.4 | `flex`, `flex++`, `lex` |
 | GNU M4 1.4.21 | `m4` |
 | pkg-config 0.29.2, pkgconf 3.0.10 | `pkg-config`, `pkgconf` |
 | TinyCC 0.9.27 of 2026-09-22 | `tcc`, and its cross compilers such as `i386-tcc` and `x86_64-win32-tcc` |
 | GCC 16.2.0, the system's `gcc` | `gcc-ar`, `gcc-nm`, `gcc-ranlib`, `gcov`, `gcov-dump`, `gcov-tool`, `lto-dump` |
-| CMake 4.5.0, the system's `cmake` | `ccmake` |
-| Node.js 26.15.0 | `node`, `npm`, `npx` |
+| CMake 4.5.1, the system's `cmake` | `ccmake` |
+| Node.js 26.15.1 | `node`, `npm`, `npx` |
 | QEMU 11.1.2 for x86 hosts | `qemu-system-x86_64`, `qemu-system-i386`, `qemu-kvm`, `qemu-img`, `qemu-io`, `qemu-nbd` and QEMU's helpers |
 | Vim 9.2 | `vim`, `vi`, `view`, `ex`, `vimdiff`, `vimtutor`, `rview`, `rvim`, `xxd` |
 | GNU ed 1.22.6 | `ed`, `red` |
@@ -34,9 +34,9 @@ Each command runs by its name from a terminal, with the arguments it takes on th
 | SQLite 3.54.1 | `sqlite3` |
 | ascii 3.33 | `ascii` |
 | GnuPG 2.4.9 | `gpg`, `gpgv`, `gpgsm`, `gpg-agent`, `gpgconf`, `dirmngr` and GnuPG's other programs |
-| FFmpeg 9.0.2 | `ffmpeg`, `ffprobe`, `ffplay` |
+| FFmpeg 9.1 | `ffmpeg`, `ffprobe`, `ffplay` |
 | GNU Wget 1.25.0 | `wget` |
-| BIND 9.20.31 | `dig`, `delv`, `nslookup`, `nsupdate` |
+| BIND 9.20.32 | `dig`, `delv`, `nslookup`, `nsupdate` |
 | whois 5.6.6 | `whois` |
 | traceroute 2.1.6 | `traceroute` |
 | socat 1.8.1.3 | `socat`, `filan`, `procan` and its scripts |
