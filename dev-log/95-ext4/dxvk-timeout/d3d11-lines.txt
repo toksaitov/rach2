@@ -1,0 +1,124 @@
+The failure records of Wine's d3d11:d3d11 under Proton on Venus, by source line.
+"failed" counts "Test failed", "todo" counts "Test succeeded inside todo block".
+
+debian1, debian2  the reference runs of 2026-11-10, ref-proton/17/unit.log and
+                  ref-proton2/17/unit.log of tests/graphics/ref/d3d-venus-wsl/
+filled            Rach2 at 4206ca2dfd, 2026-12-28, the host's shader cache
+                  filled: exit 5, as both of Debian's
+empty             Rach2 at 4206ca2dfd, 2026-12-28, the host's shader cache
+                  empty: exit 1 at DXVK's timeout, with no summary
+
+line            kind     debian1  debian2   filled    empty
+d3d11.c:2183    todo           1        1        1        1
+d3d11.c:2229    todo           1        1        1        1
+d3d11.c:2232    todo           1        1        1        1
+d3d11.c:2327    failed         1        1        1        0
+d3d11.c:2375    failed         7        7        7        7
+d3d11.c:2376    failed         7        7        7        7
+d3d11.c:2486    todo           1        1        1        1
+d3d11.c:2551    failed         1        1        1        1
+d3d11.c:2598    failed         1        1        1        1
+d3d11.c:2664    failed         1        1        1        1
+d3d11.c:2960    failed         3        3        3        3
+d3d11.c:3103    failed         1        1        1        1
+d3d11.c:3200    failed         3        3        3        3
+d3d11.c:3200    todo           7        7        7        7
+d3d11.c:3208    failed         1        1        1        1
+d3d11.c:3364    failed         4        4        4        4
+d3d11.c:3424    failed         1        1        1        1
+d3d11.c:3485    failed         1        1        1        1
+d3d11.c:3622    failed         3        3        3        3
+d3d11.c:3913    failed        16       16       16       16
+d3d11.c:4129    failed         9        9        9        9
+d3d11.c:4130    failed         9        9        9        9
+d3d11.c:4136    failed         1        1        1        1
+d3d11.c:4368    failed         1        1        1        1
+d3d11.c:4512    failed        21       21       21       21
+d3d11.c:4513    failed        21       21       21       21
+d3d11.c:4519    failed         1        1        1        1
+d3d11.c:4866    failed         8        8        8        8
+d3d11.c:4913    failed        39       39       39       39
+d3d11.c:4914    failed        39       39       39       39
+d3d11.c:4920    failed         1        1        1        1
+d3d11.c:5217    failed         3        3        3        2
+d3d11.c:5250    failed         3        3        3        3
+d3d11.c:5261    failed         3        3        3        3
+d3d11.c:5294    failed         3        3        3        3
+d3d11.c:5305    failed         3        3        3        3
+d3d11.c:5338    failed         3        3        3        3
+d3d11.c:5362    failed         3        3        3        3
+d3d11.c:6081    todo           5        5        5        5
+d3d11.c:6086    todo           5        5        5        5
+d3d11.c:6090    failed         5        5        5        5
+d3d11.c:6095    failed         1        1        1        1
+d3d11.c:6099    failed         1        1        1        1
+d3d11.c:6194    todo           1        1        1        1
+d3d11.c:6196    todo           1        1        1        1
+d3d11.c:6371    todo           1        1        1        1
+d3d11.c:6373    todo           1        1        1        1
+d3d11.c:6399    todo           1        1        1        1
+d3d11.c:6480    todo           1        1        1        1
+d3d11.c:6482    todo           1        1        1        1
+d3d11.c:6718    todo           5        5        5        5
+d3d11.c:6720    todo           5        5        5        5
+d3d11.c:6731    todo           5        5        5        5
+d3d11.c:6741    todo           5        5        5        5
+d3d11.c:6762    todo           1        1        1        1
+d3d11.c:7425    failed         1        1        1        1
+d3d11.c:7426    failed         1        1        1        1
+d3d11.c:7467    failed         1        1        1        1
+d3d11.c:8793    failed         0        0        0        1
+d3d11.c:8844    failed         1        1        1        0
+d3d11.c:11745   failed        21       21       21        0
+d3d11.c:11751   failed         1        1        1        0
+d3d11.c:13059   todo          16       16       16        0
+d3d11.c:13061   todo          16       16       16        0
+d3d11.c:13062   todo          16       16       16        0
+d3d11.c:15344   failed         1        1        1        0
+d3d11.c:15345   failed         1        1        1        0
+d3d11.c:15346   failed         1        1        1        0
+d3d11.c:15347   failed         1        1        1        0
+d3d11.c:15643   failed       101      101      101        0
+d3d11.c:15646   failed       322      322      322        0
+d3d11.c:15654   failed       125      125      125        0
+d3d11.c:15657   failed       280      280      280        0
+d3d11.c:15657   todo          42       42       42        0
+d3d11.c:15665   failed       150      150      150        0
+d3d11.c:15668   failed       357      357      357        0
+d3d11.c:15676   failed       150      150      150        0
+d3d11.c:15679   failed       126      126      126        0
+d3d11.c:15679   todo          42       42       42        0
+d3d11.c:15731   failed        83       83       83        0
+d3d11.c:15734   failed        30       30       30        0
+d3d11.c:15734   todo          30       30       30        0
+d3d11.c:15742   failed        83       83       83        0
+d3d11.c:15748   failed         7        7        7        0
+d3d11.c:15748   todo         127      127      127        0
+d3d11.c:15756   failed        90       90       90        0
+d3d11.c:15762   failed        37       37       37        0
+d3d11.c:15762   todo          30       30       30        0
+d3d11.c:15770   failed        90       90       90        0
+d3d11.c:15776   failed        21       21       21        0
+d3d11.c:15776   todo         127      127      127        0
+d3d11.c:15946   failed         3        3        3        0
+d3d11.c:16582   todo           1        1        1        0
+d3d11.c:16585   todo           1        1        1        0
+d3d11.c:16594   todo           1        1        1        0
+d3d11.c:17166   failed         5        6        5        0
+d3d11.c:17770   todo           1        1        1        0
+d3d11.c:17783   todo           1        1        1        0
+d3d11.c:19060   failed         1        1        1        0
+d3d11.c:19065   failed         1        1        1        0
+d3d11.c:19266   todo           1        1        1        0
+total           failed      2321     2322     2321      231
+total           todo         501      501      501       49
+
+The end of the run with the empty cache, as the case printed it:
+
+  err:   DxvkSubmissionQueue: Timeout occured, GPU likely hung.
+  d3d11.c:8793: Test failed: Got unexpected colour 0x00000000.
+  err:   DxvkSubmissionQueue: Command submission failed: VK_ERROR_DEVICE_LOST
+  err:   DxvkShaderPipelineLibrary: Failed to create fragment shader pipeline: VK_ERROR_OUT_OF_HOST_MEMORY
+  06a8:err:seh:call_seh_handlers invalid frame 00000001048FDDB0 (0000000009332000-0000000009430000)
+  06a8:err:seh:NtRaiseException Exception frame is not in stack limits => unable to dispatch exception.
+  d3d: unit: d3d11:d3d11 {"exit": 1, "summary": null, "progress": false, "lines": 363, "matched": false}
