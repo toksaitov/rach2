@@ -229,8 +229,8 @@ struct vm_file; /* mm/vm.h */
  */
 typedef int (*elf_read_fn)(void *ctx, void *dst, uint32_t count, uint32_t off);
 
-/* Maximum PT_LOAD segments recorded per image. */
-#define ELF_MAX_SEGS 8
+/* The most PT_LOAD segments of an image: as many as it has program headers. */
+#define ELF_MAX_SEGS ELF_MAX_PHNUM
 
 /* One recorded PT_LOAD segment, page-aligned, so exec can build a VMA for it
  * with the right protection. The pages from `start` to `file_end` map the
