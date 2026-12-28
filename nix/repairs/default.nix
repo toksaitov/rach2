@@ -47,10 +47,18 @@ in
         system does not have is left out, and is not built.
       '';
     };
+    keepBase = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Keep the system without the repairs in the store, several GB, so that
+        a rebuild on the machine itself does not fetch or build it again.
+      '';
+    };
     marker = lib.mkOption {
       type = lib.types.package;
       internal = true;
-      default = pkgs.writeText "repaired-from" "This system has no repairs.\n";
+      default = pkgs.writeText "repaired-from" "The store keeps no system without the repairs.\n";
       description = "What ./replace.nix puts the names of its sources in the place of.";
     };
   };

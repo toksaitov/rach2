@@ -7,10 +7,12 @@
 # its unchanged configuration would fetch it again, with the packages of ours
 # that no cache has. So /etc/nixos/repaired-from, which `base` has as an empty
 # marker, names `base` in the result and keeps it in the store, with the shell
-# and the tools by which Nix reads the references.
+# and the tools by which Nix reads the references. A machine whose space matters
+# more turns `rach2.repairs.keepBase` off.
 { config, pkgs }:
 let
-  inherit (config.rach2.repairs) marker replacements;
+  inherit (pkgs) lib;
+  inherit (config.rach2.repairs) keepBase marker replacements;
   base = config.system.build.toplevel;
   sources = pkgs.writeText marker.name ''
     ${base}
@@ -27,13 +29,13 @@ if replacements == [ ] then
 else
   replaceDependencies {
     drv = base;
-    replacements = replacements ++ [
-      {
+    replacements =
+      replacements
+      ++ lib.optional keepBase {
         oldDependency = marker;
         newDependency = sources;
-      }
-    ];
+      };
     # As it stands: `base` in it is the system without the repairs.
-    cutoffPackages = [ sources ];
+    cutoffPackages = lib.optional keepBase sources;
     verbose = false;
   }
