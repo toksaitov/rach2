@@ -42,6 +42,8 @@ Recovery looks for partition 3 on a GUID disk or the only partition of type
 The data partition is the one of that disk whose volume has the label
 .Ql Rach2 data ,
 and without one the greeting leaves its line out.
+A system whose root is an image on the data partition has no root entry;
+the greeting then names the data partition for both checks.
 Use
 .Xr rach2-recover 8
 to list the disks and partitions when the greeting cannot name the root.

@@ -5,8 +5,9 @@ export HOME="${HOME:-/root}"
 cd "$HOME"
 
 (
-    # Print the installed root's device, or fail if it cannot be identified.
-    recovery_root() {
+    # Print the device of the disk that recovery was booted from, or fail if
+    # it cannot be identified.
+    recovery_disk() {
         boot=$(awk '
             {
                 for (i = 1; i <= NF; i++) {
@@ -37,28 +38,35 @@ cd "$HOME"
             disk=$n
         done
         [ -n "$disk" ] || return 1
+        printf '/dev/disk%s\n' "$disk"
+    }
 
-        entry=$(awk -v disk="$disk" -v table="$table" '
+    # Print the device of the installed root on the disk $1, or nothing when
+    # the disk has no such partition, as with a root that is an image on the
+    # data partition. Fail when more than one could be it.
+    recovery_root() {
+        entry=$(awk -v disk="${1#/dev/disk}" '
+            $1 == "disk" && $2 == disk {table = $6}
             $1 == "part" && $2 == disk &&
                 ((table == "gpt" && $3 == 3) ||
                  (table == "mbr" && $6 == "mbr:83")) {entry = $3; count++}
-            END {if (count == 1) print entry}' /proc/disk)
-        [ -n "$entry" ] && [ -e "/dev/disk${disk}p$entry" ] || return 1
-        printf '/dev/disk%sp%s\n' "$disk" "$entry"
+            END {if (count > 1) exit 1; print entry}' /proc/disk) || return 1
+        [ -z "$entry" ] || [ ! -e "${1}p$entry" ] || printf '%sp%s\n' "$1" "$entry"
     }
 
-    # Print the data partition of the disk that the root $1 is on, which is
-    # known by the label its volume has, or nothing.
+    # Print the data partition of the disk $1, which is known by the label its
+    # volume has, or nothing.
     recovery_data() {
-        blkid "${1%p*}"p* | sed -n 's/^\([^:]*\):.* LABEL="Rach2 data" .*/\1/p' | head -n 1
+        blkid "$1"p* | sed -n 's/^\([^:]*\):.* LABEL="Rach2 data" .*/\1/p' | head -n 1
     }
 
-    data=
-    if root=$(recovery_root); then
-        check="/sbin/e2fsck $root"
-        data=$(recovery_data "$root")
-    else
-        check=rach2-recover
+    # Without a root partition the system is on the data partition.
+    check=rach2-recover data=
+    if disk=$(recovery_disk); then
+        data=$(recovery_data "$disk")
+        if root=$(recovery_root "$disk") && [ -n "${root:=$data}" ]; then
+            check="/sbin/e2fsck $root"
+        fi
     fi
     if [ -n "$data" ]; then
         sed "s|@CHECK@|$check|; s|@DATA@|$data|" /etc/motd

@@ -94,7 +94,7 @@ ask_device() { # ask_device PROMPT
 # `-p` mends what a power cut leaves and exits with status 4 on anything else,
 # which only `-y`, yes to every question, mends without a person's answers.
 check_volume() {
-    ask_device "which partition shall be checked, for example /dev/disk0p3" || return 0
+    ask_device "which partition shall be checked, for example /dev/disk0p6" || return 0
     say "checking $device without writing to it"
     if /sbin/e2fsck -f -n "$device"; then
         say "$device: the file system is clean"
