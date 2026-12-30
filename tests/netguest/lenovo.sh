@@ -32,7 +32,8 @@
 # serial of the machine. PEER is the Mac's address on the
 # interface that routes to the machine. The machine is reached as root with
 # the key that tools/flow/machine_key.sh names, and must run a kernel with
-# /dev/net/tun, /dev/vhost-net and VFIO, on the GNU root with its QEMU.
+# /dev/net/tun, /dev/vhost-net and VFIO, on a GNU root with its QEMU, which
+# on the Lenovo is a trial root.
 #
 # The card is the machine's only link, so the run does not depend on the
 # session that starts it: run.sh runs as a session of its own (-D) and keeps

@@ -966,7 +966,7 @@
       "native": {
         "plan": "none",
         "class": "boot",
-        "reason": "the case boots the GNU root in QEMU, whose own QEMU runs the guest under TCG; the Lenovo runs kvm-boot.sh on its installed root by hand, as task 81-3b does"
+        "reason": "the case boots the GNU root in QEMU, whose own QEMU runs the guest under TCG; kvm-boot.sh runs by hand on the Lenovo, on a trial root"
       }
     },
     {

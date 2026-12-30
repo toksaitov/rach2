@@ -229,7 +229,7 @@
       "native": {
         "plan": "none",
         "class": "card",
-        "reason": "it tests the driver of QEMU's virtio network device, which the Lenovo does not have; the Lenovo's own card is checked by the release's metal_accept.sh"
+        "reason": "it tests the driver of QEMU's virtio network device, which the Lenovo does not have; each release reaches the Lenovo and runs its native cases over the Lenovo's own card"
       }
     },
     {
@@ -435,7 +435,7 @@
       "native": {
         "plan": "none",
         "class": "card",
-        "reason": "it tests the driver of QEMU's virtio network device, which the Lenovo does not have; the Lenovo's own card is checked by the release's metal_accept.sh"
+        "reason": "it tests the driver of QEMU's virtio network device, which the Lenovo does not have; each release reaches the Lenovo and runs its native cases over the Lenovo's own card"
       }
     },
     {
@@ -647,7 +647,7 @@
       "native": {
         "plan": "none",
         "class": "card",
-        "reason": "it tests the driver of QEMU's virtio network device, which the Lenovo does not have; the Lenovo's own card is checked by the release's metal_accept.sh"
+        "reason": "it tests the driver of QEMU's virtio network device, which the Lenovo does not have; each release reaches the Lenovo and runs its native cases over the Lenovo's own card"
       }
     },
     {
@@ -871,7 +871,7 @@
       "native": {
         "plan": "none",
         "class": "card",
-        "reason": "it tests the driver of QEMU's virtio network device, which the Lenovo does not have; the Lenovo's own card is checked by the release's metal_accept.sh"
+        "reason": "it tests the driver of QEMU's virtio network device, which the Lenovo does not have; each release reaches the Lenovo and runs its native cases over the Lenovo's own card"
       }
     },
     {
@@ -1084,7 +1084,7 @@
       "native": {
         "plan": "none",
         "class": "card",
-        "reason": "it tests the driver of QEMU's virtio network device, which the Lenovo does not have; the Lenovo's own card is checked by the release's metal_accept.sh"
+        "reason": "it tests the driver of QEMU's virtio network device, which the Lenovo does not have; each release reaches the Lenovo and runs its native cases over the Lenovo's own card"
       }
     },
     {
@@ -1302,7 +1302,7 @@
       "native": {
         "plan": "none",
         "class": "card",
-        "reason": "it tests the driver of QEMU's virtio network device, which the Lenovo does not have; the Lenovo's own card is checked by the release's metal_accept.sh"
+        "reason": "it tests the driver of QEMU's virtio network device, which the Lenovo does not have; each release reaches the Lenovo and runs its native cases over the Lenovo's own card"
       }
     },
     {
@@ -1513,7 +1513,7 @@
       "native": {
         "plan": "none",
         "class": "card",
-        "reason": "it tests the driver of QEMU's virtio network device, which the Lenovo does not have; the Lenovo's own card is checked by the release's metal_accept.sh"
+        "reason": "it tests the driver of QEMU's virtio network device, which the Lenovo does not have; each release reaches the Lenovo and runs its native cases over the Lenovo's own card"
       }
     },
     {
@@ -1670,7 +1670,7 @@
       "native": {
         "plan": "none",
         "class": "card",
-        "reason": "it tests the driver of QEMU's virtio network device, which the Lenovo does not have; the Lenovo's own card is checked by the release's metal_accept.sh"
+        "reason": "it tests the driver of QEMU's virtio network device, which the Lenovo does not have; each release reaches the Lenovo and runs its native cases over the Lenovo's own card"
       }
     }
   ]

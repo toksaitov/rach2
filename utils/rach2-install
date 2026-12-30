@@ -2896,7 +2896,7 @@ make_data() { # make_data N START
 # ---- making room for the data partition ----
 #
 # A disk installed without a data partition, whose root fills the space up
-# to the next partition, as the Lenovo's p3 does, gets one from recovery: the
+# to the next partition, gets one from recovery: the
 # root is checked and shrunk to SIZE, its entry shortened to match, and the
 # sectors freed become entry 6. Nothing of the disk may be mounted, and the
 # kernel must be the recovery kernel, the one that writes a whole disk.

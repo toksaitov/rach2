@@ -14,7 +14,7 @@
 #
 # What the metal system lacks this lacks too: the compiler, /src, bootctl and
 # the GNU programs, Claude Code, Codex and Gemini CLI among them, which run
-# only from the GNU root on the internal disk.
+# only from a system on the internal disk.
 
 dir 0755 /bin
 file 0755 /bin/audiotest build/utils/audiotest

@@ -2,7 +2,7 @@
 
 #
 # agents_accept.sh: the acceptance of the coding agents of the agents layer
-# (vendor/gnu/agents/Readme.md) on an installed machine, run from the
+# (vendor/gnu/agents/Readme.md) on a machine that runs a GNU root, run from the
 # owner's computer over SSH once the owner has signed in to each program on
 # it. The agentsaccept cases, tests/cases/machine/agent_accept.c, rehearse the
 # same steps in QEMU against the fake API server.
@@ -33,7 +33,8 @@
 # processes of its program that it had before it started, such as a
 # background service of the account's own.
 # While the agent runs, its process must run the program of the agents layer,
-# /opt/AGENT/bin/AGENT.
+# /opt/AGENT/bin/AGENT, which NixOS, the Lenovo's installed system, does not
+# have: its agents are those of nix/apps/tools.
 #
 # Before the sessions it requires each program's version to be the one its
 # recipe pins, and keeps the program's SHA-256, and requires each selected

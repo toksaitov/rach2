@@ -774,7 +774,7 @@
       "native": {
         "plan": "none",
         "class": "image",
-        "reason": "the Lenovo runs this check itself: the release runs metal_accept.sh against the installed machine, and these cases rehearse it on QEMU"
+        "reason": "metal_accept.sh is itself the check of a real machine with a root on its third partition, and these cases rehearse it on QEMU"
       }
     },
     {
@@ -884,7 +884,7 @@
       "native": {
         "plan": "none",
         "class": "image",
-        "reason": "the Lenovo runs this check itself: the release runs metal_accept.sh against the installed machine, and these cases rehearse it on QEMU"
+        "reason": "metal_accept.sh is itself the check of a real machine with a root on its third partition, and these cases rehearse it on QEMU"
       }
     },
     {
@@ -995,7 +995,7 @@
       "native": {
         "plan": "none",
         "class": "image",
-        "reason": "the Lenovo runs this check itself: the release runs metal_accept.sh against the installed machine, and these cases rehearse it on QEMU"
+        "reason": "metal_accept.sh is itself the check of a real machine with a root on its third partition, and these cases rehearse it on QEMU"
       }
     },
     {
@@ -1100,7 +1100,7 @@
       "native": {
         "plan": "none",
         "class": "image",
-        "reason": "the Lenovo runs this check itself: the release runs metal_accept.sh against the installed machine, and these cases rehearse it on QEMU"
+        "reason": "metal_accept.sh is itself the check of a real machine with a root on its third partition, and these cases rehearse it on QEMU"
       }
     },
     {
@@ -1205,7 +1205,7 @@
       "native": {
         "plan": "none",
         "class": "image",
-        "reason": "the Lenovo runs this check itself: the release runs metal_accept.sh against the installed machine, and these cases rehearse it on QEMU"
+        "reason": "metal_accept.sh is itself the check of a real machine with a root on its third partition, and these cases rehearse it on QEMU"
       }
     },
     {
@@ -1310,7 +1310,7 @@
       "native": {
         "plan": "none",
         "class": "image",
-        "reason": "the Lenovo runs this check itself: the release runs metal_accept.sh against the installed machine, and these cases rehearse it on QEMU"
+        "reason": "metal_accept.sh is itself the check of a real machine with a root on its third partition, and these cases rehearse it on QEMU"
       }
     }
   ]

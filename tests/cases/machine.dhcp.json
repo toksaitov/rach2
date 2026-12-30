@@ -140,7 +140,7 @@
       "native": {
         "plan": "none",
         "class": "QEMU",
-        "reason": "the case gives the card a user network of its own with a DHCP server, and reads QEMU's capture of the card; the Lenovo's lease is checked by the release's metal_accept.sh"
+        "reason": "the case gives the card a user network of its own with a DHCP server, and reads QEMU's capture of the card; each release reaches the Lenovo at the address its own system took"
       }
     },
     {
@@ -385,7 +385,7 @@
       "native": {
         "plan": "none",
         "class": "QEMU",
-        "reason": "the case gives the card a user network of its own with a DHCP server, and reads QEMU's capture of the card; the Lenovo's lease is checked by the release's metal_accept.sh"
+        "reason": "the case gives the card a user network of its own with a DHCP server, and reads QEMU's capture of the card; each release reaches the Lenovo at the address its own system took"
       }
     },
     {

@@ -6,7 +6,7 @@ The netguest suite gives Rach2's wired card to an unmodified gateway guest throu
 
 `ARCH=x86_64 tests/run netguest` runs the six cases of `tests/cases/machine.netguest.json`; `RACH2_CASES=machine.netguest.debian` selects one. Each case boots the GNU root of the assignment suite ([assign](../assign/Readme.md)) under KVM on q35 with QEMU's VT-d unit, the patched QEMU that suite builds, four processors and 6 GiB, and gives away an e1000 at `0000:01:00.0`, behind the PCIe root port at `0000:00:06.0`, on the user network `10.0.3.0/24`; Rach2 keeps a second e1000 on `10.0.2.0/24`. The guest runs under Rach2's KVM, a third level of virtualization on the testing host, so its times there mean nothing; nettput prints each test's seconds for the record, and no check reads them. The case's peer is `nettput -s -b 127.0.0.1` on the host at the case's port, which the machine and its guest reach at `10.0.3.2`.
 
-On the Lenovo, from the Mac, with the machine taken and booted as the [machine skill](../../.agents/skills/machine/SKILL.md) says, a kernel with the tap device, vhost-net and VFIO on the GNU root:
+On the Lenovo, from the Mac, with the machine taken and booted as the [machine skill](../../.agents/skills/machine/SKILL.md) says, a kernel with the tap device, vhost-net and VFIO on a trial root, which is a GNU root:
 
 ```sh
 make ARCH=x86_64 build/tests/cases/netguest/nettput build/tests/cases/netguest/nettput-host

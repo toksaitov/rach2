@@ -223,7 +223,7 @@
       "native": {
         "plan": "none",
         "class": "image",
-        "reason": "it tests os-real's Dropbear and console login, and the Lenovo runs the GNU root, whose OpenSSH the release's metal_accept.sh checks on the machine itself"
+        "reason": "it tests os-real's Dropbear and console login, which the Lenovo does not run; each release works on it through its own system's OpenSSH"
       }
     }
   ]

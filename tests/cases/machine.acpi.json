@@ -38,7 +38,7 @@
         {"name": "acpi_scenario", "node": "tests/cases/machine/acpi_scenario", "per_architecture": false}
       ],
       "timing": [],
-      "native": {"plan": "none", "class": "firmware", "reason": "the case reads what ACPICA makes of QEMU's own tables and presses the power button through QMP; the Lenovo's acceptance checks ACPICA on its firmware"}
+      "native": {"plan": "none", "class": "firmware", "reason": "the case reads what ACPICA makes of QEMU's own tables and presses the power button through QMP; the native case lenovoacpi, run there by hand, checks ACPICA on the Lenovo's firmware"}
     },
     {
       "case_id": "machine.acpi.q35",
@@ -75,7 +75,7 @@
         {"name": "acpi_scenario", "node": "tests/cases/machine/acpi_scenario", "per_architecture": false}
       ],
       "timing": [],
-      "native": {"plan": "none", "class": "firmware", "reason": "the case reads what ACPICA makes of QEMU's own tables and presses the power button through QMP; the Lenovo's acceptance checks ACPICA on its firmware"}
+      "native": {"plan": "none", "class": "firmware", "reason": "the case reads what ACPICA makes of QEMU's own tables and presses the power button through QMP; the native case lenovoacpi, run there by hand, checks ACPICA on the Lenovo's firmware"}
     },
     {
       "case_id": "machine.acpi.video",
@@ -112,7 +112,7 @@
         {"name": "acpi_scenario", "node": "tests/cases/machine/acpi_scenario", "per_architecture": false}
       ],
       "timing": [],
-      "native": {"plan": "none", "class": "firmware", "reason": "the case reads a video bus of the suite's own SSDT, which only QEMU's -acpitable adds; the Lenovo's acceptance fires its own firmware's _Q11 and _Q12"}
+      "native": {"plan": "none", "class": "firmware", "reason": "the case reads a video bus of the suite's own SSDT, which only QEMU's -acpitable adds; the native case lenovoacpi, run there by hand, fires the _Q11 and _Q12 of the Lenovo's own firmware"}
     },
     {
       "case_id": "machine.acpi.battery",
@@ -185,7 +185,7 @@
         {"name": "acpi_scenario", "node": "tests/cases/machine/acpi_scenario", "per_architecture": false}
       ],
       "timing": [],
-      "native": {"plan": "none", "class": "firmware", "reason": "the case reads what ACPICA makes of QEMU's own tables and presses the power button through QMP; the Lenovo's acceptance checks ACPICA on its firmware"}
+      "native": {"plan": "none", "class": "firmware", "reason": "the case reads what ACPICA makes of QEMU's own tables and presses the power button through QMP; the native case lenovoacpi, run there by hand, checks ACPICA on the Lenovo's firmware"}
     }
   ]
 }

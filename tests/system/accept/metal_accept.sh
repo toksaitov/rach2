@@ -9,7 +9,9 @@
 # photographed. The other is every fact the machine can report about
 # itself, which this script reads and records.
 #
-# It is run against the Lenovo once SSH answers, and the metal suite runs it
+# It is for a machine whose system is a root on its disk's third partition,
+# once SSH answers. The Lenovo's system is NixOS on the data partition, which
+# tools/flow/nixcheck.sh checks instead. The metal suite runs this script
 # against QEMU, so that the script is not debugged on the machine it
 # measures. Nearly everything it does is a read, and it issues no command
 # the read-only build's allowlist would refuse; it writes files only on the
