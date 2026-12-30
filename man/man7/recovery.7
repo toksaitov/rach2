@@ -1,4 +1,4 @@
-.Dd December 27, 2026
+.Dd December 31, 2026
 .Dt RECOVERY 7
 .Os
 .Sh NAME
@@ -233,6 +233,10 @@ as
 .Ar IMAGE ;
 the RAM root cannot store this 1 GiB file.
 This preserves the accounts, SSH policy and keys.
+A disk without a root partition, whose system is a root image on the data
+partition, is refused with nothing written; that system is updated from
+itself
+.Pq Xr rach2-profile 1 .
 On an MBR disk it also converts the disk to boot by UEFI, taking GRUB's
 EFI image from beside the image, as
 .Xr rach2-install 8
@@ -356,6 +360,12 @@ out of the menu and leaves its files on the data partition.
 After a power cut that left the data partition or the image unfit to
 mount, the GNU root has recovery check it and returns to the image
 .Pq Xr bootctl 8 , Sx Root image .
+.It
+On a disk without a root partition the fallback is the same image with the
+previous kernel.
+When neither kernel brings the system up, the menu starts recovery, which
+checks the data partition and restarts, and the image is tried once more;
+after that the menu stays in recovery.
 .It
 A store path that the disk has damaged is found by
 .Ql nix-store --verify --check-contents ,

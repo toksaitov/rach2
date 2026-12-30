@@ -58,6 +58,10 @@
 # to boot by UEFI as well, when GRUB's EFI image is beside IMAGE: it keeps its
 # MBR, and its boot partition becomes the EFI system partition.
 #
+# A disk without a root partition, whose system is a root image on its data
+# partition, has nothing for an update to write, and the update stops before
+# it writes anything: that system is updated from itself.
+#
 # An update gives the boot menu the layout tools/image/mkdisk_grub.sh now
 # writes, with an entry for each desktop the new root offers, unless it has
 # that layout already.
@@ -2109,8 +2113,11 @@ finish_slots() { # finish_slots BOOT
 # system writes beside its kernel slots: the 1024-byte environment block and
 # a menu with entries for both slots' kernels, read from grub.cfg.keep when
 # a stop in its replacement took grub.cfg's name. It sets slot_count to the
-# number of the two slots, /boot/kernel and /boot/fallback, that are files.
+# number of the two slots, /boot/kernel and /boot/fallback, that are files, and
+# boot_image to the root image the environment block names, as SPEC,ENTRY:/PATH,
+# or to nothing.
 boot_marked() { # boot_marked DIR
+    boot_image=$(sed -n 's/^rach2_rootimage=//p' "$1/boot/grub/grubenv" 2>/dev/null)
     slot_count=0
     for slot in kernel fallback; do
         [ ! -f "$1/boot/$slot" ] || slot_count=$((slot_count + 1))
@@ -2178,13 +2185,12 @@ boot_kept() { # boot_kept DISK
     return "$slot_ours"
 }
 
-# Status 0 when DISK, a whole disk, carries a root of this system, an ext2, ext3
-# or ext4 partition with /etc/passwd and /etc/rach2, which no other system
-# writes, or, when none reads, a recovery partition with the recovery kernel and
-# a whole archive of the configuration, which an update takes in the root's
-# place. Status 1 otherwise. No partition is written, and no journal replayed.
-root_owned() { # root_owned DISK
-    mkdir -p "$TARGET_MNT" "$RECOVERY_MNT" 2>/dev/null
+# Status 0 when DISK, a whole disk, has a root of this system that reads, an
+# ext2, ext3 or ext4 partition with /etc/passwd and /etc/rach2, which no other
+# system writes; status 1 otherwise. No partition is written, and no journal
+# replayed.
+root_reads() { # root_reads DISK
+    mkdir -p "$TARGET_MNT" 2>/dev/null
     for slot_part in 2 3 4; do
         [ -e "${1}p${slot_part}" ] || continue
         mount -t "$EXT_TYPES" -o ro,noload "${1}p${slot_part}" "$TARGET_MNT" 2>/dev/null || continue
@@ -2195,6 +2201,16 @@ root_owned() { # root_owned DISK
         mounted_root=""
         [ "$slot_root" -ne 0 ] || return 0
     done
+    return 1
+}
+
+# Status 0 when DISK, a whole disk, carries a root of this system (`root_reads`)
+# or, when none reads, a recovery partition with the recovery kernel and a whole
+# archive of the configuration, which an update takes in the root's place.
+# Status 1 otherwise. No partition is written.
+root_owned() { # root_owned DISK
+    ! root_reads "$1" || return 0
+    mkdir -p "$RECOVERY_MNT" 2>/dev/null
     for slot_part in 2 3 4; do
         [ -e "${1}p${slot_part}" ] || continue
         mount -t vfat -o ro "${1}p${slot_part}" "$RECOVERY_MNT" 2>/dev/null || continue
@@ -2217,13 +2233,40 @@ root_owned() { # root_owned DISK
     return 1
 }
 
+# Status 0 when DISK, a whole disk whose boot partition boot_marked has read,
+# has no root partition and starts the root image boot_image: its GUID table has
+# no entry 3, where this system puts the root, and no other partition reads as
+# one. Status 1 otherwise. No partition is written.
+image_alone() { # image_alone DISK
+    [ -n "$boot_image" ] && [ "$(disk_field "${1#/dev/disk}" 6)" = gpt ] || return 1
+    ! grep -q "^part ${1#/dev/disk} 3 " /proc/disk && ! root_reads "$1"
+}
+
+# Status 0 when the file that boot_image names is on DISK, a whole disk, in the
+# partition of the entry it names; status 1 otherwise. No partition is written,
+# and no journal replayed.
+image_there() { # image_there DISK
+    slot_part=${boot_image%%:*}
+    slot_part=${slot_part##*,}
+    case "$slot_part" in [1-9]) ;; *) return 1 ;; esac
+    mkdir -p "$DATA_MNT" 2>/dev/null
+    mount -t "$EXT_TYPES" -o ro,noload "${1}p${slot_part}" "$DATA_MNT" 2>/dev/null || return 1
+    mounted_data=$DATA_MNT
+    slot_root=1
+    [ ! -f "$DATA_MNT${boot_image#*:}" ] || slot_root=0
+    umount "$DATA_MNT" || die "${1}p${slot_part} would not unmount"
+    mounted_data=""
+    return "$slot_root"
+}
+
 # Status 0 when DISK, a whole disk, is one this system installed: its boot
 # partition is this system's (`boot_ours`) and it carries a root of this
-# system or an archive of its configuration (`root_owned`); status 1
-# otherwise. `--slots` proves it before `finish_slots` changes a file, and
-# so it only reads.
+# system or an archive of its configuration (`root_owned`), or has no root
+# partition and holds the root image it starts; status 1 otherwise. `--slots`
+# proves it before `finish_slots` changes a file, and so it only reads.
 slots_owned() { # slots_owned DISK
-    boot_ours "$1" && root_owned "$1"
+    boot_ours "$1" || return 1
+    root_owned "$1" || { image_alone "$1" && image_there "$1"; }
 }
 
 # Grow each kernel slot of the boot partition BOOT, /boot/kernel and then
@@ -3286,8 +3329,14 @@ only copy of its homes; update $kept_disk again before $update_disk"
     # its files kept whole on the recovery partition, as `boot_kept` reads
     # them. And the disk carries a root of this system, or an archive of its
     # configuration (`root_owned`), or an update of this boot wrote its root
-    # and stopped.
+    # and stopped. A disk that starts a root image and has no root partition is
+    # this system's too, and has nothing here to write: it is refused now, since
+    # what follows writes the boot partition.
     if boot_ours "$update_disk" update || boot_kept "$update_disk" update; then
+        [ -n "$kept_entry" ] || ! image_alone "$update_disk" ||
+            die "$update_disk has no root partition: its system is the root image $boot_image, \
+which --update does not write; update it from itself, with rach2-profile system switch; \
+nothing was written"
         [ -n "$kept_entry" ] || root_owned "$update_disk" ||
             die "$update_disk carries no root of this system and no archive of its configuration; \
 it was not installed from here"

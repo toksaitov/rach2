@@ -1,4 +1,4 @@
-.Dd December 26, 2026
+.Dd December 31, 2026
 .Dt RACH2-INSTALL 8
 .Os
 .Sh NAME
@@ -463,6 +463,10 @@ A boot partition that a stop in its conversion left unreadable is
 accepted as described below, and a root that does not read is accepted
 when the recovery partition holds the recovery kernel and a whole archive
 of the configuration.
+A disk without a root partition, whose environment block names a root image,
+is refused with nothing written: its system is that image, which is updated
+from itself
+.Pq Sx The NixOS system .
 Then what a stop left of a slot's growth, of the menu's replacement or of
 GRUB's EFI image's is finished, as
 .Fl -slots
@@ -977,6 +981,9 @@ not mounted;
 and
 .Ql bootctl fallback
 refuse its smaller slots.
+The disk must be this system's, as for an update; one without a root
+partition is known by the root image that its environment block names, a
+file on its data partition.
 A disk whose slots have the size already is left as it is.
 A trial armed in the environment block is refused, since GRUB would take
 it at a stop.
@@ -1171,6 +1178,20 @@ a tmpfs made again at each boot, into which the image gives only the records
 of generations, the time zone and the paths that
 .Va rach2.root.keep
 names; the store and the homes are the data partition's either way.
+.Pp
+A machine whose image is the default can do without the GNU root and its
+partition.
+The menu's fallback entry then starts the image with the previous kernel, by
+.Ql rach2.rootimage=
+in place of
+.Ql rach2.root= ,
+and a new system comes from
+.Xr rach2-profile 1
+and not from
+.Fl -update .
+No command here takes the partition away or writes that menu; a disk image
+of the layout is made on the host by
+.Pa tools/image/mkdisk_grub.sh .
 .Xr recovery 7
 says how to switch, roll back and mend the NixOS system.
 .Sh EXIT STATUS
