@@ -397,6 +397,17 @@
 #   one-boot record dropped and what it had selected put back, and the
 #   machine stays there. A trial of the new system that does not come up
 #   falls back to the demo by itself.
+#   `lenovo beside previous` is for a machine with no GNU root, whose two slots
+#   both start the root image. The release then takes the same way, from
+#   recovery and with no step of the GNU root, and what it leaves alone is the
+#   previous kernel in the fallback slot. Before its first write it checks
+#   that the menu's fallback entry starts the image and, when the machine runs
+#   its committed candidate and that boot's checks have passed, copies its
+#   kernel to the fallback slot with `bootctl fallback`; the record gets
+#   `before fallback DIGEST`, the kernel that the slot must keep. A failure
+#   puts back the same as beside the demo, and the machine is then restarted
+#   from recovery into the previous kernel, with the image and the generation
+#   it had; it stays in recovery when these could not be put back.
 # * collect: the machine, which runs the system just proved, forgets each
 #   generation but the running one, the fallback and what else is selected,
 #   and Nix removes the store paths that only those needed. The blocks and
@@ -693,7 +704,7 @@ fail()
     set -- "$1" "$(printf '%s' "$2" | tr -d '\r')"
     if [ -n "$beside" ] && { [ "$1" = system ] || [ "$1" = recovery ]; } &&
         grep -q '^touched ' "$state/record" 2> /dev/null; then
-        say "$1: failed: $2; leaving the demo as the machine's next start"
+        say "$1: failed: $2; leaving ${before:-the demo} as the machine's next start"
         demo_next
         set -- "$1" "$2; $stands"
     elif [ "$1" = system ]; then
@@ -3887,31 +3898,45 @@ slot_holds()
     [ "$(stage_sh slot "$(($(wc -c < "$files/../rach2/kernel")))")" = "$(digest rach2/kernel)" ]
 }
 
+# one_image: succeed when `lenovo beside` is `previous`: the machine has no GNU
+# root, and both of its slots start the root image.
+one_image()
+{
+    [ "$beside" = previous ]
+}
+
 # beside_slot STEP: fail STEP unless the kernel in the machine's fallback slot
-# is the demo's, of the digest that `lenovo beside` names, whichever of its
-# systems the machine runs.
+# is the demo's, of the digest that `lenovo beside` names, or, on a machine of
+# one image, the one of the record's `before fallback`, whichever of its
+# systems the machine runs. Before the record has that line any kernel passes.
+# Set `bs_got` to the size and the digest of the slot's kernel.
 beside_slot()
 {
+    bs_want=$beside
+    ! one_image || bs_want=$(sed -n 's/^before fallback //p' "$state/record" 2> /dev/null | tail -n 1)
     bs_got=$(stage_sh fallback 2>&1) || {
         [ -n "$bs_got" ] || later "the machine does not answer"
         fail "$1" "the fallback slot could not be read: $(printf '%s' "$bs_got" | tail -n 1)"
     }
-    [ "${bs_got#* }" = "$beside" ] ||
-        fail "$1" "the fallback slot holds the kernel ${bs_got#* } of ${bs_got%% *} bytes, not the demo's $beside that lenovo beside names"
+    [ -n "$bs_want" ] && [ "${bs_got#* }" != "$bs_want" ] || return 0
+    ! one_image ||
+        fail "$1" "the fallback slot holds the kernel ${bs_got#* } of ${bs_got%% *} bytes, not $before $bs_want, which the release found there"
+    fail "$1" "the fallback slot holds the kernel ${bs_got#* } of ${bs_got%% *} bytes, not the demo's $beside that lenovo beside names"
 }
 
 # beside_ready STEP: read, before any restart, what the steps beside the demo
 # need of the disk, and fail STEP with what is wrong: recovery's key file on
 # the second partition holds the machine's key, the slot `bootctl config`
 # writes holds no trial left from another boot, the menu boots root images,
-# and the native cases' directory, when there, has the mode native-deploy
-# requires. It writes nothing.
+# with its fallback entry too on a machine of one image, and the native cases'
+# directory, when there, has the mode native-deploy requires. It writes
+# nothing.
 beside_ready()
 {
     br_pub=$(ssh-keygen -y -f "$key" 2> /dev/null | cut -d ' ' -f 2)
     [ -n "$br_pub" ] || fail "$1" "the public half of $key could not be read"
     # shellcheck disable=SC2016 # the machine's shell expands it
-    br_got=$(lenovo "d=$disk pub='$br_pub' native='$(setting lenovo system-target)'"'
+    br_got=$(lenovo "d=$disk pub='$br_pub' native='$(setting lenovo system-target)' beside='$beside'"'
         at() { awk -v d="$1" '"'"'$1 == d { print $2; exit }'"'"' /proc/mounts; }
         look() {
             m=$(at "$1")
@@ -3928,7 +3953,10 @@ beside_ready()
         p1() { ! grep -q multiboot "$1/boot/boot.cfg" 2> /dev/null ||
                 echo "the slot bootctl config writes holds a boot entry left from another boot: $(grep -o '"'"'rach2.slot=[^ ]*'"'"' "$1/boot/boot.cfg" | head -n 1)"
             grep -qF '"'"'${rach2_rootimage}'"'"' "$1/boot/grub/grub.cfg" 2> /dev/null ||
-                echo "the menu was made before root images"; }
+                echo "the menu was made before root images"
+            [ "$beside" != previous ] ||
+                grep -qE '"'"'/boot/fallback .*rach2\.rootimage=\$\{rach2_rootimage\}'"'"' "$1/boot/grub/grub.cfg" 2> /dev/null ||
+                echo "the menu does not start the root image with the previous kernel"; }
         mounted=
         look /dev/disk${d}p2 p2
         look /dev/disk${d}p1 p1
@@ -3938,7 +3966,7 @@ beside_ready()
         echo ready') || later "the machine does not answer"
     [ "$(printf '%s\n' "$br_got" | tail -n 1)" = ready ] && [ "$(printf '%s\n' "$br_got" | wc -l)" -eq 1 ] ||
         fail "$1" "before the restart: $(printf '%s\n' "$br_got" | grep -vx ready | tr '\n' ';' | sed 's/;$//')"
-    say "$1: the disk is ready for the steps beside the demo"
+    say "$1: the disk is ready for the steps beside ${before:-the demo}"
 }
 
 # beside_recovery STEP: bring the machine to its recovery system, from either
@@ -3961,10 +3989,32 @@ beside_recovery()
     reboot_into recovery
 }
 
+# keep_kernel: on a machine of one image, before the release writes the
+# candidate slot, put the kernel that the machine runs in the fallback slot,
+# so that a release that fails returns to it and not to the one before it. The
+# slot keeps its own kernel unless the machine runs the committed candidate and
+# that boot's checks have passed, since only then is the candidate proved.
+keep_kernel()
+{
+    kk_st=$(lenovo "$BOOTCTL status") || later "the machine does not answer"
+    if [ "$now" != "system candidate" ] ||
+        ! printf '%s\n' "$kk_st" | grep -qx 'bootctl: saved_entry: candidate' ||
+        ! printf '%s\n' "$kk_st" | grep -qx 'bootctl: recordfail: absent'; then
+        say "recovery: the machine runs $now and no proved candidate, so the fallback slot keeps its kernel"
+        return 0
+    fi
+    if ! lenovo "$BOOTCTL fallback" > "$state/fallback.log" 2>&1 ||
+        ! grep -q '^bootctl: fallback: [0-9]* bytes written .* and read back$' "$state/fallback.log"; then
+        fail recovery "bootctl fallback: $(tr '\n' ' ' < "$state/fallback.log")"
+    fi
+    say "recovery: the fallback slot has the kernel that the machine runs"
+}
+
 # beside_start: on a release beside the demo, note what the release leaves
 # out and, before its first write, the root image that the machine's candidate
-# names; then bring the machine to recovery and the build's recovery system,
-# from which the step system stages the new system.
+# names, and on a machine of one image the kernel in its fallback slot, once
+# keep_kernel has put it there; then bring the machine to recovery and the
+# build's recovery system, from which the step system stages the new system.
 beside_start()
 {
     step=recovery
@@ -3972,7 +4022,12 @@ beside_start()
     if ! grep -q '^touched ' "$state/record"; then
         where || fail recovery "the machine answered as another machine"
         [ -n "$now" ] || later "the machine does not answer"
+        if one_image; then
+            beside_ready recovery
+            keep_kernel
+        fi
         beside_slot recovery
+        ! one_image || note "before fallback ${bs_got#* }"
         bs_st=$(lenovo "$BOOTCTL status") || later "the machine does not answer"
         bs_img=$(printf '%s\n' "$bs_st" | sed -n 's/^bootctl: root image: //p' | tail -n 1)
         note "before image ${bs_img:-none}"
@@ -3982,15 +4037,38 @@ beside_start()
     done_ recovery || recovery
 }
 
+# previous_start: restart a machine of one image from recovery into the
+# previous kernel, which demo_next has made its next start, and wait up to ten
+# minutes for it to answer. Set `stands` to a sentence on how the machine
+# stands. It calls neither fail nor later.
+previous_start()
+{
+    ps_asked=$(date +%s)
+    lenovo 'setsid sh -c "sleep 2; reboot" > /dev/null 2>&1 < /dev/null &' > /dev/null 2>&1
+    sleep 30
+    while [ $(($(date +%s) - ps_asked)) -lt 600 ]; do
+        where || { stands="the machine at $address answers as another machine"; return 0; }
+        if [ -n "$now" ] && [ "$up" -lt $(($(date +%s) - ps_asked)) ]; then
+            stands="the machine runs the system from before the release, with $before"
+            [ "$now" = "system fallback" ] ||
+                stands="the machine was restarted for $before and runs $now"
+            return 0
+        fi
+        sleep 10
+    done
+    stands="the machine was restarted for $before and has not answered for ten minutes; it needs a person to power-cycle it"
+}
+
 # demo_next: on a release beside the demo, leave the machine with the demo as
 # its next start: the fallback the saved default, no trial armed, the root
 # image of the record's `before image` named, no record of it for one boot, and
 # what the new system had selected before the release put back. The last is
 # nixstage.sh's on recovery, with the data partition mounted, so the machine
 # is brought there first, from the new system or from the demo, twice at most,
-# and stays there, since a start of the demo would write partition 3. Set
-# `stands` to a sentence on how the machine stands. It calls neither fail nor
-# later.
+# and stays there, since a start of the demo would write partition 3. A machine
+# of one image is left the same way with the previous kernel as its next start,
+# and once all of it is put back it is started. Set `stands` to a sentence on
+# how the machine stands. It calls neither fail nor later.
 demo_next()
 {
     stands='' dn_asked='' dn_tries=0
@@ -4017,15 +4095,20 @@ demo_next()
                     stands="the machine runs recovery, but its boot partition could not be set: $(printf '%s' "$dn_out" | tr '\n' ' ')"
                     return 0
                 fi
-                stands="the machine runs recovery, and its next start is the demo"
-                dn_out=$({ stage_sh mount && stage_sh restore; } 2>&1) ||
+                stands="the machine runs recovery, and its next start is ${before:-the demo}"
+                if ! dn_out=$({ stage_sh mount && stage_sh restore; } 2>&1); then
                     stands="$stands, but what the new system had selected before could not be put back: $(printf '%s' "$dn_out" | tail -n 1)"
+                elif one_image; then
+                    previous_start
+                fi
                 return 0 ;;
             system*)
                 if [ -z "$dn_asked" ] || [ "$up" -lt $(($(date +%s) - dn_asked)) ]; then
                     [ "$dn_tries" -lt 2 ] || { stands="the machine does not start recovery"; return 0; }
                     dn_tries=$((dn_tries + 1)) dn_asked=$(date +%s)
-                    ! on_image || lenovo 'journalctl -b --no-pager 2> /dev/null' > "$state/system.journal" 2> /dev/null
+                    # The previous kernel's own journal is not the trial's.
+                    ! on_image || { one_image && [ "$now" = "system fallback" ]; } ||
+                        lenovo 'journalctl -b --no-pager 2> /dev/null' > "$state/system.journal" 2> /dev/null
                     # shellcheck disable=SC2016 # the machine's shell expands it
                     lenovo "b=$BOOTCTL"'; $b env saved_entry fallback; $b cancel; $b trial recovery; sync
                         setsid sh -c "sleep 2; reboot" > /dev/null 2>&1 < /dev/null &' > /dev/null 2>&1
@@ -4162,6 +4245,16 @@ health_words()
     sed -n 's/^\(.*\]: \)\{0,1\}\(rach2-health: \)/\2/p' | grep -v ': ok$' | tail -n 4 | tr '\n' ' '
 }
 
+# image_journal: print, on the machine that the previous kernel has started,
+# the journal of the boot before it, of a boot since nixstage.sh's `stage`:
+# both boots are the same image's. Fail when the machine runs anything else.
+image_journal()
+{
+    [ "$now" = "system fallback" ] || return 1
+    # shellcheck disable=SC2016 # the machine's shell expands it
+    lenovo 'journalctl -b -1 --since "@$(stat -c %Y /data/nixos/stage/paths)" --no-pager'
+}
+
 # system_up: wait until the boot of the new system that is under way has passed
 # its own checks (nix/activation), which the machine shows by clearing the mark
 # that its menu's entry set before it loaded the kernel, and is the generation
@@ -4178,12 +4271,16 @@ system_up()
         if [ -n "$now" ]; then
             if [ "$now" != "system candidate" ] || ! on_image; then
                 # The demo's journal read would write partition 3.
-                { [ -z "$beside" ] && stage_sh journal "$top" > "$state/system.journal" 2> /dev/null; } ||
-                    rm -f "$state/system.journal"
-                why=''
+                { if one_image; then image_journal; else [ -z "$beside" ] && stage_sh journal "$top"; fi; } \
+                    > "$state/system.journal" 2> /dev/null || rm -f "$state/system.journal"
+                why='' su_on="the GNU root"
+                if one_image; then
+                    su_on=$before
+                    [ "$now" = "system fallback" ] || su_on=$now
+                fi
                 ! grep -q 'rach2-health: .*stays marked as failed' "$state/system.journal" 2> /dev/null ||
                     why=$(health_words < "$state/system.journal")
-                fail system "$1: the machine came up on the GNU root, not the new system${why:+, whose checks failed: $why}"
+                fail system "$1: the machine came up on $su_on, not the new system${why:+, whose checks failed: $why}"
             fi
             # shellcheck disable=SC2016 # the machine's shell expands it
             said=$(lenovo "$BOOTCTL"' status | sed -n "s/^bootctl: recordfail: /mark /p"
@@ -4267,11 +4364,14 @@ install_system()
     if [ -n "$beside" ]; then
         beside_recovery system
         beside_slot system
-        # Before the stage, so that a cut during it starts the demo.
+        # Before the stage, so that a cut during it starts the demo, or the
+        # previous kernel.
         lenovo 'bootctl env saved_entry fallback' > /dev/null ||
             fail system "the fallback could not be made the saved default"
         found=$(stage_sh mount 2>&1) || fail system "$found"
-        say "system: the machine runs recovery, the demo's kernel in the fallback slot; installing $top"
+        in_slot="the demo's kernel"
+        ! one_image || in_slot=$before
+        say "system: the machine runs recovery, $in_slot in the fallback slot; installing $top"
     else
         gnu_root
         [ -n "$stands_gnu" ] || fail system "before the install"
@@ -4360,7 +4460,7 @@ $ON_DATA"
     stage_sh accept > "$state/nixstage.log" 2>&1 ||
         fail system "$(tail -n 1 "$state/nixstage.log")"
     [ -z "$beside" ] || beside_slot system
-    mark system "$top runs from $spec:/nixos/root.ext2, native run $id${beside:+, the kernel of the demo still in the fallback slot}"
+    mark system "$top runs from $spec:/nixos/root.ext2, native run $id${beside:+, ${before:-the kernel of the demo} still in the fallback slot}"
 }
 
 # open_query N: write the numbers of milestone N's open issues, not pull
@@ -4413,7 +4513,7 @@ close()
         *) closed="milestone $names is closed" ;;
     esac
     report close pass "Master is at $sha, and $closed${kept:+; $kept}."
-    report release pass "Released $sha on every machine${untested:+, without its tests, which were not run}${beside:+, but the GNU root, its install and its native cases on the Lenovo were left out beside the demo}."
+    report release pass "Released $sha on every machine${untested:+, without its tests, which were not run}${beside:+, $(if one_image; then echo "with the new system alone on the Lenovo, which has no GNU root"; else echo "but the GNU root, its install and its native cases on the Lenovo were left out beside the demo"; fi)}."
     for n in $milestone $(sed -n 's/^also //p' "$state/record"); do
         net sh "$repo/tools/flow/board.sh" archive "$n" > /dev/null ||
             later "board.sh archive $n failed"
@@ -4426,7 +4526,7 @@ main()
     lenovo_mine=
     listening=
     stands='' stands_gnu=''
-    beside='' left=''
+    beside='' left='' before=''
     macrun=
     rerun=
     prepare=
@@ -4512,10 +4612,13 @@ main()
         beside=$(setting lenovo beside)
         case $beside in
             '') ;;
+            previous) before="the previous kernel" ;;
             *[!0-9a-f]*) refuse "lenovo beside in tools/flow/machines names no SHA-256: '$beside'" ;;
             *) [ "${#beside}" -eq 64 ] || refuse "lenovo beside in tools/flow/machines names no SHA-256: '$beside'" ;;
         esac
         left="the release leaves partition 3 and the fallback slot to the demo, whose kernel is $beside, as lenovo beside in tools/flow/machines says"
+        ! one_image ||
+            left="the machine has no GNU root, and both of its kernel slots start the new system, as lenovo beside in tools/flow/machines says"
     fi
     wprep='' wobs='' wholding='' wbeat='' wgiven=''
     if [ -n "$detached" ]; then
@@ -4602,6 +4705,8 @@ main()
                 grep '^touched ' "$state/record" | tail -n 1
             [ -z "$old" ] || grep -q '^closed ' "$state/record" ||
                 grep '^before image ' "$state/record" | tail -n 1
+            [ -z "$old" ] || grep -q '^closed ' "$state/record" ||
+                grep '^before fallback ' "$state/record" | tail -n 1
         } > "$state/record.new"
         [ -z "$old" ] || cp "$state/record" "$state/$old-$(date -u '+%m%d-%H%M%S')" ||
             later "the old record could not be kept"
@@ -4793,7 +4898,7 @@ main()
     rm -f "$state/nixcollect.log"
     (cd "$repo" && sh tools/flow/sweep.sh) >> "$state/$old.sweep" 2>&1 ||
         say "the sweep failed; $state/$old.sweep has its output"
-    finish "passed $sha${kept:+; $kept}${beside:+; the GNU root was left out beside the demo}"
+    finish "passed $sha${kept:+; $kept}${beside:+; $(if one_image; then echo "the Lenovo has no GNU root"; else echo "the GNU root was left out beside the demo"; fi)}"
 }
 
 main "$@"

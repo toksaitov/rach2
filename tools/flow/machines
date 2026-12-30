@@ -65,15 +65,17 @@ lenovo silent 192.168.0.252
 
 # The directory of this computer that keeps the disks of the test bed's
 # virtual machines, the files of tests/kvm/ref/lenovo-bed.sha256, on the 1 TB
-# disk. The release copies them to the Lenovo's root partition before the
-# native cases bed/* (tests/native/bedcopy.sh).
+# disk. A release that installs the GNU root copies them to its partition
+# before the native cases bed/* (tests/native/bedcopy.sh).
 lenovo bed /Volumes/projects/rach2/test-files/rach2-bed
 
-# The directory of the native cases' kept files, copied before the GNU root's update.
+# The directory of the native cases' kept files, copied to the data partition
+# before the release installs anything.
 lenovo kept /Volumes/projects/rach2/test-files/rach2-kept
 
-# The installed root's lines, which the trial and every later boot of the
-# release use, get the words of `boot` and the netconsole that sends the log
+# The GNU root's lines, on a machine that has one, which the trial and every
+# later boot of the release use, get the words of `boot` and the netconsole
+# that sends the log
 # from the machine's UDP port 6665 to this computer's port `netconsole`,
 # where the release keeps it. `boot` is ramoops's region, a megabyte at 1 GiB
 # in the Lenovo's usable RAM, which its firmware keeps across a warm reset
@@ -83,7 +85,7 @@ lenovo boot ramoops.mem_address=0x40000000 ramoops.mem_size=0x100000 ramoops.rec
 lenovo netconsole 6666
 
 # The new system, NixOS on the data partition (nix/Readme.md), which a release
-# installs as its last step, beside the root it installs before it.
+# installs as its last step, after the GNU root on a machine that has one.
 # `system-modules` are the files of the tree that select what is in it and who
 # signs in to it;
 # `system-programs` the commands, one for each program that the release
@@ -111,7 +113,14 @@ lenovo netconsole 6666
 # finds the machine on the GNU root with the fallback as the saved default,
 # may boot it as it needs, leaves nothing at /data/nix or /data/nixos, and can
 # run again, since a release that starts the step anew runs it again.
+#
+# `lenovo beside previous` says that the machine has no GNU root and that both
+# of its kernel slots start the new system's root image. The release then
+# leaves out the GNU root's install, acceptance and native cases, installs from
+# recovery, and has the kernel that ran before it in the fallback slot, to
+# which a failure returns, as the header of release.sh says.
 lenovo system nixos
+lenovo beside previous
 lenovo system-modules nix/system/lenovo.nix nix/system/owner.nix
 lenovo system-programs blender chatgpt claude-desktop clion code docker firefox idea libreoffice pip3 prismlauncher rach2-game rdp-cred rider slack steam tailscale telegram-desktop unityhub vlc with-java25 with-java8
 lenovo system-units containerd.service desktop-front.service docker.service rdpd.service tailscaled.service
