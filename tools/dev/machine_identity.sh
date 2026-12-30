@@ -12,7 +12,8 @@
 # measurement is meant to be of; a caller that leaves either out is refused.
 #
 # The booted slot is `rach2.slot=` on the machine's /proc/cmdline, the value
-# `bootctl status` reports as `booted`. The kernel is the SHA-256 of the
+# `bootctl status` reports as `booted`; NixOS names Rach2's bootctl
+# rach2-bootctl. The kernel is the SHA-256 of the
 # slot file's first bytes, as many as the named file holds; the slot is
 # padded past the kernel, so the padding is left out. Each slot file is read
 # from /dev/bootpart by its cluster chain in the FAT, starting at the first
@@ -84,7 +85,7 @@ remote=$(sed "s/@SIZE@/$size/" <<'EOF'
 : machine-identity
 slot=$(sed -n 's/.*rach2\.slot=\([a-z]*\).*/\1/p' /proc/cmdline)
 echo "machine-identity: booted: ${slot:-none}"
-status=$(bootctl status) || exit 1
+status=$($(command -v rach2-bootctl || echo bootctl) status) || exit 1
 printf '%s\n' "$status"
 set -- $(dd if=/dev/bootpart bs=512 count=1 2>/dev/null | od -An -tu1 -v -j11 -N29)
 [ "$#" -eq 29 ] || exit 1

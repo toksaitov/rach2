@@ -13,14 +13,17 @@
 # (dev-log/43-machine/hardware.md). Before anything is written the machine
 # must report that address, a boot from its candidate or fallback slot and no
 # trial armed. The kernel goes to /dev/shm, a tmpfs, and is compared there by
-# SHA-256. `bootctl kernel` then sets the fallback as the saved default,
+# SHA-256. Rach2's bootctl, which NixOS names rach2-bootctl, is used on either
+# system: `bootctl kernel` sets the fallback as the saved default,
 # writes the candidate slot and arms one trial of it, and the machine
 # reboots two seconds after the SSH command that asks for it has returned,
 # since a reboot does not always close the connection, and a client that
 # waits on it waits for good. Each SSH command also ends after a minute
 # without an answer from the server. When SSH answers again,
-# machine_identity.sh must find the candidate slot booted and holding KERNEL,
-# and `bootctl commit` makes the candidate the saved default.
+# machine_identity.sh must find the candidate slot booted and holding KERNEL.
+# NixOS checks each of its boots itself (rach2-health.service), so there the
+# script waits up to ten minutes for those checks to pass. Then `bootctl
+# commit` makes the candidate the saved default.
 #
 # A kernel that never answers leaves the machine in its trial boot, and a
 # power cycle returns it to the fallback kernel; that needs a person at the
@@ -38,6 +41,9 @@ mac=${RACH2_MACHINE_MAC:-28:d2:44:7e:e0:af}
 root=$(cd "$(dirname "$0")/../.." && pwd)
 key=$(sh "$root/tools/flow/machine_key.sh") || exit 1
 [ -s "$kernel" ] || { echo "machine-update: no kernel at $kernel" >&2; exit 2; }
+
+# shellcheck disable=SC2016 # the machine's shell expands it
+bootctl='$(command -v rach2-bootctl || echo bootctl)'
 
 work=
 trap 'rm -rf ${work:+"$work"}' EXIT
@@ -57,7 +63,7 @@ fail()
 }
 
 echo "machine-update: checking the machine at $address"
-"$@" 'cat /sys/class/net/eth0/address; bootctl status' > "$work/before" 2>&1 ||
+"$@" "cat /sys/class/net/eth0/address; $bootctl status" > "$work/before" 2>&1 ||
     fail "$(tail -n 1 "$work/before")"
 [ "$(sed -n 1p "$work/before")" = "$mac" ] ||
     fail "the machine reports station address $(sed -n 1p "$work/before"), not $mac"
@@ -73,7 +79,7 @@ got=$("$@" 'sha256sum /dev/shm/kernel' | cut -d ' ' -f 1)
 [ "$got" = "$want" ] || fail "the copy hashes to $got, not $want"
 
 echo "machine-update: installing it in the candidate slot"
-"$@" 'bootctl kernel /dev/shm/kernel' > "$work/install" 2>&1
+"$@" "$bootctl kernel /dev/shm/kernel" > "$work/install" 2>&1
 grep -q '^bootctl: installed:' "$work/install" || fail "$(cat "$work/install")"
 "$@" 'setsid sh -c "sleep 2; reboot" > /dev/null 2>&1 < /dev/null &' > /dev/null 2>&1
 
@@ -90,6 +96,18 @@ RACH2_MEASURE_SLOT=candidate RACH2_MEASURE_KERNEL=$kernel \
     sh "$root/tools/dev/machine_identity.sh" "$work/identity" "$@" ||
     fail "the machine does not run the new kernel from the candidate slot: $(tail -n 3 "$work/identity")"
 
-"$@" 'bootctl commit' > "$work/commit" 2>&1
+i=0
+while :; do
+    checks=$("$@" 'if [ -d /run/systemd/system ]; then systemctl is-active rach2-health.service
+        else echo active; fi' 2> /dev/null)
+    case $checks in
+        active) break ;;
+        failed) fail "the system's own checks of the trial boot failed; journalctl -b -u rach2-health.service on it says which" ;;
+    esac
+    i=$((i + 1))
+    [ "$i" -lt 120 ] || fail "the system's own checks of the trial boot have not passed in ten minutes"
+    sleep 5
+done
+"$@" "$bootctl commit" > "$work/commit" 2>&1
 grep -q '^bootctl: committed:' "$work/commit" || fail "$(cat "$work/commit")"
 echo "machine-update: result: $address runs $want from the candidate slot, committed"

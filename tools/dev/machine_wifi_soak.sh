@@ -19,6 +19,10 @@
 # RACH2_MACHINE_MAC names the station address the machine must report,
 # 28:d2:44:7e:e0:af by default, the Lenovo's cable.
 #
+# The machine is one whose init runs wpa_supplicant, a metal or a GNU root. A
+# system whose Wi-Fi is NetworkManager's, as the Lenovo's is, is refused
+# before any load, since no wpa_supplicant there names its networks.
+#
 # The second form is the soak. It joins RACH2_SOAK_NETWORK, TDA-NET unless
 # given, a network wpa_supplicant already knows, and for SECONDS it runs:
 #
