@@ -348,6 +348,10 @@ if [ ! -f "$kept/whole" ]; then
     eval "$1"
     cd @REPO@
     echo "built $kind in $(($(date +%s) - begun)) s"
+    # A release beside another system packs no GNU root; the copy, which the
+    # other cases use too, has it.
+    [ -f $out/images/os-real-gnu.ext2.gz ] ||
+        gzip -1 -c $out/images/os-real-gnu.ext2 > $out/images/os-real-gnu.ext2.gz
     # Copies, since the next build writes some of the files in place.
     for f in $(sed 's/^[0-9a-f]*  //' $out/images/release.sha256) images/os-real-gnu.ext2.gz \
         images/release.sha256 tests/native/prepared.tar.gz.sha256 tests/native/prepared/prepared.json; do

@@ -81,13 +81,12 @@
 #   again. Before a run that has cases `bed/*`, of a tree that has
 #   tests/native/bedcopy.sh, that script copies the disks of the test bed's
 #   virtual machines from the directory of the `lenovo bed` setting to the
-#   machine's root partition, which the install wrote anew, and checks them
-#   there; a run again keeps those that are there. A run that ends without a
-#   status, in Windows' preparation or its cases, runs again, at most three
-#   runs in all. No Windows run, nor -p's preparation there, starts before
-#   winclean.sh has confirmed that no part of an earlier one still runs in
-#   Windows' copy; while that is not confirmed, the release waits, as exit
-#   75 says.
+#   machine's data partition and checks them there; a run again keeps those
+#   that are there. A run that ends without a status, in Windows' preparation
+#   or its cases, runs again, at most three runs in all. No Windows run, nor
+#   -p's preparation there, starts before winclean.sh has confirmed that no
+#   part of an earlier one still runs in Windows' copy; while that is not
+#   confirmed, the release waits, as exit 75 says.
 # * A failed run adds a line `failure MACHINE RUN WORD...` to the record, the
 #   WORDs being the failed `ARCH:SUITE`s or native cases, the Lenovo's
 #   selected cases with no result among them when the machine is lost
@@ -216,10 +215,12 @@
 #   native-assets` runs when the machines file names the Lenovo, and the kernel,
 #   the recovery kernel and image, the GNU root, compressed, and the native
 #   cases' payload are fetched with their SHA-256 into a worktree of SHA,
-#   STATE/wt. The build starts while the Mac's run goes on, once the runs on the
-#   testing host have passed and the Lenovo has answered as itself and, before
-#   the release has touched it, as running its system with no trial armed, so
-#   that a Lenovo that does not answer holds up no machine's run.
+#   STATE/wt. With `lenovo beside`, below, nothing installs the GNU root, and
+#   only its digest is fetched. The build starts while the Mac's run goes on,
+#   once the runs on the testing host have passed and the Lenovo has answered
+#   as itself and, before the release has touched it, as running its system
+#   with no trial armed, so that a Lenovo that does not answer holds up no
+#   machine's run.
 # * hold: while STATE/hold exists, the release does not first touch the
 #   Lenovo; it says the file's line and exits 75, and is started again once a
 #   person's check of a trial boot there has ended and the file is removed.
@@ -231,7 +232,7 @@
 #   keeps the lock through a failure, which may leave a trial armed, and
 #   through a release started again, and removes it once the Lenovo runs the
 #   committed release and names SHA.
-# * keptcopy: before the GNU root's update, put back the native cases' kept
+# * keptcopy: before anything is installed, put back the native cases' kept
 #   files from `lenovo kept` with the tested tree's keptcopy.sh. The preflight
 #   checks the local copies against that tree's lists, and that kept.sha256
 #   names the save of games/crysis.load when that case will run; a failed copy
@@ -1150,8 +1151,10 @@ built_whole()
         [ -n "$(digest "$f")" ] &&
             [ "$(shasum -a 256 "$files/../$f" 2> /dev/null | cut -d ' ' -f 1)" = "$(digest "$f")" ] || return 1
     done
-    [ "$(gzip -dc "$files/os-real-gnu.ext2.gz" 2> /dev/null | shasum -a 256 | cut -d ' ' -f 1)" = \
-        "$(digest images/os-real-gnu.ext2)" ] || return 1
+    if [ -z "$beside" ]; then
+        [ "$(gzip -dc "$files/os-real-gnu.ext2.gz" 2> /dev/null | shasum -a 256 | cut -d ' ' -f 1)" = \
+            "$(digest images/os-real-gnu.ext2)" ] || return 1
+    fi
     [ -z "$payload" ] || {
         [ "$(cat "$files/../$payload.sha256" 2> /dev/null)" = "$(digest "$payload")" ] &&
             grep -q "\"archive_sha256\":\"$(digest "$payload")\"" \
@@ -1159,7 +1162,8 @@ built_whole()
     }
 }
 
-# build: build SHA for the Lenovo on the testing host and fetch the results.
+# build: build SHA for the Lenovo on the testing host and fetch the results,
+# the GNU root's image only when the release installs it.
 build()
 {
     net git -C "$repo" fetch -q origin || later "the fetch failed"
@@ -1175,6 +1179,12 @@ build()
     if new_system; then
         nixfiles='images/nixos.system images/nixos.closure images/nixos.registration images/nixos.image images/nixos-root.ext2.gz'
         [ -z "$(setting lenovo system-tools)" ] || nixfiles="$nixfiles images/nixos.checks"
+    fi
+    rootgz='' pack=''
+    if [ -z "$beside" ]; then
+        rootgz=images/os-real-gnu.ext2.gz
+        pack="gzip -1 -c images/os-real-gnu.ext2 > $rootgz &&
+            "
     fi
     # A rerun of the same commit whose worktree already holds the build's
     # files, each with the digest the build listed, takes them as they are.
@@ -1206,8 +1216,7 @@ build()
             $(owner_list krffs/recovery_authorized_keys) &&
             ARCH=x86_64 make -j16 machine GNU_AGENTS=all GNU_APPS=all && $staged &&
             $native $nixos cd $ARCH_DIR &&
-            gzip -1 -c images/os-real-gnu.ext2 > images/os-real-gnu.ext2.gz &&
-            sha256sum rach2/kernel rach2-recovery/kernel utils/sbin/bootctl $RECOVERY_IMAGE images/os-real-gnu.ext2 $payload $nixfiles \
+            ${pack}sha256sum rach2/kernel rach2-recovery/kernel utils/sbin/bootctl $RECOVERY_IMAGE images/os-real-gnu.ext2 $payload $nixfiles \
                 > images/release.sha256"
     ) > "$state/build.log" 2>&1 &
     if ! job_wait "$! $bd_job"; then
@@ -1225,7 +1234,7 @@ build()
     # shellcheck disable=SC2046 # the files are words
     RACH2_TESTING_COPY=$COPY sh tools/dev/testing.sh get "$ARCH_DIR/rach2/kernel" \
         "$ARCH_DIR/rach2-recovery/kernel" "$ARCH_DIR/utils/sbin/bootctl" "$ARCH_DIR/$RECOVERY_IMAGE" \
-        "$ARCH_DIR/images/os-real-gnu.ext2.gz" "$ARCH_DIR/images/release.sha256" \
+        ${rootgz:+"$ARCH_DIR/$rootgz"} "$ARCH_DIR/images/release.sha256" \
         ${payload:+"$ARCH_DIR/$payload"} $(for f in $nixfiles; do echo "$ARCH_DIR/$f"; done) \
         >> "$state/build.log" 2>&1 ||
         later "the build's results could not be fetched"
@@ -1233,8 +1242,10 @@ build()
         [ "$(shasum -a 256 "$files/../$f" 2> /dev/null | cut -d ' ' -f 1)" = "$(digest "$f")" ] ||
             fail build "$f did not arrive whole"
     done
-    [ "$(gzip -dc "$files/os-real-gnu.ext2.gz" | shasum -a 256 | cut -d ' ' -f 1)" = \
-        "$(digest images/os-real-gnu.ext2)" ] || fail build "the root did not arrive whole"
+    if [ -n "$rootgz" ]; then
+        [ "$(gzip -dc "$files/../$rootgz" | shasum -a 256 | cut -d ' ' -f 1)" = \
+            "$(digest images/os-real-gnu.ext2)" ] || fail build "the root did not arrive whole"
+    fi
     if [ -n "$payload" ]; then
         rm -rf "$files/../tests/native/prepared"
         if ! mkdir -p "$files/../tests/native/prepared" ||
@@ -2990,7 +3001,7 @@ listen()
 }
 
 # bed_disks: put the disks of the test bed's virtual machines on the machine's
-# root partition, unless the tree has no script for it, as one from before
+# data partition, unless the tree has no script for it, as one from before
 # milestone 92 has none, or `words` names cases and none of the bed's.
 bed_disks()
 {
@@ -3008,7 +3019,7 @@ bed_disks()
     say "lenovo: the test bed's disks are in place: $(tr '\n' ' ' < "$state/bedcopy.log")"
 }
 
-# kept_files: put back the native cases' files before the root's update, so
+# kept_files: put back the native cases' files before a GNU root's update, so
 # that the native case display/kept can tell what the update preserved.
 kept_files()
 {
@@ -3720,8 +3731,9 @@ EOF
 # left in the slot of `bootctl config`, which GRUB reads before the trial's,
 # and, before the release has touched the machine, refuse one
 # that does not run its system, or recovery beside the demo, or has a trial
-# armed, and a release whose native cases need a disk of the test bed that this
-# computer does not keep, or a kept file absent or of the wrong digest.
+# armed, and a release that runs all the native cases and needs a disk of the
+# test bed that this computer does not keep, or any with a kept file absent or
+# of the wrong digest.
 preflight()
 {
     where || fail preflight "the machine at $address is not the Lenovo"
@@ -3752,6 +3764,7 @@ preflight()
         done
     fi
     kept_preflight
+    [ -z "$beside$installonly$untested" ] || return 0
     git -C "$repo" show "$sha:tests/native/bedcopy.sh" > /dev/null 2>&1 || return 0
     beds=$(setting lenovo bed)
     for f in $(git -C "$repo" show "$sha:tests/kvm/ref/lenovo-bed.sha256" | sed -n 's/^[0-9a-f]\{64\}  //p'); do
