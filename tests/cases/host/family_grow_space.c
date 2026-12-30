@@ -16,8 +16,8 @@ static int functions(struct fixture *f)
 static int setup(struct fixture *f)
 {
     const char *a[] = {
-        "/host-products/growset",          "--save",    "--ranges", "--lba", "266240",
-        family_path(f, "store/seed.ext2"), "488130928", NULL};
+        "/host-products/growset",          "--save",    "--ranges", "--lba", "264192",
+        family_path(f, "store/seed.ext2"), "488132976", NULL};
     char hash[65], mounts[8192];
     if (!fx_mkdir(family_path(f, "store")) || !fx_mkdir(family_path(f, "work")) ||
         !fx_mkdir(family_path(f, "plan")) || !family_seed(f, "store/seed.ext2", 1024, "32768") ||
@@ -32,9 +32,9 @@ static int setup(struct fixture *f)
     fx_env("plan", family_path(f, "plan"));
     fx_env("disk", "/dev/disk0");
     fx_env("source_device", "/dev/disk1p1");
-    fx_env("start", "266240");
+    fx_env("start", "264192");
     fx_env("seed", "2097152");
-    fx_env("count", "488130928");
+    fx_env("count", "488132976");
     fx_env("table", "mbr");
     fx_env("identity", "MBRID=1acef00d");
     snprintf(mounts, sizeof(mounts), "/dev/disk1p1 %s/store exfat rw 0 0\n", f->work);

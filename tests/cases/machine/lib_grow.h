@@ -109,7 +109,7 @@ int grow_same(const char *a, const char *b, uint64_t skip_off, uint64_t skip_len
  * Judge the writes of a grow that `qemu-img map` lists in overlay `disk`:
  * every extent must lie in the boot partition, sectors 2048 to 133119, whose
  * environment the grow writes beside the seed, or in a range of `ranges`,
- * the plan's ranges.txt; growset, given the seed `seed` at sector 266240
+ * the plan's ranges.txt; growset, given the seed `seed` at sector 264192
  * grown to 131072 sectors, says which extents lie outside the grow set.
  * Keeps the map and the coverage as evidence `NAME.map` and `NAME.cover`.
  *

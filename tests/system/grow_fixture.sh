@@ -60,8 +60,8 @@ grow_id=47470001
 # The machine's identity in TABLE: the disk's sectors and identifier.
 machine_geometry() {
     case "$1" in
-        mbr) sectors=397312; disk_id=1acef00d ;;
-        gpt) sectors=397345; disk_id=1acef00d-0f1e-4d2c-8b3a-c0ffee000001 ;;
+        mbr) sectors=395264; disk_id=1acef00d ;;
+        gpt) sectors=395297; disk_id=1acef00d-0f1e-4d2c-8b3a-c0ffee000001 ;;
         *) fail "the table is mbr or gpt, not $1" ;;
     esac
 }
@@ -89,8 +89,8 @@ case "$kind" in
         sealed=$2
         mkmbr=$3
         mkgpt=$4
-        dd if="$sealed" of="$new" bs=1048576 count=130 2>"$parts/prefix.log"
-        [ "$(wc -c < "$new" | tr -d ' ')" = 136314880 ] || fail 'the boot and recovery prefix'
+        dd if="$sealed" of="$new" bs=1048576 count=129 2>"$parts/prefix.log"
+        [ "$(wc -c < "$new" | tr -d ' ')" = 135266304 ] || fail 'the boot and recovery prefix'
         # The disk boots recovery: the boot partition's GRUB environment
         # saves the entry recovery.
         dd if="$new" of="$parts/boot.vol" bs=1048576 skip=1 count=64 2>"$parts/boot-copy.log"
@@ -110,7 +110,7 @@ case "$kind" in
         cat "$parts/original.ext2" >> "$new"
         if [ "$table" = mbr ]; then
             "$mkmbr" --lba --id "$disk_id" "$new" \
-                2048:131072:0c:boot 133120:131072:0c 266240:131072:83 > "$parts/mbr.log"
+                2048:131072:0c:boot 133120:131072:0c 264192:131072:83 > "$parts/mbr.log"
         else
             # The entries of tools/image/mkdisk_grub.sh, with the root filling
             # the disk as on a grown machine. mkgpt writes zeros for the boot
@@ -119,7 +119,7 @@ case "$kind" in
             dd if="$new" of="$parts/boot-code" bs=440 count=1 2>"$parts/boot-code.log"
             "$mkgpt" --guid "$disk_id" "$new" \
                 "2048:131072:fat=Rach2 boot" "133120:131072:data=Rach2 recovery" \
-                "266240:131072:linux=Rach2 root" "34:2014:bios=BIOS boot" > "$parts/gpt.log"
+                "264192:131072:linux=Rach2 root" "34:2014:bios=BIOS boot" > "$parts/gpt.log"
             dd if="$parts/boot-code" of="$new" bs=440 count=1 conv=notrunc 2>>"$parts/boot-code.log"
         fi
         [ "$(wc -c < "$new" | tr -d ' ')" = "$((sectors * 512))" ] || fail 'the target size'

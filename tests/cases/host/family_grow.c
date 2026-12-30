@@ -104,7 +104,7 @@ static int plan(struct fixture *f, unsigned profile)
     unsigned long long sectors = 0, start = 0, seed = 0, count = 0;
     const char *seedpath = family_path(f, profile ? "samsung/seed.ext2" : "small/seed.ext2");
     const char *a[] = {"/bin/sh",  family_path(f, "context/tools/dev/machine_grow_plan.sh"),
-                       seedpath,   profile ? "488397168" : "397312",
+                       seedpath,   profile ? "488397168" : "395264",
                        "GROWTEST", ids[profile],
                        directory,  NULL};
     FILE *fp;

@@ -136,7 +136,7 @@ case "$disk_id" in
         table=gpt; table_sectors=40; root_end=$((sectors - 33)); identity="GPTID=$disk_id" ;;
     *) fail 'invalid disk identifier' ;;
 esac
-[ "$start" = 266240 ] && [ "$count" = "$((root_end - start))" ] \
+[ "$start" = 264192 ] && [ "$count" = "$((root_end - start))" ] \
     && [ "$seed" -lt "$count" ] || fail 'unexpected root geometry'
 bytes=$(awk -v end="$sectors" -v root="$start" -v seed="$seed" -v table="$table_sectors" '
     NF != 2 || $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ { exit 1 }

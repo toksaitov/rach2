@@ -46,7 +46,7 @@ seed_bytes=$(wc -c < "$seed" | tr -d ' ')
 [ "$((seed_bytes % 512))" = 0 ] || fail 'the seed is not sector aligned'
 # A GUID table's root ends before the backup array and header, the disk's
 # last 33 sectors.
-start=266240
+start=264192
 count=$((sectors - start))
 [ "$table" = mbr ] || count=$((count - 33))
 seed_sectors=$((seed_bytes / 512))

@@ -406,7 +406,7 @@ int grow_writes_inside(struct etude_case *c, const char *name, const char *disk,
         }
     }
     {
-        char *const argv[] = {"growset",   "--lba",      "266240", "--map",
+        char *const argv[] = {"growset",   "--lba",      "264192", "--map",
                               (char *)map, (char *)seed, "131072", NULL};
 
         st = drive_host(c, argv, cover_name);

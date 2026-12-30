@@ -105,7 +105,7 @@
       "units": ["grow", "the save, grow and restore of `tools/dev/machine_grow.sh` on the MBR fixture"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],
-      "workload": {"arguments": [], "inputs": {"table": "mbr", "disk_sectors": 397312, "disk_id": "1acef00d", "root_start": 266240, "seed_sectors": 16384, "root_sectors": 131072}, "repetitions": 1, "seed": null},
+      "workload": {"arguments": [], "inputs": {"table": "mbr", "disk_sectors": 395264, "disk_id": "1acef00d", "root_start": 264192, "seed_sectors": 16384, "root_sectors": 131072}, "repetitions": 1, "seed": null},
       "requirements": {"host_api": "c", "tools": ["qemu-img"], "features": {}},
       "execution": {"program": "grow_machine_mbr", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}, {"fixture": "disk", "names": ["stick", "store"]}], "children": "none", "cleanup": "libetude-case ends the machine and removes the stick's and the store's copies and the target's overlay, and the scenario removes the raw images converted from the overlay and the files read from the store; both keep them after a failure"},
       "steps": [
@@ -160,7 +160,7 @@
       "units": ["grow", "the save, grow and restore of `tools/dev/machine_grow.sh` on the GUID fixture"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],
-      "workload": {"arguments": [], "inputs": {"table": "gpt", "disk_sectors": 397345, "disk_id": "1acef00d-0f1e-4d2c-8b3a-c0ffee000001", "root_start": 266240, "seed_sectors": 16384, "root_sectors": 131072}, "repetitions": 1, "seed": null},
+      "workload": {"arguments": [], "inputs": {"table": "gpt", "disk_sectors": 395297, "disk_id": "1acef00d-0f1e-4d2c-8b3a-c0ffee000001", "root_start": 264192, "seed_sectors": 16384, "root_sectors": 131072}, "repetitions": 1, "seed": null},
       "requirements": {"host_api": "c", "tools": ["qemu-img"], "features": {}},
       "execution": {"program": "grow_machine_gpt", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}, {"fixture": "disk", "names": ["stick", "store"]}], "children": "none", "cleanup": "libetude-case ends the machine and removes the stick's and the store's copies and the target's overlay, and the scenario removes the raw images converted from the overlay and the files read from the store; both keep them after a failure"},
       "steps": [
@@ -215,7 +215,7 @@
       "units": ["grow", "the interruptions of `tools/dev/machine_grow.sh` on the MBR fixture"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],
-      "workload": {"arguments": [], "inputs": {"table": "mbr", "disk_sectors": 397312, "disk_id": "1acef00d", "root_start": 266240, "seed_sectors": 16384, "root_sectors": 131072, "cuts": "save grow restore repair"}, "repetitions": 1, "seed": null},
+      "workload": {"arguments": [], "inputs": {"table": "mbr", "disk_sectors": 395264, "disk_id": "1acef00d", "root_start": 264192, "seed_sectors": 16384, "root_sectors": 131072, "cuts": "save grow restore repair"}, "repetitions": 1, "seed": null},
       "requirements": {"host_api": "c", "tools": ["qemu-img"], "features": {}},
       "execution": {"program": "grow_interrupted", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}, {"fixture": "disk", "names": ["stick", "store"]}], "children": "none", "cleanup": "libetude-case ends each machine and removes the stick's and the store's copies and the target's overlay, and the scenario removes the raw images converted from the overlay as each is judged, and the copies of the overlay and the store it keeps between steps and the files read from the store at its end; both keep them after a failure"},
       "steps": [
@@ -290,7 +290,7 @@
       "units": ["grow", "the interruptions of `tools/dev/machine_grow.sh` on the GUID fixture"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],
-      "workload": {"arguments": [], "inputs": {"table": "gpt", "disk_sectors": 397345, "disk_id": "1acef00d-0f1e-4d2c-8b3a-c0ffee000001", "root_start": 266240, "seed_sectors": 16384, "root_sectors": 131072, "cuts": "save grow restore repair"}, "repetitions": 1, "seed": null},
+      "workload": {"arguments": [], "inputs": {"table": "gpt", "disk_sectors": 395297, "disk_id": "1acef00d-0f1e-4d2c-8b3a-c0ffee000001", "root_start": 264192, "seed_sectors": 16384, "root_sectors": 131072, "cuts": "save grow restore repair"}, "repetitions": 1, "seed": null},
       "requirements": {"host_api": "c", "tools": ["qemu-img"], "features": {}},
       "execution": {"program": "grow_interrupted", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}, {"fixture": "disk", "names": ["stick", "store"]}], "children": "none", "cleanup": "libetude-case ends each machine and removes the stick's and the store's copies and the target's overlay, and the scenario removes the raw images converted from the overlay as each is judged, and the copies of the overlay and the store it keeps between steps and the files read from the store at its end; both keep them after a failure"},
       "steps": [
@@ -365,7 +365,7 @@
       "units": ["grow", "`tools/dev/machine_grow.sh` with the RAM root full, on the MBR fixture"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],
-      "workload": {"arguments": [], "inputs": {"table": "mbr", "disk_sectors": 397312, "disk_id": "1acef00d", "ram_root_kib": 11264, "rounds": "fixed full-log"}, "repetitions": 1, "seed": null},
+      "workload": {"arguments": [], "inputs": {"table": "mbr", "disk_sectors": 395264, "disk_id": "1acef00d", "ram_root_kib": 11264, "rounds": "fixed full-log"}, "repetitions": 1, "seed": null},
       "requirements": {"host_api": "c", "tools": ["qemu-img"], "features": {}},
       "execution": {"program": "grow_ram_full", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}, {"fixture": "disk", "names": ["stick", "store"]}], "children": "none", "cleanup": "libetude-case ends each machine and removes the stick's and the store's copies and the target's overlay, and the scenario removes the raw images converted from the overlay as each is judged, and the empty overlay's copy and the files read from the store at its end; both keep them after a failure"},
       "steps": [
@@ -635,7 +635,7 @@
           "small_seed_mib": 8,
           "samsung_seed_mib": 1024,
           "samsung_sectors": 488397168,
-          "small_sectors": 397312
+          "small_sectors": 395264
         },
         "repetitions": 1,
         "seed": null
@@ -661,7 +661,7 @@
       "assertions": [
         {
           "assertion_id": "plan-small",
-          "checks": "check_plan accepts the plan of the 8 MiB seed for the 397312-sector disk on an MBR",
+          "checks": "check_plan accepts the plan of the 8 MiB seed for the 395264-sector disk on an MBR",
           "source": "scenario"
         },
         {
@@ -1060,7 +1060,7 @@
         "inputs": {
           "script": "tools/dev/machine_grow.sh",
           "seed_mib": 1024,
-          "count": 488130928
+          "count": 488132976
         },
         "repetitions": 1,
         "seed": null
@@ -1457,7 +1457,7 @@
     },
     {
       "case_id": "machine.grow.replay",
-      "behavior": "run_logged and restore_range of tools/dev/machine_grow.sh, with reflash built for the host, restore the complete plan of a 1 GiB seed grown to the Samsung's 488130928 sectors, 1856 ranges of 5932200 sectors, onto a sparse file of 488397168 sectors: every byte of each range comes back, both ends of each gap stay zero, and the log has one completion record for each range",
+      "behavior": "run_logged and restore_range of tools/dev/machine_grow.sh, with reflash built for the host, restore the complete plan of a 1 GiB seed grown to the Samsung's 488132976 sectors, 1856 ranges of 5932200 sectors, onto a sparse file of 488397168 sectors: every byte of each range comes back, both ends of each gap stay zero, and the log has one completion record for each range",
       "units": [
         "grow",
         "the restore of `tools/dev/machine_grow.sh` at the Samsung's size"
@@ -1469,7 +1469,7 @@
         "inputs": {
           "script": "tools/dev/machine_grow.sh",
           "seed_mib": 1024,
-          "count": 488130928,
+          "count": 488132976,
           "disk_sectors": 488397168,
           "ranges": 1856,
           "range_sectors": 5932200

@@ -10,8 +10,8 @@ struct range {
 };
 static int ranges(struct fixture *f, struct range out[1856])
 {
-    const char *a[] = {"/host-products/growset",    "--save",    "--ranges", "--lba", "266240",
-                       family_path(f, "seed.ext2"), "488130928", NULL};
+    const char *a[] = {"/host-products/growset",    "--save",    "--ranges", "--lba", "264192",
+                       family_path(f, "seed.ext2"), "488132976", NULL};
     FILE *fp;
     uint64_t total = 0;
     unsigned n = 0;
