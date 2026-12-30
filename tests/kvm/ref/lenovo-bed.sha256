@@ -1,5 +1,5 @@
 # lenovo-bed.sha256: the test bed's VM disks that the native cases bed/* read
-# from /var/native/bed on the Lenovo's root partition, in `sha256sum -c` form
+# from /data/native/bed on the Lenovo's data partition, in `sha256sum -c` form
 # with names relative to that directory, where tests/native/bedcopy.sh copies
 # them: vm.disk, the bed's VM raw as `bed/vm/image/vm.sh rach2` makes it, and
 # the forward guest's guest.qcow2, guest.tar and id_ed25519 of

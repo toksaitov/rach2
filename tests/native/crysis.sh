@@ -893,9 +893,9 @@ seal_check
 [ "$1" != check ] || exit 0
 
 if [ "$1" = shm ]; then
-    vm_disk=${CRYSIS_VM_DISK:-/var/native/bed/vm.disk}
+    vm_disk=${CRYSIS_VM_DISK:-/data/native/bed/vm.disk}
     case "$vm_disk" in
-        /data/trial/*) vm_disk=$owner/${vm_disk#/data/} ;;
+        /data/native/*|/data/trial/*) vm_disk=$owner/${vm_disk#/data/} ;;
     esac
     case ${BED_VM_PROFILE_HOSTS:-} in
         /data/trial/*)

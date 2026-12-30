@@ -13,8 +13,8 @@
 # (bed/measure) with the graphics runners it uses, and 82-4b's check.sh with
 # the source of 78-10d's crcmodes, which the root's cc, TinyCC, builds here
 # with -static, as it requires of every program (tcc(1)). The VMs'
-# disks, which only an x86-64 Linux host builds, are in /var/native/bed on the
-# root partition, where tests/native/bedcopy.sh puts them before the cases:
+# disks, which only an x86-64 Linux host builds, are in /data/native/bed on the
+# data partition, where tests/native/bedcopy.sh puts them before the cases:
 # vm.disk, the bed's VM raw, and guest.qcow2, guest.tar and id_ed25519, the
 # forward guest's disk, archive and key. SUMS, tests/kvm/ref/lenovo-bed.sha256,
 # has the SHA-256 of each. QEMU opens each disk with snapshot=on and writes
@@ -68,7 +68,7 @@
 set -eu
 
 here=$(pwd)
-bed=/var/native/bed
+bed=/data/native/bed
 gpu=0000:00:02.0
 pidfile=/run/rach2-desktop.pid
 socket=/run/user/1001/wayland-0

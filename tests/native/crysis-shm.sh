@@ -1,7 +1,7 @@
 #!/bin/sh
 # Measure the Crysis flyby on the Lenovo. With native, use i915 instead.
 # With `save NAME` or `load SAVE SUMS`, run crysis.sh's check of that name.
-# Run as root from a new workspace on the installed system's ext2 root,
+# Run as root from a new workspace on a GNU root, on the Lenovo a trial root,
 # with crysis.sh (the native case), crysis.py, wm.py, bed-shm.sh, bedkeep.c
 # and gpu.sh.
 # The workspace keeps out/ and the manifests data.before and data.after.

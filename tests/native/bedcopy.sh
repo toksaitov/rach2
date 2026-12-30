@@ -1,5 +1,5 @@
 #!/bin/sh
-# bedcopy.sh: copy the test bed's VM disks to the Lenovo's root partition,
+# bedcopy.sh: copy the test bed's VM disks to the Lenovo's data partition,
 # where the native cases bed/* read them.
 #
 #   bedcopy.sh DIR ADDRESS KEY [PORT]
@@ -7,9 +7,13 @@
 # Run on the computer that keeps the disks in DIR, with KEY, root's key on the
 # machine at ADDRESS, whose SSH server listens on PORT, 22 by default. The
 # files and their digests are those of tests/kvm/ref/lenovo-bed.sha256, or of
-# BED_SUMS, and go to /var/native/bed. A file there whose digest is right is
-# kept. The others must fit, with RESERVE left free, in what the partition has
-# free and the blocks of the wrong copies they replace that have no other name,
+# BED_SUMS, and go to /data/native/bed, which is removed by hand after the
+# last case that reads them. A machine with nothing mounted on /data is
+# refused, since the disks would fill its root, and so is one whose
+# /data/native is not root's; an absent one is made with the mode 0711 that
+# native-deploy asks of a target. A file there whose digest is right is kept.
+# The others must fit, with RESERVE left free, in what the partition has free
+# and the blocks of the wrong copies they replace that have no other name,
 # before any file there is removed, and in what it has free once those are
 # removed, before any is written. Each is written a MiB at a time under a name
 # of its own, a MiB of zeros left as a hole, checked by its digest as the
@@ -26,7 +30,7 @@ set -eu
 [ $# -eq 3 ] || [ $# -eq 4 ] || { echo "usage: bedcopy.sh DIR ADDRESS KEY [PORT]" >&2; exit 2; }
 dir=$1 address=$2 key=$3 port=${4:-22}
 sums=${BED_SUMS:-$(dirname "$0")/../kvm/ref/lenovo-bed.sha256}
-to=/var/native/bed
+to=/data/native/bed
 partial=
 # KiB the partition keeps free after the copies, for the system and the cases.
 RESERVE=1048576
@@ -74,9 +78,15 @@ trap 'exit 143' TERM
 names=$(sed -n 's/^[0-9a-f]\{64\}  \([A-Za-z0-9._-]*\)$/\1/p' "$sums")
 [ -n "$names" ] || refuse "$sums names no file"
 
+machine "awk '\$2 == \"/data\" { m = 1 } END { exit !m }' /proc/mounts" < /dev/null ||
+    refuse "the machine does not answer, or has no partition mounted on /data"
+
 # The target keeps the mode native-deploy asks of it.
-machine "[ -d /var/native ] || mkdir -m 0711 /var/native; mkdir -p -m 0755 $to && rm -f $to/*.new" \
-    < /dev/null || refuse "$to could not be made on the machine"
+machine "n=/data/native
+    [ -e \$n ] || [ -L \$n ] || mkdir -m 0711 \$n || exit 1
+    [ -d \$n ] && [ ! -L \$n ] && [ \"\$(stat -c %u \$n)\" = 0 ] || exit 1
+    mkdir -p -m 0755 $to && rm -f $to/*.new" < /dev/null ||
+    refuse "$to could not be made on the machine, or /data/native is not a directory of root's"
 
 # What is there already, by its digest, what the others need in KiB, and the
 # KiB that removing the wrong copies they replace gives back: the blocks of
@@ -106,7 +116,7 @@ done
 
 free=$(machine "df -k $to | awk 'NR == 2 { print \$4 }'" < /dev/null)
 [ "$((${free:-0} + old))" -gt "$((need + RESERVE))" ] ||
-    refuse "the root partition has ${free:-0} KiB free and $old in wrong copies, and the files take up to $need with $RESERVE kept free"
+    refuse "the data partition has ${free:-0} KiB free and $old in wrong copies, and the files take up to $need with $RESERVE kept free"
 
 # A file there with a wrong digest gives its room back first. A process that
 # holds one open keeps its blocks, so the space is read again.
@@ -115,7 +125,7 @@ for name in $missing; do
 done
 free=$(machine "df -k $to | awk 'NR == 2 { print \$4 }'" < /dev/null)
 [ "${free:-0}" -gt "$((need + RESERVE))" ] ||
-    refuse "the root partition has ${free:-0} KiB free once the wrong copies are removed, and the files take up to $need with $RESERVE kept free"
+    refuse "the data partition has ${free:-0} KiB free once the wrong copies are removed, and the files take up to $need with $RESERVE kept free"
 
 for name in $missing; do
     want=$(sed -n "s/^\([0-9a-f]*\)  $name\$/\1/p" "$sums")
