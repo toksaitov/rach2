@@ -1707,7 +1707,7 @@ os-real-disk: krffs rach2 $(MANIFEST_PARTS_os_real)
 # clusters, whose kernel and RAM image GRUB reaches
 # when partition 1 cannot be read at all, and the ext2 root, 1 GiB at 130 MiB,
 # the same manifest as an ext2 volume, which the candidate and the fallback
-# entries both boot. The image is 1155 MiB. Its recovery partition carries the
+# entries both boot. The image is 1154 MiB. Its recovery partition carries the
 # recovery image, so a tree with a recovery key names it
 # `rach2-sealed-with-key.disk`.
 #

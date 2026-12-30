@@ -14,6 +14,12 @@
 # image RACH2_DISK_EXT2_IMAGE names, of an ext2, ext3 or ext4 volume, which
 # both kernel entries boot as their root.
 #
+# With RACH2_DISK_ROOT_FILE, a path such as /nixos/root.ext2, the disk has no
+# root partition: that volume is the data partition, entry 6 of the GUID table,
+# and both kernel entries boot the root image which the volume has at the path.
+# It is the layout of a machine whose NixOS system needs no other root any
+# more (nix/Readme.md).
+#
 # On a GUID table, partition 1 is the EFI system partition, which UEFI
 # firmware starts \EFI\BOOT\BOOTX64.EFI from: GRUB's EFI image, which opens
 # the same menu. Partition 4 is the BIOS boot partition, in the sectors
@@ -121,6 +127,8 @@ RECOVERY_IMAGE="${RACH2_DISK_RECOVERY_IMAGE:-}"
 # both kernel entries boot.
 EXT2_MB="${RACH2_DISK_EXT2_MB:-0}"
 EXT2_IMAGE="${RACH2_DISK_EXT2_IMAGE:-}"
+# The path of a root image in that volume, which is then the data partition.
+ROOT_FILE="${RACH2_DISK_ROOT_FILE:-}"
 # Every disk this builds has a root, because both kernel entries name one and a
 # disk without it boots to nothing.
 if [ "$EXT2_MB" -le 0 ]; then
@@ -134,6 +142,32 @@ fi
 if [ "$EXT2_MB" -gt 0 ] && [ ! -f "$EXT2_IMAGE" ]; then
     echo "mkdisk_grub: RACH2_DISK_EXT2_IMAGE names no file ($EXT2_IMAGE)" >&2
     exit 1
+fi
+# The data partition is known by its label, recovery checks it by its UUID, and
+# an MBR has no entry 6. The path goes on the kernel's line and into the
+# environment block, so it has no character that either would take apart.
+DATA_UUID=""
+if [ -n "$ROOT_FILE" ]; then
+    case "$ROOT_FILE" in
+        *[!A-Za-z0-9_./-]* | */ | *//*) ROOT_FILE_OK="" ;;
+        /*) ROOT_FILE_OK=1 ;;
+        *) ROOT_FILE_OK="" ;;
+    esac
+    if [ "$TABLE" != gpt ] || [ -z "$ROOT_FILE_OK" ]; then
+        echo "mkdisk_grub: RACH2_DISK_ROOT_FILE is an absolute path of plain characters, on a GUID table" >&2
+        exit 1
+    fi
+    if [ "$(dd if="$EXT2_IMAGE" bs=1 skip=1144 count=16 2>/dev/null | tr -d '\0')" != "Rach2 data" ]; then
+        echo "mkdisk_grub: $EXT2_IMAGE is no volume labelled 'Rach2 data', as a data partition is" >&2
+        exit 1
+    fi
+    . "$REPO/tools/setup/e2fsprogs_path.sh"
+    if ! debugfs -R "stat $ROOT_FILE" "$EXT2_IMAGE" 2> /dev/null | grep -q 'Type: regular '; then
+        echo "mkdisk_grub: $EXT2_IMAGE has no file $ROOT_FILE" >&2
+        exit 1
+    fi
+    DATA_UUID=$(od -An -tx1 -j 1128 -N 16 "$EXT2_IMAGE" | tr -d ' \n' |
+        sed 's/^\(.\{8\}\)\(.\{4\}\)\(.\{4\}\)\(.\{4\}\)/\1-\2-\3-\4-/')
 fi
 # The time zone whose time the root's clocks show, which RACH2_DISK_ZONE names:
 # a name of the zone database such as Asia/Almaty, or empty for the zone the
@@ -162,6 +196,13 @@ case "$ZONE" in
         ZONE=""
         ;;
 esac
+if [ -n "$ROOT_FILE" ]; then
+    if [ -n "$ZONE_NAMED" ] && [ -n "$ZONE" ]; then
+        echo "mkdisk_grub: RACH2_DISK_ZONE is for a root partition; a root image has its own zone" >&2
+        exit 1
+    fi
+    ZONE=""
+fi
 # The identities: the disk's, the MBR's disk id or the GUID table's disk GUID,
 # which the menu names the roots and the boot partition by, and the two FAT
 # serials, which the menu finds the partitions holding the kernels by. Pinned
@@ -183,8 +224,15 @@ if [ "$TABLE" = gpt ]; then
 else
     DISK_IDENTITY="MBRID=$MBR_ID"
 fi
-CANDIDATE_ROOT="$DISK_IDENTITY,3 rach2.rootfstype=ext2"
-FALLBACK_ROOT="$DISK_IDENTITY,3 rach2.rootfstype=ext2"
+CANDIDATE_ROOT="rach2.root=$DISK_IDENTITY,3 rach2.rootfstype=ext2 "
+FALLBACK_ROOT=$CANDIDATE_ROOT
+# Without a root partition the candidate's root is what `rach2_image` says, and
+# the fallback boots the same image with the previous kernel.
+if [ -n "$ROOT_FILE" ]; then
+    CANDIDATE_ROOT=""
+    # shellcheck disable=SC2016 # GRUB expands the variable, not the shell
+    FALLBACK_ROOT='rach2.rootimage=${rach2_rootimage} '
+fi
 
 # Two builds of one tree write the same FAT volumes. mformat would pick a
 # random volume serial and mcopy would stamp each directory entry's creation
@@ -330,8 +378,9 @@ load_env
 # only exported variables.
 export rach2_rootimage
 export rach2_generation
+RACH2_IMAGE_EXPORT
 function rach2_candidate {
-    set recordfail=1
+    RACH2_SET_MARK
     set rach2_image=
     if [ -n "${rach2_rootimage}" ]; then
         set rach2_image="rach2.rootimage=${rach2_rootimage}"
@@ -416,7 +465,7 @@ candidate_entry() {
 $5menuentry "$1" --id $2 {
 $5    rach2_candidate
 $5    search --no-floppy --fs-uuid --set=root RACH2_BOOT_SERIAL
-$5    RACH2_MULTIBOOT /boot/kernel \${rach2_image} rach2.root=RACH2_CANDIDATE_ROOT rach2.boot=RACH2_BOOT_PART rach2.slot=candidate rach2.desktop=$3 RACH2_APPEND_TOKENS RACH2_DHCP_TOKENS
+$5    RACH2_MULTIBOOT /boot/kernel \${rach2_image} RACH2_CANDIDATE_ROOTrach2.boot=RACH2_BOOT_PART rach2.slot=candidate rach2.desktop=$3 RACH2_APPEND_TOKENS RACH2_DHCP_TOKENS
 $5    if [ "\$grub_platform" = pc ]; then set gfxpayload=$4; fi
 $5    boot
 $5}
@@ -481,8 +530,9 @@ cat >> "$GRUB_CFG" <<'CFG'
 submenu "Advanced options" --id advanced {
     if [ -z "${fallback}" ]; then set default=fallback; else set fallback=0; fi
     menuentry "Rach2 with the previous kernel" --id fallback {
+        RACH2_FALLBACK_MARK
         search --no-floppy --fs-uuid --set=root RACH2_BOOT_SERIAL
-        RACH2_MULTIBOOT /boot/fallback rach2.root=RACH2_FALLBACK_ROOT rach2.boot=RACH2_BOOT_PART rach2.slot=fallback RACH2_APPEND_TOKENS RACH2_DHCP_TOKENS
+        RACH2_MULTIBOOT /boot/fallback RACH2_FALLBACK_ROOTrach2.boot=RACH2_BOOT_PART rach2.slot=fallback RACH2_APPEND_TOKENS RACH2_DHCP_TOKENS
         if [ "$grub_platform" = pc ]; then set gfxpayload=auto; fi
         boot
     }
@@ -556,6 +606,7 @@ if [ "${saved_entry}" = "candidate" ]; then set default=candidate; fi
 # the candidate, which then takes the image's own.
 if [ "${default}" = "candidate" ]; then
     if [ "${recordfail}" = "1" ]; then set default="advanced>fallback"; fi
+    RACH2_IMAGE_RETURN
 fi
 # A repair is not one boot. Rewriting a root takes minutes, and a machine that
 # lost power in the middle of one would come back to a kernel that cannot mount
@@ -630,8 +681,42 @@ if [ "$KIOSK" -eq 1 ]; then
 else
     KIOSK_FALLBACK="/^RACH2_KIOSK_FALLBACK\$/d"
 fi
+# A disk whose two kernels boot one root image has no root of its own to fall
+# back to, so its menu counts on: `recordfail` is 2 once the previous kernel has
+# started as well, and a boot that finds it so has recovery check the data
+# partition and restart. The mark is 3 then, the candidate boots once more and
+# makes it 4, and with that the menu stays in recovery. Whatever comes up clears
+# it, and an armed trial goes first. On a disk with a root partition the four
+# places are the plain mark and nothing.
+: > "$TMPD/return.cfg"
+if [ -n "$ROOT_FILE" ]; then
+    cat > "$TMPD/return.cfg" <<'CFG'
+    if [ "${recordfail}" = "4" ]; then set default="advanced>recovery"; fi
+    # Neither kernel brought the system up: recovery checks the data
+    # partition, restarts, and the system is tried once more.
+    if [ "${recordfail}" = "2" -a -z "${next_entry}" ]; then
+        set recordfail=3
+        save_env recordfail
+        search --no-floppy --fs-uuid --set=root RACH2_RECOVERY_SERIAL
+        RACH2_MULTIBOOT /boot/recovery rach2.root=ram rach2.boot=RACH2_BOOT_PART rach2.slot=recovery RACH2_APPEND_TOKENS RACH2_DHCP_TOKENS rach2.fsck=RACH2_DATA_UUID
+        RACH2_MODULE /boot/recovery.krffs
+        boot
+    fi
+CFG
+    # shellcheck disable=SC2016 # GRUB expands the variables, not the shell
+    set -- 'if [ "${recordfail}" = "3" ]; then set recordfail=4; else set recordfail=1; fi' \
+        's/RACH2_IMAGE_EXPORT/export recordfail/' \
+        's/RACH2_FALLBACK_MARK/if [ "${recordfail}" = "1" ]; then set recordfail=2; save_env recordfail; fi/'
+else
+    set -- 'set recordfail=1' '/^ *RACH2_IMAGE_EXPORT$/d' '/^ *RACH2_FALLBACK_MARK$/d'
+fi
+sed -e "s/RACH2_SET_MARK/$1/" -e "$2" -e "$3" \
+    -e "/^ *RACH2_IMAGE_RETURN\$/r $TMPD/return.cfg" -e '/^ *RACH2_IMAGE_RETURN$/d' \
+    "$GRUB_CFG" > "$GRUB_CFG.new"
+mv "$GRUB_CFG.new" "$GRUB_CFG"
 sed -e "s|RACH2_DHCP_TOKENS|$(sedq "$DHCP_APPEND")|" \
     -e "$KIOSK_FALLBACK" \
+    -e "s|RACH2_DATA_UUID|$DATA_UUID|" \
     -e "s|RACH2_MULTIBOOT|$MULTIBOOT|" \
     -e "s|RACH2_MODULE|$MODULE|" \
     -e "s|RACH2_CANDIDATE_ROOT|$CANDIDATE_ROOT|" \
@@ -705,16 +790,18 @@ export TZ=UTC
 
 dd if=/dev/zero of="$NEW" bs=1048576 count="$DISK_MB" 2>/dev/null
 # The GUID table's entries are in sectors: the three partitions at the same
-# megabytes as on an MBR disk, and the BIOS boot partition from the first
-# usable sector, 34, to the first megabyte. Its partition GUIDs come from
+# megabytes as on an MBR disk, the third as entry 3 or, for a data partition,
+# entry 6, and as entry 4 the BIOS boot partition from the first usable sector,
+# 34, to the first megabyte. Its partition GUIDs come from
 # mkgpt's seed, the same on every build.
 MIB=2048
 if [ "$TABLE" = gpt ]; then
+    if [ -n "$ROOT_FILE" ]; then ROOT_ENTRY="@5=Rach2 data"; else ROOT_ENTRY="=Rach2 root"; fi
     "$MKGPT" --guid "$DISK_GUID" "$NEW" \
         "$((GAP_MB * MIB)):$((BOOT_MB * MIB)):fat=Rach2 boot" \
         "$(((GAP_MB + BOOT_MB) * MIB)):$((RECOVERY_MB * MIB)):data=Rach2 recovery" \
-        "$((EXT2_START_MB * MIB)):$((EXT2_MB * MIB)):linux=Rach2 root" \
-        "34:$((GAP_MB * MIB - 34)):bios=BIOS boot" > /dev/null
+        "$((EXT2_START_MB * MIB)):$((EXT2_MB * MIB)):linux$ROOT_ENTRY" \
+        "34:$((GAP_MB * MIB - 34)):bios@3=BIOS boot" > /dev/null
 else
     "$MKMBR" --id "$MBR_ID" "$NEW" "${GAP_MB}:${BOOT_MB}:0c:boot" \
         "$((GAP_MB + BOOT_MB)):${RECOVERY_MB}:0c" \
@@ -750,11 +837,12 @@ printf '# no menu staged; bootctl config replaces this file\n' \
     | dd of="$TMPD/boot.cfg" conv=notrunc 2>/dev/null
 mcopy -i "$TMPD/p1.img" "$TMPD/boot.cfg" ::/boot/boot.cfg
 # The 1024-byte GRUB environment block, byte for byte as grub-editenv writes
-# it: a header, one variable and a '#' fill.
+# it: a header, its variables and a '#' fill.
 {
     printf '# GRUB Environment Block\n'
     printf '# WARNING: Do not edit this file by tools other than grub-editenv!!!\n'
     printf 'saved_entry=candidate\n'
+    [ -z "$ROOT_FILE" ] || printf 'rach2_rootimage=%s,6:%s\n' "$DISK_IDENTITY" "$ROOT_FILE"
 } > "$TMPD/genv.head"
 GENVN=$(wc -c < "$TMPD/genv.head" | tr -d ' ')
 {
@@ -892,11 +980,11 @@ if [ "$RECOVERY_MB" -gt 0 ]; then
     dd if="$TMPD/p3.img" of="$NEW" bs=1048576 \
         seek=$((GAP_MB + BOOT_MB)) conv=notrunc 2>/dev/null
 fi
-# Partition 3, when asked for: the root image, which must fit.
+# The third partition: the root or the data volume, which must fit.
 if [ "$EXT2_MB" -gt 0 ]; then
     EXT2_BYTES=$(wc -c < "$EXT2_IMAGE" | tr -d ' ')
     if [ "$EXT2_BYTES" -gt $((EXT2_MB * 1048576)) ]; then
-        echo "mkdisk_grub: the ext2 image is $EXT2_BYTES bytes and partition 3 has $((EXT2_MB * 1048576))" >&2
+        echo "mkdisk_grub: the ext2 image is $EXT2_BYTES bytes and its partition has $((EXT2_MB * 1048576))" >&2
         rm -f "$NEW"
         exit 1
     fi
