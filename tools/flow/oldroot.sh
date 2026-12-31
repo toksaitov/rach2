@@ -173,7 +173,8 @@ arm()
     [ -f $HOME_DIR/ready ] || fail "$IMAGE is not ready"
     boot=$(word 'rach2\.boot')
     [ -n "$boot" ] || fail "the boot line names no boot partition"
-    serial=$(od -An -tx1 -v -N 512 /dev/bootpart | awk '
+    # The device takes no read shorter than a sector, and od's are.
+    serial=$(dd if=/dev/bootpart bs=512 count=1 2> /dev/null | od -An -tx1 -v | awk '
         { for (i = 1; i <= NF; i++) b[n++] = toupper($i) }
         END { at = b[82] b[83] b[84] b[85] b[86] == "4641543332" ? 67 : 39
               print b[at + 3] b[at + 2] "-" b[at + 1] b[at] }')
