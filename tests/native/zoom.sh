@@ -50,16 +50,18 @@
 # and the captures that can hold its picture are deleted on every exit,
 # every capture of the meeting's and the preview's of start's; a step that
 # runs either case is announced ten minutes before, as the machine skill
-# says. The case refuses to start while any process of /opt/zoom runs. It
-# saves the desktop user's ~/.config/zoomus.conf before Zoom starts and puts
-# it back on every exit, ends the processes of /opt/zoom that run as the
-# desktop user, every one of which its own session started, removes what
-# Zoom made in a home that had none of it, ~/.zoom and ~/.cache/zoom, and
-# leaves the session as it found it. Every file of the home it reads, writes
-# or removes as the desktop user, since that user controls the paths. The
-# probe prints `zoom: result: ROW: ...` for each row that held and `zoom:
-# failed: ROW: ...` for each that did not; the last line is `zoom: result:
-# CHECK: pass` or `fail: why`, and the status 0 on a pass.
+# says. The camera's exposure and brightness are set so that its picture
+# changes in an unlit room too, and are put back on every exit. The case
+# refuses to start while any process of /opt/zoom runs. It saves the desktop
+# user's ~/.config/zoomus.conf before Zoom starts and puts it back on every
+# exit, ends the processes of /opt/zoom that run as the desktop user, every
+# one of which its own session started, removes what Zoom made in a home
+# that had none of it, ~/.zoom and ~/.cache/zoom, and leaves the session as
+# it found it. Every file of the home it reads, writes or removes as the
+# desktop user, since that user controls the paths. The probe prints `zoom:
+# result: ROW: ...` for each row that held and `zoom: failed: ROW: ...` for
+# each that did not; the last line is `zoom: result: CHECK: pass` or `fail:
+# why`, and the status 0 on a pass.
 set -eu
 
 check=${1:-}
@@ -116,6 +118,11 @@ cleanup()
         end_pids $(zoom_pids "$uid") || echo "zoom: cleanup: a process of /opt/zoom is left" >&2
     fi
     probe_unload
+    if [ -s controls ]; then
+        python3 -B -c 'import camera; camera.put_back("controls")' ||
+            echo "zoom: cleanup: the camera's controls not put back" >&2
+        rm -f controls
+    fi
     session_restore || echo "zoom: session: not left as it was found" >&2
     case $check in
         meeting) rm -f "$captures"/*.png; rm -rf "$held" ;;
@@ -205,6 +212,7 @@ check, out, held, hold = sys.argv[1], sys.argv[2], Path(sys.argv[3]), int(sys.ar
 zoom, camera = load("zoom"), load("camera")
 try:
     zoom.CAMERA = camera.find_camera("lenovo")[0]
+    camera.see(zoom.CAMERA, "controls")
 except (OSError, ValueError) as error:
     sys.exit("zoom: camera: %s" % error)
 zoom.say("zoom: camera: %s" % zoom.CAMERA)
@@ -261,7 +269,7 @@ done
 [ -x /opt/zoom/zoom ] || fail "no /opt/zoom/zoom: the root was built without the apps layer"
 echo "zoom: version: $(cat /opt/zoom/version.txt 2> /dev/null)"
 [ -z "$(zoom_pids)" ] || fail "a process of /opt/zoom runs before the case"
-rm -rf "$captures"
+rm -rf "$captures" controls
 mkdir -m 0700 "$captures"
 keep_found
 xfce_start || fail "the Xfce session did not start"

@@ -22,6 +22,10 @@ CAPTURE = MMAP = 1
 YUYV = (640, 480, b"YUYV")
 MJPEG = (1280, 720, b"MJPG")
 PRIORITY = 0x009A0903  # V4L2_CID_EXPOSURE_AUTO_PRIORITY, exposure_dynamic_framerate
+BRIGHTNESS = 0x00980900  # V4L2_CID_BRIGHTNESS
+# The EasyCamera's controls in a room of any light (see). At its default
+# brightness of 50 the noise of an unlit picture is cut off at black.
+SEEING = ((PRIORITY, 0), (BRIGHTNESS, 65))
 BUFFER = struct.Struct("<5I4x2q6IQ3I4x")
 
 
@@ -311,6 +315,32 @@ def unplug(name):
         with mmap.mmap(dma, second[14], mmap.MAP_SHARED, mmap.PROT_READ) as exported:
             require(exported[:size] == pictures[1], "the retained DMA-BUF changed")
         print("camera: unplug: both ioctls returned ENODEV and both buffers survived", flush=True)
+
+
+def see(name, kept):
+    """Have the Lenovo's camera NAME send a picture that changes with each
+    frame however dark its room is, and keep its controls as found in the
+    file KEPT, for put_back.
+
+    With Auto-Exposure Priority the camera sends plain black once there is
+    almost no light; without it the sensor's noise, which SEEING's
+    brightness lifts off black, is in every frame.
+    """
+    with open(name, "r+b", buffering=0) as dev:
+        found = [ioctl(dev.fileno(), 27, "<Ii", control, 0) for control, _ in SEEING]
+        Path(kept).write_text(json.dumps([name, found]))
+        for control, value in SEEING:
+            ioctl(dev.fileno(), 28, "<Ii", control, value)
+    print("camera: controls: %s as found, %s for the run" %
+          ([value for _, value in found], [value for _, value in SEEING]), flush=True)
+
+
+def put_back(kept):
+    """Give the camera the controls that see kept in the file KEPT."""
+    name, found = json.loads(Path(kept).read_text())
+    with open(name, "r+b", buffering=0) as dev:
+        for control, value in found:
+            ioctl(dev.fileno(), 28, "<Ii", control, value)
 
 
 def lenovo(name, parent):
