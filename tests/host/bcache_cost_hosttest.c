@@ -39,9 +39,9 @@
  * takes at most ten steps to go in and ten to come out in order; it walks
  * the list once more for its pass over the firsts, and reads each block a
  * few times more, for its lookup in the batch, its place in a run and its
- * hold across the request. The list has its newest buffer first, so these
- * blocks, dirtied in order, are read highest first, and a batch kept by
- * insertion sort would shift the whole batch for each. The bound allows four
+ * hold across the request. The walk goes from the earliest dirtied, and the
+ * row dirties the highest block first, so a batch kept by insertion sort
+ * would shift the whole batch for each. The bound allows four
  * walks of the cache, eight reads a block and the heap's steps, where
  * batches of 128 would take 43940 and an insertion sort half a million, and
  * the count must be at least the two walks' 2048 reads.
@@ -374,13 +374,23 @@ static void miss_row(void)
           "the counter counts the buffers each miss and its release read");
 }
 
+/** Dirty the disk's blocks CACHE_BUFFERS - 1 to 0, in that order. */
+static void dirty_downwards(void)
+{
+    uint32_t block = CACHE_BUFFERS;
+
+    while (block--) {
+        key_blocks(block, 1, 1);
+    }
+}
+
 /** Measure a sync of a cache whose every buffer is dirty, blocks 0 to 1023. */
 static void sync_row(void)
 {
     uint64_t before;
 
     check(bcache_invalidate(&disk) == 0, "the cache is emptied for the sync");
-    key_blocks(0, CACHE_BUFFERS, 1);
+    dirty_downwards();
     writes_made = 0;
     before = bcache_stat_visits();
     check(bcache_sync(&disk) == 0, "the sync writes every dirty block");
@@ -398,7 +408,7 @@ static void batch_row(void)
     uint64_t before;
 
     check(bcache_invalidate(&disk) == 0, "the cache is emptied for the batched sync");
-    key_blocks(0, CACHE_BUFFERS, 1);
+    dirty_downwards();
     writes_made = 0;
     kheap_host_largest = PAGE_SIZE;
     before = bcache_stat_visits();
