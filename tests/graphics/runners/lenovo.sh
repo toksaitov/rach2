@@ -41,8 +41,8 @@
 #
 # The session is Rach2's desktop: its user `desktop`, runtime directory
 # /run/user/1001 and display wayland-0, the kiosk's, which `desktopctl
-# choose kiosk` and SIGHUP to /run/rach2-desktop.pid's supervisor start and
-# SIGUSR2 ends; the runner leaves the session as it found it, the kiosk
+# choose kiosk` and `start` run and SIGUSR2 to /run/rach2-desktop.pid's
+# supervisor ends; the runner leaves the session as it found it, the kiosk
 # running when it ran, another session started again when one ran, and
 # otherwise none. LENOVO_USER, LENOVO_RUNTIME
 # and LENOVO_DISPLAY name another, such as Debian's on the same machine;
@@ -114,22 +114,25 @@ session_stop()
     echo "lenovo: session: stopped"
 }
 
+# desktop_start: have the supervisor start its session, and wait until the
+# one it starts for this request serves; 1 when that one ends first. An
+# earlier session, about to end, may have the same socket and a compositor.
+desktop_start()
+{
+    reply=$(desktopctl start) || return 1
+    desktopctl wait "${reply#accepted }" > /dev/null
+}
+
 # session_start: have the desktop's supervisor start the kiosk, in place of
 # its saved choice until the session's stop, when its compositor is not up,
-# and wait for its socket.
+# and wait until it serves.
 session_start()
 {
     socket=$runtime/$display
     if [ ! -S "$socket" ] || ! pgrep -x weston > /dev/null; then
         [ -f "$pidfile" ] || die "no session compositor at $socket and no desktop supervisor"
         desktopctl choose kiosk > /dev/null || die "the supervisor refused the kiosk"
-        kill -HUP "$(cat "$pidfile")"
-        tries=0
-        until [ -S "$socket" ] && pgrep -x weston > /dev/null; do
-            tries=$((tries + 1))
-            [ "$tries" -lt 600 ] || die "the session made no socket $socket in 600 tries"
-            sleep 0.1
-        done
+        { desktop_start && [ -S "$socket" ]; } || die "the session made no socket $socket"
         echo "lenovo: session: started"
     fi
 }
@@ -147,7 +150,7 @@ session_restore()
     session_stop
     [ -n "$found_session" ] || return 0
     [ "$found_session" = "$found_choice" ] || desktopctl choose "$found_session" > /dev/null
-    desktopctl start > /dev/null
+    desktop_start || die "$found_session did not start again"
     echo "lenovo: session: $found_session started again"
 }
 

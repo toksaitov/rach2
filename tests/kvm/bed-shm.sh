@@ -513,7 +513,7 @@ desktop_turn()
 # signal has run whole, which a turn number two past the one read after the
 # signal shows, and neither Weston nor the session's script is left. Then
 # start again the session found before the run, when it was another than
-# the kiosk.
+# the kiosk, and wait until it serves.
 session_end()
 {
     sup=$(cat /run/rach2-desktop.pid 2>/dev/null) && [ -n "$sup" ] || return 1
@@ -531,7 +531,8 @@ session_end()
     done
     [ -n "$found_session" ] || return 0
     [ "$found_session" = "$found_choice" ] || desktopctl choose "$found_session" > /dev/null || return 1
-    desktopctl start > /dev/null
+    reply=$(desktopctl start) || return 1
+    desktopctl wait "${reply#accepted }" > /dev/null
 }
 
 # cleanup [end]: the run's one way out, at its normal end, which passes

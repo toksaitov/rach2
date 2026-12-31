@@ -15,7 +15,7 @@
 #             first, so that the probe takes the card's master: every mode
 #             of the panel set, 1366x768 among them, a flip and the CRC rows,
 #             `DRMPROBE OK`
-#   weston    `desktopctl choose kiosk` and SIGHUP start the desktop's
+#   weston    `desktopctl choose kiosk` and `start` run the desktop's
 #             kiosk session, then SIGKILL to its
 #             Weston: five seconds later no Weston runs, the session's
 #             supervisor runs and has started none, and the kernel's log has
@@ -32,9 +32,9 @@
 # The session is the desktop's (vendor/gnu/desktop): user `desktop`, the
 # kiosk's socket /run/user/1001/wayland-0, its supervisor's pid in
 # /run/rach2-desktop.pid. Every check leaves the session as it found it:
-# the kiosk running when it ran, which SIGHUP brings back, another session
-# started again with desktopctl start when one ran, and otherwise none,
-# which SIGUSR2 leaves.
+# the kiosk running when it ran, another session when one ran, either
+# started again with desktopctl start, and otherwise none, which SIGUSR2
+# leaves.
 # Prints `display: result: CHECK: pass` or `fail: why`, and exits 0 on a pass.
 set -eu
 
@@ -103,15 +103,23 @@ session_end()
     wait_for no_session
 }
 
+# desktop_start: have the supervisor start its session, and wait until the
+# one it starts for this request serves; 1 when that one ends first. An
+# earlier session, about to end, may have the same socket and a Weston.
+desktop_start()
+{
+    reply=$(desktopctl start) || return 1
+    desktopctl wait "${reply#accepted }" > /dev/null
+}
+
 # session_start: have the supervisor start the kiosk, in place of its saved
-# choice until the session's stop, and wait for its socket.
+# choice until the session's stop, and wait until it serves.
 session_start()
 {
     session_up && return 0
     [ -f "$pidfile" ] || return 1
     desktopctl choose kiosk > /dev/null || return 1
-    kill -HUP "$(cat "$pidfile")"
-    wait_for session_up
+    desktop_start && session_up
 }
 
 # session_restore: leave the session as the check found it.
@@ -124,7 +132,7 @@ session_restore()
     session_end || return 1
     [ -n "$found_session" ] || return 0
     [ "$found_session" = "$found_choice" ] || desktopctl choose "$found_session" > /dev/null || return 1
-    desktopctl start > /dev/null
+    desktop_start
 }
 
 if session_up; then
@@ -157,7 +165,7 @@ case $check in
     weston)
         [ -f "$pidfile" ] || fail "no desktop supervisor"
         sup=$(cat "$pidfile")
-        session_start || fail "SIGHUP did not start the session"
+        session_start || fail "the session did not start"
         westons=$(pgrep -x weston | tr '\n' ' ')
         [ -n "$westons" ] || fail "no weston runs"
         last=$(dmesg | tail -n 1)

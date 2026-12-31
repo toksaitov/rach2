@@ -147,17 +147,17 @@ desktop_turn()
 
 # session_restore: have the supervisor start the kiosk again, on the file
 # put back and with no Weston arguments, when it ran, and otherwise end the
-# session and start again the other session that ran, found_session, if
-# one did; and wait, 600 tries of 0.1 s at most, for a Weston other than
-# the one that ran, or for none, so that the next case does not draw in a
-# session about to end. The end is sent even with no Weston, since a start
-# the supervisor has taken may not have reached Weston yet. rach2-desktop
-# reads a signal's flags at the start of a turn of its loop and writes the
-# turn's number in its state file at its end; a turn may take ten seconds
-# to end a session and then begin a start it had already chosen. The end
-# is done once a turn begun after the signal has run whole, which a turn
-# number two past the one read after the signal shows, and neither Weston
-# nor the session's script is left.
+# session and start again the other session that ran, found_session, if one
+# did, until it serves; and wait, 600 tries of 0.1 s at most, for a Weston
+# other than the one that ran, or for none, so that the next case does not
+# draw in a session about to end. The end is sent even with no Weston, since
+# a start the supervisor has taken may not have reached Weston yet.
+# rach2-desktop reads a signal's flags at the start of a turn of its loop
+# and writes the turn's number in its state file at its end; a turn may take
+# ten seconds to end a session and then begin a start it had already chosen.
+# The end is done once a turn begun after the signal has run whole, which a
+# turn number two past the one read after the signal shows, and neither
+# Weston nor the session's script is left.
 session_restore()
 {
     old=$(pgrep -x weston | tr '\n' ' ')
@@ -189,7 +189,8 @@ session_restore()
     [ -n "$found_session" ] || return 0
     found_choice=$(desktopctl current | awk '$1 == "choice" { print $2 }')
     [ "$found_session" = "$found_choice" ] || desktopctl choose "$found_session" > /dev/null || return 1
-    desktopctl start > /dev/null
+    reply=$(desktopctl start) || return 1
+    desktopctl wait "${reply#accepted }" > /dev/null
 }
 
 # sentinel_fill DIR: put in DIR, a directory of the check's own, the file

@@ -7,7 +7,7 @@
 #
 # Run as root on a GNU root with the desktop's supervisor (vendor/gnu/desktop),
 # by hand or as the native cases games/GAME (tests/native/gpu.cases), in its
-# kiosk session, which `desktopctl choose kiosk` and SIGHUP start when no kiosk
+# kiosk session, which `desktopctl choose kiosk` and `start` run when no kiosk
 # serves and SIGUSR2 ends at the exit, starting again the session it replaced:
 # Weston's kiosk-shell on the DRM device as USER (desktop), with PulseAudio on
 # /dev/dsp. Each GAME, by default supertuxkart, 0ad and supertuxkart-i386, plays
@@ -126,7 +126,15 @@ desktop_restore()
 {
     [ -n "$found_session" ] || return 0
     [ "$found_session" = "$found_choice" ] || desktopctl choose "$found_session" > /dev/null || return 1
-    desktopctl start > /dev/null
+    desktop_start
+}
+# desktop_start: have the supervisor start its session, and wait until the
+# one it starts for this request serves; 1 when that one ends first. An
+# earlier session, about to end, may have the same socket and a Weston.
+desktop_start()
+{
+    reply=$(desktopctl start) || return 1
+    desktopctl wait "${reply#accepted }" > /dev/null
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -136,9 +144,9 @@ session_up()
 {
     [ -S "$run/wayland-0" ] && pgrep -x weston > /dev/null
 }
-# The desktop's supervisor starts the kiosk on SIGHUP when none runs, in
-# place of any other session, and the exit trap ends one started here with
-# SIGUSR2. Weston and PulseAudio start apart, so the games wait for
+# The desktop's supervisor starts the kiosk when none runs, in place of any
+# other session, and the exit trap ends one started here with SIGUSR2.
+# Weston and PulseAudio start apart, so the games wait for
 # PulseAudio's socket too.
 if ! session_up; then
     # The supervisor writes its pid once udev has settled and seatd is up,
@@ -153,13 +161,8 @@ if ! session_up; then
     found_choice=$(desktopctl current | awk '$1 == "choice" { print $2 }')
     started=1
     desktopctl choose kiosk > /dev/null
-    kill -HUP "$(cat "$pidfile")"
-    tries=0
-    until session_up; do
-        tries=$((tries + 1))
-        [ "$tries" -lt 600 ] || { echo "lenovo-games: no desktop session: no $run/wayland-0" >&2; exit 1; }
-        sleep 0.1
-    done
+    { desktop_start && session_up; } ||
+        { echo "lenovo-games: no desktop session: no $run/wayland-0" >&2; exit 1; }
 fi
 tries=0
 until [ -S "$run/pulse/native" ]; do
