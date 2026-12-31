@@ -505,9 +505,11 @@ row_loopctl() {
 # it, mkfs makes a file system on the device, blockdev reads what the device
 # says of itself, and mount -o loop mounts the image by itself, learning its
 # type from the device. Unmount leaves an open loop device attached until
-# its last close. Settle udev, which opens the device to probe it.
+# its last close. Settle udev, which opens the device to probe it. A root that
+# is an image is on a loop device itself, which the list has before and after.
 row_losetup() {
-    local dev
+    local dev before
+    before=$(losetup -a 2>&1)
     truncate -s 4M "$WORK/lo.img"
     dev=$(losetup -f --show "$WORK/lo.img" 2>&1)
     has "losetup -f --show" "$dev" "/dev/loop"
@@ -530,7 +532,7 @@ row_losetup() {
         runs "umount" umount "$WORK/mnt"
     fi
     runs "udev after last close" udevadm settle --timeout=infinity
-    same "the device given back" "$(losetup -a 2>&1)" ""
+    same "the device given back" "$(losetup -a 2>&1)" "$before"
 }
 
 # e2fsprogs: tune2fs labels a volume in a file and e2label reads the label,
@@ -598,7 +600,9 @@ row_utillinux() {
     local opts=(-i "$WORK/id" -o BatchMode=yes -o StrictHostKeyChecking=no -o LogLevel=ERROR
                 -o "UserKnownHostsFile=$WORK/known")
     has "lsblk" "$(lsblk -dno NAME,TYPE)" "disk"
-    same "findmnt" "$(findmnt -no FSTYPE /)" "ext2"
+    # The type is the machine's: a root is ext2, ext3 or ext4.
+    same "findmnt" "$(findmnt -no FSTYPE /)" \
+        "$(awk '$2 == "/" { t = $3 } END { print t }' /proc/self/mounts)"
     # libblkid names ext4 an ext2 volume with extra_isize, as mkext2.sh
     # makes every root, which is one of the types /etc/fstab lists for it.
     # On a disk without the data partition, util-linux calls its line, which
