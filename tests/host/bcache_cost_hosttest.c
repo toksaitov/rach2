@@ -65,6 +65,14 @@
  * read 35488 in all. The bound is eight looks of 19 reads a table block, and
  * the count must be at least the 960 owners' blocks.
  *
+ * The neighbour row stands for a volume on a loop device that keeps the cache
+ * past the background threshold while the flusher writes the disk under it
+ * back: eight blocks of one device go dirty, eight of another, and then as many
+ * of the first as fill the cache. A write-back of the first device's eight
+ * oldest, and then one of the other device, each read those eight, at most
+ * twelve times each. A walk of every dirty buffer is 1024 reads, and a turn of
+ * the flusher makes hundreds of such write-backs under `wb_lock`.
+ *
  * A buffer is a page of the kernel heap, whose region on i686 is 256 MiB
  * whatever the machine's memory, and on a machine of more than 2 GiB the
  * caches' memory share is larger than the heap. The cap row stands for a
@@ -157,6 +165,7 @@ struct percpu cpu_table[NR_CPUS] = {{.current = &proc_a}};
 static int fails;
 static uint32_t writes_made;
 static uint64_t hit_visits, miss_visits, sync_visits, batch_visits, few_visits, tree_visits;
+static uint64_t old_visits, neighbour_visits;
 
 /** Count a failed check and print `what`. */
 static void check(int ok, const char *what)
@@ -274,6 +283,13 @@ static block_device_t disk = {.sector_size = 512,
                               .max_sectors = RUN_SECTORS,
                               .read = disk_read,
                               .write = disk_write};
+/* The device whose dirty blocks are few beside those of `disk`. */
+static block_device_t neighbour = {.sector_size = 512,
+                                   .sector_count = DISK_SECTORS,
+                                   .flags = BLOCK_FAULT_SAFE,
+                                   .max_sectors = RUN_SECTORS,
+                                   .read = disk_read,
+                                   .write = disk_write};
 
 /** A block request, made here by calling the device's polled read or write
  *  directly, in place of the kernel's request pool. */
@@ -285,14 +301,14 @@ int block_request(block_device_t *device, int write, uint64_t lba, uint32_t coun
     return device->read(device, lba, count, data);
 }
 
-/** Key `count` blocks from `first` on with the blank get, each released at
- *  once, dirty when `dirty` is set. */
-static void key_blocks(uint64_t first, uint64_t count, int dirty)
+/** Key `count` blocks of `dev` from `first` on with the blank get, each
+ *  released at once, dirty when `dirty` is set. */
+static void key_blocks_of(block_device_t *dev, uint64_t first, uint64_t count, int dirty)
 {
     uint64_t i;
 
     for (i = first; i < first + count; i++) {
-        struct bbuf *b = bcache_get_blank(&disk, i);
+        struct bbuf *b = bcache_get_blank(dev, i);
 
         if (!b) {
             check(0, "a blank get is served");
@@ -303,6 +319,12 @@ static void key_blocks(uint64_t first, uint64_t count, int dirty)
         }
         bcache_release(b);
     }
+}
+
+/** `key_blocks_of` the disk of most rows. */
+static void key_blocks(uint64_t first, uint64_t count, int dirty)
+{
+    key_blocks_of(&disk, first, count, dirty);
 }
 
 /** Fill the cache with blocks 0 to 1023, and measure a get and release of
@@ -409,6 +431,38 @@ static void few_row(void)
     check(few_visits <= FEW_MOST,
           "a sync of a full cache with eight dirty blocks reads the eight, not the cache");
     check(few_visits >= FEW_LEAST, "the counter counts the sync's two walks of the eight");
+}
+
+/** Measure two write-backs in a cache whose every buffer is dirty: of the
+ *  disk's FEW_DIRTY oldest blocks, and of its neighbour's FEW_DIRTY. */
+static void neighbour_row(void)
+{
+    uint64_t before, since;
+
+    check(bcache_invalidate(&disk) == 0, "the cache is emptied for the two devices");
+    key_blocks(0, FEW_DIRTY, 1);
+    since = bcache_marks();
+    key_blocks_of(&neighbour, 0, FEW_DIRTY, 1);
+    key_blocks(2u * CACHE_BUFFERS, CACHE_BUFFERS - 2u * FEW_DIRTY, 1);
+    check(bcache_dirty_count() == CACHE_BUFFERS, "every buffer of the cache is dirty");
+    writes_made = 0;
+    before = bcache_stat_visits();
+    check(bcache_writeback(&disk, since) == 0, "the oldest blocks are written back");
+    old_visits = bcache_stat_visits() - before;
+    check(writes_made == 1 && bcache_dirty_count() == CACHE_BUFFERS - FEW_DIRTY,
+          "in one run, and none of the later ones");
+    check(old_visits <= FEW_MOST, "a write-back of the oldest blocks reads no later one");
+    check(old_visits >= FEW_LEAST, "the counter counts the write-back's walks of the oldest");
+    before = bcache_stat_visits();
+    check(bcache_writeback(&neighbour, bcache_marks()) == 0, "the neighbour is written back");
+    neighbour_visits = bcache_stat_visits() - before;
+    check(writes_made == 2 && bcache_dirty_count() == CACHE_BUFFERS - 2u * FEW_DIRTY,
+          "in one run, and none of the disk's");
+    check(neighbour_visits <= FEW_MOST, "a write-back of one device reads no block of another");
+    check(neighbour_visits >= FEW_LEAST, "the counter counts the walks of the neighbour's");
+    check(bcache_sync(&disk) == 0 && bcache_dirty_count() == 0 &&
+              bcache_invalidate(&neighbour) == 0,
+          "the rest is written, and the neighbour leaves the cache");
 }
 
 /** Whether `blk` is a table block of the tree row. */
@@ -522,14 +576,17 @@ int main(void)
     sync_row();
     batch_row();
     few_row();
+    neighbour_row();
     tree_row();
     cap_row();
     region_row();
     printf("bcache_cost_hosttest: visits: a hit %llu, 1024 misses %llu, a sync of 1024 blocks "
-           "%llu, batched %llu, a sync of 8 of 1024 %llu, 64 table blocks synced alone %llu\n",
+           "%llu, batched %llu, a sync of 8 of 1024 %llu, 64 table blocks synced alone %llu, "
+           "a write-back of the 8 oldest of 1024 %llu, one of a neighbour's 8 %llu\n",
            (unsigned long long)hit_visits, (unsigned long long)miss_visits,
            (unsigned long long)sync_visits, (unsigned long long)batch_visits,
-           (unsigned long long)few_visits, (unsigned long long)tree_visits);
+           (unsigned long long)few_visits, (unsigned long long)tree_visits,
+           (unsigned long long)old_visits, (unsigned long long)neighbour_visits);
     if (fails == 0) {
         printf("bcache_cost_hosttest: result: pass: a get, a victim and a sync read what they "
                "need, and the cache stops at half the heap\n");

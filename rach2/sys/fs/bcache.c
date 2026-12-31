@@ -605,7 +605,12 @@ static void lru_touch(struct bbuf *b)
  * mark starts at the tail. Those of the first class have a list of their
  * own: they are few, and a look for them comes before every write of an
  * `after` and for every dirty victim, while a writer can have the rest of
- * the cache dirty. The lists and their links are `wb_lock`'s.
+ * the cache dirty. A dirty buffer is on its device's list too, of both
+ * classes and in the same order, so that a write-back of one device reads
+ * none of another's, as each device has its own inodes to write on Linux
+ * (`struct bdi_writeback`): a volume on a loop device may have a hundred
+ * thousand dirty while the disk under it has a few. The lists and their
+ * links are `wb_lock`'s.
  */
 
 /** The dirty list `b` belongs on, by its class. */
@@ -702,8 +707,67 @@ static void kin_update(struct bbuf *b)
     }
 }
 
-/** Put the dirty `b` on its list, once, in its place by `dirtied`: at the
- * head for a buffer that has just gone dirty. */
+/** Put the dirty `b` on its device's list, once, in its place by `dirtied`, as
+ * `dirty_link` does on its class's. */
+static void dev_dirty_link(struct bbuf *b)
+{
+    block_device_t *dev = b->dev;
+    struct bbuf *prev = 0, *next = dev->dirty_latest;
+
+    while (next && next->dirtied > b->dirtied) {
+        stat_visits++;
+        prev = next;
+        next = next->dev_dirty_next;
+    }
+    b->dev_dirty_prev = prev;
+    b->dev_dirty_next = next;
+    if (prev) {
+        prev->dev_dirty_next = b;
+    } else {
+        dev->dirty_latest = b;
+    }
+    if (next) {
+        next->dev_dirty_prev = b;
+    } else {
+        dev->dirty_earliest = b;
+    }
+}
+
+/** Take `b` off its device's dirty list. */
+static void dev_dirty_unlink(struct bbuf *b)
+{
+    block_device_t *dev = b->dev;
+
+    if (b->dev_dirty_prev) {
+        b->dev_dirty_prev->dev_dirty_next = b->dev_dirty_next;
+    } else {
+        dev->dirty_latest = b->dev_dirty_next;
+    }
+    if (b->dev_dirty_next) {
+        b->dev_dirty_next->dev_dirty_prev = b->dev_dirty_prev;
+    } else {
+        dev->dirty_earliest = b->dev_dirty_prev;
+    }
+    b->dev_dirty_prev = 0;
+    b->dev_dirty_next = 0;
+}
+
+/** Put `v`, an image of the dirty `b` with `b`'s marks and class, on the
+ * device's list beside `b`, and so in its place without a look for it. */
+static void dev_dirty_beside(struct bbuf *v, struct bbuf *b)
+{
+    v->dev_dirty_prev = b;
+    v->dev_dirty_next = b->dev_dirty_next;
+    if (v->dev_dirty_next) {
+        v->dev_dirty_next->dev_dirty_prev = v;
+    } else {
+        b->dev->dirty_earliest = v;
+    }
+    b->dev_dirty_next = v;
+}
+
+/** Put the dirty `b` on the list of its class, once, in its place by
+ * `dirtied`: at the head for a buffer that has just gone dirty. */
 static void dirty_link(struct bbuf *b)
 {
     struct dirty_list *list = dirty_list_of(b);
@@ -729,7 +793,7 @@ static void dirty_link(struct bbuf *b)
     kin_link(b);
 }
 
-/** Take `b` off its dirty list, and off the index. */
+/** Take `b` off the list of its class, and off the index. */
 static void dirty_unlink(struct bbuf *b)
 {
     struct dirty_list *list = dirty_list_of(b);
@@ -750,7 +814,7 @@ static void dirty_unlink(struct bbuf *b)
 }
 
 /** Mark `b` dirty, stamped with the next count of marks, and put it on its
- * dirty list, at the head; `wb_lock` and `cache_spin` are held. */
+ * dirty lists, at the head; `wb_lock` and `cache_spin` are held. */
 static void set_dirty(struct bbuf *b)
 {
     lockdep_assert_held(&wb_lock);
@@ -763,6 +827,7 @@ static void set_dirty(struct bbuf *b)
     ndirty++;
     b->dev->dirties++;
     dirty_link(b);
+    dev_dirty_link(b);
 }
 
 /** Let go of the orders `b` waits for (`waits`): each buffer it waited for
@@ -784,7 +849,7 @@ static void waits_clear(struct bbuf *b)
     b->waits->n = 0;
 }
 
-/** Mark `b` clean and take it off its dirty list, with the orders it waits
+/** Mark `b` clean and take it off its dirty lists, with the orders it waits
  * for let go; `cache_spin` is held, and `wb_lock` too unless `b` is
  * clean. */
 static void set_clean(struct bbuf *b)
@@ -811,6 +876,7 @@ static void set_clean(struct bbuf *b)
     ndirty--;
     b->dev->dirties--;
     dirty_unlink(b);
+    dev_dirty_unlink(b);
     if (scan_from && on_lru(b) && (int32_t)(b->stamp - scan_from->stamp) < 0) {
         scan_from = b;
     }
@@ -1003,8 +1069,8 @@ static void make_empty(struct bbuf *b)
     index_del(b);
     lru_del(b);
     files_forget(b, WHOLE_BUFFER);
-    b->dev = 0;
     set_clean(b);
+    b->dev = 0;
     b->discard = 0;
     b->order = 0;
     b->empty_next = empties;
@@ -3171,8 +3237,10 @@ static void sectors_written(struct bbuf *b, uint32_t sectors, uint64_t version, 
             sectors_clean(b, sectors);
         } else if (b->dirty) {
             dirty_unlink(b);
+            dev_dirty_unlink(b);
             b->dirtied = b->touched;
             dirty_link(b);
+            dev_dirty_link(b);
         }
         write_gen++;
         cache_unlock(lf);
@@ -3340,6 +3408,7 @@ static void written_anew(struct bbuf *b)
 
     if (b->dirty) {
         dirty_unlink(b);
+        dev_dirty_unlink(b);
         waits_clear(b);
         b->order = 0;
         b->after_names = 0;
@@ -3347,6 +3416,7 @@ static void written_anew(struct bbuf *b)
         b->write_failed = 0;
         b->dirtied = b->touched = ++marks;
         dirty_link(b);
+        dev_dirty_link(b);
     }
     write_gen++;
     cache_unlock(flags);
@@ -6122,9 +6192,12 @@ static void version_keep(struct bbuf *b, struct bbuf *v)
     ndirty++;
     b->dev->dirties++;
     dirty_link(v);
+    dev_dirty_beside(v, b);
     dirty_unlink(b);
+    dev_dirty_unlink(b);
     b->dirtied = b->touched = ++marks;
     dirty_link(b);
+    dev_dirty_link(b);
 }
 
 /** Room in `b`'s waits for `more` more, from `spare`, an array of `cap`
@@ -6582,12 +6655,16 @@ static int sync_wants(const struct bbuf *b, int pass, const struct sync_scope *s
  * of the batch sleeps, and a buffer let go of meanwhile can be given to
  * another block or to the heap.
  *
+ * The walk is that of the firsts for the pass that writes them alone, and
+ * otherwise of the device's own dirty buffers, from the earliest to the last
+ * one dirty since before the sync began: other devices' and later ones cost it
+ * nothing, so a write-back of the oldest reads what it writes, however many
+ * more the cache holds.
+ *
  * The batch is gathered in a max-heap, its highest block at `out[0]`, so a
  * block below that one takes its place in at most log2(cap) steps and a
- * block above it costs one comparison, and then sorted in place. The dirty
- * list has its newest buffer first, so a file written in order lists its
- * blocks in descending order, and each of them would shift a sorted batch
- * whole.
+ * block above it costs one comparison, and then sorted in place. The blocks
+ * come in any order, and each would shift a sorted batch.
  *
  * Sorting a batch of 100,000 blocks is tens of milliseconds, so it passes
  * service points, with `wb_lock` given up at each: the numbers in `out` are
@@ -6598,19 +6675,10 @@ static int sync_wants(const struct bbuf *b, int pass, const struct sync_scope *s
 static int gather_dirty(block_device_t *dev, int pass, const struct sync_scope *scope,
                         uint64_t from, uint64_t *out, int cap)
 {
-    const struct bbuf *b = firsts.head;
-    int rest = pass != 0;
+    const struct bbuf *b = pass == 0 ? firsts.tail : dev->dirty_earliest;
     int n = 0, i;
 
-    for (;;) {
-        if (!b) {
-            if (!rest) {
-                break;
-            }
-            rest = 0;
-            b = dirties.head;
-            continue;
-        }
+    while (b && (!scope->since || b->dirtied <= scope->since)) {
         stat_visits++;
         if (b->dev == dev && sync_wants(b, pass, scope) && b->blk >= from) {
             if (n < cap) {
@@ -6622,7 +6690,7 @@ static int gather_dirty(block_device_t *dev, int pass, const struct sync_scope *
                 batch_sift_down(out, n, 0);
             }
         }
-        b = b->dirty_next;
+        b = pass == 0 ? b->dirty_prev : b->dev_dirty_prev;
     }
     for (i = n - 1; i > 0; i--) {
         uint64_t highest = out[0];
@@ -7068,19 +7136,16 @@ static int sync_batches(block_device_t *dev, int pass, struct sync_scope *scope,
     }
 }
 
-/** The dirty buffers with data of `owner`, of any device. */
-static uint32_t owned_dirty(uint64_t owner)
+/** The dirty buffers of `dev` with data of `owner`. */
+static uint32_t owned_dirty(const block_device_t *dev, uint64_t owner)
 {
     const struct bbuf *b;
     uint32_t n = 0;
-    int list;
 
-    for (list = 0; list < 2; list++) {
-        for (b = list ? dirties.head : firsts.head; b; b = b->dirty_next) {
-            stat_visits++;
-            if (owned_by(b, owner)) {
-                n++;
-            }
+    for (b = dev->dirty_latest; b; b = b->dev_dirty_next) {
+        stat_visits++;
+        if (owned_by(b, owner)) {
+            n++;
         }
     }
     return n;
@@ -7103,11 +7168,11 @@ static int sync_pass(block_device_t *dev, int pass, struct sync_scope *scope)
     uint64_t small[SYNC_BATCH];
     uint64_t *batch = 0;
     uint32_t pages = 0;
-    uint32_t count = ndirty;
+    uint32_t count = dev->dirties;
     int rc;
 
     if (scope->owner && count > SYNC_BATCH) {
-        count = owned_dirty(scope->owner);
+        count = owned_dirty(dev, scope->owner);
     }
     if (count > SYNC_BATCH) {
         pages = (count + PAGE_SIZE / 8u - 1u) / (PAGE_SIZE / 8u);
@@ -7480,10 +7545,12 @@ int bcache_sync_unflushed(block_device_t *dev)
  * again: the flusher's turns would otherwise try them every few seconds. On a
  * loop device a block is held for as long as its write waits for memory, and
  * the write-back passes over it, as Linux's passes over a page under write-back
- * unless a sync asks (WB_SYNC_NONE, mm/page-writeback.c). */
+ * unless a sync asks (WB_SYNC_NONE, mm/page-writeback.c). A device with nothing
+ * dirty costs no lock, since the flusher asks for each at every turn. */
 int bcache_writeback(block_device_t *dev, uint64_t since)
 {
-    if (since == 0 || (dev->flags & (BLOCK_WRITE_FAILED | BLOCK_WRITES_HALTED))) {
+    if (since == 0 || dev->dirties == 0 ||
+        (dev->flags & (BLOCK_WRITE_FAILED | BLOCK_WRITES_HALTED))) {
         return 0;
     }
     return sync_device(dev, dev->own ? SYNC_PASSES : 0, since, 0);

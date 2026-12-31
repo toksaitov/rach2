@@ -4019,6 +4019,24 @@ static void unshare_it(void *arg)
     bcache_unshare(arg);
 }
 
+/** A holder marks its buffer dirty once the device has gone: the release drops
+ *  the buffer, and its mark with it. */
+static void gone_dirty_row(void)
+{
+    struct bbuf *b = bcache_get(&fake, 3);
+
+    bcache_device_gone(&fake);
+    bcache_dirty(b);
+    check(b->discard && b->dirty && fake.dirties == 1,
+          "a holder that the device leaves marks its buffer dirty after that");
+    bcache_release(b);
+    check(b->dev == 0 && !b->dirty && fake.dirties == 0 && !fake.dirty_latest &&
+              !fake.dirty_earliest,
+          "and the release drops the buffer with its mark");
+    fake.flags &= ~BLOCK_GONE;
+    bcache_invalidate(&fake);
+}
+
 /**
  * A block shared by its readers (`bcache_share`): only one that is cached and
  * not held for a change is shared; it is written out, but neither evicted,
@@ -4071,6 +4089,7 @@ static void share_rows(void)
     panic_row(unshare_it, b, "a share that nobody has", "the end of a share nobody has panics");
     bcache_invalidate(&fake);
     bcache_invalidate(&other);
+    gone_dirty_row();
 }
 
 int main(int argc, char **argv)

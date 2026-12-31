@@ -168,7 +168,11 @@ struct block_device {
      * for all of them, and the writes that have ended (`bcache_balance`). */
     int balancing;
     volatile uint32_t balances;
-    uint32_t dirties; /* its dirty buffers in the cache */
+    /* Its dirty buffers in the cache: how many, and the ends of the list of
+     * them, the latest to go dirty and the earliest (fs/bcache.c). */
+    uint32_t dirties;
+    struct bbuf *dirty_latest;
+    struct bbuf *dirty_earliest;
     /* The blocks a sync of the buffer cache writes last, whether one may
      * name an owner's blocks, and their argument (`bcache_sync_last`). NULL
      * names none, and says yes to every owner. `sync_owners` bounds the

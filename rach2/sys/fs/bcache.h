@@ -186,6 +186,8 @@ struct bbuf {
     struct bbuf *empty_next; /* the next buffer keyed to nothing */
     struct bbuf *dirty_prev; /* its dirty list, by class, latest first */
     struct bbuf *dirty_next;
+    struct bbuf *dev_dirty_prev; /* its device's dirty buffers, latest first */
+    struct bbuf *dev_dirty_next;
     /* its list in the index of what blocks that name others may wait for
      * (bcache.c, `kin_of`), latest first, or NULL */
     struct dirty_list *kin;
