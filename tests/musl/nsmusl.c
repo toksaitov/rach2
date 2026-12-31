@@ -1252,7 +1252,9 @@ static int mnt_link(void)
 
 /**
  * Check what a change of a name does to a mount on it, in a namespace of the
- * caller's own whose mounts no other receives, on a tmpfs at GONE. A directory
+ * caller's own, on a tmpfs at GONE whose mounts no other receives. The change
+ * of propagation names GONE, since the root of a native case is a directory
+ * and no mount point, which mount(2) refuses with EINVAL. A directory
  * that only another namespace has a mount on may be removed, as on Linux; the
  * mount then leaves that namespace's table with the name, and a file open on
  * it still reads. A mount point of the caller's namespace is EBUSY to remove
@@ -1264,14 +1266,18 @@ static int mnt_names(void)
 {
     int rc;
 
-    if (unshare(CLONE_NEWNS) != 0 || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) {
-        return fail(R_MNT_GONE_RMDIR, "a mount namespace whose mounts no other receives");
+    if (unshare(CLONE_NEWNS) != 0) {
+        return fail(R_MNT_GONE_RMDIR, "a mount namespace of the caller's own");
     }
     mkdir(GONE, 0755);
     if (mount("nsmusl", GONE, "tmpfs", 0, NULL) != 0) {
         rc = fail(R_MNT_GONE_RMDIR, "a tmpfs to work in");
     } else {
-        rc = mnt_gone() || mnt_beside() || mnt_link();
+        if (mount(NULL, GONE, NULL, MS_PRIVATE, NULL) != 0) {
+            rc = fail(R_MNT_GONE_RMDIR, "a tmpfs whose mounts no other namespace receives");
+        } else {
+            rc = mnt_gone() || mnt_beside() || mnt_link();
+        }
         umount2(GONE, MNT_DETACH);
     }
     rmdir(GONE);
