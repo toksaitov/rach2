@@ -1460,19 +1460,38 @@ static int shm_dir_end_calls(void)
 }
 
 /**
+ * What a rename between the probe's directory and the root's answers where
+ * `err` is right for two names of one mount: `err` when both are on one
+ * device, and otherwise EXDEV, which Linux and Rach2 answer before they look
+ * at the names.
+ */
+static int with_root(int err)
+{
+    struct stat own, root;
+
+    if (stat(file, &own) != 0 || stat("/", &root) != 0) {
+        return err;
+    }
+    return own.st_dev == root.st_dev ? err : EXDEV;
+}
+
+/**
  * The root as the name a call removes, moves or makes: rmdir, and rename
- * with it as either name, are EBUSY, with both names on the root's mount;
- * link, symlink and mknod are EEXIST, as for any name that exists, and bind
- * EADDRINUSE. 0, or 1 once the failure is reported.
+ * with it as either name, are EBUSY, the rename when the probe's directory is
+ * on the root's mount (`with_root`); link, symlink and mknod are EEXIST, as
+ * for any name that exists, and bind EADDRINUSE. 0, or 1 once the failure is
+ * reported.
  */
 static int root_rows(void)
 {
     int s;
     int bound;
+    int err = with_root(EBUSY);
 
-    if (!refused(rmdir("/"), EBUSY) || !refused(rename("/", sub), EBUSY) ||
-        !refused(rename(file, "/"), EBUSY)) {
-        return fail("rmdir or rename of the root was not EBUSY");
+    if (!refused(rmdir("/"), EBUSY) || !refused(rename("/", sub), err) ||
+        !refused(rename(file, "/"), err)) {
+        return fail("rmdir of the root was not EBUSY, or a rename of it not EBUSY or, from another "
+                    "mount, EXDEV");
     }
     held();
     if (!refused(link(file, "/"), EEXIST) || !refused(symlink("f", "/"), EEXIST) ||
@@ -1497,7 +1516,8 @@ static int root_rows(void)
  * answer first as Linux does, before it asks for write access:
  * "/proc/." as the old name of a rename and "/proc/.." as the new are
  * EBUSY, and "/proc/." as the new name under RENAME_NOREPLACE EEXIST, as is
- * the mount point /dev; a new name with a slash after it is ENOENT to
+ * the mount point /dev to a name of its mount; a new name with a slash after
+ * it is ENOENT to
  * symlink and link when the namespace does not have it, and EEXIST to
  * symlink and mknod, and EADDRINUSE to bind, when it does, a mount point
  * among them. And a "." or a ".." after a name there that is no directory, a
@@ -1522,7 +1542,7 @@ static int synth_name_rows(void)
     }
     held();
     if (!refused(syscall(SYS_renameat2, AT_FDCWD, file, AT_FDCWD, "/dev", RENAME_NOREPLACE),
-                 EEXIST) ||
+                 with_root(EEXIST)) ||
         !refused(syscall(SYS_renameat2, AT_FDCWD, "/proc", AT_FDCWD, "/dev", RENAME_NOREPLACE),
                  EEXIST)) {
         return fail("a rename onto the mount point /dev under RENAME_NOREPLACE was not EEXIST");

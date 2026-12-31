@@ -52,6 +52,8 @@
 /* The f_type statfs gives the KRFFS root and a mounted KRFFS volume. */
 #define STATFS_MAGIC_KRFFS        0x4B524646u
 #define STATFS_MAGIC_KRFFS_VOLUME 0x4B52u
+/* The f_type of ext2, ext3 and ext4 alike. */
+#define STATFS_MAGIC_EXT          0xEF53u
 
 /* The checks, one assertion each, in the order the program makes them, and
  * the text it prints for each that fails. */
@@ -308,12 +310,16 @@ static int mkdir_unlink_rows(int dirfd, int filefd)
 
 /** Whether the root's file system takes RENAME_EXCHANGE and RENAME_WHITEOUT,
  * by the type of the last mount on `/`: ext3 and ext4, whose journal keeps
- * either whole, do, and ext2 and KRFFS do not. */
-static int root_takes_flags(void)
+ * either whole, do, and ext2 and KRFFS do not. A root that is a directory of a
+ * mount has no line there, and statfs gives ext2, ext3 and ext4 one f_type, so
+ * on one of the three such a root is `asked` with RENAME_EXCHANGE, given what
+ * that returned. */
+static int root_takes_flags(int asked)
 {
     FILE *mounts = setmntent("/proc/self/mounts", "r");
     struct mntent *m;
-    int takes = 0;
+    struct statfs sf;
+    int takes = -1;
 
     if (!mounts) {
         return 0;
@@ -324,6 +330,9 @@ static int root_takes_flags(void)
         }
     }
     endmntent(mounts);
+    if (takes < 0) {
+        takes = asked == 0 && statfs("/", &sf) == 0 && sf.f_type == STATFS_MAGIC_EXT;
+    }
     return takes;
 }
 
@@ -345,15 +354,18 @@ static int is_whiteout(const char *path)
  */
 static int root_flags_row(int bfd)
 {
+    int asked, err;
+
     if (!refused(syscall(SYS_renameat2, bfd, "y", bfd, "w", 8), EINVAL)) {
         return 0;
     }
-    if (!root_takes_flags()) {
-        return refused(syscall(SYS_renameat2, bfd, "y", bfd, "g", RENAME_EXCHANGE), EINVAL) &&
+    asked = syscall(SYS_renameat2, bfd, "y", bfd, "g", RENAME_EXCHANGE);
+    err = errno;
+    if (!root_takes_flags(asked)) {
+        return asked == -1 && err == EINVAL &&
                refused(syscall(SYS_renameat2, bfd, "y", bfd, "w", RENAME_WHITEOUT), EINVAL);
     }
-    return syscall(SYS_renameat2, bfd, "y", bfd, "g", RENAME_EXCHANGE) == 0 &&
-           has_text(WORK "/b/y", "f") && has_text(WORK "/b/g", "x") &&
+    return asked == 0 && has_text(WORK "/b/y", "f") && has_text(WORK "/b/g", "x") &&
            syscall(SYS_renameat2, bfd, "g", bfd, "y", RENAME_EXCHANGE) == 0 &&
            has_text(WORK "/b/y", "x") && has_text(WORK "/b/g", "f") &&
            syscall(SYS_renameat2, bfd, "y", bfd, "w", RENAME_WHITEOUT) == 0 &&
