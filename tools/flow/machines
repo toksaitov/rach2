@@ -47,8 +47,10 @@ windows env USERCHECK_SYSTEM_PATH=C:/Windows/System32
 # for the one release.sh reads off the route to the machine. The other values
 # are the options of `native-deploy run` of the same names
 # (tests/native/Readme.md). `echo-port` is below the ports that macOS gives to
-# outgoing connections, from 49152, one of which could hold it.
-lenovo target /var/native
+# outgoing connections, from 49152, one of which could hold it. `target` is on
+# the data partition, where tools/flow/oldroot.sh removes it, since the root is
+# itself on a loop device and the cases put theirs on files in `target`.
+lenovo target /data/trial/run
 # The accounts that an update brings from the GNU image to the Lenovo's root,
 # which the native cases on the trial boot sign in as, and which the release
 # removes from that root before its commit, since the owner's machine keeps no

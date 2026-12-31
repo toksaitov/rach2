@@ -411,9 +411,10 @@
 #   /data/trial/release, 8 GiB larger and with root's key in it, and recovery
 #   writes the build's kernel to the candidate slot and arms the start beside
 #   what else is in the slot of `bootctl config`. The steps trial, accept and
-#   lenovo are as above on that start, whose slot is trialroot. The step system
-#   then takes the start out of the menu and removes the image and the test
-#   bed's disks, and so does a failure of any of these steps. The record's
+#   lenovo are as above on that start, whose slot is trialroot, with the cases'
+#   directory on the data partition. The step system then takes the start out of
+#   the menu and removes the image, that directory and the test bed's disks, and
+#   so does a failure of any of these steps. The record's
 #   `oldroot put` and `oldroot removed` say which of the two came last, for a
 #   release started again. games/crysis.load is left out, and named at the end,
 #   while the tree's kept.sha256 names no save for it. Before its first write

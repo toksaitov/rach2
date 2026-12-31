@@ -14,10 +14,14 @@
 #                   candidate slot and arm one start of the image with it, the
 #                   data partition being SPEC and WORDS the rest of the line
 #   unmenu          take that start out of the menu
-#   remove          that, and then the image and the test bed's disks off the
-#                   partition; not on the image's own system, whose root it is
+#   remove          that, and then the image, the cases' directory and the test
+#                   bed's disks off the partition; not on the image's own
+#                   system, whose root it is
 #
-# The image stands in HOME_DIR with what the script notes. The release makes
+# The image stands in HOME_DIR with what the script notes. The cases work in
+# CASES beside it, `lenovo target` in tools/flow/machines, and not in the image:
+# they put loop devices on their files, and the kernel puts none on a volume
+# that is on a loop device itself (BLOCK_MAX_DEPTH). The release makes
 # the fallback the saved default before `arm`, so any other start than the one
 # armed takes the machine's own system with the kernel before the release.
 #
@@ -28,8 +32,9 @@
 
 HOME_DIR=/data/trial/release
 IMAGE=$HOME_DIR/root.ext2
-# KiB that the image grows by, for the payload and what the cases write, and
-# KiB that stay free on the partition.
+CASES=/data/trial/run
+# KiB that the image may grow by, which are also those kept for the payload and
+# what the cases write in CASES, and KiB that stay free on the partition.
 GROW=8388608
 RESERVE=2097152
 BEGIN='# bootctl rootimage: one boot of a root image'
@@ -109,6 +114,7 @@ read_menu()
 # there before it.
 clear_files()
 {
+    rm -rf $CASES || return 1
     [ -d $HOME_DIR ] || return 0
     [ -e $HOME_DIR/bed ] || rm -rf /data/native/bed || return 1
     rm -rf $HOME_DIR || return 1
@@ -219,7 +225,7 @@ remove()
 {
     [ "$(word 'rach2\.slot')" != trialroot ] || fail "the image is the root of this system"
     unmenu
-    clear_files || fail "$HOME_DIR or /data/native/bed could not be removed"
+    clear_files || fail "$HOME_DIR, $CASES or /data/native/bed could not be removed"
     echo "oldroot: removed"
 }
 
