@@ -49,7 +49,8 @@
 #          case's output, writable there
 #
 # The data partition, /dev/disk0p6, and all it holds are the owner's; the
-# case never writes it but for the check's sentinel, below. It mounts the
+# case never writes it but for the check's sentinel, below, and its own
+# workspace when that is on it, which it then reaches under /mnt. It mounts the
 # partition read-only on /data/owner, or binds it there read-only when it is
 # mounted on /data already, as by a root whose fstab names its label, within
 # a /data of its own, the directory `private` of the workspace bound
@@ -783,8 +784,14 @@ if [ "$ondata" = 1 ]; then
     awk -v dev="$data" '$1 == dev && $2 == "/data" && $3 ~ /^ext[234]$/ && $4 ~ /(^|,)rw(,|$)/ {
         ok = 1
     } END { exit !ok }' /proc/mounts || fail "$data is not mounted on /data"
-    [ "$(stat -c %d "$private")" != "$(stat -c %d /data)" ] ||
-        fail "the workspace is on the owner's partition"
+    # The private /data would hide a workspace that is on the partition, so the
+    # case goes on in it under /mnt, which the namespace alone sees.
+    if [ "$(stat -c %d "$private")" = "$(stat -c %d /data)" ]; then
+        [ -d /mnt ] && [ -z "$(ls -A /mnt)" ] || fail "no empty /mnt for the workspace"
+        mount --bind "$here" /mnt || fail "the workspace would not bind on /mnt"
+        here=/mnt private=/mnt/private rw=/mnt/partition
+        cd "$here"
+    fi
 else
     awk '$2 == "/data" { found = 1 } END { exit found }' /proc/mounts ||
         fail "/data is mounted already"
