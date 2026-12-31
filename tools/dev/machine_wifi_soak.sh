@@ -19,9 +19,16 @@
 # RACH2_MACHINE_MAC names the station address the machine must report,
 # 28:d2:44:7e:e0:af by default, the Lenovo's cable.
 #
-# The machine is one whose init runs wpa_supplicant, a metal or a GNU root. A
-# system whose Wi-Fi is NetworkManager's, as the Lenovo's is, is refused
-# before any load, since no wpa_supplicant there names its networks.
+# On a metal or a GNU root, init runs wpa_supplicant, and the run uses that one.
+# On NixOS, as on the Lenovo, the card is NetworkManager's, whose
+# wpa_supplicant has no control socket. The run borrows the card there:
+# NetworkManager joins the network once, for a new lease, and lets go of the
+# card; a wpa_supplicant of the run's own joins the same network with the key
+# NetworkManager has for it, and the run puts the address and the routes back
+# by hand, so it must end before the lease does. The key is on the machine
+# alone, in a file in memory that root reads, until that wpa_supplicant has it.
+# On every way out the card goes back, with the connection it had; a restart
+# gives it back too, since NetworkManager forgets then that it let go.
 #
 # The second form is the soak. It joins RACH2_SOAK_NETWORK, TDA-NET unless
 # given, a network wpa_supplicant already knows, and for SECONDS it runs:
@@ -33,15 +40,19 @@
 #     bytes and so loads the processors, not the disk;
 #     RACH2_SOAK_SOURCE names another source, for that heavier load. The files
 #     are under /tmp, on the root file system, beside the service log
-#     wpa_supplicant writes. This load can keep programs that need the disk,
+#     wpa_supplicant writes, or in /data/wifi-soak when the root is an image
+#     on /data, which has no room for them; the run is refused when they would
+#     take over half of what is free. This load can keep programs that need the
+#     disk,
 #     a new SSH login among them, waiting for minutes, so the run stops it
 #     with what is already in memory: shell builtins and files in /dev/shm.
 #   * a ping of the gateway through wlan0, five times a second, whose
 #     replies are stamped on arrival;
 #   * a logger of every event wpa_supplicant reports, each stamped on arrival;
-#   * a sampler of `iw dev wlan0 station dump` every 5 s, of the kernel's
-#     Wi-Fi lines every 30 s, and of each interface's received packets every
-#     second;
+#   * a sampler of `iw dev wlan0 station dump` every 5 s, or of
+#     /proc/net/wireless on a system with no iw, which has all of its counts
+#     but the failed frames; of the kernel's Wi-Fi lines every 30 s, and of
+#     each interface's received packets every second;
 #   * a watch of the ping's replies, every 10 s, which says so at once when
 #     none has come for 30 s and again when they return. After
 #     RACH2_SOAK_SILENCE seconds without one, 300 unless given, it keeps the
@@ -81,8 +92,9 @@
 #   * ping's own totals count what it sent and what was answered. BusyBox's
 #     ping ends with no totals at a send that fails, as it does with no route
 #     to the gateway, and goes on after a second; such a run counts up to its
-#     last reply. The requests of a run are numbered from 0 and one run lasts
-#     at most 2147 s, the longest -w BusyBox takes;
+#     last reply. The requests of a run are numbered from 0, those of iputils'
+#     ping, which counts from 1, among them, and one run lasts at most 2147 s,
+#     the longest -w BusyBox takes;
 #   * the longest ping gap is the longest time between two replies with
 #     requests unanswered between them, across ping's runs, or from the last
 #     reply to the end of its log, and the longest wait the longest between
@@ -121,7 +133,11 @@ set -u
 ctrl=/var/run/wpa_supplicant
 iface=wlan0
 dir=/dev/shm/wifi-soak
+# What the run keeps for a borrowed card, apart from the logs the host fetches.
+own=/dev/shm/wifi-soak.own
+service=/var/log/services
 load=/tmp/wifi-soak
+nm='' was='' address=''
 
 usage()
 {
@@ -194,6 +210,111 @@ cli()
     wpa_cli -p "$ctrl" -i "$iface" "$@"
 }
 
+# Print the property $1 of what the other words name, as NetworkManager has it.
+nmget()
+{
+    field=$1
+    shift
+    nmcli -e no -g "$field" "$@" 2> /dev/null
+}
+
+# Take the card from NetworkManager, as the header says, and start the run's
+# own wpa_supplicant, which joins nothing yet. $network, the name of the
+# connection, becomes the network's.
+borrow()
+{
+    [ "$(nmget GENERAL.NM-MANAGED device show "$iface")" = yes ] || {
+        echo "wifi-soak: failed: networkmanager does not manage $iface" >&2
+        exit 1
+    }
+    [ "$(nmget 802-11-wireless-security.key-mgmt connection show "$network")" = wpa-psk ] || {
+        echo "wifi-soak: failed: networkmanager has no connection $network with a shared key" >&2
+        exit 1
+    }
+    was=$(nmget GENERAL.CONNECTION device show "$iface")
+    rm -rf "$own"
+    mkdir -m 700 "$own" || exit 1
+    nm=1
+    nmcli -w 90 connection up "$network" ifname "$iface" > /dev/null || {
+        echo "wifi-soak: failed: networkmanager does not join $network" >&2
+        exit 1
+    }
+    address=$(ip -4 -o addr show dev "$iface" | awk '{ print $4; exit }')
+    ip -4 route show dev "$iface" | LC_ALL=C sort > "$own/routes"
+    lease=$(nmcli -t -f DHCP4.OPTION device show "$iface" |
+        sed -n 's/^DHCP4.OPTION\[[0-9]*\]:dhcp_lease_time = //p')
+    [ -n "$address" ] && [ "${lease:-4294967295}" -gt "$((seconds + 300))" ] || {
+        echo "wifi-soak: failed: the lease of ${address:-no address}, ${lease:-0} s, ends before the run" >&2
+        exit 1
+    }
+    # wpa_supplicant reads 64 hexadecimal digits as the key, and a passphrase
+    # up to the last quote of its line.
+    (
+        umask 077
+        {
+            printf 'ctrl_interface=%s\nnetwork={\n    ssid="%s"\n    scan_ssid=1\n' "$own/ctrl" \
+                "$(nmget 802-11-wireless.ssid connection show "$network")"
+            nmcli -e no -s -g 802-11-wireless-security.psk connection show "$network" |
+                awk 'length($0) == 64 && /^[0-9A-Fa-f]*$/ { print "    psk=" $0; next }
+                    length($0) { print "    psk=\"" $0 "\"" }'
+            printf '    key_mgmt=WPA-PSK\n    disabled=1\n}\n'
+        } > "$own/conf"
+    )
+    grep -q '^    psk=' "$own/conf" || {
+        echo "wifi-soak: failed: networkmanager does not give the key of $network" >&2
+        exit 1
+    }
+    network=$(nmget 802-11-wireless.ssid connection show "$network")
+    nmcli device set "$iface" managed no || exit 1
+    # Its wpa_supplicant lets go of the card a moment later, and takes it down.
+    sleep 3
+    service=$own/log
+    ctrl=$own/ctrl
+    : > "$service"
+    wpa_supplicant -D nl80211 -i "$iface" -c "$own/conf" -f "$service" &
+    i=0
+    until cli ping 2> /dev/null | grep -q PONG; do
+        i=$((i + 1))
+        [ "$i" -lt 40 ] || {
+            echo "wifi-soak: failed: wpa_supplicant does not start: $(tail -n 1 "$service")" >&2
+            exit 1
+        }
+        sleep 0.5
+    done
+    rm -f "$own/conf"
+}
+
+# Put back the address and the routes that NetworkManager gave the card, the
+# routes with its metrics, which keep the cable first.
+place()
+{
+    ip addr replace "$address" brd + dev "$iface" noprefixroute || return 1
+    while read -r route; do
+        # shellcheck disable=SC2086 # a route is words
+        ip route replace ${route% linkdown} dev "$iface" || return 1
+    done < "$own/routes"
+}
+
+# Give a borrowed card back, once the run's wpa_supplicant has ended.
+giveback()
+{
+    rm -rf "$own"
+    ip addr flush dev "$iface"
+    nmcli device set "$iface" managed yes
+    if [ -n "$was" ]; then
+        i=0
+        until nmcli -w 60 connection up "$was" ifname "$iface" > /dev/null 2>&1; do
+            i=$((i + 1))
+            [ "$i" -lt 5 ] || {
+                echo "wifi-soak: failed: networkmanager has $iface again but does not join $was" >&2
+                return 1
+            }
+            sleep 3
+        done
+    fi
+    echo "wifi-soak: networkmanager has $iface again${was:+, on $was}"
+}
+
 # Stamp each line of standard input with the seconds since boot.
 stamp()
 {
@@ -209,7 +330,10 @@ stamp()
 events()
 {
     mkfifo "$dir/in" || return 1
-    wpa_cli -p "$ctrl" -i "$iface" < "$dir/in" 2>&1 |
+    # A wpa_cli with readline leaves the flush of a line to stdio.
+    line=
+    if command -v stdbuf > /dev/null; then line='stdbuf -oL'; fi
+    $line wpa_cli -p "$ctrl" -i "$iface" < "$dir/in" 2>&1 |
         awk '{ sub(/^.*\r/, "") }
             /^<[0-9]>/ { sub(/^<[0-9]>/, ""); print; fflush() }' |
         stamp | tee "$dir/events" &
@@ -251,6 +375,9 @@ joined()
     i=0
     while [ "$i" -lt 180 ]; do
         s=$(cli status | sed -n 's/^wpa_state=//p')
+        if [ "$s" = COMPLETED ] && [ -n "$nm" ]; then
+            place || return 1
+        fi
         a=$(cli status | sed -n 's/^ip_address=//p')
         g=${RACH2_SOAK_GATEWAY:-$(ip -4 route show default dev "$iface" | awk 'NR == 1 { print $3 }')}
         if [ "$s" = COMPLETED ] && [ -n "$a" ] && [ "$a" != 0.0.0.0 ] && [ -n "$g" ]; then
@@ -298,15 +425,29 @@ stopload()
     done
 }
 
-sampler()
+# The station's counts as iw gives them, or as /proc does, whose sent packets
+# are the card's since boot, so those before the run are taken off.
+station()
 {
-    while [ ! -e "$dir/stop" ]; do
+    if command -v iw > /dev/null; then
         iw dev "$iface" station dump 2> /dev/null | awk '
             /tx packets:/ { t = $3 } /tx retries:/ { r = $3 } /tx failed:/ { f = $3 }
             /beacon loss:/ { b = $3 } /rx drop misc:/ { d = $4 } /signal:/ { s = $2 }
             END { print "tx=" t + 0, "retries=" r + 0, "failed=" f + 0, "bl=" b + 0,
-                "drop=" d + 0, "signal=" s }' |
-            stamp >> "$dir/samples"
+                "drop=" d + 0, "signal=" s }'
+    else
+        read -r sent < "/sys/class/net/$iface/statistics/tx_packets"
+        awk -v name="$iface:" -v t="$((sent - sent0))" '$1 == name {
+            print "tx=" t, "retries=" $9, "bl=" $11, "drop=" $10, "signal=" $4 + 0 }' \
+            /proc/net/wireless
+    fi
+}
+
+sampler()
+{
+    read -r sent0 < "/sys/class/net/$iface/statistics/tx_packets"
+    while [ ! -e "$dir/stop" ]; do
+        station | stamp >> "$dir/samples"
         sleep 5
     done
 }
@@ -385,11 +526,16 @@ pinger()
     while :; do
         left=$((end - $(date +%s)))
         [ "$left" -gt 0 ] && [ ! -e "$dir/dead" ] || break
+        [ "$left" -le 2147 ] || left=2147
         ping -I "$iface" -i 0.2 -w "$left" "$gateway" 2>&1 &
         echo "$!" > "$dir/pinger"
         wait "$!"
         sleep 1
-    done | stamp > "$dir/ping"
+    done | stamp | awk '/ bytes from / && match($0, / icmp_seq=[0-9]+/) {
+            n = substr($0, RSTART + 10, RLENGTH - 10) - 1
+            $0 = substr($0, 1, RSTART) "seq=" n substr($0, RSTART + RLENGTH)
+        }
+        { print; fflush() }' > "$dir/ping"
 }
 
 # Print the table from the logs. T0 is the uptime at which the load began.
@@ -463,7 +609,10 @@ table()
             t = total["tx"] + last["tx"]; r = total["retries"] + last["retries"]
             printf "tx packets               %d\n", t
             printf "tx retries               %d (%.1f%%)\n", r, t ? 100 * r / t : 0
-            printf "tx failed                %d\n", total["failed"] + last["failed"]
+            if ("failed" in last)
+                printf "tx failed                %d\n", total["failed"] + last["failed"]
+            else
+                printf "tx failed                not counted without iw\n"
             printf "missed beacons counted   %d\n", total["bl"] + last["bl"]
             printf "rx frames dropped        %d\n", total["drop"] + last["drop"]
         }' "$dir/samples"
@@ -471,7 +620,7 @@ table()
     printf 'chip resets              %d' "$(grep -c 'ath9k: reset: ' "$dir/kernel")"
     sed -n 's/.*ath9k: reset: \([^:]*\):.*/\1/p' "$dir/kernel" | sort | uniq -c |
         awk '{ printf ", %s %d", $2, $1 } END { print "" }'
-    printf 'wpa_cli gave up          %d\n' "$(gaveup)"
+    [ -n "$nm" ] || printf 'wpa_cli gave up          %d\n' "$(gaveup)"
     timed rm "$dir/rm"
     timed sync "$dir/sync"
     sed -n 's/.*key: pairwise: last pn \([0-9]*\), decrypt errors \([0-9]*\), duplicates \([0-9]*\), replays \([0-9]*\).*/\1 \2 \3 \4/p' "$dir/kernel" |
@@ -554,7 +703,8 @@ timed()
         END { printf "%-24s %d timed: mean %.2f, most %.2f\n", name, n, sum / n, most }' "$2"
 }
 
-# Stop the load and leave the network's settings as they were.
+# Stop the load and leave the network's settings as they were; fail when a
+# borrowed card did not go back whole.
 finish()
 {
     trap - EXIT
@@ -564,6 +714,10 @@ finish()
     exec 3>&-
     wait
     rm -rf "$load" "$dir/in"
+    if [ -n "$nm" ]; then
+        giveback
+        return
+    fi
     [ -z "${id:-}" ] || {
         cli set_network "$id" wpa_ptk_rekey 0 > /dev/null
         cli enable_network all > /dev/null
@@ -583,8 +737,21 @@ soak()
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
+    on=$(awk '$2 == "/" { d = $1 } END { print d }' /proc/mounts)
+    case $on in
+        /dev/loop*)
+            load=/data/wifi-soak
+            on=$(awk '$2 == "/data" { d = $1 } END { print d }' /proc/mounts)
+            ;;
+    esac
     rm -rf "$dir" "$load"
     mkdir -p "$dir" "$load" || exit 1
+    free=$(df -Pk "$load" | awk 'NR == 2 { print int($4 / 1024) }')
+    [ "$free" -ge "$((writers * 2000))" ] || {
+        echo "wifi-soak: failed: $load has $free MiB free, and $writers writers ask for $((writers * 2000))" >&2
+        exit 1
+    }
+    [ "$(nmget RUNNING general)" != running ] || borrow
     id=$(cli list_networks | awk -F '\t' -v n="$network" '$2 == n { print $1 }')
     [ -n "$id" ] || {
         echo "wifi-soak: failed: wpa_supplicant does not know $network" >&2
@@ -602,9 +769,8 @@ soak()
         echo "wifi-soak: failed: no address on $network within 90 s" >&2
         exit 1
     }
-    rootdisk=$(awk '$2 == "/" && $1 ~ /^\/dev\// {
-        sub(/^\/dev\//, "", $1); sub(/p[0-9]+$/, "", $1); print $1 }' /proc/mounts)
-    tail -n 0 -F /var/log/services > "$dir/service" 2> /dev/null &
+    rootdisk=$(echo "$on" | sed 's|^/dev/||; s/p[0-9]*$//')
+    tail -n 0 -F "$service" > "$dir/service" 2> /dev/null &
     disk0=$(statnum latency_disk_us)
     stats0=$(diskline)
     read -r t0 _ < /proc/uptime
@@ -644,7 +810,7 @@ soak()
     echo "wifi-soak: table: $seconds s"
     table | tee "$dir/table"
     [ ! -e "$dir/dead" ] || exit 1
-    finish
+    finish || exit 1
     echo 'wifi-soak: end'
 }
 
