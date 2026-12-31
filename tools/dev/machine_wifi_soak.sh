@@ -205,9 +205,11 @@ host()
     grep -q '^wifi-soak: end$' "$out/out"
 }
 
+# Send the run's wpa_supplicant a command. wpa_cli's own socket goes to $dir,
+# since the directory that NixOS's takes by default is not there.
 cli()
 {
-    wpa_cli -p "$ctrl" -i "$iface" "$@"
+    wpa_cli -s "$dir" -p "$ctrl" -i "$iface" "$@"
 }
 
 # Print the property $1 of what the other words name, as NetworkManager has it.
@@ -333,7 +335,7 @@ events()
     # A wpa_cli with readline leaves the flush of a line to stdio.
     line=
     if command -v stdbuf > /dev/null; then line='stdbuf -oL'; fi
-    $line wpa_cli -p "$ctrl" -i "$iface" < "$dir/in" 2>&1 |
+    $line wpa_cli -s "$dir" -p "$ctrl" -i "$iface" < "$dir/in" 2>&1 |
         awk '{ sub(/^.*\r/, "") }
             /^<[0-9]>/ { sub(/^<[0-9]>/, ""); print; fflush() }' |
         stamp | tee "$dir/events" &
@@ -713,7 +715,7 @@ finish()
     kill 0
     exec 3>&-
     wait
-    rm -rf "$load" "$dir/in"
+    rm -rf "$load" "$dir/in" "$dir"/wpa_ctrl_*
     if [ -n "$nm" ]; then
         giveback
         return
