@@ -10,10 +10,11 @@
 # itself, which this script reads and records.
 #
 # It is for a machine whose system is a root on its disk's third partition,
-# once SSH answers. The Lenovo's system is NixOS on the data partition, which
-# tools/flow/nixcheck.sh checks instead. The metal suite runs this script
-# against QEMU, so that the script is not debugged on the machine it
-# measures. Nearly everything it does is a read, and it issues no command
+# once SSH answers, or the GNU root that a release starts once from an image
+# on the data partition (tools/flow/oldroot.sh), as on the Lenovo, whose own
+# system is NixOS and checked by tools/flow/nixcheck.sh. The metal suite runs
+# this script against QEMU, so that the script is not debugged on the machine
+# it measures. Nearly everything it does is a read, and it issues no command
 # the read-only build's allowlist would refuse; it writes files only on the
 # root and on the stick named by its serial.
 #
@@ -334,8 +335,18 @@ case " $CMDLINE " in
         }
         ;;
 esac
+# A trial root is an image on the data partition, attached to the first loop
+# device, and runs the candidate slot's kernel. The image row below then takes
+# the second device, and must leave no other than the root's.
 INSTALLED=0
+IMAGE=0
+LOOP=0
+LOOPS_LEFT='wc -c < /proc/loop'
+# shellcheck disable=SC2016 # the machine expands it
 case " $CMDLINE " in
+    *' rach2.rootimage='*)
+        INSTALLED=1 IMAGE=1 LOOP=1
+        LOOPS_LEFT='awk '"'"'$1 != "loop0" { n++ } END { print n + 0 }'"'"' /proc/loop' ;;
     *' rach2.fsdisk '*|*' rach2.root=disk '*|*' rach2.root=ext2 '*|\
     *' rach2.root=MBRID='*|*' rach2.root=GPTID='*|*' rach2.root=PARTUUID='*|\
     *' rach2.root=UUID='*|*' rach2.root=LABEL='*|*' rach2.root=/dev/disk'*)
@@ -570,7 +581,7 @@ note "boot log: inventory checks used the snapshot above"
 #      and what no host test can show. A machine with no slot report has no
 #      installed disk and this is a note there; a machine whose bootctl
 #      answers has the installed layout and must have its three
-#      partitions. ----
+#      partitions, or the first two when its root is an image. ----
 NODES="$(run 'ls /dev 2>/dev/null' | grep '^disk0p[1-4]$' | tr '\n' ' ')"
 if [ "$INSTALLED" = 1 ]; then
     SLOTS=$(run 'bootctl status 2>/dev/null')
@@ -587,6 +598,7 @@ else
     note "partitions: $NODES"
     if [ -n "$SLOTS" ]; then
         for want in disk0p1 disk0p2 disk0p3; do
+            [ "$IMAGE$want" != 1disk0p3 ] || continue
             case " $NODES " in
                 *" $want "*) ;;
                 *) bad "partitions: the sealed layout has $want and this machine does not" ;;
@@ -673,22 +685,25 @@ else
 fi
 
 # ---- the ext root, once the installer has made it: the mount table has it
-#      writable on the third partition as ext2, ext3 or ext4, the boot came
-#      from the candidate slot, the boot log shows either no check or a
+#      writable on the third partition as ext2, ext3 or ext4, or on the loop
+#      device of a trial root, the boot came from the candidate slot or was
+#      the trial root's, the boot log shows either no check or a
 #      clean one, and the volume takes a write that survives a sync. A boot
 #      after a power cut checks a root without a journal and records `ext2:
 #      check: clean`; a check that found lost blocks, orphans or a fault is
 #      the failure. A krffs root in the mount table skips this row. ----
 if [ "$ROOT_TYPE" != krffs ]; then
     OUT="$MOUNTS"
+    ROOT_NODE=/dev/disk0p3 ROOT_BOOT=candidate
+    [ "$IMAGE" = 0 ] || { ROOT_NODE=/dev/loop0 ROOT_BOOT=trialroot; }
     case "$OUT" in
-        *"/dev/disk0p3 / $ROOT_TYPE rw,relatime"*) note "the $ROOT_TYPE root is mounted writable from /dev/disk0p3" ;;
+        *"$ROOT_NODE / $ROOT_TYPE rw,relatime"*) note "the $ROOT_TYPE root is mounted writable from $ROOT_NODE" ;;
         *) bad "the $ROOT_TYPE root is not the mounted root: $OUT" ;;
     esac
     OUT="$(run 'bootctl status')"
     case "$OUT" in
-        *"booted: candidate"*) note "the $ROOT_TYPE root boot came from the candidate slot" ;;
-        *) bad "the $ROOT_TYPE root boot did not come from the candidate slot: $OUT" ;;
+        *"booted: $ROOT_BOOT"*) note "the $ROOT_TYPE root boot came from the $ROOT_BOOT slot" ;;
+        *) bad "the $ROOT_TYPE root boot did not come from the $ROOT_BOOT slot: $OUT" ;;
     esac
     if [ -s "$BOOTLOG_OUT" ] && grep -q "ext2: check" "$BOOTLOG_OUT"; then
         if ! grep 'ext2: check' "$BOOTLOG_OUT" | grep -v 'ext2: check: clean$' >/dev/null; then
@@ -741,15 +756,15 @@ else
         run "df -k /tmp; ls -ld $MACHINE_TMP; ls -l $MACHINE_TMP/loop.img" || true
         run "rm -rf $MACHINE_TMP"; MACHINE_TMP=""
     else
-        MACHINE_LOOP=0
-        OUT="$(run "loopctl attach 0 $MACHINE_TMP/loop.img && grep -c '^loop0 ' /proc/loop")"
+        MACHINE_LOOP=$LOOP
+        OUT="$(run "loopctl attach $LOOP $MACHINE_TMP/loop.img && grep -c '^loop$LOOP ' /proc/loop")"
         if [ "$OUT" = "1" ]; then
-            note "an image on the root is attached to /dev/loop0"
+            note "an image on the root is attached to /dev/loop$LOOP"
         else
             bad "the image was not attached: $OUT"
         fi
         MACHINE_MOUNTED=/mnt/loop
-        OUT="$(run 'mkdir -p /mnt/loop && mount -t krffs /dev/loop0 /mnt/loop && cat /mnt/loop/hello.txt')"
+        OUT="$(run "mkdir -p /mnt/loop && mount -t krffs /dev/loop$LOOP /mnt/loop && cat /mnt/loop/hello.txt")"
         if [ "$OUT" = "hello from inside an image" ]; then
             note "the file system in that file mounts and reads"
         else
@@ -761,7 +776,7 @@ else
         else
             bad "the file system in that file did not take a write: $OUT"
         fi
-        OUT="$(run 'umount /mnt/loop && rmdir /mnt/loop && loopctl detach 0 && wc -c < /proc/loop')"
+        OUT="$(run "umount /mnt/loop && rmdir /mnt/loop && loopctl detach $LOOP && $LOOPS_LEFT")"
         if [ "$OUT" = "0" ]; then
             note "and unmounts and detaches, leaving no device attached"
             MACHINE_MOUNTED=""; MACHINE_LOOP=""

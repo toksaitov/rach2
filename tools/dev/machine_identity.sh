@@ -7,8 +7,9 @@
 #
 # The machine is asked which slot it booted and which kernel that slot holds,
 # and the measurement goes on only when they are the slot and the kernel the
-# caller names. RACH2_MEASURE_SLOT names the slot, candidate or fallback, and
-# RACH2_MEASURE_KERNEL the kernel file on this host, the build the
+# caller names. RACH2_MEASURE_SLOT names the slot, candidate or fallback, or
+# trialroot, a root image's one start, which runs the candidate slot's kernel,
+# and RACH2_MEASURE_KERNEL the kernel file on this host, the build the
 # measurement is meant to be of; a caller that leaves either out is refused.
 #
 # The booted slot is `rach2.slot=` on the machine's /proc/cmdline, the value
@@ -46,9 +47,9 @@ shift
 want=${RACH2_MEASURE_SLOT:-}
 kernel=${RACH2_MEASURE_KERNEL:-}
 case "$want" in
-    candidate | fallback) ;;
+    candidate | fallback | trialroot) ;;
     *)
-        echo 'machine-identity: refused: RACH2_MEASURE_SLOT must name the slot to measure, candidate or fallback' >&2
+        echo 'machine-identity: refused: RACH2_MEASURE_SLOT must name the slot to measure, candidate, fallback or trialroot' >&2
         exit 2
         ;;
 esac
@@ -139,7 +140,9 @@ if ! "$@" "$remote" </dev/null >"$log" 2>&1; then
 fi
 booted=$(sed -n 's/^machine-identity: booted: //p' "$log")
 [ "$booted" != none ] || booted=
-have=$(sed -n "s/^machine-identity: sha256: ${booted:-none} //p" "$log")
+holds=$booted
+[ "$booted" != trialroot ] || holds=candidate
+have=$(sed -n "s/^machine-identity: sha256: ${holds:-none} //p" "$log")
 next=$(sed -n 's/^bootctl: next_entry: //p' "$log")
 echo "machine-identity: named: slot $want, kernel $kernel, $size bytes, sha256 $sum" >>"$log"
 case "$next" in
@@ -148,8 +151,8 @@ case "$next" in
 esac
 [ "$booted" = "$want" ] || refuse "the machine booted ${booted:-no slot}, not the named $want"
 [ "$trial" = none ] || refuse "a trial is armed (next_entry ${next:-unread}); the $want slot may hold a kernel this boot did not load"
-[ "$have" = "$sum" ] || refuse "the $want slot holds sha256 ${have:-unread}, not the named kernel's $sum"
-case "$booted" in
+[ "$have" = "$sum" ] || refuse "the $holds slot holds sha256 ${have:-unread}, not the named kernel's $sum"
+case "$holds" in
     candidate) other=fallback ;;
     *) other=candidate ;;
 esac

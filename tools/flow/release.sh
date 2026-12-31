@@ -122,7 +122,9 @@
 #   system's step, and the new build gives the same kernels, bootctl,
 #   recovery image and root, as one that changes only nix/ does, the steps up
 #   to that commit are kept, and the release writes /etc/rach2/release anew
-#   and goes on with the new system. Without -r everything runs.
+#   and goes on with the new system. With `lenovo beside previous`, below, the
+#   GNU root's cases are kept in the same way once they have passed. Without
+#   -r everything runs.
 # * -p: prepare, which the manager runs at the end of a milestone or a stack,
 #   before the release, to find what would stop the release at its setup. It
 #   reads no record and writes none, and touches neither GitHub's runners nor
@@ -163,7 +165,8 @@
 #   the suites or the review have passed. The release runs as without -i up
 #   to its close, its full step taken as done by -f, but for the acceptance and
 #   the native cases on the GNU root's trial boot, which the release runs: the
-#   trial boot's own checks stand for them. It then frees the Lenovo
+#   trial boot's own checks stand for them, and on a machine with no GNU root
+#   none is started. It then frees the Lenovo
 #   and ends with `release: installed SHA`: it files no card, needs no SHA that
 #   contains origin/master, and neither moves master nor closes a milestone. A
 #   STATE of its own keeps its record apart from the release's. Every later
@@ -215,8 +218,9 @@
 #   native-assets` runs when the machines file names the Lenovo, and the kernel,
 #   the recovery kernel and image, the GNU root, compressed, and the native
 #   cases' payload are fetched with their SHA-256 into a worktree of SHA,
-#   STATE/wt. With `lenovo beside`, below, nothing installs the GNU root, and
-#   only its digest is fetched. The build starts while the Mac's run goes on,
+#   STATE/wt. With `lenovo beside DIGEST`, below, nothing installs or starts the
+#   GNU root, and only its digest is fetched, as with `lenovo beside previous`
+#   and -i or -n. The build starts while the Mac's run goes on,
 #   once the runs on the testing host have passed and the Lenovo has answered
 #   as itself and, before the release has touched it, as running its system
 #   with no trial armed, so that a Lenovo that does not answer holds up no
@@ -399,16 +403,27 @@
 #   machine stays there. A trial of the new system that does not come up
 #   falls back to the demo by itself.
 #   `lenovo beside previous` is for a machine with no GNU root, whose two slots
-#   both start the root image. The release then takes the same way, from
-#   recovery and with no step of the GNU root, and what it leaves alone is the
-#   previous kernel in the fallback slot. Before its first write it checks
-#   that the menu's fallback entry starts the image and, when the machine runs
-#   its committed candidate and that boot's checks have passed, copies its
-#   kernel to the fallback slot with `bootctl fallback`; the record gets
-#   `before fallback DIGEST`, the kernel that the slot must keep. A failure
-#   puts back the same as beside the demo, and the machine is then restarted
-#   from recovery into the previous kernel, with the image and the generation
-#   it had; it stays in recovery when these could not be put back.
+#   both start the root image. The release then takes the same way from
+#   recovery, installs no GNU root, and leaves alone the previous kernel in the
+#   fallback slot. The acceptance and the GNU root's native cases run all the
+#   same, before the step system, on one start of that root from an image: with
+#   tools/flow/oldroot.sh the machine's own system puts the build's image under
+#   /data/trial/release, 8 GiB larger and with root's key in it, and recovery
+#   writes the build's kernel to the candidate slot and arms the start beside
+#   what else is in the slot of `bootctl config`. The steps trial, accept and
+#   lenovo are as above on that start, whose slot is trialroot. The step system
+#   then takes the start out of the menu and removes the image and the test
+#   bed's disks, and so does a failure of any of these steps. The record's
+#   `oldroot put` and `oldroot removed` say which of the two came last, for a
+#   release started again. games/crysis.load is left out, and named at the end,
+#   while the tree's kept.sha256 names no save for it. Before its first write
+#   the release checks that the menu's fallback entry starts the image and,
+#   when the machine runs its committed candidate and that boot's checks have
+#   passed, copies its kernel to the fallback slot with `bootctl fallback`; the
+#   record gets `before fallback DIGEST`, the kernel that the slot must keep. A
+#   failure puts back the same as beside the demo, and the machine is then
+#   restarted from recovery into the previous kernel, with the image and the
+#   generation it had; it stays in recovery when these could not be put back.
 # * collect: the machine, which runs the system just proved, forgets each
 #   generation but the running one, the fallback and what else is selected,
 #   and Nix removes the store paths that only those needed. The blocks and
@@ -450,7 +465,8 @@
 # `failure MACHINE RUN WORD...`, `failure newer MACHINE RUN SHA` for a run of -a
 # at another commit, `card STEP N` for the card of each step on the board, and
 # `card release N` for the release's, `STEP done TIME DETAIL`, `touched TIME`
-# before the first change to the machine, `install started TIME`, `closing
+# before the first change to the machine, `oldroot put TIME` and `oldroot
+# removed TIME` for the GNU root's one start, `install started TIME`, `closing
 # TIME`, `windows stopped RUN` for a Windows run that a stop ended, `products
 # HASH`, the digest of the build's digests that the GNU root's steps install,
 # `keep products HASH` and `keep STEP done ...`, what -r may take over of the
@@ -573,6 +589,7 @@ note()
             report "${line%% *}" pass "Passed: $(echo "$line" | cut -d ' ' -f 4-)." ;;
         'accept done '*) report accept progress "Acceptance passed." ;;
         'commit done '*) report accept pass "Passed; the trial boot is committed and copied to the fallback slot." ;;
+        'lenovo done '*) ! one_image || report accept pass "Passed on the GNU root's one start from an image: $(echo "$line" | cut -d ' ' -f 4-)." ;;
         'system done '*) report system pass "Passed: $(echo "$line" | cut -d ' ' -f 4-)." ;;
         'failure newer '*)
             report "$(echo "$line" | cut -d ' ' -f 3)" progress \
@@ -627,7 +644,7 @@ cards()
             mac) has mac || continue; t="Run every suite but style on the Mac" ;;
             windows) has windows || continue; t="Run every suite but style on Windows" ;;
             trial) [ -z "$beside" ] || continue; t="Install the release on the Lenovo and start it on a trial boot" ;;
-            accept) [ -z "$beside$untested" ] || continue; t="Run the Lenovo's native cases and acceptance on the trial boot" ;;
+            accept) on_gnu || continue; t="Run the Lenovo's native cases and acceptance on the trial boot" ;;
             system) new_system || continue; t="Install the new system on the Lenovo and prove it by a trial boot and a reboot" ;;
             close) t="Move master to the release and close the milestone" ;;
         esac
@@ -698,13 +715,14 @@ mark()
 # fail STEP WHY: record that STEP failed, and exit 1. A Windows run that -a
 # started fails as a run, so that the release it belongs to goes on. A failure
 # of the step `system` first brings the machine back to the GNU root, and says
-# how it stands.
+# how it stands. Beside a system that stays, so does a failure of any step on
+# the machine, which it brings back to that system.
 fail()
 {
     [ -z "$detached" ] || { failure windows "$wid" runner; say "windows: $2"; exit 1; }
     set -- "$1" "$(printf '%s' "$2" | tr -d '\r')"
-    if [ -n "$beside" ] && { [ "$1" = system ] || [ "$1" = recovery ]; } &&
-        grep -q '^touched ' "$state/record" 2> /dev/null; then
+    if [ -n "$beside" ] && grep -q '^touched ' "$state/record" 2> /dev/null &&
+        case $1 in recovery|trial|accept|lenovo|system) ;; *) false ;; esac; then
         say "$1: failed: $2; leaving ${before:-the demo} as the machine's next start"
         demo_next
         set -- "$1" "$2; $stands"
@@ -806,7 +824,12 @@ tests_failed()
         -e 's/^failure \([a-z]*\) \([^ ]*\) /\1 run \2: /' |
         awk '{ printf "%s%s", (NR > 1 ? "; " : ""), $0 }')
     note "failed tests: $what"
-    finish "failed: $what"
+    stands=''
+    if [ -n "$lenovo_mine" ] && old_left; then
+        say "lenovo: failed; leaving $before as the machine's next start"
+        demo_next
+    fi
+    finish "failed: $what${stands:+; $stands}"
     exit 1
 }
 
@@ -997,6 +1020,11 @@ again()
         for s in recovery transfer kernel install trial accept lenovo commit; do
             grep "^$s done " "$state/record" | tail -n 1 | sed 's/^/keep /'
         done
+    elif one_image && done_ lenovo; then
+        sed -n 's/^products /keep products /p' "$state/record" | tail -n 1
+        for s in trial accept lenovo; do
+            grep "^$s done " "$state/record" | tail -n 1 | sed 's/^/keep /'
+        done
     else
         grep '^keep ' "$state/record"
     fi
@@ -1151,7 +1179,7 @@ built_whole()
         [ -n "$(digest "$f")" ] &&
             [ "$(shasum -a 256 "$files/../$f" 2> /dev/null | cut -d ' ' -f 1)" = "$(digest "$f")" ] || return 1
     done
-    if [ -z "$beside" ]; then
+    if [ -z "$beside" ] || on_gnu; then
         [ "$(gzip -dc "$files/os-real-gnu.ext2.gz" 2> /dev/null | shasum -a 256 | cut -d ' ' -f 1)" = \
             "$(digest images/os-real-gnu.ext2)" ] || return 1
     fi
@@ -1163,7 +1191,7 @@ built_whole()
 }
 
 # build: build SHA for the Lenovo on the testing host and fetch the results,
-# the GNU root's image only when the release installs it.
+# the GNU root's image only when the release installs or starts it.
 build()
 {
     net git -C "$repo" fetch -q origin || later "the fetch failed"
@@ -1181,7 +1209,7 @@ build()
         [ -z "$(setting lenovo system-tools)" ] || nixfiles="$nixfiles images/nixos.checks"
     fi
     rootgz='' pack=''
-    if [ -z "$beside" ]; then
+    if [ -z "$beside" ] || on_gnu; then
         rootgz=images/os-real-gnu.ext2.gz
         pack="gzip -1 -c images/os-real-gnu.ext2 > $rootgz &&
             "
@@ -2928,11 +2956,11 @@ screen_free()
 }
 
 # screen_back: put term back on the boot where it gave up the framebuffer,
-# or on the current candidate boot if the release resumed after the run.
+# or on the current trial boot if the release resumed after the run.
 screen_back()
 {
     if [ -z "$screen_boot" ]; then
-        where && [ "$now" = 'system candidate' ] || return 1
+        where && [ "$now" = "system $(gnu_slot)" ] || return 1
         screen_boot=$(lenovo 'cat /proc/sys/kernel/random/boot_id') || return 1
     fi
     case $screen_boot in ''|*[!0-9a-f-]*) return 1 ;; esac
@@ -3078,8 +3106,9 @@ EOF
 }
 
 # native_stage: build native-deploy, put the native cases' payload in the
-# directory `target` of the machine unless it is there, and set `peer` to this
-# computer's address on the way to it; fail the step under way otherwise.
+# directory `target` of the machine, which runs the build's kernel as the slot
+# `nslot`, unless it is there, and set `peer` to this computer's address on the
+# way to it; fail the step under way otherwise.
 native_stage()
 {
     make build/tools/dev/native-deploy build/tools/dev/native-hostpeer > "$state/native.log" 2>&1 ||
@@ -3088,7 +3117,7 @@ native_stage()
     if ! lenovo "test -f $staged/archive.sha256" > /dev/null 2>&1; then
         # native-deploy refuses a run's name past 48 characters.
         id=milestone$milestone-$(echo "$sha" | cut -c 1-12)-stage-$(date -u '+%m%d-%H%M%S')
-        build/tools/dev/native-deploy stage "$files/../tests/native/prepared" "$address" candidate \
+        build/tools/dev/native-deploy stage "$files/../tests/native/prepared" "$address" "$nslot" \
             "$files/../rach2/kernel" "$key" "$target" "$id" \
             "$state/$id" > "$state/$id.out" 2>&1 ||
             fail "$step" "the native cases' payload could not be staged: $(tail -n 3 "$state/$id.out" | tr '\n' ' ')"
@@ -3104,7 +3133,7 @@ native_stage()
 native_run()
 {
     # shellcheck disable=SC2086 # the cases are words
-    build/tools/dev/native-deploy run "$files/../tests/native/prepared" "$address" candidate \
+    build/tools/dev/native-deploy run "$files/../tests/native/prepared" "$address" "$nslot" \
         "$files/../rach2/kernel" "$key" "$target" "$id" \
         "$state/$id" --hostpeer build/tools/dev/native-hostpeer --peer "$peer" \
         --echo-port "$(setting lenovo echo-port)" --network "$(setting lenovo network)" \
@@ -3124,7 +3153,9 @@ lenovo_run()
     [ "$(grep -c '^lenovo started ' "$state/record")" -lt 3 ] ||
         fail lenovo "three runs of the native cases ended without a status"
     target=$(setting lenovo target)
+    nslot=$(gnu_slot)
     native_stage
+    [ -n "$words" ] || ! one_image || without_save
     bed_disks
     screen_free
     id=milestone$milestone-$(echo "$sha" | cut -c 1-12)-lenovo-$(date -u '+%m%d-%H%M%S')
@@ -3140,6 +3171,39 @@ lenovo_run()
     done
     # shellcheck disable=SC2046,SC2086 # the cases are words
     failure lenovo "$id" $(lenovo_failed "$collection" $words)
+}
+
+# without_save: on a machine of one image, when the tested tree's kept.sha256
+# names no save for games/crysis.load, set `words` to every other case, and say
+# and note that this one is left out.
+without_save()
+{
+    [ -n "$(crysis_save)" ] || return 0
+    words=$(cd "$files/../tests/native/prepared/tree/tests/native" &&
+        cat probes.cases musl.cases rows.cases gpu.cases |
+        sed -n 's/^case \([^ ]*\).*/\1/p' | grep -vxF games/crysis.load | tr '\n' ' ')
+    [ -n "$words" ] || fail lenovo "the native cases' payload names no case"
+    grep -q '^left out games/crysis.load' "$state/record" ||
+        note "left out games/crysis.load: tests/native/kept.sha256 names no $(crysis_save)"
+    say "lenovo: games/crysis.load is left out, since its save has not been made; tests/native/Readme.md says how"
+}
+
+# left_case: print what a release that passes on a machine of one image says of
+# the case that without_save left out, or nothing.
+left_case()
+{
+    ! one_image || ! on_gnu || [ -z "$(crysis_save)" ] ||
+        echo "; games/crysis.load was left out, since its save has not been made"
+}
+
+# crysis_save: print the save of the data partition that SHA's case
+# games/crysis.load loads and that its kept.sha256 does not name, or nothing.
+crysis_save()
+{
+    cs_save=$(git -C "$repo" show "$sha:tests/native/gpu.cases" 2> /dev/null |
+        sed -n 's|.* native/crysis\.sh load \([^ ]*\) .*|native/crysis/\1|p')
+    [ -z "$cs_save" ] || git -C "$repo" show "$sha:tests/native/kept.sha256" 2> /dev/null |
+        sed -n 's/^[0-9a-f]\{64\}  //p' | grep -qxF "$cs_save" || echo "$cs_save"
 }
 
 # lenovo_failed COLLECTION [CASE...]: print the cases the native run whose
@@ -3680,7 +3744,7 @@ config_slot()
         fi
         [ -z "$mounted" ] || { umount "$m"; rmdir "$m"; }') || later "the machine does not answer"
     [ "$cs_got" = empty ] ||
-        fail "$1" "the slot bootctl config writes: $cs_got; an entry left there starts in place of the trial, and bootctl config with a file of one comment removes it"
+        fail "$1" "the slot bootctl config writes: $cs_got; an entry left there starts in place of the trial; bootctl config with the slot's text less that entry removes it"
 }
 
 # kept_preflight: check, before the build, that the local directory has each
@@ -3688,7 +3752,8 @@ config_slot()
 # those of kept.sha256 and the clips of data.sha256. When the native cases run
 # on the GNU root and games/crysis.load is among them, kept.sha256 must also
 # name the save that the case loads, since without it the case fails on the
-# trial boot, hours later.
+# trial boot, hours later. On a machine of one image the case is left out
+# instead, by without_save, and is said here.
 kept_preflight()
 {
     git -C "$repo" cat-file -e "$sha:tests/native/keptcopy.sh" 2> /dev/null || return 0
@@ -3712,23 +3777,24 @@ kept_preflight()
 $kp_kept
 $kp_clips
 EOF
-    if [ -n "$beside$installonly$untested" ] || done_ lenovo; then
+    if ! on_gnu || done_ lenovo; then
         return 0
     fi
     case " $(sed -n 's/^again lenovo //p' "$state/record") " in
         '  '|*' games/crysis.load '*) ;;
         *) return 0 ;;
     esac
-    kp_save=$(git -C "$repo" show "$sha:tests/native/gpu.cases" |
-        sed -n 's|.* native/crysis\.sh load \([^ ]*\) .*|\1|p')
-    [ -z "$kp_save" ] || printf '%s\n' "$kp_kept" | cut -d ' ' -f 2 | grep -qxF "native/crysis/$kp_save" ||
-        fail preflight "tests/native/kept.sha256 names no native/crysis/$kp_save, the save that games/crysis.load loads; tests/native/Readme.md says how to make it"
+    kp_save=$(crysis_save)
+    [ -n "$kp_save" ] || return 0
+    ! one_image || { say "preflight: tests/native/kept.sha256 names no $kp_save, so games/crysis.load will be left out"; return 0; }
+    fail preflight "tests/native/kept.sha256 names no $kp_save, the save that games/crysis.load loads; tests/native/Readme.md says how to make it"
 }
 
 # preflight: refuse a machine that answers as another machine, wait for one
 # that does not answer, refuse, on a release beside the demo, a fallback slot
 # without the demo's kernel, refuse, until the trial has passed, a boot entry
 # left in the slot of `bootctl config`, which GRUB reads before the trial's,
+# but for the one of the release's own start of the GNU root's image,
 # and, before the release has touched the machine, refuse one
 # that does not run its system, or recovery beside the demo, or has a trial
 # armed, and a release that runs all the native cases and needs a disk of the
@@ -3744,7 +3810,7 @@ preflight()
             fail preflight "lenovo system-first runs on the GNU root, which lenovo beside leaves out"
         beside_slot preflight
     fi
-    done_ trial || config_slot preflight
+    done_ trial || old_left || config_slot preflight
     grep -q '^touched ' "$state/record" && return 0
     case $now in
         "system candidate"|"system fallback") ;;
@@ -3764,7 +3830,7 @@ preflight()
         done
     fi
     kept_preflight
-    [ -z "$beside$installonly$untested" ] || return 0
+    on_gnu || return 0
     git -C "$repo" show "$sha:tests/native/bedcopy.sh" > /dev/null 2>&1 || return 0
     beds=$(setting lenovo bed)
     for f in $(git -C "$repo" show "$sha:tests/kvm/ref/lenovo-bed.sha256" | sed -n 's/^[0-9a-f]\{64\}  //p'); do
@@ -3918,6 +3984,103 @@ one_image()
     [ "$beside" = previous ]
 }
 
+# on_gnu: succeed when the release runs the acceptance and the native cases of
+# the GNU root, on the trial boot of the one it installs or, on a machine of one
+# image, on the one it starts once from an image on the data partition.
+on_gnu()
+{
+    [ -z "$installonly$untested" ] && { [ -z "$beside" ] || one_image; }
+}
+
+# gnu_slot: print the slot that the line of the GNU root's trial boot names.
+gnu_slot()
+{
+    if one_image; then echo trialroot; else echo candidate; fi
+}
+
+# old_sh VERB [ARG...]: run tools/flow/oldroot.sh on the machine, whose verbs
+# put, start and remove the image of the GNU root on its data partition. An
+# argument of several words is quoted for the machine's shell by the caller.
+old_sh()
+{
+    lenovo "sh -s $*" < "$repo/tools/flow/oldroot.sh" 2>&1
+}
+
+# old_left: succeed while the record's last word on the GNU root's image is
+# that it was put, so that it, or its entry in the menu, may be on the machine.
+old_left()
+{
+    [ "$(sed -n 's/^oldroot \([a-z]*\) .*/\1/p' "$state/record" 2> /dev/null | tail -n 1)" = put ]
+}
+
+# old_drop: on recovery with the data partition mounted, or on the machine's
+# own system, remove what old_left tells of, with its output in
+# STATE/oldroot.log, and note it. It calls neither fail nor later.
+old_drop()
+{
+    old_sh remove > "$state/oldroot.log" || return 1
+    note "oldroot removed $(date -u '+%FT%TZ')"
+    say "lenovo: the GNU root's image and its entry in the menu are removed"
+}
+
+# old_put: have the image of the build's GNU root on the machine's data
+# partition, ready for its one start, as root's key and this computer's time
+# zone make it the machine's; one that an interrupted start of this release
+# left ready stays. It goes there from the machine's own system, since
+# recovery has no tool that leaves an image's holes unwritten.
+old_put()
+{
+    where || fail "$step" "the machine answered as another machine"
+    [ -n "$now" ] || later "the machine does not answer"
+    op_sum=$(digest images/os-real-gnu.ext2)
+    ! old_left || ! old_sh ready "$op_sum" > /dev/null || return 0
+    case $now in
+        "system candidate"|"system fallback") ;;
+        *) fail "$step" "the GNU root's image is not ready on the data partition, and the machine runs $now, which cannot put it there; a rerun with -r begins from the machine's own system" ;;
+    esac
+    # The MiB that hold a byte, with the file system's indirect blocks.
+    op_need=$(gzip -dc "$files/os-real-gnu.ext2.gz" | perl -e '
+        binmode STDIN;
+        while (read(STDIN, my $b, 1048576)) { $n++ if $b =~ tr/\0//c }
+        print $n * 1032') || fail "$step" "the GNU root's image could not be read"
+    words=$(sed -n 's/^again lenovo //p' "$state/record")
+    op_beds=$(setting lenovo bed)
+    case " $words " in
+        '  '|*' bed/'*)
+            [ -z "$op_beds" ] || op_need=$((op_need + $(du -k "$op_beds" | tail -n 1 | cut -f 1))) ;;
+    esac
+    say "$step: copying the GNU root's image to the machine's data partition"
+    note "oldroot put $(date -u '+%FT%TZ')"
+    send "$repo/tools/flow/oldroot.sh" /dev/shm/oldroot.sh
+    lenovo "sh /dev/shm/oldroot.sh put $op_sum $op_need '$owner' '$(host_zone)'" \
+        < "$files/os-real-gnu.ext2.gz" > "$state/oldroot.log" 2>&1 ||
+        fail "$step" "$(tail -n 1 "$state/oldroot.log")"
+    say "$step: $(tail -n 1 "$state/oldroot.log")"
+}
+
+# old_start: from recovery, write the build's kernel to the candidate slot,
+# start the GNU root's image with it once, and wait for it to answer. Every
+# other start is the previous kernel's with the machine's own system, which is
+# made the saved default first. The line gets the words that the installer
+# gives an installed root's trial.
+old_start()
+{
+    step=trial
+    beside_slot trial
+    lenovo 'bootctl env saved_entry fallback' > /dev/null ||
+        fail trial "the fallback could not be made the saved default"
+    os_got=$(stage_sh mount 2>&1) || fail trial "$os_got"
+    os_got=$(stage_sh spec 2>&1) || fail trial "$os_got"
+    boot_words
+    os_words="rach2.disk=ahci rach2.ip=none rach2.console=term rach2.desktop=console"
+    ! i915 || os_words="$os_words rach2.i915"
+    send "$files/../rach2/kernel" /dev/shm/kernel
+    old_sh arm "$os_got" "'$os_words $bwords'" > "$state/oldroot.log" ||
+        fail trial "$(tail -n 1 "$state/oldroot.log")"
+    say "trial: $(tail -n 1 "$state/oldroot.log")"
+    reboot_into "system trialroot"
+}
+
 # beside_slot STEP: fail STEP unless the kernel in the machine's fallback slot
 # is the demo's, of the digest that `lenovo beside` names, or, on a machine of
 # one image, the one of the record's `before fallback`, whichever of its
@@ -3993,6 +4156,10 @@ beside_recovery()
         system*) ;;
         *) later "the machine does not answer" ;;
     esac
+    # The menu holds the start of the GNU root's image until it is taken out.
+    if old_left; then
+        br_out=$(old_sh unmenu) || fail "$1" "$br_out"
+    fi
     beside_ready "$1"
     if ! lenovo "$BOOTCTL trial recovery" > /dev/null; then
         send "$files/../utils/sbin/bootctl" /dev/shm/bootctl
@@ -4026,8 +4193,10 @@ keep_kernel()
 # beside_start: on a release beside the demo, note what the release leaves
 # out and, before its first write, the root image that the machine's candidate
 # names, and on a machine of one image the kernel in its fallback slot, once
-# keep_kernel has put it there; then bring the machine to recovery and the
-# build's recovery system, from which the step system stages the new system.
+# keep_kernel has put it there; then put the GNU root's image on the data
+# partition, when the release is to start it, and bring the machine to recovery
+# and the build's recovery system, from which the step system stages the new
+# system.
 beside_start()
 {
     step=recovery
@@ -4046,6 +4215,7 @@ beside_start()
         note "before image ${bs_img:-none}"
         note "touched $(date -u '+%FT%TZ')"
     fi
+    ! on_gnu || done_ lenovo || old_put
     beside_recovery recovery
     done_ recovery || recovery
 }
@@ -4080,8 +4250,9 @@ previous_start()
 # is brought there first, from the new system or from the demo, twice at most,
 # and stays there, since a start of the demo would write partition 3. A machine
 # of one image is left the same way with the previous kernel as its next start,
-# and once all of it is put back it is started. Set `stands` to a sentence on
-# how the machine stands. It calls neither fail nor later.
+# and once all of it is put back, and the GNU root's image removed, it is
+# started. Set `stands` to a sentence on how the machine stands. It calls
+# neither fail nor later.
 demo_next()
 {
     stands='' dn_asked='' dn_tries=0
@@ -4112,7 +4283,11 @@ demo_next()
                 if ! dn_out=$({ stage_sh mount && stage_sh restore; } 2>&1); then
                     stands="$stands, but what the new system had selected before could not be put back: $(printf '%s' "$dn_out" | tail -n 1)"
                 elif one_image; then
+                    dn_old=''
+                    ! old_left || old_drop ||
+                        dn_old="; the GNU root's image could not be removed: $(tail -n 1 "$state/oldroot.log")"
                     previous_start
+                    stands="$stands$dn_old"
                 fi
                 return 0 ;;
             system*)
@@ -4371,6 +4546,7 @@ install_system()
     top=$(cat "$files/nixos.system")
     words=$(setting lenovo system-cases | tr '\n' ' ')
     target=$(setting lenovo system-target)
+    nslot=candidate
     { [ -n "$words" ] && [ -n "$target" ]; } ||
         fail system "tools/flow/machines names no lenovo system-cases or no lenovo system-target"
     first=''
@@ -4382,6 +4558,7 @@ install_system()
         lenovo 'bootctl env saved_entry fallback' > /dev/null ||
             fail system "the fallback could not be made the saved default"
         found=$(stage_sh mount 2>&1) || fail system "$found"
+        ! old_left || old_drop || fail system "$(tail -n 1 "$state/oldroot.log")"
         in_slot="the demo's kernel"
         ! one_image || in_slot=$before
         say "system: the machine runs recovery, $in_slot in the fallback slot; installing $top"
@@ -4526,7 +4703,7 @@ close()
         *) closed="milestone $names is closed" ;;
     esac
     report close pass "Master is at $sha, and $closed${kept:+; $kept}."
-    report release pass "Released $sha on every machine${untested:+, without its tests, which were not run}${beside:+, $(if one_image; then echo "with the new system alone on the Lenovo, which has no GNU root"; else echo "but the GNU root, its install and its native cases on the Lenovo were left out beside the demo"; fi)}."
+    report release pass "Released $sha on every machine${untested:+, without its tests, which were not run}${beside:+, $(if one_image; then echo "with the new system alone on the Lenovo, which has no GNU root$(left_case)"; else echo "but the GNU root, its install and its native cases on the Lenovo were left out beside the demo"; fi)}."
     for n in $milestone $(sed -n 's/^also //p' "$state/record"); do
         net sh "$repo/tools/flow/board.sh" archive "$n" > /dev/null ||
             later "board.sh archive $n failed"
@@ -4720,6 +4897,7 @@ main()
                 grep '^before image ' "$state/record" | tail -n 1
             [ -z "$old" ] || grep -q '^closed ' "$state/record" ||
                 grep '^before fallback ' "$state/record" | tail -n 1
+            [ -z "$old" ] || ! old_left || grep '^oldroot put ' "$state/record" | tail -n 1
         } > "$state/record.new"
         [ -z "$old" ] || cp "$state/record" "$state/$old-$(date -u '+%m%d-%H%M%S')" ||
             later "the old record could not be kept"
@@ -4768,7 +4946,11 @@ main()
     fi
     listen
 
-    if [ -n "$beside" ]; then
+    if [ -n "$beside" ] && on_gnu && ! done_ lenovo; then
+        # A release started again may find the image's one start answering.
+        done_ trial || { done_ recovery && where && [ "$now" = "system trialroot" ]; } ||
+            { beside_start; old_start; }
+    elif [ -n "$beside" ]; then
         done_ system || beside_start
     elif ! done_ install; then
         step=recovery
@@ -4793,18 +4975,19 @@ main()
         install
     fi
 
-    if [ -z "$beside" ] && ! done_ trial; then
+    if { [ -z "$beside" ] || { on_gnu && ! done_ lenovo; }; } && ! done_ trial; then
         step=trial
+        gslot=$(gnu_slot)
         where || fail trial "the machine answered as another machine"
         case $now in
             recovery) reboot_into system ;;
-            "system candidate") ;;
+            "system $gslot") ;;
             *) fail trial "the machine runs ${now:-nothing that answers} after the install" ;;
         esac
         where || fail trial "the machine answered as another machine"
-        if ! printf '%s\n' "$cmdline" | tr ' ' '\n' | grep -qx 'rach2\.slot=candidate' ||
+        if ! printf '%s\n' "$cmdline" | tr ' ' '\n' | grep -qx "rach2\\.slot=$gslot" ||
             ! printf '%s\n' "$cmdline" | tr ' ' '\n' | grep -qx 'rach2\.console=term'; then
-            fail trial "the trial boot's command line lacks rach2.slot=candidate or rach2.console=term: ${cmdline:-none read}"
+            fail trial "the trial boot's command line lacks rach2.slot=$gslot or rach2.console=term: ${cmdline:-none read}"
         fi
         if i915 && ! printf '%s\n' "$cmdline" | tr ' ' '\n' | grep -qx 'rach2\.i915'; then
             fail trial "the trial boot's command line lacks rach2.i915: ${cmdline:-none read}"
@@ -4816,7 +4999,7 @@ main()
                 *) fail trial "the trial boot's command line lacks $w: ${cmdline:-none read}" ;;
             esac
         done
-        RACH2_MEASURE_SLOT=candidate RACH2_MEASURE_KERNEL=$files/../rach2/kernel \
+        RACH2_MEASURE_SLOT=$gslot RACH2_MEASURE_KERNEL=$files/../rach2/kernel \
             sh tools/dev/machine_identity.sh "$state/identity" ssh -i "$key" \
             -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR -o UserKnownHostsFile=/dev/null \
             -o StrictHostKeyChecking=no "root@$address" > /dev/null 2>&1 ||
@@ -4831,8 +5014,13 @@ main()
 
     # Acceptance reads the boot's own records out of /dev/bootlog, a ring
     # that the native cases' messages overwrite, so it runs before them.
-    if [ -z "$beside$installonly$untested" ] && ! done_ accept; then
+    if on_gnu && ! done_ lenovo && ! done_ accept; then
         step=accept
+        if one_image; then
+            where || fail accept "the machine answered as another machine"
+            [ -n "$now" ] || later "the machine does not answer"
+            [ "$now" = "system trialroot" ] || fail accept "the machine runs $now, not the GNU root's image"
+        fi
         mkdir -p build/images
         make krffs > "$state/krffs.log" 2>&1 || later "the host KRFFS tools did not build"
         RACH2_ACCEPT_KEY=$key sh tests/system/accept/metal_accept.sh "$address" > "$state/accept.log" 2>&1 ||
@@ -4840,10 +5028,10 @@ main()
         mark accept "metal-accept: PASS"
     fi
 
-    if [ -z "$beside$installonly$untested" ] && has lenovo && ! done_ lenovo; then
+    if on_gnu && has lenovo && ! done_ lenovo; then
         where || fail lenovo "the machine answered as another machine"
         [ -n "$now" ] || later "the machine does not answer"
-        [ "$now" = "system candidate" ] || fail lenovo "the machine runs $now, not the trial boot"
+        [ "$now" = "system $(gnu_slot)" ] || fail lenovo "the machine runs $now, not the trial boot"
         failed_ lenovo || lenovo_run
         ! failed_ lenovo || tests_failed
     fi
@@ -4911,7 +5099,7 @@ main()
     rm -f "$state/nixcollect.log"
     (cd "$repo" && sh tools/flow/sweep.sh) >> "$state/$old.sweep" 2>&1 ||
         say "the sweep failed; $state/$old.sweep has its output"
-    finish "passed $sha${kept:+; $kept}${beside:+; $(if one_image; then echo "the Lenovo has no GNU root"; else echo "the GNU root was left out beside the demo"; fi)}"
+    finish "passed $sha${kept:+; $kept}${beside:+; $(if one_image; then echo "the Lenovo has no GNU root$(left_case)"; else echo "the GNU root was left out beside the demo"; fi)}"
 }
 
 main "$@"
