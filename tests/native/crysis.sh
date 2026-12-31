@@ -20,7 +20,7 @@
 #   flyby  Linux's island flyby through ROUTE, umu or direct, its first two
 #          loops, each judged by crysis.py against 24 frames a second beside
 #          Linux's
-#   load   SAVE, a save that `save` recorded in an earlier boot, such as
+#   load   SAVE, a save of the first level, such as
 #          default_accept_s2.CRYSISJMSF, which the partition keeps in
 #          native/crysis with the SHA-256 that SUMS, kept.sha256, gives it,
 #          loaded through a new prefix of the case's own, directly, and
@@ -54,7 +54,9 @@
 # mounted on /data already, as by a root whose fstab names its label, within
 # a /data of its own, the directory `private` of the workspace bound
 # over /data in the namespace, and builds /data/crysis there for the game's
-# own paths, which crysis.sh of the root fixes under /data/crysis:
+# own paths, which crysis.sh of the root fixes under /data/crysis. The
+# owner's /data/crysis is the game's directory or a link to it elsewhere on
+# the partition, as on the Lenovo:
 #
 #   game     a tree of the case's directories whose files are symbolic links
 #            to the owner's, read-only, which the game reads through; a file
@@ -110,6 +112,7 @@ here=$(pwd)
 data=/dev/disk0p6
 private=$here/private
 owner=/data/owner
+theirs=$owner/crysis
 base=/data/crysis
 fresh=/data/native/crysis-compat
 ini=/etc/rach2/weston-kiosk.ini
@@ -821,26 +824,32 @@ if [ "$ondata" = 0 ]; then
     mounted=1
 fi
 mounted_at "$owner" ro || fail "$owner is not read-only"
-[ -f "$owner/crysis/game/Bin64/Crysis.exe" ] || fail "no game in $owner/crysis/game"
+# A link's target begins with /data, which is the partition's root only outside
+# this namespace.
+place=$(readlink "$theirs") || place=''
+case $place in
+    /data/*) theirs=$owner/${place#/data/} ;;
+esac
+[ -f "$theirs/game/Bin64/Crysis.exe" ] || fail "no game in $theirs/game"
 say "$data read-only on $owner"
 
 # The desktop account reads the game through the links.
 closed=$( {
-    find "$owner" "$owner/crysis" -maxdepth 0 ! -perm -0001
-    find "$owner/crysis/game" \( -type f ! -perm -0004 \) -o \( -type d ! -perm -0005 \)
+    find "$owner" "$theirs" -maxdepth 0 ! -perm -0001
+    find "$theirs/game" \( -type f ! -perm -0004 \) -o \( -type d ! -perm -0005 \)
 } | head -n 3)
 [ -z "$closed" ] || fail "the desktop account cannot read $(echo "$closed" | tr '\n' ' ')"
 
 copies=''
 for name in compat saves steam cache accept.json; do
-    [ ! -e "$owner/crysis/$name" ] || copies="$copies $owner/crysis/$name"
+    [ ! -e "$theirs/$name" ] || copies="$copies $theirs/$name"
 done
 # The copies, a new prefix as large as the game's own for `load`, and a GiB
 # for the logs, the game's files and the links.
 # shellcheck disable=SC2086 # paths without spaces
 need=$( { [ -z "$copies" ] || du -sk $copies; } | awk '{ n += $1 } END { print n + 0 }')
-[ "$1" != load ] || [ ! -d "$owner/crysis/compat" ] ||
-    need=$((need + $(du -sk "$owner/crysis/compat" | cut -f 1)))
+[ "$1" != load ] || [ ! -d "$theirs/compat" ] ||
+    need=$((need + $(du -sk "$theirs/compat" | cut -f 1)))
 need=$((need + 1048576))
 # umu unpacks the root's Steam Linux Runtime into the game's HOME.
 if [ "$1:${2:-}" = flyby:umu ] || [ "$1" = load ] || [ "$1" = save ] || [ "$1" = shm ] || [ "$1" = native ]; then
@@ -855,7 +864,7 @@ proton=''
 [ ! -d /opt/proton ] || proton=$(realpath /opt/proton) || fail "cannot resolve /opt/proton"
 
 mkdir "$base" "$base/logs"
-cp -Rs "$owner/crysis/game" "$base/game" || fail "game-links"
+cp -Rs "$theirs/game" "$base/game" || fail "game-links"
 # shellcheck disable=SC2086 # paths without spaces
 [ -z "$copies" ] || cp -a $copies "$base/" || fail copies
 if [ "$1" = load ]; then
@@ -875,7 +884,7 @@ links_check "$base" "$proton" "$owner" || fail "links in the private game lead o
 chown -R -h "$uid:$uid" "$base"
 install -d -o "$uid" -g "$uid" -m 0755 "$home"
 say "private game: $(find "$base/game" -type l | wc -l) links, copies of$(
-    echo "$copies" | sed "s|$owner/crysis/||g"), $need KiB reserved"
+    echo "$copies" | sed "s|$theirs/||g"), $need KiB reserved"
 
 # The umu container can write to the private /data. The test's output
 # directory on the host root is outside the container.

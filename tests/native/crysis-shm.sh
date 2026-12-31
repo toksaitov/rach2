@@ -15,7 +15,7 @@ games='Crysis.exe|wineserver|pressure-vessel|pv-adverb|srt-bwrap'
 # without reading file contents or changing access times of regular files.
 manifest()
 {
-    find /data/crysis -printf '%P\t%y\t%i\t%m\t%U\t%G\t%s\t%T@\t%C@\t%l\0' > "$1.unsorted" &&
+    find -H /data/crysis -printf '%P\t%y\t%i\t%m\t%U\t%G\t%s\t%T@\t%C@\t%l\0' > "$1.unsorted" &&
         LC_ALL=C sort -z "$1.unsorted" > "$1" &&
         rm "$1.unsorted"
 }

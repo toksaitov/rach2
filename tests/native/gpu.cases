@@ -343,8 +343,8 @@ case games/supertuxkart-i386 alone log \
 
 # Crysis on a private copy of the game of the data partition, which stays
 # read-only, with sound at volume 1: the flyby through umu and directly, its
-# first two loops judged against 24 frames a second, and a save of an earlier
-# boot, which the partition keeps in native/crysis, loaded through a new prefix
+# first two loops judged against 24 frames a second, and a save of the first
+# level, which the partition keeps in native/crysis, loaded through a new prefix
 # and an existing one (80-9, native/crysis.sh).
 case games/crysis.flyby-umu alone log mountns private \
     file:tests/system/games/crysis.py file:tests/system/games/wm.py \

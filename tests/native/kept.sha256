@@ -3,7 +3,10 @@
 # form with names relative to the partition's root. tests/native/keptcopy.sh
 # puts them back after a clean install, with the clips that
 # tests/graphics/ref/lenovo-video/data.sha256 pins. `kept` was written on
-# 2026-11-10 before an update of the root (dev-log/76-display). A save and
-# its XML, native/crysis/default_accept_NAME.*, are the files that
-# `crysis-shm.sh save NAME` leaves in out/save, with the lines it prints.
+# 2026-11-10 before an update of the root (dev-log/76-display). The save
+# native/crysis/default_accept_s2.CRYSISJMSF is the checkpoint that the game
+# writes at the start of its first level, under the name the case loads. One
+# made by `crysis-shm.sh save NAME` is in its out/save, with its XML, and the
+# lines it prints go here.
 7bf019a047eae8e02b2cb3a2c6837433c8dc1ac9500b500c10e5c81061f92460  kept
+5acf1cfea1b5c411857d335636124d1ec6dad842e7d6762dab25c90448cbfac5  native/crysis/default_accept_s2.CRYSISJMSF
