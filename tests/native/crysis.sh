@@ -646,8 +646,9 @@ except KeyError:
 if not os.path.isdir(out) or under(out, home) or under(out, OWNER):
     die("%s is no directory of the case's own" % out)
 table = mounts()
+# The private /data may be a directory of the partition, never its root.
 if "/data" not in table or table.get(OWNER, ("", []))[0] == "" or \
-        os.stat("/data").st_dev == os.stat(OWNER).st_dev or not os.path.isdir(BASE):
+        os.path.samefile("/data", OWNER) or not os.path.isdir(BASE):
     die("no private /data with the partition on %s and the game in %s" % (OWNER, BASE))
 probes = sentinels(home)
 if probes and command:
