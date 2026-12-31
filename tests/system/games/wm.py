@@ -116,28 +116,43 @@ def supervisor():
         time.sleep(0.1)
 
 
+def started(ready):
+    """
+    Have the desktop's supervisor start its session, wait until that one
+    serves and READY accepts what the services log says of it, and give that
+    text. init empties the log once it is full, and a part of the text may
+    go with it, so the session is then started again.
+    """
+    while True:
+        offset = SERVICES.stat().st_size
+        reply = subprocess.run(["desktopctl", "start"], stdout=subprocess.PIPE, text=True, check=True)
+        served = subprocess.run(["desktopctl", "wait", reply.stdout.split()[1]],
+                                stdout=subprocess.DEVNULL, check=False)
+        while SERVICES.stat().st_size >= offset:
+            text = log_from(offset)
+            assert served.returncode == 0 and not re.search(
+                r"fatal: |failed to create backend|Segmentation fault", text), text[-3000:]
+            if ready(text):
+                return text
+            time.sleep(0.2)
+
+
 def session(mode, debug=True):
     """
-    Have the desktop's supervisor start the kiosk session by SIGHUP unless a
-    compositor runs, wait for Weston to light its DRM output, give the
-    output MODE through the kiosk's configuration, start the session again
-    and wait until Weston lights the output in that mode and its Xwayland
-    listens. Returns the output's name. DEBUG enables the screenshooter and
-    X window log. The kiosk and Weston's arguments last until the session's
-    stop.
+    Have the desktop's supervisor start the kiosk session unless a compositor
+    runs whose DRM output the services log still names, give the output MODE
+    through the kiosk's configuration, start the session again and wait until
+    Weston lights the output in that mode and its Xwayland listens. Returns
+    the output's name. DEBUG enables the screenshooter and X window log. The
+    kiosk and Weston's arguments last until the session's stop.
     """
-    pid = supervisor()
+    supervisor()
     subprocess.run(["desktopctl", "choose", "kiosk"], stdout=subprocess.DEVNULL, check=True)
-    if not westons():
-        os.kill(pid, signal.SIGHUP)
-    while True:
-        text = log_from(0)
-        output = re.findall(r"Output (\S+) \(crtc \d+\) video modes:\n", text)
-        if output:
-            break
-        assert not re.search(r"fatal: |failed to create backend|Segmentation fault", text), \
-            text[-3000:]
-        time.sleep(0.2)
+    lit = r"Output (\S+) \(crtc \d+\) video modes:\n"
+    text = log_from(0) if westons() else ""
+    if not re.search(lit, text):
+        text = started(lambda log: re.search(lit, log))
+    output = re.findall(lit, text)
     listed = re.search(r"Output %s \(crtc \d+\) video modes:\n((?:\s+\d+x\d+@.*\n)+)" %
                        re.escape(output[-1]), text)
     wanted = mode if listed and re.search(r"^\s+%s@" % mode, listed.group(1), re.M) else MODELINE
@@ -149,16 +164,14 @@ def session(mode, debug=True):
                        stdout=subprocess.DEVNULL, check=True)
     core = INI.read_text().split("\n[output]")[0].rstrip("\n")
     INI.write_text(core + "\n[output]\nname=%s\nmode=%s\n" % (output[-1], wanted))
-    offset = SERVICES.stat().st_size
-    os.kill(supervisor(), signal.SIGHUP)
-    while True:
-        text = log_from(offset)
-        current = re.search(r"Output (\S+) \(crtc \d+\) video modes:\n((?:\s+\S+.*\n)+)", text)
-        done = current and re.search(r"^\s+%s@[\d.]+.*\bcurrent\b" % mode, current.group(2), re.M)
-        if done and "xserver listening on display :0" in text:
-            break
-        assert not re.search(r"fatal: |Segmentation fault", text), text[-3000:]
-        time.sleep(0.2)
+
+    def in_mode(log):
+        """Tell whether LOG has the output lit in MODE and Xwayland's socket."""
+        current = re.search(lit + r"((?:\s+\S+.*\n)+)", log)
+        return current and "xserver listening on display :0" in log and \
+            re.search(r"^\s+%s@[\d.]+.*\bcurrent\b" % mode, current.group(2), re.M)
+
+    text = started(in_mode)
     if not debug:
         return output[-1]
     # Xwayland starts on the first client, and the session's restart can
@@ -169,7 +182,7 @@ def session(mode, debug=True):
         if "cannot open the display" not in probe.stdout:
             break
         time.sleep(0.2)
-    assert "cannot open the display" not in probe.stdout, log_from(offset)[-3000:]
+    assert "cannot open the display" not in probe.stdout, text[-3000:]
     check("mode", True, "output %s mode %s by %s" % (output[-1], mode,
                                                     "name" if wanted == mode else "modeline"))
     return output[-1]
