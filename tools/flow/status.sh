@@ -56,14 +56,14 @@
 # since GitHub ends it after six months and a stranger's post once asked the
 # loops to run a download.
 #
-# `sizes` prints the sizes of the build trees, the GNU caches, the ci checkouts,
-# the loops' state, the copies under `build/worktrees` and /tmp on the testing
-# host, and of the loops' state, the worktrees and the build tree of this
-# clone's main working tree here, largest first, for the manager to choose what
-# to remove when space is low. It then lists, through `leftovers -n` in lib.sh,
-# the failed tests' directories, loose files and copies that `leftovers` would
-# remove, and the copies and old entries it keeps, with why. It reads every
-# file of those trees, which takes minutes, so the manager runs it only then.
+# `sizes` prints the sizes of the build trees, the GNU caches, the loops' state,
+# the copies under `build/worktrees` and /tmp on the testing host, and of the
+# loops' state, the worktrees and the build tree of this clone's main working
+# tree here, largest first, for the manager to choose what to remove when space
+# is low. It then lists, through `leftovers -n` in lib.sh, the failed tests'
+# directories, loose files and copies that `leftovers` would remove, and the
+# copies and old entries it keeps, with why. It reads every file of those trees,
+# which takes minutes, so the manager runs it only then.
 
 # shellcheck disable=SC2016 # the dollars are the probe's
 REPO=toksaitov/rach2
@@ -207,7 +207,7 @@ sizes()
 {
     echo "== sizes on the testing host, in GiB"
     # du counts a directory once, so nested trees have a du of their own.
-    printf '%s\n' '{ du -sxk /home/*/rach2*/build /home/ghrunner/rach2-ci-*/_work /tmp
+    printf '%s\n' '{ du -sxk /home/*/rach2*/build /tmp
         du -sxk /home/*/rach2*/build/vendor/gnu /home/*/rach2*/build/x86_64/vendor/gnu
         du -sxk /home/*/rach2/build/flow /home/*/rach2/build/worktrees/*; } 2> /dev/null | sort -rn |
         awk '"'"'{ printf "%7.1f %s\n", $1 / 1048576, $2 }'"'" |

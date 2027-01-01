@@ -3,7 +3,7 @@
 #
 # stop.sh: stop the factory on every machine and leave nothing of it behind.
 #
-# Usage: stop.sh [-n] [-g] [-r]
+# Usage: stop.sh [-n] [-r]
 #
 # It stops each loop that `workers` lists and each other loop with a state
 # directory under build/flow of this clone's main working tree: it leaves
@@ -66,17 +66,13 @@
 # whose leader is the perl that runs LOCKS/ID.KIND.N.pl with `run`, LOCKS
 # being build/flow/claims of the owner's clone in WSL, is never stopped here:
 # it ends by itself once the run's ID.alive has not grown for ten minutes, so
-# that WSL admits other work only once Windows has stopped. The two GitHub
-# runners stay on, since they are idle unless a release runs; -g stops them
-# too and turns them off at boot, which `systemctl enable --now` undoes.
+# that WSL admits other work only once Windows has stopped.
 #
 # STATE/stop stays, so that no loop starts by accident: remove it to start the
 # loop again, as tools/Readme.md says. The manager's own /loop and Monitors live
 # in its session, so the manager cancels those itself.
 
-REPO=toksaitov/rach2
 TESTING=testing
-RUNNERS='actions.runner.toksaitov-rach2.rach2-ci-1.service actions.runner.toksaitov-rach2.rach2-ci-2.service'
 # What a session or a run leaves running, as an extended regular expression
 # on a process's command line.
 WHAT='qemu-system|/worker\.sh|board\.sh watch|tests/run|/etude |/rach2-etude'
@@ -282,8 +278,8 @@ mac_procs()
 # line that merely holds release.sh is never one (G12). The session of a
 # claim of WSL's admission never counts: each session whose leader is the
 # perl that runs LOCKS/ID.KIND.N.pl with `run`, as release.sh's claim_start
-# starts it (G15). Without -r, while a release runs, the GitHub runners' jobs
-# and the copy of -p's preparation are its own and do not count.
+# starts it (G15). Without -r, while a release runs, the copy of -p's
+# preparation is its own and does not count.
 wsl_procs()
 {
     {
@@ -300,9 +296,8 @@ if [ "$mode" = kill ]; then
 else
     set -- "$@" -v 'grep|stop\.sh|release\.sh'
 fi
-if [ -z "$release" ]; then
-    set -- "$@" -u ghrunner
-    [ -z "$live" ] || set -- "$@" -D "$copy"
+if [ -z "$release" ] && [ -n "$live" ]; then
+    set -- "$@" -D "$copy"
 fi
 out=$(procs "$@") || exit 1
 [ -z "$out" ] || printf '%s\n' "$out" | sed 's/^/wsl: /'
@@ -394,28 +389,6 @@ stragglers()
     sleep 10
 }
 
-# runners: stop the GitHub runners and turn them off at boot, once neither has
-# a job, as tools/Readme.md says; a runner that has a job, or a stop that
-# fails or cannot be read, is kept in unsure, which `left` counts.
-runners()
-{
-    busy=$(gh api "repos/$REPO/actions/runners" --jq '[.runners[] | select(.busy)] | length') || busy=unknown
-    if [ "$busy" != 0 ]; then
-        unsure="${unsure}github: a runner has a job, or cannot be read: $busy$nl"
-        return
-    fi
-    # shellcheck disable=SC2016 # the remote shell expands these
-    rn_out=$(echo "o=\$(systemctl disable --now $RUNNERS 2>&1); rc=\$?"'
-        printf "%s\n" "$o" | grep -v -e Removed -e "^\$"
-        exit $rc' | wsl)
-    [ -z "$rn_out" ] || printf '%s\n' "$rn_out"
-    if printf '%s\n' "$rn_out" | grep -q '^wsl: unknown: '; then
-        unsure="${unsure}github: the runners' stop in WSL failed or could not be read$nl"
-    else
-        echo "stop: the GitHub runners are off; \`systemctl enable --now\` starts them"
-    fi
-}
-
 # left: print what `running` lists, the claims of the admission ledger and
 # what stragglers could not confirm, as the header says, and the count last.
 # A look that cannot be read counts as one thing left.
@@ -443,13 +416,12 @@ left()
     return 1
 }
 
-dry='' github='' release='' unsure=''
+dry='' release='' unsure=''
 nl='
 '
-while getopts ngr o; do
+while getopts nr o; do
     case $o in
         n) dry=1 ;;
-        g) github=1 ;;
         r) release=1 ;;
         *) sed -n 's/^# Usage: /usage: /p' "$0" >&2; exit 2 ;;
     esac
@@ -485,7 +457,6 @@ if [ -n "$release" ]; then
     fi
 fi
 stragglers
-[ -z "$github" ] || runners
 sh "$here/board.sh" 'done' > /dev/null 2>&1 || echo "stop: board.sh done failed"
 sh "$here/board.sh" archive > /dev/null 2>&1 || echo "stop: board.sh archive failed"
 # -a only once no run of the release is left, lost ones among them, and
