@@ -5015,7 +5015,7 @@ main()
 
     # Acceptance reads the boot's own records out of /dev/bootlog, a ring
     # that the native cases' messages overwrite, so it runs before them.
-    if on_gnu && ! done_ lenovo && ! done_ accept; then
+    if on_gnu && ! done_ accept && ! { one_image && done_ lenovo; }; then
         step=accept
         if one_image; then
             where || fail accept "the machine answered as another machine"
